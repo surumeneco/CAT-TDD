@@ -173,11 +173,13 @@ class RuleVerifierTests(unittest.TestCase):
             self.assertEqual(result['status'],'inconclusive')
             self.assertEqual(result['results'][0]['status'],'not-run')
 
-    def test_declared_external_action_cannot_be_proved_by_dom(self):
+    def test_subject_label_cannot_prove_external_action(self):
         with tempfile.TemporaryDirectory() as temp:
-            model,registry=self.prepare(Path(temp),'dom')
-            with self.assertRaisesRegex(verifier.VerifierError,'DOM verifier cannot'):
-                verifier.evaluate(model,registry)
+            model,registry=self.prepare(Path(temp),'dom',True)
+            result=verifier.evaluate(model,registry)
+            self.assertEqual(result['status'],'passed')
+            self.assertEqual(result['normative_status'],'inconclusive')
+            self.assertEqual(result['verification_scope'],'fixture-assertions-only')
 
     def test_fixture_changes_are_detected(self):
         with tempfile.TemporaryDirectory() as temp:

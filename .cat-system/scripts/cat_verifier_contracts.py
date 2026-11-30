@@ -17,9 +17,6 @@ from catlib import semantic_types
 from catlib.semantic_rules import explicit_process_targets
 
 SCHEMA='cat-verifier-registry/v1'
-SUBJECTS={'static','structural','http','dom','database','discord','bluemap',
-          'notification','migration','cross-process'}
-EXTERNAL=SUBJECTS-{'static','structural'}
 OPERATORS={'eq','ne','present','absent','contains','length'}
 PATH=re.compile(r'[A-Za-z_][A-Za-z0-9_-]*(?:\.[A-Za-z_][A-Za-z0-9_-]*|\[[0-9]+\])*')
 MISSING=object()
@@ -90,22 +87,6 @@ def assertion(assertion_,observed):
     else:raise VerifierError('invalid operator')
     return {'id':aid,'status':'passed' if ok else 'failed','path':assertion_['path'],
             'op':op,'expected':expected,'actual':{'missing':True} if actual is MISSING else actual}
-
-def _scope_check(rule,subject):
-    contract=rule.get('verification_contract','').lower()
-    # Detect clear responsibility mismatches. Text that is ambiguous needs
-    # an explicit binding decision; no positive semantic inference from prose.
-    hints={
-        'discord':('discord','discord配送','bot配送'),
-        'dom':('dom','css','ブラウザ'),
-        'database':('database','データベース','sql','db検証'),
-        'bluemap':('bluemap',),
-    }
-    explicit={key for key,words in hints.items() if any(w.lower() in contract for w in words)}
-    if subject=='dom' and 'discord' in explicit and 'dom' not in explicit:
-        raise VerifierError('DOM verifier cannot prove Discord delivery')
-    if subject=='discord' and 'dom' in explicit and 'discord' not in explicit:
-        raise VerifierError('Discord verifier cannot prove DOM rendering')
 
 def _run(entry,root,fixture,fixture_sha):
     runner=entry.get('runner')
@@ -269,9 +250,13 @@ def evaluate(model_file,registry_file):
         if rule['source_artifact']!=e['source_artifact'] or source is None or source['sha256']!=e['source_sha256']:
             raise VerifierError('rule/source hash mismatch '+rid)
         subject=e['subject']
-        if subject not in SUBJECTS or not isinstance(e['verifier_id'],str) or not e['verifier_id']:
-            raise VerifierError('invalid verifier responsibility')
-        _scope_check(rule,subject)
+        # The subject is an observation identity label, not a proof of
+        # responsibility. Source ID/hash/Process scope and the runner's
+        # exact observation identity are checked separately. Free text
+        # and a fixed list of technologies cannot establish equivalence.
+        if (not isinstance(subject,str) or not subject.strip()
+                or not isinstance(e['verifier_id'],str) or not e['verifier_id'].strip()):
+            raise VerifierError('invalid verifier identity label')
         fixture=e['fixture']
         if not isinstance(fixture,dict) or set(fixture)!={'path','sha256'}:
             raise VerifierError('fixture must bind path and SHA256')
