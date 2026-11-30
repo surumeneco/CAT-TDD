@@ -1049,7 +1049,34 @@ def _guard_guarantees_nonnull(expr, field):
 def _guarded_source_domain(domain, guard, field):
     if domain.get('type')=='nullable' and _guard_guarantees_nonnull(guard,field):
         return domain['of']
-    return domain
+    if domain.get('type')!='integer':return domain
+    # Guard truth implies every conjunct. Restrict only direct integer
+    # comparisons; a disjunction or unrelated expression proves no bound.
+    result=dict(domain)
+    pending=[guard]
+    while pending:
+        node=pending.pop();op=node.get('op');args=node.get('args',[])
+        if op=='and':pending.extend(args);continue
+        if op not in ('eq','lt','le','gt','ge') or len(args)!=2:continue
+        left,right=args
+        if right=={'ref':field}:
+            left,right=right,left
+            op={'eq':'eq','lt':'gt','le':'ge','gt':'lt','ge':'le'}[op]
+        if left!={'ref':field} or set(right)!={'literal'} or type(right['literal']) is not int:continue
+        value=right['literal']
+        if op in ('eq','gt','ge'):
+            lower=value+(op=='gt');result['min']=max(result.get('min',lower),lower)
+        if op in ('eq','lt','le'):
+            upper=value-(op=='lt');result['max']=min(result.get('max',upper),upper)
+    # Never use an empty interval as positive proof of an Effect.
+    if 'min' in result and 'max' in result and result['min']>result['max']:return domain
+    return result
+
+
+def _guarded_effect_fields(fields,guard):
+    return {ref:({**field,'domain':_guarded_source_domain(field['domain'],guard,ref)}
+                 if field['domain'].get('type')=='integer' else field)
+            for ref,field in fields.items()}
 
 
 def _guard_guarantees_present(expr, field):
@@ -1262,7 +1289,7 @@ def _effect_totality_checks(rules, fields, definitions, max_combinations=4096,
                 # Exact algebraic fragments can prove membership even for
                 # infinite Domains. Unsupported expressions keep the existing
                 # exhaustive finite checker; they never become assumed total.
-                if _symbolic_effect_containment(expr,domain,fields) is True:
+                if _symbolic_effect_containment(expr,domain,_guarded_effect_fields(fields,rule['when'])) is True:
                     # A non-required input remains unsafe until the Guard
                     # separately establishes that the field is present.
                     refs=used_refs(expr,definitions)
@@ -2146,7 +2173,7 @@ def load(process_path,pi_path,tce_path,domain_path=None,allow_draft=False,common
                         # A constructor has record syntax, but its complete value
                         # may inhabit a declared Union variant. Require a proof;
                         # the broad kind alone is neither sufficient nor necessary.
-                        require(_symbolic_effect_containment(expression,target_domain,fields) is True,
+                        require(_symbolic_effect_containment(expression,target_domain,_guarded_effect_fields(fields,r['when'])) is True,
                                 f'Effect {e["target"]}: record construction Domain inclusion unproved')
                     elif 'literal' in expression:
                         # A literal that has the right broad kind may still fall
