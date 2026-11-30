@@ -11,6 +11,7 @@ import ast
 from copy import deepcopy
 import hashlib
 import itertools
+import math
 import io
 import json
 from pathlib import Path
@@ -259,6 +260,15 @@ def _normalize_expr_language(text):
         raise Blocked('invalid CAT expression tokenization '+repr(text)) from exc
 
 
+def _require_finite_literal(value):
+    if type(value) is float:
+        require(math.isfinite(value),'non-finite numeric literal')
+    elif isinstance(value,list):
+        for member in value:_require_finite_literal(member)
+    elif isinstance(value,dict):
+        for member in value.values():_require_finite_literal(member)
+
+
 def parse_expr_text(text, params=()):
     text=_normalize_expr_language(_unquote_code(text))
     try:root=ast.parse(text,mode='eval').body
@@ -272,6 +282,7 @@ def parse_expr_text(text, params=()):
     def cv(n):
         if isinstance(n,ast.Constant):
             require(type(n.value) in (str,int,float,bool,type(None)),'unsupported literal in CAT expression')
+            _require_finite_literal(n.value)
             return {'literal':n.value}
         if isinstance(n,ast.List):
             vals=[]
@@ -297,6 +308,7 @@ def parse_expr_text(text, params=()):
         if isinstance(n,ast.UnaryOp) and isinstance(n.op,ast.Not):return {'op':'not','args':[cv(n.operand)]}
         if isinstance(n,ast.UnaryOp) and isinstance(n.op,(ast.USub,ast.UAdd)):
             require(isinstance(n.operand,ast.Constant) and type(n.operand.value) in (int,float),'unary +/- requires numeric literal')
+            _require_finite_literal(n.operand.value)
             return {'literal':(-n.operand.value if isinstance(n.op,ast.USub) else n.operand.value)}
         if isinstance(n,ast.BinOp):
             op=binary.get(type(n.op));require(op is not None,'unsupported binary CAT operator')
@@ -706,6 +718,7 @@ def inspect_expr(expr, fields, definitions, params=(), stack=()):
     if 'literal' in expr:
         check_keys(expr,['literal'],where='literal expression')
         require(type(expr['literal']) in (str,int,float,bool,list,dict,type(None)), 'unsupported literal type')
+        _require_finite_literal(expr['literal'])
         return literal_type(expr['literal'])
     if 'ref' in expr:
         check_keys(expr,['ref'],where='reference expression')
@@ -891,7 +904,9 @@ def _linear_order_values(fields,names,predicates,presence,definitions):
 
 
 def eval_expr(expr, env, definitions, params=None):
-    if 'literal' in expr:return deepcopy(expr['literal'])
+    if 'literal' in expr:
+        _require_finite_literal(expr['literal'])
+        return deepcopy(expr['literal'])
     if 'ref' in expr:
         v=expr['ref']
         if v.startswith('param.'):return deepcopy((params or {})[v[6:]])
