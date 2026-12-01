@@ -375,7 +375,7 @@ def _sum_domain(expr,fields,guard):
     pending=[body]
     while pending:
         node=pending.pop()
-        if node.get('op') in ('call','sum-indices'):return None
+        if node.get('op') in ('call','sum-indices','all-indices','any-indices'):return None
         pending.extend(node.get('args',[]))
     if set(identity)=={'literal'} and type(identity['literal']) is int and identity['literal']==0:kind='integer'
     elif (identity.get('op')=='rational' and identity.get('args')==[{'literal':0},{'literal':1}]
@@ -389,6 +389,60 @@ def _sum_domain(expr,fields,guard):
     return None
 
 
+def _quantified_domain(expr,fields,guard):
+    if set(expr)!={'op','args'} or expr.get('op') not in ('all-indices','any-indices') or len(expr.get('args',[]))!=3:return None
+    source,name,body=expr['args']
+    if set(name)!={'literal'} or type(name['literal']) is not str or not name['literal'].isidentifier():return None
+    local='local.'+name['literal']
+    if local in fields:return None
+    if set(source)=={'ref'}:
+        f=fields.get(source['ref'],{})
+        if f.get('role') not in ('input','state','observation') or f.get('presence','required')!='required':return None
+    elif source.get('op')!='member':return None
+    size={'op':'length','args':[source]}
+    nonempty={'op':'gt','args':[size,{'literal':0}]}
+    if _indexed_element({'op':'sequence-at','args':[source,{'literal':0}]},fields,nonempty) is None:return None
+    pending=[body]
+    while pending:
+        node=pending.pop()
+        if node.get('op') in ('call','sum-indices'):return None
+        pending.extend(node.get('args',[]))
+    scoped={**fields,local:{'id':local,'role':'state','presence':'required','domain':{'type':'integer','min':0}}}
+    premise={'op':'and','args':[guard or {'literal':True},nonempty,{'op':'gt','args':[size,{'ref':local}]}]}
+    return {'type':'boolean'} if _index_predicate(body,scoped,premise) else None
+
+
+def _index_predicate(expr,fields,guard):
+    if set(expr)=={'literal'}:return type(expr['literal']) is bool
+    if set(expr)=={'ref'}:
+        f=fields.get(expr['ref'],{})
+        return f.get('role') in ('input','state','observation') and f['domain'].get('type')=='boolean'
+    if set(expr)!={'op','args'}:return False
+    op,args=expr['op'],expr['args']
+    if op=='member':
+        if len(args)!=2 or set(args[0])!={'ref'} or set(args[1])!={'literal'}:return False
+        f=fields.get(args[0]['ref'],{})
+        if f.get('role')!='input' or f.get('presence','required')!='required':return False
+        d=f['domain']
+        while d.get('type')=='reference' and d.get('resolved'):d=d['of']
+        if d.get('type')!='record' or not d.get('resolved'):return False
+        members=[m for m in d['fields'] if m['id']==args[1]['literal'] and m['presence']=='required']
+        if len(members)!=1:return False
+        d=members[0]['domain']
+        while d.get('type')=='reference' and d.get('resolved'):d=d['of']
+        return d.get('type')=='boolean'
+    if op in ('record-get','sequence-at'):
+        d=(_record_projection(expr,fields,guard) if op=='record-get' else _indexed_element(expr,fields,guard))
+        return d is not None and d.get('type')=='boolean'
+    if op in ('all-indices','any-indices'):return _quantified_domain(expr,fields,guard) is not None
+    if op in ('and','or','not'):
+        return (len(args)==1 if op=='not' else len(args)>=2) and all(_index_predicate(a,fields,guard) for a in args)
+    if op in ('eq','ne','lt','le','gt','ge') and len(args)==2:
+        def numeric(term):return _integer_term(term,fields,guard) or _exact_arithmetic(term,fields,guard) in ({'type':'integer'},{'type':'rational'})
+        return all(numeric(a) for a in args) or op in ('eq','ne') and all(_index_predicate(a,fields,guard) for a in args)
+    return False
+
+
 def _symbolic(expr, target, fields, guard=None):
     """An independent sufficient condition for exact integer/Set closure."""
     exact=_exact_arithmetic(expr,fields,guard)
@@ -397,6 +451,9 @@ def _symbolic(expr, target, fields, guard=None):
     if numeric_domain is not None and subtyping.subset(numeric_domain,target) is True:return True
     op=expr.get('op')
     args=expr.get('args',[])
+    if op in ('all-indices','any-indices'):
+        d=_quantified_domain(expr,fields,guard)
+        return d is not None and subtyping.subset(d,target) is True
     if op in ('mod','sum-indices'):
         d=(_positive_modulo(expr,fields,guard) if op=='mod' else _sum_domain(expr,fields,guard))
         return d is not None and subtyping.subset(d,target) is True
@@ -439,6 +496,9 @@ def _symbolic(expr, target, fields, guard=None):
         if exact is not None:return subtyping.subset(exact,domain) is True
         numeric_domain=_independent_numeric_domain(node,fields,guard)
         if numeric_domain is not None and subtyping.subset(numeric_domain,domain) is True:return True
+        if node.get('op') in ('all-indices','any-indices'):
+            d=_quantified_domain(node,fields,guard)
+            return d is not None and subtyping.subset(d,domain) is True
         if node.get('op') in ('mod','sum-indices'):
             d=(_positive_modulo(node,fields,guard) if node['op']=='mod' else _sum_domain(node,fields,guard))
             return d is not None and subtyping.subset(d,domain) is True
