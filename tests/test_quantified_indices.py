@@ -68,15 +68,21 @@ class QuantifiedIndices(unittest.TestCase):
         f['local.i']={'role':'state','domain':typed.parse('integer')}
         with self.assertRaises(Blocked):inspect_expr(parse_expr_text(ALL),f,{})
 
-    def test_content_dependent_guard_not_proved_from_length_witnesses(self):
+    def test_content_dependent_guard_proved_by_logic_not_length_witnesses(self):
         with tempfile.TemporaryDirectory() as td:
             root=Path(td);p,pi,tce=fixture_source.SequenceMemberProjection().source(root)
             pi.write_text(pi.read_text(encoding='utf-8').replace('output.accepted | send | record<x:rational,z:rational>','output.accepted | send | boolean'),encoding='utf-8')
             header=tce.read_text(encoding='utf-8').split('| demo.accept |')[0]
             tce.write_text(header+f'| demo.accept | submit | `{ALL}` | 1 | `output.accepted = true` |\n| demo.reject | submit | `not {ALL}` | 1 | `output.accepted = false` |\n',encoding='utf-8')
             m=load(p,pi,tce,allow_partial=True)
-            self.assertEqual(m['coverage_checks']['submit']['result'],'unproven')
-            self.assertEqual(m['status'],'draft')
+            self.assertEqual(m['coverage_checks']['submit']['result'],'proved')
+            self.assertEqual(m['coverage_checks']['submit']['proof_method'],'total-predicate-logic/v1')
+            self.assertEqual(m['status'],'confirmed')
+            out=root/'Model.json';out.write_text(json.dumps(m),encoding='utf-8')
+            self.assertEqual(validate(p,pi,tce,out)['status'],'passed')
+            cases=expand_cases(m,selection_vectors(m))
+            self.assertEqual(len(cases),2)
+            self.assertEqual({case['allowed'][0]['output']['output.accepted'] for case in cases},{True,False})
             self.assertIs(eval_expr(parse_expr_text(ALL), {'input.request.vertices':[{'x':Fraction(1)}]},{}),True)
             self.assertIs(eval_expr(parse_expr_text(ALL), {'input.request.vertices':[{'x':Fraction(-1)}]},{}),False)
 
