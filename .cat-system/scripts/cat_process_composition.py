@@ -388,7 +388,7 @@ def _effective_presence(model, operation, field):
 from catlib.semantic_subtyping import subset as _type_subset
 
 
-def _link(binding,models):
+def _link(binding,models,allow_marginal_mismatch=False):
     source=models.get(binding['source_process'])
     target=models.get(binding['target_process'])
     if source is None or target is None:raise CompositionError('binding targets a missing Process')
@@ -438,9 +438,12 @@ def _link(binding,models):
         # Their declared Domains are irrelevant, not mutually incompatible.
         transfers_value='value' in states[f_presence]
         inclusion=_type_subset(f['domain'],t['domain']) if transfers_value else True
-        if inclusion is False or not presences_ok:
+        mismatch=inclusion is False or not presences_ok
+        if mismatch and not allow_marginal_mismatch:
             raise CompositionError('typed/presence mismatch on '+pair[0]+' -> '+pair[1])
-        proof='matched' if inclusion is True else 'inconclusive'
+        # A marginal mismatch may be explained by a proven source-bound
+        # constraint on the entire PI state space, never by a TCE sample.
+        proof='marginal-mismatch' if mismatch else 'matched' if inclusion is True else 'inconclusive'
         checks.append({'source_field':f['id'],'target_field':t['id'],
                        'type':f['domain'],'target_type':t['domain'],
                        'presence':(f_presence,t_presence),'status':proof,
@@ -598,7 +601,7 @@ def composition_source_inputs(binding_path):
     return resolved,hashes
 
 
-def _conform_sources(models,model_files,assemblies,model_hashes):
+def _conform_sources(models,model_files,assemblies,model_hashes,require_local_closure=True):
     from cat_model_conformance import validate
     from cat_compile_v2 import Blocked
     if set(models)!=set(assemblies):raise CompositionError('Source assembly Process inventory mismatch')
@@ -609,8 +612,17 @@ def _conform_sources(models,model_files,assemblies,model_hashes):
                            entry.get('domain_rule'),entry.get('common_rules',[]),entry.get('domain_specs',[]))
         except (Blocked,ValueError,KeyError,TypeError) as exc:
             raise CompositionError('Source-to-Model conformance failed: '+process) from exc
-        if proof['status']!='passed' or proof['model_sha256']!=model_hashes[process] or not _local_claim_consistent(models[process]):
+        if (proof['status']!='passed' or proof['model_sha256']!=model_hashes[process]
+                or (require_local_closure and not _local_claim_consistent(models[process]))):
             raise CompositionError('Source-to-Model conformance failed: '+process)
+        # Source-to-Model identity and behavioral closure are independent.
+        # Retain an honest Draft Model for static PI checks, but require the
+        # complete declared PI inventory; never infer absent interfaces.
+        model=models[process]
+        interfaces=model.get('process_interfaces',[])
+        pi_ids=[b['artifact'] for b in model.get('pi_boundaries',[])]
+        if len(interfaces)!=len(set(interfaces)) or len(pi_ids)!=len(set(pi_ids)) or set(interfaces)!=set(pi_ids):
+            raise CompositionError('incomplete Source PI inventory: '+process)
         result[process]=proof
     return result
 
@@ -753,9 +765,14 @@ def compose(model_paths,binding_path=None):
         assemblies,source_hashes=composition_source_inputs(binding_path)
         if binding.get('model_sha256')!=hashes:
             raise CompositionError('Source-bound composition requires exact model hash inventory')
-        source_conformance=_conform_sources(models,model_files,assemblies,hashes)
+        source_conformance=_conform_sources(models,model_files,assemblies,hashes,require_local_closure=False)
         if composition_source_inputs(binding_path)[1]!=source_hashes:
             raise CompositionError('composition Source changed during conformance')
+    local_conformance={pid for pid in source_conformance if _local_claim_consistent(models[pid])}
+    def relation(verified):
+        if {verified['source_process'],verified['target_process']}<=local_conformance:
+            return _check_finite_connection(verified,models)
+        return {'relation_status':'inconclusive','relation_reason':'local behavioral closure not proved'}
     edges=[]
     for model in models.values():edges.extend(_bounds(model))
     unresolved=[];proven=[];seen=set()
@@ -766,13 +783,13 @@ def compose(model_paths,binding_path=None):
              link.get('target_pi'),link.get('source_operation'),link.get('target_operation'))
         if key in seen:raise CompositionError('duplicate connection link')
         seen.add(key)
-        verified=_link(link,models)
+        verified=_link(link,models,allow_marginal_mismatch=bool(source_conformance))
         if source_conformance:
             context=_origin_context(link,binding['links'],models)
             if context is not None:
                 verified['execution_origin_context']=context
                 verified['conditional_structure_status']=('proved' if not verified['unmapped_source_fields'] and not verified['unmapped_target_fields'] and all(c['status']=='matched' for c in verified['field_links']) else 'inconclusive')
-            verified.update(_check_finite_connection(verified,models))
+            verified.update(relation(verified))
         elif link.get('execution_origin') is not None:raise CompositionError('execution-origin context requires independently conformed Sources')
         proven.append(verified)
     resolution=_resolve_pi_comparisons(models,binding['links'])
@@ -780,13 +797,31 @@ def compose(model_paths,binding_path=None):
         verified=_link(link,models)
         verified['binding_origin']='unique-reciprocal-operation'
         if source_conformance:
-            verified.update(_check_finite_connection(verified,models))
+            verified.update(relation(verified))
         proven.append(verified)
     for group in resolution['groups']:
         proof=_check_static_pi_group(group,models,binding['links'])
         group['static_pi_proof']=proof
         group['static_inclusion_status']=(proof['model_inclusion_status'] if source_conformance else 'inconclusive')
         group['static_evidence_scope']='source-bound' if source_conformance else 'model-only'
+    # Preserve legacy strict rejection for undeclared or truly incompatible
+    # marginals. The only exception is a complete, Source-bound proof of
+    # the comparison group, which does not grant a runtime structural pass.
+    static_connections=set()
+    for group in resolution['groups']:
+        if group['static_inclusion_status']!='proved':continue
+        for connection in group['connections']:
+            a,b=connection['source'],connection['target']
+            static_connections.add((a['process'],a['pi'],a['operation'],b['process'],b['pi'],b['operation']))
+    for link in proven:
+        mismatches=[c for c in link['field_links'] if c['status']=='marginal-mismatch']
+        if not mismatches:continue
+        key=tuple(link[k] for k in ('source_process','source_pi','source_operation','target_process','target_pi','target_operation'))
+        if key not in static_connections:
+            c=mismatches[0]
+            raise CompositionError('typed/presence mismatch on '+c['source_field']+' -> '+c['target_field'])
+        link['static_constraint_inclusion']='proved'
+
     # Each validated link discharges both the sender's outgoing declaration
     # and the receiver's incoming declaration; neither proves external effects.
     bound_pairs=set()
