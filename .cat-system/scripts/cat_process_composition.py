@@ -269,6 +269,31 @@ def _check_static_pi_group(group,models,links,limit=65536):
                 reason=row.get('definition_reason')
                 if not isinstance(reason,str) or not reason.strip():
                     return pending('unmapped provided field requires definition reason: '+f)
+        def structural_fallback(reason):
+            # A Cartesian product of independently declared Presence/Domain
+            # states has exact componentwise inclusion. Do not use this as
+            # a proof of arbitrary correlated predicates or of nonemptiness
+            # under constraints. Reuse the canonical Domain containment proof.
+            if any(exprs for exprs,_ in constraints.values()):
+                return pending(reason)
+            from catlib.semantic_subtyping import subset
+            presence_states={'required':{'value'},'optional':{'missing','value'},
+                             'absent':{'missing'},'undefined':{'undefined'}}
+            comparisons=0
+            for a in providers:
+                source_by_coordinate={c:endpoint_fields[a][f] for f,c in coordinates[a].items()}
+                for b in receivers:
+                    for f,target_row in endpoint_fields[b].items():
+                        source_row=source_by_coordinate.get(coordinates[b][f])
+                        ps=presence_states[_effective_presence(models[a[0]],a[2],source_row)] if source_row is not None else {'missing'}
+                        pt=presence_states[_effective_presence(models[b[0]],b[2],target_row)]
+                        if not ps<=pt:return pending(reason)
+                        if 'value' in ps and subset(source_row['domain'],target_row['domain']) is not True:
+                            return pending(reason)
+                    comparisons+=1
+            return {'model_inclusion_status':'proved','receiver_comparisons':comparisons,
+                    'scope':'declared-structural-state-space-union-to-intersection'}
+
         comparisons=0;states=0;budget_used=0
         for a in providers:
             model=models[a[0]];fs=endpoint_fields[a];names=sorted(fs);dims=[]
@@ -279,12 +304,13 @@ def _check_static_pi_group(group,models,links,limit=65536):
                 elif presence=='undefined':values=[typed.UNDEFINED]
                 else:
                     values=typed.finite_values(row['domain'],max_values=limit)
-                    if values is None or not values:return pending('nonfinite or empty provider Domain')
+                    if values is None:return structural_fallback('nonfinite provider Domain')
+                    if not values:return pending('empty provider Domain')
                     if presence=='optional':values=[typed.MISSING,*values]
                 dims.append(values)
             budget_used+=prod(map(len,dims))*len(receivers)
             if budget_used>limit:
-                return pending('static state-space comparison capacity exceeded')
+                return structural_fallback('static state-space comparison capacity exceeded')
             exprs,defs=constraints[a];valid=0
             for values in product(*dims):
                 env={f:v for f,v in zip(names,values) if v is not typed.MISSING}

@@ -230,6 +230,33 @@ class StaticPIStateSpace(unittest.TestCase):
         m,links=self.setup_pair();self.assertEqual(self.proof(m,[])['model_inclusion_status'],'inconclusive')
 
 
+    def test_unbounded_structural_inclusion_without_enumeration(self):
+        from catlib.semantic_types import parse
+        for source,target in [('integer[0..]' ,'integer'),('string','string'),
+                              ('sequence<integer[0..]>','sequence<integer>'),
+                              ('integer[0..1000000]','integer[0..1000000]')]:
+            with self.subTest(source=source,target=target):
+                m,links=self.setup_pair()
+                m['a']['fields'][0]['domain']=parse(source)
+                m['b']['fields'][0]['domain']=parse(target)
+                proof=self.proof(m,links)
+                self.assertEqual(proof['model_inclusion_status'],'proved',proof)
+                self.assertEqual(proof['scope'],'declared-structural-state-space-union-to-intersection')
+                self.assertNotIn('provider_states_checked',proof)
+
+    def test_unbounded_structural_proof_does_not_ignore_constraints_or_presence(self):
+        m,links=self.setup_pair()
+        m['a']['fields'][0]['domain']=m['b']['fields'][0]['domain']={'type':'integer'}
+        self.constraint(m,'b','b.pi','input.x == 0')
+        self.assertEqual(self.proof(m,links)['model_inclusion_status'],'inconclusive')
+        m['b']['pi_constraint_scopes']=[]
+        m['a']['fields'][0]['presence']='optional'
+        self.assertEqual(self.proof(m,links)['model_inclusion_status'],'inconclusive')
+        m['b']['fields'][0]['presence']='optional'
+        self.assertEqual(self.proof(m,links)['model_inclusion_status'],'proved')
+        self.constraint(m,'a','a.pi','false')
+        self.assertEqual(self.proof(m,links)['model_inclusion_status'],'inconclusive')
+
     def test_independent_source_binding_preserves_static_and_runtime_verdicts(self):
         import hashlib
         from test_domain_rule_responsibility import front
