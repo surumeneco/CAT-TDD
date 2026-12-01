@@ -683,11 +683,46 @@ def _guard_domain(domain,guard,ref):
         return domain["of"]
     return _integer_guard_domain(domain,guard,ref)
 
+def _constructive_string_certifies(write,fields,definitions,presence_map):
+    from cat_compile_v2 import _result_relation_scope
+    expr=write['expr']
+    carrier,key,predicate=_result_relation_scope(expr,fields,definitions)
+    witness=expr['args'][3]
+    if carrier!={'type':'string'} or subtyping.subset(carrier,fields[write['target']]['domain']) is not True:return False
+    def term(node,allow_local):
+        if set(node)=={'literal'} and type(node['literal']) is str:return ('constant',node['literal'])
+        if set(node)!={'ref'}:raise ValueError('not a string term')
+        ref=node['ref']
+        if ref==key and allow_local:return witness_term
+        f=fields.get(ref,{})
+        if ref==key or f.get('role') not in ('input','state','observation') or f.get('domain')!={'type':'string'} or presence_map.get(ref,f.get('presence','required'))!='required':raise ValueError('unavailable string term')
+        return ('variable',ref)
+    witness_term=term(witness,False)
+    def truth(node):
+        if set(node)=={'literal'} and type(node['literal']) is bool:return {node['literal']}
+        if set(node)!={'op','args'}:raise ValueError('unsupported predicate')
+        op,args=node['op'],node['args']
+        if op in ('eq','ne') and len(args)==2:
+            left,right=[term(a,True) for a in args]
+            possible={True} if left==right else ({False} if left[0]==right[0]=='constant' else {False,True})
+            return {not x for x in possible} if op=='ne' else possible
+        if op=='not' and len(args)==1:return {not x for x in truth(args[0])}
+        if op in ('and','or') and len(args)>=2:
+            possible={op=='and'}
+            for arg in args:
+                values=truth(arg)
+                possible={(a and b) if op=='and' else (a or b) for a in possible for b in values}
+            return possible
+        raise ValueError('unsupported predicate')
+    return truth(predicate)=={True}
+
+
 def _finite_result_relation_certifies(rule,write,fields,definitions,presence_map,limit):
     """Independently enumerate every Guard-active context and every candidate."""
     from cat_compile_v2 import _result_relation_scope
     expr=write['expr'];target=fields[write['target']]
     if target['role']!='output':return False
+    if len(expr.get('args',[]))==4:return _constructive_string_certifies(write,fields,definitions,presence_map)
     carrier,key,predicate=_result_relation_scope(expr,fields,definitions)
     candidates=types.finite_values(carrier,limit)
     if not candidates:return False

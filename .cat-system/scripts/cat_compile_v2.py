@@ -830,8 +830,8 @@ def _filter_map_contains(expr,target,fields,guard):
 def _result_relation_scope(expr,fields,definitions):
     """Typed candidate carrier, distinct from the receiving output Domain."""
     require(set(expr)=={'op','args'} and expr['op']=='result-where'
-            and len(expr['args'])==3,'result_where requires carrier, local name, predicate')
-    carrier,name,predicate=expr['args']
+            and len(expr['args']) in (3,4),'result_where requires carrier, local name, predicate and optional witness')
+    carrier,name,predicate=expr['args'][:3]
     require(set(carrier)=={'literal'} and type(carrier['literal']) is str,
             'result_where carrier must be a Domain literal')
     require(set(name)=={'literal'} and type(name['literal']) is str and name['literal'].isidentifier(),
@@ -850,11 +850,66 @@ def _result_relation_scope(expr,fields,definitions):
     require(inspect_expr(predicate,scoped,definitions)=='boolean','result_where predicate must be boolean')
     require(all(fields.get(r,{}).get('role') in ('input','state','observation')
                 for r in used_refs(predicate,definitions)-{key}), 'result_where reads unavailable field')
+    if len(expr['args'])==4:
+        require(domain=={'type':'string'},'constructive result_where currently supports unformatted string carrier')
+        require(inspect_expr(expr['args'][3],fields,definitions)=='string', 'constructive witness must be a string')
     return domain,key,predicate
+
+
+def _constructive_string_relation(expr,fields,definitions):
+    carrier,key,predicate=_result_relation_scope(expr,fields,definitions)
+    witness=expr['args'][3]
+    def term(node,local):
+        if set(node)=={'literal'}:return type(node['literal']) is str
+        if set(node)!={'ref'}:return False
+        ref=node['ref']
+        if ref==key:return local
+        field=fields.get(ref,{})
+        return field.get('role') in ('input','state','observation') and field.get('domain')=={'type':'string'} and field.get('presence','required')=='required'
+    def boolean(node):
+        if set(node)=={'literal'}:return type(node['literal']) is bool
+        if set(node)!={'op','args'}:return False
+        op,args=node['op'],node['args']
+        if op in ('eq','ne'):return len(args)==2 and all(term(a,True) for a in args)
+        if op=='not':return len(args)==1 and boolean(args[0])
+        return op in ('and','or') and len(args)>=2 and all(boolean(a) for a in args)
+    require(term(witness,False) and boolean(predicate),'unsupported constructive string relation fragment or unavailable reference')
+    def prove(node):
+        if 'literal' in node:return node['literal']
+        op,args=node['op'],node['args']
+        if op in ('eq','ne'):
+            a,b=[witness if x=={'ref':key} else x for x in args]
+            equal=True if a==b else (a['literal']==b['literal'] if 'literal' in a and 'literal' in b else None)
+            return (not equal if op=='ne' else equal) if equal is not None else None
+        values=[prove(x) for x in args]
+        if op=='not':return None if values[0] is None else not values[0]
+        if op=='and':return False if False in values else (True if all(v is True for v in values) else None)
+        return True if True in values else (False if all(v is False for v in values) else None)
+    require(prove(predicate) is True,'constructive witness does not establish predicate for all contexts')
+    return carrier,key,predicate,witness
+
+
+def _constructive_result_descriptor(write,fields,env,definitions):
+    expr=write['expr']
+    require(fields[write['target']]['role']=='output','constructive relation requires output target')
+    # Here env contains actual selected input/state witnesses; the global proof
+    # is separately checked on Source and the operation-scoped field inventory.
+    concrete_fields={k:{**v,'presence':'required'} if k in env else v for k,v in fields.items()}
+    carrier,key,predicate,witness=_constructive_string_relation(expr,concrete_fields,definitions)
+    require(semantic_subtyping.subset(carrier,fields[write['target']]['domain']) is True,'constructive result carrier is outside output Domain')
+    value=eval_expr(witness,env,definitions)
+    require(typed.contains(carrier,value) and eval_expr(predicate,{**env,key:value},definitions) is True,'constructive witness invalid for selected context')
+    def bind(node):
+        if set(node)=={'ref'} and node['ref']!=key:
+            v=eval_expr(node,env,definitions);require(type(v) is str,'invalid constructive relation context');return {'literal':v}
+        if 'args' in node:return {**node,'args':[bind(a) for a in node['args']]}
+        return deepcopy(node)
+    return {'carrier':carrier,'local':key,'predicate':bind(predicate)}
 
 
 def result_values(expr,env,definitions,limit=4096):
     """All satisfying candidates, not a selected witness or target-clipped set."""
+    require(len(expr['args'])==3,'constructive result relation requires predicate membership, not finite expansion')
     carrier,name,predicate=expr['args']
     key='local.'+name['literal']
     require(key not in env,'result_where local name collides with environment')
@@ -883,6 +938,10 @@ def effect_assignments(outcome,env,definitions,selected_targets=None):
 def _finite_result_relation_check(rule,write,fields,definitions,limit):
     try:
         require(fields[write['target']]['role']=='output','result_where requires output target')
+        if len(write['expr'].get('args',[]))==4:
+            carrier,_,_,_=_constructive_string_relation(write['expr'],fields,definitions)
+            require(semantic_subtyping.subset(carrier,fields[write['target']]['domain']) is True,'constructive result carrier is outside output Domain')
+            return {'result':'proved','proof_method':'constructive-string-result-relation/v1'}
         carrier,_,_=_result_relation_scope(write['expr'],fields,definitions)
         candidates=typed.finite_values(carrier,limit)
         require(bool(candidates),'result_where carrier not finite within proof capacity')
@@ -1315,6 +1374,13 @@ def used_refs(expr, definitions, result=None, stack=()):
     if 'ref' in expr:
         if not expr['ref'].startswith('param.'):result.add(expr['ref'])
     elif 'op' in expr:
+        if expr['op']=='result-where' and len(expr['args'])==4:
+            carrier,name,predicate,witness=expr['args']
+            refs=used_refs(predicate,definitions,set(),stack)
+            if set(name)=={'literal'} and type(name['literal']) is str:refs.discard('local.'+name['literal'])
+            result.update(refs)
+            used_refs(witness,definitions,result,stack)
+            return result
         if (expr['op'] in ('sum-indices','filter-map-indices') and len(expr['args'])==4 or
                 expr['op'] in ('all-indices','any-indices','min-indices','max-indices','result-where') and len(expr['args'])==3):
             source,name=expr['args'][:2];body=expr['args'][-1]
@@ -3659,16 +3725,20 @@ def expand_cases(model, vectors):
         allowed=[]
         for index,out in enumerate(rule['allowed']):
             if explicit:output_frames=alternative_frames[index]
-            for assignments in effect_assignments(out,env,defs):
+            constructive=[w for w in out['write'] if w['expr'].get('op')=='result-where' and len(w['expr'].get('args',[]))==4]
+            require(len(constructive)<=1,'only one constructive relation per Outcome')
+            relations={w['target']:_constructive_result_descriptor(w,fields,env,defs) for w in constructive}
+            for assignments in effect_assignments(out,env,defs,{w['target'] for w in out['write'] if w['target'] not in relations}):
                 after={key:deepcopy(env[key]) for key in states}; emitted={}
                 for target,val in assignments.items():
                     require(in_domain(fields[target]['domain'],val),f'{test["id"]}: output {target} out of declared domain')
                     if fields[target]['role']=='state':after[target]=val
                     else:emitted[target]=val
+                emitted_keys=set(emitted)|set(relations)
                 if model.get('output_frames') or output_frames or _provided_output_frames(fields,model.get('pi_operations',[]),
                         model.get('operation_presence',[]),test['trigger']) == {}:
                     require(all(fields[target].get('source_pi') in output_frames
-                                for target in emitted if fields[target]['role']=='output'),
+                                for target in emitted_keys if fields[target]['role']=='output'),
                             'output Effect belongs to another provided PI')
                     for field in fields.values():
                         owner=field.get('source_pi')
@@ -3678,11 +3748,12 @@ def expand_cases(model, vectors):
                         pres=_vector_field_presence(model,output_operation,field)
                         require(pres!='undefined',
                                 'undefined output effect requires explicit technology transport')
-                        require(pres!='required' or field['id'] in emitted,
+                        require(pres!='required' or field['id'] in emitted_keys,
                                 'required output missing for operation '+output_operation['id']+': '+field['id'])
-                        require(pres!='absent' or field['id'] not in emitted,
+                        require(pres!='absent' or field['id'] not in emitted_keys,
                                 'absent output emitted by operation '+output_operation['id']+': '+field['id'])
                 allowed.append({'state':{k:(_encode_vector_value(fields[k]['domain'],v) if exact_values else v) for k,v in after.items()},'output':{k:(_encode_vector_value(fields[k]['domain'],v) if exact_values else v) for k,v in emitted.items()},'unchanged':out['unchanged'],'absent_outputs':out['absent_outputs'],
+                                **({'relations':relations} if relations else {}),
                                 **({'output_operations':sorted(op['id'] for op in output_frames.values())} if explicit else {})})
         case_data={'id':test['id'],'source_tce':rule['id'],'trigger':test['trigger'],
                    'input':test['input'],'initial_state':test['state'],'allowed':allowed}
@@ -4022,7 +4093,8 @@ def emit_vitest(model,vectors,binding_path):
             raise Blocked('Vitest renderer cannot safely encode integer outside JS safe range; explicit transport required')
         if isinstance(item,dict):stack.extend(item.values())
         elif isinstance(item,(list,tuple)):stack.extend(item)
-    return _vitest_renderer()(model,cases,binding)
+    try:return _vitest_renderer()(model,cases,binding)
+    except ValueError as exc:raise Blocked(str(exc)) from exc
 
 
 
