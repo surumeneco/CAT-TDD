@@ -1185,6 +1185,47 @@ def _rational_expression_domain(expr, fields, guard):
     return {'type':result[0]} if result and result[1] else None
 
 
+def _bounded_numeric_domain(expr,fields,guard):
+    """Derive conservative numeric range from declared, readable values."""
+    from catlib import semantic_numeric_range as nr
+    conjuncts=[];pending=[guard or {}]
+    while pending:
+        part=pending.pop()
+        if part.get('op')=='and':pending.extend(part.get('args',[]))
+        else:conjuncts.append(part)
+    def leaf(node,domain):
+        kind=domain.get('type')
+        if kind not in ('integer','real'):return None
+        low,high=domain.get('min'),domain.get('max')
+        for part in conjuncts:
+            op,args=part.get('op'),part.get('args',[])
+            if op not in ('lt','le','gt','ge','eq') or len(args)!=2:continue
+            a,b=args
+            if b==node:a,b=b,a;op={'lt':'gt','le':'ge','gt':'lt','ge':'le','eq':'eq'}[op]
+            if a!=node or set(b)!={'literal'} or not nr.numeric(b['literal']):continue
+            value=b['literal']
+            if kind=='integer' and type(value) is not int:continue
+            # Closed bounds are a safe superset even for strict comparisons.
+            if op in ('eq','gt','ge'):low=value if low is None else max(low,value)
+            if op in ('eq','lt','le'):high=value if high is None else min(high,value)
+        return nr.interval(kind,low,high)
+    def derive(node):
+        if set(node)=={'literal'}:
+            x=node['literal']
+            return nr.interval('integer' if type(x) is int else 'real',x,x)
+        if set(node)=={'ref'}:
+            f=fields.get(node['ref'],{})
+            if f.get('role') not in ('input','state','observation'):return None
+            return leaf(node,f['domain'])
+        op,args=node.get('op'),node.get('args',[])
+        if op=='member':
+            try:return leaf(node,_member_domain(node,fields))
+            except Blocked:return None
+        if op=='div' and (len(args)!=2 or set(args[1])!={'literal'}):return None
+        return nr.combine(op,[derive(a) for a in args])
+    return nr.as_domain(derive(expr))
+
+
 def _symbolic_effect_containment(expr, target_domain, fields, guard=None):
     """Prove only exact, total integer addition and typed Set insertion/removal.
 
@@ -1194,6 +1235,8 @@ def _symbolic_effect_containment(expr, target_domain, fields, guard=None):
     """
     rational_domain=_rational_expression_domain(expr,fields,guard)
     if rational_domain is not None:return semantic_subtyping.subset(rational_domain,target_domain) is True
+    numeric_domain=_bounded_numeric_domain(expr,fields,guard)
+    if numeric_domain is not None and semantic_subtyping.subset(numeric_domain,target_domain) is True:return True
     op=expr.get('op')
     args=expr.get('args',[])
     if op=='utf16-length' and len(args)==1 and set(args[0])=={'ref'}:
@@ -1238,6 +1281,8 @@ def _symbolic_effect_containment(expr, target_domain, fields, guard=None):
             return f.get('role') in ('input','state','observation') and semantic_subtyping.subset(f['domain'],domain) is True
         rational_domain=_rational_expression_domain(node,fields,guard)
         if rational_domain is not None:return semantic_subtyping.subset(rational_domain,domain) is True
+        numeric_domain=_bounded_numeric_domain(node,fields,guard)
+        if numeric_domain is not None and semantic_subtyping.subset(numeric_domain,domain) is True:return True
         if node.get('op')!='record-value':return False
         while domain.get('type')=='reference' and domain.get('resolved'):domain=domain['of']
         if domain.get('type')=='union':
