@@ -1309,7 +1309,7 @@ def _effect_totality_checks(rules, fields, definitions, max_combinations=4096,
                             and not _guard_guarantees_present(rule['when'],ref)):
                         reason='Effect expression reads nonrequired input without a Presence proof';break
                     try:
-                        vals=typed.finite_values(f['domain'],max_values=max_combinations)
+                        vals=typed.finite_values(_guarded_source_domain(f['domain'],rule['when'],ref),max_values=max_combinations)
                     except typed.DomainError:
                         vals=None
                     if vals is None:
@@ -2170,11 +2170,17 @@ def load(process_path,pi_path,tce_path,domain_path=None,allow_draft=False,common
                         require(semantic_subtyping.subset(_member_domain(expression,fields),target_domain) is True,
                                 f'Effect {e["target"]}: projected member Domain mismatch')
                     elif expression.get('op')=='record-value' and expected=='union':
-                        # A constructor has record syntax, but its complete value
-                        # may inhabit a declared Union variant. Require a proof;
-                        # the broad kind alone is neither sufficient nor necessary.
-                        require(_symbolic_effect_containment(expression,target_domain,_guarded_effect_fields(fields,r['when'])) is True,
-                                f'Effect {e["target"]}: record construction Domain inclusion unproved')
+                        # A constructor may inhabit different Union variants
+                        # in different states. Reuse the Effect proof over the
+                        # whole expression (not independent member samples).
+                        # The structural proof remains the fast path.
+                        included=_symbolic_effect_containment(expression,target_domain,_guarded_effect_fields(fields,r['when'])) is True
+                        if not included:
+                            candidate={**r,'source_artifact':tce_fm['id'],'allowed':[{'write':[e]}]}
+                            proof=_effect_totality_checks([candidate],fields,definitions,
+                                pi_operations=pi_operations,operation_presence=operation_presence)
+                            included=next(iter(proof.values()))['result']=='proved'
+                        require(included,f'Effect {e["target"]}: record construction Domain inclusion unproved')
                     elif 'literal' in expression:
                         # A literal that has the right broad kind may still fall
                         # outside a range, format, collection, or enum Domain.
