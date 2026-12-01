@@ -147,24 +147,32 @@ def _link(binding,models):
                        'value_domain_proof':('proved' if transfers_value and inclusion is True
                                              else 'not-applicable' if not transfers_value
                                              else 'inconclusive')})
-    # A field link is a declared connection, not an implicit projection. The
-    # receiver's unbound Inputs and the producer's unbound Outputs must both
-    # remain visible unless the linked Operation guarantees they are absent.
-    # In particular, an extra required/optional/undefined output cannot be
-    # silently omitted merely because all receiver Inputs are bound.
+    # A field link is a declared connection, not an implicit projection.
+    # An extra required/optional/undefined output cannot be silently omitted
+    # merely because every receiver Input is bound or accepts missing.
     seen_sources={source_id for source_id,_ in seen}
     unmapped_source_fields=sorted(f['id'] for f in source.get('fields',[])
         if f.get('role')=='output' and f.get('source_pi')==a
         and _effective_presence(source,source_op,f)!='absent'
         and f.get('id') not in seen_sources)
-    unmapped_target_fields=sorted(f['id'] for f in target.get('fields',[])
-        if f.get('role')=='input' and f.get('source_pi')==b
-        and _effective_presence(target,target_op,f)!='absent'
-        and f.get('id') not in seen_targets)
+    # An explicit link inventory with no corresponding producer field supplies
+    # missing, not undefined or an invented value. Keep accepted omissions
+    # distinct from unresolved links. Operation overrides take precedence.
+    unprovided_target_fields=[];unmapped_target_fields=[]
+    for f in target.get('fields',[]):
+        if f.get('role')!='input' or f.get('source_pi')!=b or f['id'] in seen_targets:
+            continue
+        presence=_effective_presence(target,target_op,f)
+        if presence not in ('required','optional','absent','undefined'):
+            raise CompositionError('unsupported boundary presence')
+        (unprovided_target_fields if presence in ('optional','absent')
+         else unmapped_target_fields).append(f['id'])
+    unprovided_target_fields.sort();unmapped_target_fields.sort()
     return {'source_process':source['process'],'target_process':target['process'],
             'source_pi':a,'target_pi':b,'source_operation':source_op,
             'target_operation':target_op,'field_links':checks,
             'unmapped_target_fields':unmapped_target_fields,
+            'unprovided_target_fields':unprovided_target_fields,
             'unmapped_source_fields':unmapped_source_fields,
             'operation_peer_binding':{'source':source_binding,'target':target_binding},
             'status':'structurally-matched' if not unmapped_source_fields and not unmapped_target_fields
@@ -377,6 +385,9 @@ def _check_finite_connection(link,models):
     if any(_effective_presence(source,so['id'],sf[a])!='required' or _effective_presence(target,to['id'],tf[b])!='required' for a,b in pairs):
         return pending('finite relation v1 requires required linked values')
     output_fields={a for a,b in pairs};input_fields={b for a,b in pairs}
+    # The accepted unprovided fields are intentionally absent from received.
+    # Presence predicates observe missing; ordinary reads still fail closed.
+    input_fields.update(link['unprovided_target_fields'])
     rows=[r for r in source['rules'] if r['trigger']==trigger]
     try:
         source_constraints=[*_active_pi_constraints(source,trigger),*_guard_invariant_exprs(source.get('intrinsic_rule_proofs',[])).values()]
