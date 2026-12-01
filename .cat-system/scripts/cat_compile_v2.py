@@ -1575,9 +1575,12 @@ def _rational_expression_domain(expr, fields, guard):
     return {'type':result[0]} if result and result[1] else None
 
 
-def _bounded_numeric_domain(expr,fields,guard):
+def _bounded_numeric_domain(expr,fields,guard,target=None):
     """Derive conservative numeric range from declared, readable values."""
     from catlib import semantic_numeric_range as nr
+    import json
+    leaves={}
+    key=lambda n:json.dumps(n,sort_keys=True,ensure_ascii=False,separators=(',',':'))
     conjuncts=[];pending=[guard or {}]
     while pending:
         part=pending.pop()
@@ -1599,6 +1602,10 @@ def _bounded_numeric_domain(expr,fields,guard):
             if op in ('eq','gt','ge'):low=value if low is None else max(low,value)
             if op in ('eq','lt','le'):high=value if high is None else min(high,value)
         return nr.interval(kind,low,high)
+    def remember(node,domain):
+        result=leaf(node,domain)
+        if result is not None:leaves[key(node)]=result
+        return result
     def derive(node):
         if set(node)=={'literal'}:
             x=node['literal']
@@ -1606,17 +1613,23 @@ def _bounded_numeric_domain(expr,fields,guard):
         if set(node)=={'ref'}:
             f=fields.get(node['ref'],{})
             if f.get('role') not in ('input','state','observation'):return None
-            return leaf(node,f['domain'])
+            return remember(node,f['domain'])
         op,args=node.get('op'),node.get('args',[])
         if op=='member':
-            try:return leaf(node,_member_domain(node,fields))
+            try:return remember(node,_member_domain(node,fields))
             except Blocked:return None
         if op=='record-get':
             d=_record_get_domain(node,fields,guard,prove=True)
-            return leaf(node,d) if d else None
+            return remember(node,d) if d else None
         if op=='div' and (len(args)!=2 or set(args[1])!={'literal'}):return None
         return nr.combine(op,[derive(a) for a in args])
-    return nr.as_domain(derive(expr))
+    result=derive(expr)
+    direct=nr.as_domain(result)
+    if (direct is not None and target is not None and target.get('type')=='integer'
+            and semantic_subtyping.subset(direct,target) is not True):
+        refined=nr.as_domain(nr.subdivide_integer(expr,leaves,target))
+        if refined is not None:return refined
+    return direct
 
 
 def _sequence_at_element_domain(expr,fields):
@@ -1813,7 +1826,7 @@ def _symbolic_effect_containment(expr, target_domain, fields, guard=None):
     if target_domain.get('type')=='boolean' and _total_index_predicate(expr,fields,guard):return True
     rational_domain=_rational_expression_domain(expr,fields,guard)
     if rational_domain is not None:return semantic_subtyping.subset(rational_domain,target_domain) is True
-    numeric_domain=_bounded_numeric_domain(expr,fields,guard)
+    numeric_domain=_bounded_numeric_domain(expr,fields,guard,target_domain)
     if numeric_domain is not None and semantic_subtyping.subset(numeric_domain,target_domain) is True:return True
     op=expr.get('op')
     args=expr.get('args',[])
@@ -1876,7 +1889,7 @@ def _symbolic_effect_containment(expr, target_domain, fields, guard=None):
         if domain.get('type')=='boolean' and _total_index_predicate(node,fields,guard):return True
         rational_domain=_rational_expression_domain(node,fields,guard)
         if rational_domain is not None:return semantic_subtyping.subset(rational_domain,domain) is True
-        numeric_domain=_bounded_numeric_domain(node,fields,guard)
+        numeric_domain=_bounded_numeric_domain(node,fields,guard,domain)
         if numeric_domain is not None and semantic_subtyping.subset(numeric_domain,domain) is True:return True
         if node.get('op')=='filter-map-indices':return _filter_map_contains(node,domain,fields,guard)
         if node.get('op') in ('all-indices','any-indices'):

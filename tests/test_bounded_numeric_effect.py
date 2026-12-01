@@ -38,9 +38,19 @@ class BoundedNumericEffect(unittest.TestCase):
             tce.write_text(tce.read_text(encoding='utf-8').replace('255 *','256 *'),encoding='utf-8')
             with self.assertRaisesRegex(c.Blocked,'Domain inclusion unproved'):c.load(p,pi,tce,allow_partial=True)
 
+    def test_repeated_real_leaf_box_proof(self):
+        fields={name:{'id':name,'role':'input','presence':'required','domain':typed.parse('real[0..1]')}
+                for name in ('input.v','input.s')}
+        expression='floor(255 * (input.v - input.v * input.s) + 0.5)'
+        self.assertEqual(self.proof(expression,'true','integer[0..255]',fields),(True,True))
+        self.assertEqual(self.proof(expression.replace('255 *','256 *'),'true','integer[0..255]',fields),(False,False))
+        # Correlation must not be inferred across distinct readable leaves.
+        fields['input.w']={**fields['input.v'],'id':'input.w'}
+        self.assertEqual(self.proof('floor(255 * (input.v-input.w*input.s)+0.5)','true','integer[0..255]',fields),(False,False))
+
     def test_numeric_operations_and_nonfinite_are_conservative(self):
         fields={'input.position':{'id':'input.position','role':'input','presence':'required','domain':typed.parse('real[-4..4]')}}
-        for e,d,expected in [('floor(abs(input.position))','integer[0..4]',True),('floor(input.position / 2)','integer[-2..2]',True),('floor(input.position * input.position)','integer[0..16]',False),('floor(input.position * 1e308)','integer',False),('floor(input.position / 0.0)','integer',False),('floor(input.position * 2.0 + 0.5)','integer[-8..8]',True)]:
+        for e,d,expected in [('floor(abs(input.position))','integer[0..4]',True),('floor(input.position / 2)','integer[-2..2]',True),('floor(input.position * input.position)','integer[0..16]',True),('floor(input.position * 1e308)','integer',False),('floor(input.position / 0.0)','integer',False),('floor(input.position * 2.0 + 0.5)','integer[-8..8]',True)]:
             with self.subTest(e=e):self.assertEqual(self.proof(e,'true',d,fields),(expected,expected))
         fields['input.position']['presence']='optional'
         self.assertEqual(self.proof('floor(input.position)','true','integer[-4..4]',fields),(False,False))
