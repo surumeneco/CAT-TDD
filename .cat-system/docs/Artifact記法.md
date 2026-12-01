@@ -291,6 +291,7 @@ PI全体の既定Presenceと操作別の例外を区別する場合、必要な�
 | --- | --- | --- |
 | 真偽値 | `boolean` | `真偽` |
 | 整数 | `integer`, `integer[0..100]` | `整数`, `整数[0..100]` |
+| 厳密有理数 | `rational` | `有理数` |
 | JSON構造値 | json | JSON値 |
 | JSON属性object | json-object | JSONオブジェクト |
 | 瞬間の抽象値 | instant | 瞬間値 |
@@ -357,6 +358,7 @@ Effectの `target = expression` は命令ではない。左辺が最終的に成
 | 否定 | `not(x)` / `not x` | `否定(x)` |
 | 比較 | `==`, `!=`, `<`, `<=`, `>`, `>=` | 同左 |
 | 算術 | `+`, `-`, `*`, `/` | 同左 |
+| 厳密有理数構築 | `rational(n,d)` | `有理数(n,d)` |
 | 長さ | `length(x)` | `長さ(x)` |
 | UTF-16 code unit長 | `utf16_length(s)` | `UTF16長(s)` |
 | 整数化 | `to_int(x)` | `整数化(x)` |
@@ -367,6 +369,8 @@ Effectの `target = expression` は命令ではない。左辺が最終的に成
 | 列末尾追加 | `sequence_append(s, x)` | `列追加(s, x)` |
 | 列位置交換 | `sequence_swap(s, i, j)` | `列交換(s, i, j)` |
 | 列要素の項目更新 | `sequence_replace_member(s, i, "key", x)` | `列項目更新(s, i, "key", x)` |
+
+`rational` は厳密な有理数値のDomainであり、`rational(n,d)` は整数の分子nと非零整数の分母dから値を構築する。値は既約分数・正の分母で一意に表され、整数/realの値をそのままDomainに入れることはない。有理数を含む整数との `+ - * /`、比較、`abs`、`floor` は厳密に評価する（floorは整数を返す）。整数同士の従来の `/` とrealの意味は変更しない。有理数とrealの暗黙変換を認めない。分母の非零性はDomainまたはGuardから証明する必要があり、証明できない式は未証明とする。現時点の対応は限定されたEffect式であり、任意の有理数範囲・Guard分割・丸め変換・製品言語への搬送は未対応。
 
 `length` の文字列長は従来どおりcode point数であり、bytes/sequence/setでは要素数を表す。`utf16_length` は文字列専用で、U+FFFF以下（受理されている孤立surrogateを含む）は1、U+10000以上は2として合計した非負整数を返す。原文の正規化、trim、書記素数、UTF-8 byte数とは別である。文字列の受理・搬送・正規化の契約自体は変更しない。
 

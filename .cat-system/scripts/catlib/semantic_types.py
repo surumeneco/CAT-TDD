@@ -4,6 +4,7 @@ import math
 import re
 import json
 import ast
+from fractions import Fraction
 from catlib import semantic_json_instant as json_time
 from catlib import decimal_integer
 
@@ -65,9 +66,9 @@ def parse(text):
     if text in ('json-object','JSONオブジェクト'):return {'type':'json','root':'object'}
     if text in ('instant','瞬間値'):return {'type':'instant'}
     aliases={'文字列':'string','整数':'integer','真偽':'boolean','バイト列':'bytes','明示null':'null',
-             '実数':'real','安全符号付き整数':'string<safe-signed-integer>'}
+             '実数':'real','有理数':'rational','安全符号付き整数':'string<safe-signed-integer>'}
     text=aliases.get(text,text)
-    if text in ('string','integer','boolean','bytes','real','null'):return {'type':text}
+    if text in ('string','integer','boolean','bytes','real','rational','null'):return {'type':text}
     if text=='string<safe-signed-integer>':return {'type':'string','format':'safe-signed-integer'}
     if (text.startswith('enum{') or text.startswith('列挙{')) and text.endswith('}'):
         opening=text.index('{')
@@ -141,7 +142,7 @@ def validate(d):
         _keys(d,{'type','root'})
         if d['root'] not in ('value','object'):raise DomainError('invalid JSON root')
     elif t=='instant':_keys(d,{'type'})
-    elif t in ('boolean','bytes','null'):_keys(d,{'type'})
+    elif t in ('boolean','bytes','null','rational'):_keys(d,{'type'})
     elif t in ('integer','real'):
         _keys(d,{'type'},{'min','max'})
         for key in ('min','max'):
@@ -251,6 +252,7 @@ def contains(d,value):
     if t=='enum':return any(same(value,v) for v in d['values'])
     if t=='integer':
         return type(value) is int and (d.get('min') is None or value>=d['min']) and (d.get('max') is None or value<=d['max'])
+    if t=='rational':return type(value) is Fraction
     if t=='real':
         return type(value) in (int,float) and (type(value) is int or math.isfinite(value)) and (d.get('min') is None or value>=d['min']) and (d.get('max') is None or value<=d['max'])
     if t=='boolean':return type(value) is bool
@@ -377,6 +379,29 @@ def set_remove(values,element):
 # Appended to semantic_types.py in the isolated implementation proposal.
 def has_set_domain(domain):
     return _has_domain(domain,{'set'})
+
+def has_rational_domain(domain):
+    return _has_domain(domain,{'rational'})
+
+
+def encode_rational(value):
+    if type(value) is not Fraction:raise DomainError('exact rational value required')
+    return {'$cat_value':'rational','numerator':decimal_integer.format_int(value.numerator),
+            'denominator':decimal_integer.format_int(value.denominator)}
+
+
+def decode_rational(packet):
+    if (type(packet) is not dict or set(packet)!={'$cat_value','numerator','denominator'}
+            or packet['$cat_value']!='rational'):
+        raise DomainError('explicit rational carrier required')
+    n,d=packet['numerator'],packet['denominator']
+    if (type(n) is not str or type(d) is not str or not re.fullmatch(r'0|-?[1-9][0-9]*',n)
+            or not re.fullmatch(r'[1-9][0-9]*',d)):
+        raise DomainError('canonical rational decimal integers required')
+    value=Fraction(decimal_integer.parse(n),decimal_integer.parse(d))
+    if encode_rational(value)!=packet:raise DomainError('rational carrier must be reduced')
+    return value
+
 
 def has_semantic_domain(domain):
     return _has_domain(domain,{'json','instant'})

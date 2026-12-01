@@ -8,6 +8,7 @@ Not a complete CAT solver, arbitrary-process composer or correctness proof.
 from __future__ import annotations
 import argparse
 import ast
+from fractions import Fraction
 from copy import deepcopy
 import hashlib
 import itertools
@@ -44,7 +45,7 @@ CODE = re.compile(r'(?ms)^```cat-machine\s*\n(.*?)\n```\s*$')
 INT = re.compile(r'^[+-]?(?:0|[1-9][0-9]*)$')
 SAFE_INT = 9007199254740991
 OPS = {'eq','ne','lt','le','gt','ge','and','or','not','add','sub','mul',
-       'div','floor','abs','length','utf16-length','concat','to-int','set-add','set-remove','sequence-append','sequence-swap','sequence-replace-member','record-value','call',
+       'div','rational','floor','abs','length','utf16-length','concat','to-int','set-add','set-remove','sequence-append','sequence-swap','sequence-replace-member','record-value','call',
        'is-missing','is-undefined','is-present','member','filter-by','stable-sort-by'}
 
 _PRESENT_GUARD_VALUE=object()
@@ -250,7 +251,7 @@ def parse_domain_text(text):
 def _normalize_expr_language(text):
     """Translate language aliases token-wise without modifying quoted strings."""
     aliases={'真':'True','偽':'False','なし':'None','かつ':'and','または':'or',
-             '長さ':'length','UTF16長':'utf16_length','整数化':'to_int','連結':'concat','集合追加':'set_add','集合削除':'set_remove','列追加':'sequence_append','列交換':'sequence_swap','列項目更新':'sequence_replace_member','否定':'not_fn'}
+             '有理数':'rational','長さ':'length','UTF16長':'utf16_length','整数化':'to_int','連結':'concat','集合追加':'set_add','集合削除':'set_remove','列追加':'sequence_append','列交換':'sequence_swap','列項目更新':'sequence_replace_member','否定':'not_fn'}
     try:
         tokens=[]
         for tok in tokenize.generate_tokens(io.StringIO(text).readline):
@@ -275,7 +276,7 @@ def parse_expr_text(text, params=()):
     text=_normalize_expr_language(_unquote_code(text))
     try:root=ast.parse(text,mode='eval').body
     except SyntaxError as exc:raise Blocked('invalid CAT expression '+repr(text)) from exc
-    builtin={'length':'length','len':'length','utf16_length':'utf16-length','abs':'abs','floor':'floor','to_int':'to-int',
+    builtin={'rational':'rational','length':'length','len':'length','utf16_length':'utf16-length','abs':'abs','floor':'floor','to_int':'to-int',
              'concat':'concat','set_add':'set-add','set_remove':'set-remove','sequence_append':'sequence-append','sequence_swap':'sequence-swap','sequence_replace_member':'sequence-replace-member','not_fn':'not',
              'is_missing':'is-missing','is_undefined':'is-undefined','is_present':'is-present',
              'filter_by':'filter-by','stable_sort_by':'stable-sort-by'}
@@ -687,7 +688,7 @@ def _member_domain(expr,fields):
     require(member and member['presence']=='required','member projection requires declared required member')
     domain=member['domain']
     while domain.get('type')=='reference' and domain.get('resolved'):domain=domain['of']
-    require(domain.get('type') in ('boolean','integer','real','string','enum'),
+    require(domain.get('type') in ('boolean','integer','real','rational','string','enum'),
             'member projection supports only nonnullable scalar Domain')
     return domain
 
@@ -733,7 +734,9 @@ def inspect_expr(expr, fields, definitions, params=(), stack=()):
             require(key in params, 'unbound function parameter '+ref)
             return params[key] if isinstance(params,dict) else 'parameter'
         require(ref in fields and fields[ref]['role'] in ('input','state','observation','output'), 'unknown or non-readable ref '+ref)
-        return fields[ref]['domain']['type']
+        domain=fields[ref]['domain'];resolved=domain
+        while resolved.get('type')=='reference' and resolved.get('resolved'):resolved=resolved['of']
+        return 'rational' if resolved.get('type')=='rational' else domain['type']
     check_keys(expr,['op','args'],['name'],where='operator expression')
     op=expr['op']; require(op in OPS,'unsupported operator '+str(op))
     args=expr['args']; require(isinstance(args,list),'operator args must be array')
@@ -765,7 +768,7 @@ def inspect_expr(expr, fields, definitions, params=(), stack=()):
         types=[inspect_expr(a,fields,definitions,params,stack) for a in args]
         return inspect_expr(defi['body'],fields,definitions,dict(zip(defi['params'],types)),stack+(name,))
     check_keys(expr,['op','args'],where='operator expression')
-    arity={'not':1,'floor':1,'abs':1,'length':1,'utf16-length':1,'to-int':1,'set-add':2,'set-remove':2,'sequence-append':2,'sequence-swap':3,'sequence-replace-member':4}
+    arity={'rational':2,'not':1,'floor':1,'abs':1,'length':1,'utf16-length':1,'to-int':1,'set-add':2,'set-remove':2,'sequence-append':2,'sequence-swap':3,'sequence-replace-member':4}
     if op in arity:require(len(args)==arity[op],f'{op} needs {arity[op]} args')
     elif op in ('and','or','concat','add','mul'):require(len(args)>=2,op+' needs >=2 args')
     else:require(len(args)==2,op+' needs exactly 2 args')
@@ -774,6 +777,7 @@ def inspect_expr(expr, fields, definitions, params=(), stack=()):
         require(all(t in permitted or t=='parameter' for t in types),
                 f'{op}: invalid operand types {types}; expected {sorted(permitted)}')
     if op in ('eq','ne'):
+        if 'rational' in types:types_are({'integer','rational'})
         if any(_member_parents(a) for a in args):
             def comparable(a,t):
                 d=_member_domain(a,fields) if a.get('op')=='member' else fields.get(a.get('ref'),{}).get('domain',{})
@@ -782,25 +786,33 @@ def inspect_expr(expr, fields, definitions, params=(), stack=()):
                     require(len(kinds)==1,'heterogeneous enum member comparison unsupported')
                     return next(iter(kinds))
                 return t
-            require(comparable(args[0],types[0])==comparable(args[1],types[1]),'member comparison type mismatch')
+            require(comparable(args[0],types[0])==comparable(args[1],types[1]) or set(types)=={'integer','rational'},'member comparison type mismatch')
         require(not any(ref in fields and typed.has_semantic_domain(fields[ref]['domain'])
                         for ref in _comparison_value_refs(expr,definitions)),
                 'typed JSON/instant expression requires explicit domain binding')
         return 'boolean'
     if op in ('lt','le','gt','ge'):
-        types_are({'integer','real'})
-        if any(_member_parents(a) for a in args):require(types[0]==types[1],'member comparison type mismatch')
+        types_are({'integer','rational'} if 'rational' in types else {'integer','real'})
+        if any(_member_parents(a) for a in args):require(types[0]==types[1] or set(types)=={'integer','rational'},'member comparison type mismatch')
         return 'boolean'
     if op in ('and','or','not'):types_are({'boolean'});return 'boolean'
+    if op=='rational':
+        types_are({'integer'})
+        require(args[1]!={'literal':0},'rational denominator must be nonzero')
+        return 'rational'
     if op in ('add','sub','mul'):
+        if 'rational' in types:
+            types_are({'integer','rational'});return 'rational'
         types_are({'integer','real'});return 'real' if 'real' in types else 'integer'
     if op=='div':
+        if 'rational' in types:
+            types_are({'integer','rational'});return 'rational'
         types_are({'integer','real'})
         require('literal' in args[1] and type(args[1]['literal']) in (int,float) and args[1]['literal']!=0,
                 'div denominator must be a declared nonzero integer literal; dynamic totality is unproved')
         return 'real'
-    if op=='floor':types_are({'integer','real'});return 'integer'
-    if op=='abs':types_are({'integer','real'});return types[0]
+    if op=='floor':types_are({'integer','real','rational'});return 'integer'
+    if op=='abs':types_are({'integer','real','rational'});return types[0]
     if op=='length':types_are({'string','set','sequence','bytes'});return 'integer'
     if op=='utf16-length':types_are({'string'});return 'integer'
     if op=='concat':types_are({'string'});return 'string'
@@ -940,12 +952,12 @@ def eval_expr(expr, env, definitions, params=None):
     # represented values; general arithmetic and Effect values are unchanged.
     atom=_linear_order_atom(expr)
     if atom is not None:
-        from fractions import Fraction
         import math
         term,limit,index=atom
         operands=[eval_expr(x,env,definitions,params) for x in term['args']]
-        require(all(type(x) is int or type(x) is float and math.isfinite(x) for x in operands),
-                'linear order requires finite numeric operands')
+        require(all(type(x) is int or type(x) is Fraction or type(x) is float and math.isfinite(x) for x in operands)
+                and not (any(type(x) is Fraction for x in operands) and any(type(x) is float for x in operands)),
+                'linear order requires compatible finite numeric operands')
         a,b=map(Fraction,operands)
         value=a+b if term['op']=='add' else a-b
         left,right=(value,limit) if index==0 else (limit,value)
@@ -962,6 +974,21 @@ def eval_expr(expr, env, definitions, params=None):
     if op=='call':
         f=definitions[expr['name']];return eval_expr(f['body'],env,definitions,dict(zip(f['params'],xs)))
     try:
+        if op=='rational':
+            require(len(xs)==2 and all(type(x) is int for x in xs) and xs[1]!=0,'rational requires two integers and nonzero denominator')
+            return Fraction(xs[0],xs[1])
+        if op in ('eq','ne','lt','le','gt','ge','add','sub','mul','div','floor','abs') and any(type(x) is Fraction for x in xs):
+            require(all(type(x) in (int,Fraction) for x in xs),'rational cannot implicitly mix with real or nonnumeric operands')
+            if op=='eq':return xs[0]==xs[1]
+            if op=='ne':return xs[0]!=xs[1]
+            if op=='add':return sum(xs,Fraction(0))
+            if op=='sub':return Fraction(xs[0])-Fraction(xs[1])
+            if op=='mul':
+                result=Fraction(1)
+                for x in xs:result*=x
+                return result
+            if op=='div':return Fraction(xs[0])/Fraction(xs[1])
+            # floor, abs and ordered comparisons use exact Fraction operators below.
         if op=='eq':return same_value(xs[0],xs[1])
         if op=='ne':return not same_value(xs[0],xs[1])
         if op=='lt':return xs[0]<xs[1]
@@ -1117,13 +1144,56 @@ def _presence_only_guard_use(expr, field):
     return True
 
 
-def _symbolic_effect_containment(expr, target_domain, fields):
+def _rational_expression_domain(expr, fields, guard):
+    """Sufficient exact arithmetic closure; no division of unchecked values."""
+    def nonzero(node):
+        if set(node)=={'literal'}:
+            return type(node['literal']) is int and node['literal']!=0
+        if node.get('op')=='rational' and len(node.get('args',[]))==2:
+            return all(nonzero(x) for x in node['args'])
+        if set(node)!={'ref'}:return False
+        field=fields.get(node['ref'],{});domain=field.get('domain',{})
+        if domain.get('type')=='integer' and (domain.get('min',0)>0 or domain.get('max',0)<0):return True
+        def implies(g):
+            op=g.get('op');args=g.get('args',[])
+            if op=='and':return any(implies(x) for x in args)
+            if op=='or':return bool(args) and all(implies(x) for x in args)
+            if op=='not' and len(args)==1 and args[0].get('op')=='eq':
+                op='ne';args=args[0].get('args',[])
+            if op not in ('ne','lt','gt') or len(args)!=2:return False
+            return any(a==node and set(b)=={'literal'} and type(b['literal']) is int and b['literal']==0
+                       for a,b in (args,args[::-1]))
+        return implies(guard or {})
+    def infer(node):
+        if set(node)=={'literal'}:return ('integer',False) if type(node['literal']) is int else None
+        if set(node)=={'ref'}:
+            f=fields.get(node['ref'],{});d=f.get('domain',{})
+            if f.get('role') not in ('input','state','observation'):return None
+            while d.get('type')=='reference' and d.get('resolved'):d=d['of']
+            t=d.get('type');return (t,t=='rational') if t in ('integer','rational') else None
+        op=node.get('op');args=node.get('args',[])
+        terms=[infer(a) for a in args]
+        if not terms or any(x is None for x in terms):return None
+        kinds=[x[0] for x in terms];exact=any(x[1] for x in terms)
+        if op=='rational' and kinds==['integer','integer'] and nonzero(args[1]):return ('rational',True)
+        if op in ('add','mul','sub') and (len(args)==2 if op=='sub' else len(args)>=2):
+            return ('rational' if 'rational' in kinds else 'integer',exact)
+        if op=='div' and len(args)==2 and 'rational' in kinds and nonzero(args[1]):return ('rational',True)
+        if op in ('floor','abs') and len(args)==1:return ('integer' if op=='floor' else kinds[0],exact)
+        return None
+    result=infer(expr)
+    return {'type':result[0]} if result and result[1] else None
+
+
+def _symbolic_effect_containment(expr, target_domain, fields, guard=None):
     """Prove only exact, total integer addition and typed Set insertion/removal.
 
     No representative values, floating-point arithmetic, implicit casts,
     nominal alias guesses, or arbitrary function-body assumptions are used.
     None means this fragment cannot establish the proof.
     """
+    rational_domain=_rational_expression_domain(expr,fields,guard)
+    if rational_domain is not None:return semantic_subtyping.subset(rational_domain,target_domain) is True
     op=expr.get('op')
     args=expr.get('args',[])
     if op=='utf16-length' and len(args)==1 and set(args[0])=={'ref'}:
@@ -1166,6 +1236,8 @@ def _symbolic_effect_containment(expr, target_domain, fields):
         if set(node)=={'ref'}:
             f=fields.get(node['ref'],{})
             return f.get('role') in ('input','state','observation') and semantic_subtyping.subset(f['domain'],domain) is True
+        rational_domain=_rational_expression_domain(node,fields,guard)
+        if rational_domain is not None:return semantic_subtyping.subset(rational_domain,domain) is True
         if node.get('op')!='record-value':return False
         while domain.get('type')=='reference' and domain.get('resolved'):domain=domain['of']
         if domain.get('type')=='union':
@@ -1303,7 +1375,7 @@ def _effect_totality_checks(rules, fields, definitions, max_combinations=4096,
                 # Exact algebraic fragments can prove membership even for
                 # infinite Domains. Unsupported expressions keep the existing
                 # exhaustive finite checker; they never become assumed total.
-                if _symbolic_effect_containment(expr,domain,_guarded_effect_fields(fields,rule['when'])) is True:
+                if _symbolic_effect_containment(expr,domain,_guarded_effect_fields(fields,rule['when']),rule['when']) is True:
                     # A non-required input remains unsafe until the Guard
                     # separately establishes that the field is present.
                     refs=used_refs(expr,definitions)
@@ -2190,7 +2262,7 @@ def load(process_path,pi_path,tce_path,domain_path=None,allow_draft=False,common
                         # in different states. Reuse the Effect proof over the
                         # whole expression (not independent member samples).
                         # The structural proof remains the fast path.
-                        included=_symbolic_effect_containment(expression,target_domain,_guarded_effect_fields(fields,r['when'])) is True
+                        included=_symbolic_effect_containment(expression,target_domain,_guarded_effect_fields(fields,r['when']),r['when']) is True
                         if not included:
                             candidate={**r,'source_artifact':tce_fm['id'],'allowed':[{'write':[e]}]}
                             proof=_effect_totality_checks([candidate],fields,definitions,
@@ -2209,7 +2281,7 @@ def load(process_path,pi_path,tce_path,domain_path=None,allow_draft=False,common
                     else:
                         # Legacy operator expressions retain their independent
                         # expression type check; runtime range proof is separate.
-                        require(produced==expected,
+                        require(produced==expected or (produced=='rational' and semantic_subtyping.subset({'type':'rational'},target_domain) is True),
                                 f'Effect {e["target"]}: type mismatch, {produced} -> {expected}')
                     if expected=='enum':
                         expr=e['expr']
@@ -2706,6 +2778,18 @@ def _transport_value(domain,value,decode=False):
     if kind=='nullable':return None if value is None else _transport_value(domain['of'],value,decode)
     if kind=='json':return (json_time.decode_json_transport if decode else json_time.encode_json_transport)(value)
     if kind=='instant':return (json_time.decode_instant_transport if decode else json_time.encode_instant_transport)(value)
+    if kind=='rational':return (typed.decode_rational if decode else typed.encode_rational)(value)
+    if kind=='union' and typed.has_rational_domain(domain):
+        results=[]
+        for arm in domain['variants']:
+            try:
+                if not decode and not typed.contains(arm,value):continue
+                converted=_transport_value(arm,value,decode)
+                if decode and not typed.contains(arm,converted):continue
+                results.append(converted)
+            except (typed.DomainError,ValueError,TypeError,KeyError):continue
+        require(bool(results) and all(typed.same(x,results[0]) for x in results),'ambiguous or invalid exact rational Union carrier')
+        return results[0]
     if kind in ('sequence','set') and isinstance(value,list):return [_transport_value(domain['element'],v,decode) for v in value]
     if kind=='record' and isinstance(value,dict):
         domains={f['id']:f['domain'] for f in domain['fields']}
@@ -2714,11 +2798,11 @@ def _transport_value(domain,value,decode=False):
 
 
 def _encode_vector_value(domain,value):
-    return _transport_value(domain,value) if _exact_value_kind(domain) else value
+    return _transport_value(domain,value) if _exact_value_kind(domain) or typed.has_rational_domain(domain) else value
 
 
 def _decode_vector_value(domain,value):
-    return _transport_value(domain,value,True) if _exact_value_kind(domain) else value
+    return _transport_value(domain,value,True) if _exact_value_kind(domain) or typed.has_rational_domain(domain) else value
 
 
 def _vector_input_value(domain,presence,payload,name,exact_values=False):
@@ -2898,6 +2982,7 @@ def expand_cases(model, vectors):
     exact_values=vectors.get('semantic_value_transport')=='cat-exact-values/v1'
     require(vectors['schema']==V and vectors['process']==model['process'],'vector version/Process mismatch')
     fields={f['id']:f for f in model['fields']}
+    require(exact_values or not any(typed.has_rational_domain(f['domain']) for f in fields.values()),'exact rational vectors require explicit cat-exact-values/v1 carrier')
     inputs={f for f in fields if fields[f]['role']=='input'}
     states={f for f in fields if fields[f]['role']=='state'}
     cases=[]
@@ -3160,6 +3245,8 @@ def selection_vectors(model, strategy='rule-witness/v1'):
                 if present is not None:values=[typed.MISSING,*present]
             if field_id in integer_pair and (values is None or raw_count>65536):
                 values=integer_pair[field_id]
+            if values is None and field['domain'].get('type')=='rational' and field_id not in guard_names and presence.get(field_id,'required')=='required':
+                values=[Fraction(0)]
             if values is None and field_id in copy_values:
                 values=copy_values[field_id]
             if values is None and field_id in ordered_values:
@@ -3227,7 +3314,7 @@ def selection_vectors(model, strategy='rule-witness/v1'):
     require(not missing,'test-selection produced no witness for TestModel rule(s): '+str(missing))
     return {'schema':V,'process':model['process'],'selection_rule':strategy,
             'cases':[witnesses[r['id']] for r in model['rules']],
-            **({'semantic_value_transport':'cat-exact-values/v1'} if any(_exact_value_kind(f['domain']) for f in fields.values()) else {})}
+            **({'semantic_value_transport':'cat-exact-values/v1'} if any(_exact_value_kind(f['domain']) or typed.has_rational_domain(f['domain']) for f in fields.values()) else {})}
 
 def _vitest_renderer():
     import importlib.util
@@ -3270,6 +3357,8 @@ def emit_vitest(model,vectors,binding_path):
                optional=('undefined_transport','output_operation_transport','observation_transport','semantic_value_transport'),
                where='driver binding')
     require(binding['schema']==D and binding['process']==model['process'],'driver binding incompatible')
+    require(not any(typed.has_rational_domain(f['domain']) for f in model.get('fields',[])),
+            'Vitest renderer requires an explicit rational technology transport; unsupported')
     semantic=[f for f in model.get('fields',[]) if typed.has_semantic_domain(f['domain'])]
     require(binding.get('semantic_value_transport') in (None,'cat-exact-values/v1'), 'unsupported semantic value transport')
     require(not semantic or (binding.get('semantic_value_transport')=='cat-exact-values/v1' and all(
@@ -3354,6 +3443,8 @@ def emit_junit(model, vectors, binding_path):
     # by the scalar PI-only test; its Domain must not reject generation.
     tested_fields=[f for f in model['fields']
                    if f['role'] in ('input','state','output')]
+    require(not any(typed.has_rational_domain(f['domain']) for f in tested_fields),
+            'JUnit renderer requires an explicit rational technology transport; unsupported')
     require(not any(typed.has_semantic_domain(f['domain']) for f in tested_fields),
             'JUnit renderer requires explicit structured/instant transport binding')
     require(all(f['domain']['type'] in ('boolean','enum','integer')
@@ -3461,6 +3552,7 @@ def format_domain(d, language='en'):
     if t=='null':return '明示null' if language=='ja' else 'null'
     if t=='json':return ('JSON値' if d['root']=='value' else 'JSONオブジェクト') if language=='ja' else ('json' if d['root']=='value' else 'json-object')
     if t=='instant':return '瞬間値' if language=='ja' else 'instant'
+    if t=='rational':return '有理数' if language=='ja' else 'rational'
     names={'ja':{'boolean':'真偽','integer':'整数','string':'文字列','set':'集合','sequence':'列','enum':'列挙'},
            'en':{'boolean':'boolean','integer':'integer','string':'string','set':'set','sequence':'sequence','enum':'enum'}}[language]
     if t=='boolean':return names['boolean']
@@ -3516,8 +3608,8 @@ def format_expr(expr, params=(), language='en'):
     if op=='not':return ('否定('+args[0]+')') if language=='ja' else '(not '+args[0]+')'
     if op in ('is-missing','is-undefined','is-present'):
         return op.replace('-','_')+'('+args[0]+')'
-    funcs_en={'floor':'floor','abs':'abs','length':'length','utf16-length':'utf16_length','concat':'concat','to-int':'to_int','set-add':'set_add','set-remove':'set_remove','sequence-append':'sequence_append','sequence-swap':'sequence_swap','sequence-replace-member':'sequence_replace_member'}
-    funcs_ja={'floor':'floor','abs':'abs','length':'長さ','utf16-length':'UTF16長','concat':'連結','to-int':'整数化','set-add':'集合追加','set-remove':'集合削除','sequence-append':'列追加','sequence-swap':'列交換','sequence-replace-member':'列項目更新'}
+    funcs_en={'rational':'rational','floor':'floor','abs':'abs','length':'length','utf16-length':'utf16_length','concat':'concat','to-int':'to_int','set-add':'set_add','set-remove':'set_remove','sequence-append':'sequence_append','sequence-swap':'sequence_swap','sequence-replace-member':'sequence_replace_member'}
+    funcs_ja={'rational':'有理数','floor':'floor','abs':'abs','length':'長さ','utf16-length':'UTF16長','concat':'連結','to-int':'整数化','set-add':'集合追加','set-remove':'集合削除','sequence-append':'列追加','sequence-swap':'列交換','sequence-replace-member':'列項目更新'}
     if op=='call':return expr['name']+'('+', '.join(args)+')'
     if op in collection_relation.OPERATORS:return op.replace('-','_')+'('+', '.join(args)+')'
     funcs=funcs_ja if language=='ja' else funcs_en
