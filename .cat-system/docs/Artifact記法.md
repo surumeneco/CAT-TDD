@@ -369,6 +369,7 @@ Effectの `target = expression` は命令ではない。左辺が最終的に成
 | レコード値 | `{"id": input.id, "name": ""}` | `{"id": 入力.ID, "name": ""}` |
 | 列要素参照 | `sequence_at(s, i)` | `列参照(s, i)` |
 | record項目参照 | `record_get(r, "key")` | `項目参照(r, "key")` |
+| 有限添字総和 | `sum_indices(s, "i", zero, expression)` | `添字総和(s, "i", zero, expression)` |
 | 列末尾追加 | `sequence_append(s, x)` | `列追加(s, x)` |
 | 列位置交換 | `sequence_swap(s, i, j)` | `列交換(s, i, j)` |
 | 列要素の項目更新 | `sequence_replace_member(s, i, "key", x)` | `列項目更新(s, i, "key", x)` |
@@ -384,6 +385,8 @@ Effectの `target = expression` は命令ではない。左辺が最終的に成
 整数剰余 `a % b` は整数a、正の整数bに対する数学的な非負剰余（`0 <= a % b < b`）を返す。負のaでも同じ範囲となる。bが0または負のときは未定義であり、Guard/Domainから正であることを証明する。`sequence_at(s, i % length(s))` はs自身が非空であることを証明した場合の明示的な巡回添字で、通常の列要素参照の範囲外動作を変更しない。
 
 `record_get(r, "key")` は解決済みrecord値の宣言済みrequired項目を参照する。rはrequired PI入力record、`sequence_at` のrecord結果、又は別の `record_get` のrecord結果とし、keyは文字列literalに限る。元の列参照の添字有効性を含む全域性を保持し、optional・absent・undefined・未宣言項目を補完しない。現行の対応結果Domainはinteger/real/rational/boolean/string/record/sequenceに限定する。既存の一段のドット記法とwire形式は変更しない。複合射影を含むGuardの一般的な閉包は別能力である。
+
+`sum_indices(s, "i", zero, expression)` は列sの全添字 `0 <= local.i < length(s)` における式の値の数学的総和を表す。局所名は単純identifierの文字列literalで、`local.i` は本体の内部だけで束縛される。既存のFieldとの衝突、入れ子の束縛、DomainRule呼出は現行fragmentでは認めない。sは直接参照する解決済みrequired列又はrequired recordの一段の列memberとする。zeroは厳密整数 `0` または有理数 `rational(0,1)` で、本体は同じ厳密型を返す。空列の結果はその加法単位元。全反復で本体の全域性を要求する。製品の反復順序・アルゴリズムや列長上限は指定しない。実装されていない一般の量化・集約・Guard証明とは区別する。
 
 列末尾追加は既存順序と全要素を保持し、要素xを末尾に1個追加する。列位置交換は0始まりの整数位置i,jが共に範囲内ならその2要素のみを交換し、どちらかが範囲外なら列全体を変更しない。同じ位置の交換も不変。列要素の項目更新は範囲内の位置iにあるrecordの宣言済み必須member一つのみを更新し、範囲外では不変。いずれも元の値を変更せず、新しい列値を表す。IDの一意性、採番、選択位置と業務IDの対応、追加上限等はこの演算の保証ではない。
 
