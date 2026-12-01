@@ -1151,8 +1151,16 @@ def _rational_expression_domain(expr, fields, guard):
             return type(node['literal']) is int and node['literal']!=0
         if node.get('op')=='rational' and len(node.get('args',[]))==2:
             return all(nonzero(x) for x in node['args'])
-        if set(node)!={'ref'}:return False
-        field=fields.get(node['ref'],{});domain=field.get('domain',{})
+        if set(node)=={'ref'}:
+            field=fields.get(node['ref'],{})
+            if field.get('role') not in ('input','state','observation'):return False
+            domain=field.get('domain',{})
+            while domain.get('type')=='reference' and domain.get('resolved'):domain=domain['of']
+        elif node.get('op')=='member':
+            try:domain=_member_domain(node,fields)
+            except Blocked:return False
+        else:return False
+        if domain.get('type') not in ('integer','rational'):return False
         if domain.get('type')=='integer' and (domain.get('min',0)>0 or domain.get('max',0)<0):return True
         def implies(g):
             op=g.get('op');args=g.get('args',[])
@@ -1161,8 +1169,13 @@ def _rational_expression_domain(expr, fields, guard):
             if op=='not' and len(args)==1 and args[0].get('op')=='eq':
                 op='ne';args=args[0].get('args',[])
             if op not in ('ne','lt','gt') or len(args)!=2:return False
-            return any(a==node and set(b)=={'literal'} and type(b['literal']) is int and b['literal']==0
-                       for a,b in (args,args[::-1]))
+            def zero(term):
+                if set(term)=={'literal'}:return type(term['literal']) is int and term['literal']==0
+                operands=term.get('args',[])
+                return (term.get('op')=='rational' and len(operands)==2
+                        and all(set(x)=={'literal'} and type(x['literal']) is int for x in operands)
+                        and operands[0]['literal']==0 and operands[1]['literal']!=0)
+            return any(a==node and zero(b) for a,b in (args,args[::-1]))
         return implies(guard or {})
     def infer(node):
         if set(node)=={'literal'}:return ('integer',False) if type(node['literal']) is int else None
