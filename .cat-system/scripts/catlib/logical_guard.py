@@ -1,0 +1,157 @@
+"""Local Guard proof over total predicate atoms and concrete Domain witnesses.
+
+The Boolean universe overapproximates realizable truth assignments. Witness
+search is deliberately incomplete and must never supply a universal proof.
+"""
+import itertools
+import json
+from fractions import Fraction
+from catlib import semantic_types as types
+from catlib import semantic_json_instant as json_time
+
+METHOD = 'total-predicate-logic/v1'
+LIMIT = 65536
+
+
+def nodes(expr):
+    yield expr
+    for child in expr.get('args', []):
+        yield from nodes(child)
+
+
+def candidates(domain, clauses):
+    """Finite search palette only: every value is checked against its Domain."""
+    constants = [n['literal'] for c in clauses for n in nodes(c)
+                 if 'literal' in n and type(n['literal']) is int]
+    def palette(d, depth=0):
+        if depth > 8:
+            return []
+        t = d['type']
+        if t == 'reference':
+            return palette(d['of'], depth+1) if d.get('resolved') else []
+        if t == 'integer':
+            raw = [0, 1, -1, d.get('min'), d.get('max')]
+            raw += [n+k for n in constants[:32] for k in (0, 1, -1)]
+        elif t == 'rational':
+            raw = [Fraction(n) for n in [0, 1, -1, *constants[:32]]]
+        elif t == 'real':
+            raw = [0, 1, -1, d.get('min'), d.get('max'), *constants[:32]]
+        elif t == 'sequence':
+            elements = palette(d['element'], depth+1)[:12]
+            raw = [[]]
+            for length in range(1, 5):
+                raw.extend([v]*length for v in elements)
+                # Diverse tuples, including permutations of a shared palette.
+                raw.extend(map(list, itertools.islice(itertools.product(elements[:4], repeat=length), 32)))
+        elif t == 'record' and d.get('resolved'):
+            keys = [f['id'] for f in d['fields'] if f['presence'] == 'required']
+            if any(f['presence'] == 'undefined' for f in d['fields']):
+                return []
+            parts = [palette(f['domain'], depth+1)[:8] for f in d['fields'] if f['presence'] == 'required']
+            raw = []
+            if all(parts):
+                base = [part[0] for part in parts]
+                raw.append(dict(zip(keys, base)))
+                for j in range(1, max(map(len, parts), default=0)):
+                    for i, part in enumerate(parts):
+                        if j < len(part):
+                            row = list(base); row[i] = part[j]
+                            raw.append(dict(zip(keys, row)))
+                raw.extend(dict(zip(keys, row)) for row in itertools.islice(itertools.product(*parts), 64))
+        elif t == 'union':
+            raw = [v for child in d['variants'] for v in palette(child, depth+1)]
+        elif t == 'nullable':
+            raw = [None, *palette(d['of'], depth+1)]
+        elif t == 'string':
+            raw = ['', '0', 'a']
+        elif t == 'bytes':
+            raw = [[], [0], [1]]
+        else:
+            raw = types.finite_values(d, max_values=128) or []
+        out = []
+        for value in raw:
+            if types.contains(d, value) and not any(types.same(value, old) for old in out):
+                out.append(value)
+        return out
+    try:
+        return palette(domain)
+    except (ValueError, TypeError, KeyError, RecursionError):
+        return []
+
+
+def prove(fields, constraints, rules, definitions, total, evaluate, blocked):
+    """Return a receipt only for total predicates with sufficient real evidence.
+
+    Caller independently reconstructs fields/constraints/rules and supplies its
+    own typed totality checker. No Compiler receipt is an input to this proof.
+    """
+    clauses = [*constraints, *(r['when'] for r in rules)]
+    if not any(n.get('op') in ('all-indices', 'any-indices', 'sum-indices', 'min-indices', 'max-indices')
+               for c in clauses for n in nodes(c)):
+        return None
+    if any(f.get('presence', 'required') != 'required' or f.get('role') not in ('input', 'state', 'observation')
+           for f in fields.values()):
+        return None
+    atoms = {}
+    def formula(node):
+        if set(node) == {'literal'} and type(node['literal']) is bool:
+            return ('constant', node['literal'])
+        op, args = node.get('op'), node.get('args', [])
+        # Do not expose a short-circuited partial operand as a total atom.
+        if op in ('not', 'and', 'or') and all(total(a, fields, {'literal': True}) for a in args):
+            return (op, tuple(formula(a) for a in args))
+        key = json.dumps(node, sort_keys=True, separators=(',', ':'), ensure_ascii=False)
+        if key not in atoms:
+            atoms[key] = len(atoms)
+        return ('atom', atoms[key])
+    def truth(f, values):
+        op, arg = f
+        if op == 'constant': return arg
+        if op == 'atom': return values[arg]
+        if op == 'not': return not truth(arg[0], values)
+        if op == 'and': return all(truth(x, values) for x in arg)
+        return any(truth(x, values) for x in arg)
+    try:
+        if not rules or not all(total(c, fields, {'literal': True}) for c in clauses):
+            return None
+        forms = [formula(c) for c in clauses]
+        if len(atoms) > 16:
+            return None
+        closed = True
+        for row in itertools.product((False, True), repeat=len(atoms)):
+            if all(truth(f, row) for f in forms[:len(constraints)]):
+                if sum(truth(f, row) for f in forms[len(constraints):]) != 1:
+                    closed = False
+                    break
+        names = sorted(fields)
+        dimensions = [candidates(fields[n]['domain'], clauses) for n in names]
+        if not all(dimensions): return None
+        visited = set()
+        gaps, overlaps = [], []
+        # This is existential search, not another finite partition.
+        for row in itertools.islice(itertools.product(*dimensions), LIMIT):
+            env = dict(zip(names, row))
+            if not all(evaluate(c, env, definitions) for c in constraints): continue
+            hit = [r['id'] for r in rules if evaluate(r['when'], env, definitions)]
+            visited.update(hit)
+            if not hit and len(gaps) < 1: gaps.append(env)
+            if len(hit) > 1 and len(overlaps) < 1: overlaps.append({'state':env, 'rules':hit})
+            if visited == {r['id'] for r in rules} and (closed or gaps or overlaps): break
+        # Missing witnesses are not proof of unreachability. Only emit exact
+        # positive reachability receipts or verified concrete violations.
+        if visited != {r['id'] for r in rules}: return None
+        if not closed and not (gaps or overlaps): return None
+        if closed and (gaps or overlaps): return None
+        def transport(value):
+            if type(value) is Fraction: return types.encode_rational(value)
+            if type(value) is json_time.InstantValue: return json_time.encode_instant_transport(value)
+            if isinstance(value, dict): return {k:transport(v) for k,v in value.items()}
+            if isinstance(value, list): return [transport(v) for v in value]
+            return value
+        return {'result':'conflict' if overlaps else 'uncovered' if gaps else 'proved',
+                'guard_refs':names, 'unreachable_rules':[], 'uncovered':transport(gaps), 'overlaps':transport(overlaps),
+                'uncovered_count':None, 'overlap_count':None, 'proof_method':METHOD,
+                'partition_fields':names, 'abstract_state_count':2**len(atoms),
+                'proof_scope':'local-total-predicate-logic-and-concrete-reachability-not-effect-or-implementation'}
+    except (blocked, ValueError, TypeError, KeyError, RecursionError, OverflowError):
+        return None
