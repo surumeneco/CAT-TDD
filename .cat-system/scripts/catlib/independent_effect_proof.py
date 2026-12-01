@@ -227,7 +227,7 @@ def _certifies(rule,write,fields,definitions,presence_map,limit=4096):
         if _symbolic(expr,domain,guarded):return True
         dimensions=[]
         for ref in refs:
-            values=types.finite_values(fields[ref]['domain'],max_values=limit)
+            values=types.finite_values(_integer_guard_domain(fields[ref]['domain'],rule['when'],ref),max_values=limit)
             if values is None or not values:return False
             dimensions.append(values)
         if math.prod(map(len,dimensions))>limit:return False
