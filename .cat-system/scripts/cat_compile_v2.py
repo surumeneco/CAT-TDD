@@ -45,7 +45,7 @@ CODE = re.compile(r'(?ms)^```cat-machine\s*\n(.*?)\n```\s*$')
 INT = re.compile(r'^[+-]?(?:0|[1-9][0-9]*)$')
 SAFE_INT = 9007199254740991
 OPS = {'eq','ne','lt','le','gt','ge','and','or','not','add','sub','mul',
-       'div','rational','floor','abs','length','utf16-length','concat','to-int','set-add','set-remove','sequence-at','sequence-append','sequence-swap','sequence-replace-member','record-value','call',
+       'div','mod','rational','floor','abs','length','utf16-length','concat','to-int','set-add','set-remove','sequence-at','sequence-append','sequence-swap','sequence-replace-member','record-value','call',
        'is-missing','is-undefined','is-present','member','record-get','filter-by','stable-sort-by'}
 
 _PRESENT_GUARD_VALUE=object()
@@ -281,7 +281,7 @@ def parse_expr_text(text, params=()):
              'is_missing':'is-missing','is_undefined':'is-undefined','is_present':'is-present',
              'filter_by':'filter-by','stable_sort_by':'stable-sort-by'}
     compare={ast.Eq:'eq',ast.NotEq:'ne',ast.Lt:'lt',ast.LtE:'le',ast.Gt:'gt',ast.GtE:'ge'}
-    binary={ast.Add:'add',ast.Sub:'sub',ast.Mult:'mul',ast.Div:'div'}
+    binary={ast.Add:'add',ast.Sub:'sub',ast.Mult:'mul',ast.Div:'div',ast.Mod:'mod'}
     def cv(n):
         if isinstance(n,ast.Constant):
             require(type(n.value) in (str,int,float,bool,type(None)),'unsupported literal in CAT expression')
@@ -816,6 +816,10 @@ def inspect_expr(expr, fields, definitions, params=(), stack=()):
         if 'rational' in types:
             types_are({'integer','rational'});return 'rational'
         types_are({'integer','real'});return 'real' if 'real' in types else 'integer'
+    if op=='mod':
+        types_are({'integer'})
+        require('literal' not in args[1] or (type(args[1]['literal']) is int and args[1]['literal']>0),'mod requires positive modulus')
+        return 'integer'
     if op=='div':
         if 'rational' in types:
             types_are({'integer','rational'});return 'rational'
@@ -1018,6 +1022,9 @@ def eval_expr(expr, env, definitions, params=None):
             for x in xs:a*=x
             return a
         if op=='div':require(all(type(x) in (int,float) for x in xs) and xs[1]!=0,'div requires numbers and nonzero divisor');return xs[0]/xs[1]
+        if op=='mod':
+            require(len(xs)==2 and all(type(x) is int for x in xs) and xs[1]>0,'mod requires integers and positive modulus')
+            return xs[0]%xs[1]
         if op=='floor':import math;return math.floor(xs[0])
         if op=='abs':return abs(xs[0])
         if op=='length':return len(xs[0])
@@ -1208,6 +1215,7 @@ def _rational_expression_domain(expr, fields, guard):
             d=_record_get_domain(node,fields,guard,prove=True)
             t=d.get('type') if d else None
             return (t,t=='rational') if t in ('integer','rational') else None
+        if op=='mod':return ('integer',False) if _modulo_proved_domain(node,fields,guard) is not None else None
         terms=[infer(a) for a in args]
         if not terms or any(x is None for x in terms):return None
         kinds=[x[0] for x in terms];exact=any(x[1] for x in terms)
@@ -1287,6 +1295,10 @@ def _sequence_at_element_domain(expr,fields):
         try:
             if _member_domain(idx,fields).get('type')=='integer':return domain['element']
         except Blocked:return None
+    if idx.get('op')=='mod' and idx.get('args',[])[1:]==[{'op':'length','args':[args[0]]}]:
+        try:
+            if inspect_expr(idx,fields,{})=='integer':return domain['element']
+        except Blocked:return None
     return None
 
 
@@ -1294,6 +1306,8 @@ def _sequence_at_proved_domain(expr,fields,guard):
     element=_sequence_at_element_domain(expr,fields)
     if element is None:return None
     owner,index=expr['args'];length={'op':'length','args':[owner]}
+    if index.get('op')=='mod':
+        return element if _modulo_proved_domain(index,fields,guard) is not None else None
     if set(index)=={'literal'}:bounds={'min':index['literal'],'max':index['literal']}
     elif index.get('op')=='member':bounds=_member_domain(index,fields)
     else:bounds=fields[index['ref']]['domain']
@@ -1319,6 +1333,60 @@ def _sequence_at_proved_domain(expr,fields,guard):
     if bounds.get('min',-1)<0 and not implies(condition,lower):return None
     if not implies(condition,upper):return None
     return element
+
+
+def _integer_term_total(term,fields,guard):
+    """Exact integer-only, total expression fragment used for explicit remainder."""
+    if set(term)=={'literal'}:return type(term['literal']) is int
+    if set(term)=={'ref'}:
+        f=fields.get(term['ref'],{})
+        return f.get('role') in ('input','state','observation') and f['domain'].get('type')=='integer'
+    op,args=term.get('op'),term.get('args',[])
+    if op=='member':
+        try:return _member_domain(term,fields).get('type')=='integer'
+        except Blocked:return False
+    if op=='record-get':
+        d=_record_get_domain(term,fields,guard,prove=True)
+        return d is not None and d.get('type')=='integer'
+    if op=='sequence-at':
+        d=_sequence_at_proved_domain(term,fields,guard)
+        return d is not None and d.get('type')=='integer'
+    if op=='mod':return _modulo_proved_domain(term,fields,guard) is not None
+    if op=='length' and len(args)==1:
+        if set(args[0])=={'ref'}:
+            f=fields.get(args[0]['ref'],{})
+            return f.get('role') in ('input','state','observation') and f['domain'].get('type')=='sequence'
+        if args[0].get('op')=='member':
+            try:return _member_domain(args[0],fields).get('type')=='sequence'
+            except Blocked:return False
+        return False
+    return (op in ('add','sub','mul') and (len(args)==2 if op=='sub' else len(args)>=2)
+            and all(_integer_term_total(a,fields,guard) for a in args))
+
+
+def _modulo_proved_domain(expr,fields,guard):
+    args=expr.get('args',[])
+    if expr.get('op')!='mod' or len(args)!=2:return None
+    a,b=args
+    if not _integer_term_total(a,fields,guard) or not _integer_term_total(b,fields,guard):return None
+    if set(b)=={'literal'}:
+        return {'type':'integer','min':0,'max':b['literal']-1} if b['literal']>0 else None
+    if set(b)=={'ref'}:d=fields[b['ref']]['domain']
+    elif b.get('op')=='member':d=_member_domain(b,fields)
+    else:d={}
+    def positive(node):
+        op,children=node.get('op'),node.get('args',[])
+        if op=='and':return any(positive(x) for x in children)
+        if op=='or':return bool(children) and all(positive(x) for x in children)
+        if op not in ('lt','le','gt','ge','eq') or len(children)!=2:return False
+        left,right=children
+        if right==b:left,right=right,left;op={'lt':'gt','le':'ge','gt':'lt','ge':'le','eq':'eq'}[op]
+        return (left==b and set(right)=={'literal'} and type(right['literal']) is int
+                and op in ('gt','ge','eq') and right['literal']+(op=='gt')>0)
+    if d.get('min',0)<=0 and not positive(guard or {}):return None
+    result={'type':'integer','min':0}
+    if type(d.get('max')) is int:result['max']=d['max']-1
+    return result
 
 
 def _record_get_domain(expr,fields,guard=None,*,prove=False):
@@ -1358,6 +1426,9 @@ def _symbolic_effect_containment(expr, target_domain, fields, guard=None):
     if numeric_domain is not None and semantic_subtyping.subset(numeric_domain,target_domain) is True:return True
     op=expr.get('op')
     args=expr.get('args',[])
+    if op=='mod':
+        d=_modulo_proved_domain(expr,fields,guard)
+        return d is not None and semantic_subtyping.subset(d,target_domain) is True
     if op=='record-get':
         domain=_record_get_domain(expr,fields,guard,prove=True)
         return domain is not None and semantic_subtyping.subset(domain,target_domain) is True
@@ -1408,6 +1479,9 @@ def _symbolic_effect_containment(expr, target_domain, fields, guard=None):
         if rational_domain is not None:return semantic_subtyping.subset(rational_domain,domain) is True
         numeric_domain=_bounded_numeric_domain(node,fields,guard)
         if numeric_domain is not None and semantic_subtyping.subset(numeric_domain,domain) is True:return True
+        if node.get('op')=='mod':
+            d=_modulo_proved_domain(node,fields,guard)
+            return d is not None and semantic_subtyping.subset(d,domain) is True
         if node.get('op')=='record-get':
             projected=_record_get_domain(node,fields,guard,prove=True)
             return projected is not None and semantic_subtyping.subset(projected,domain) is True
@@ -3823,7 +3897,7 @@ def format_expr(expr, params=(), language='en'):
         require(set(expr)=={'op','args'} and len(args)==2 and set(expr['args'][0])=={'ref'}
                 and set(expr['args'][1])=={'literal'} and isinstance(expr['args'][1]['literal'],str),'invalid projected Model expression')
         return 'member['+args[0]+', '+args[1]+']'
-    symbols={'eq':'==','ne':'!=','lt':'<','le':'<=','gt':'>','ge':'>=','add':'+','sub':'-','mul':'*','div':'/'}
+    symbols={'eq':'==','ne':'!=','lt':'<','le':'<=','gt':'>','ge':'>=','add':'+','sub':'-','mul':'*','div':'/','mod':'%'}
     if op in symbols:return '('+(' '+symbols[op]+' ').join(args)+')'
     if op=='record-value':return '{'+', '.join(k+': '+v for k,v in zip(args[::2],args[1::2]))+'}'
     if op in ('and','or'):
