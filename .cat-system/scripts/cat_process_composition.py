@@ -270,13 +270,16 @@ def _check_static_pi_group(group,models,links,limit=65536):
                 if not isinstance(reason,str) or not reason.strip():
                     return pending('unmapped provided field requires definition reason: '+f)
         def structural_fallback(reason):
-            # A Cartesian product of independently declared Presence/Domain
-            # states has exact componentwise inclusion. Do not use this as
-            # a proof of arbitrary correlated predicates or of nonemptiness
-            # under constraints. Reuse the canonical Domain containment proof.
-            if any(exprs for exprs,_ in constraints.values()):
-                return pending(reason)
+            # Project only coordinates used by a constraint anywhere in the
+            # comparison group. All remaining dimensions are independent;
+            # their full Presence/Domain inclusion is a componentwise theorem,
+            # not a sample-based proof. Keep a legal concrete witness solely
+            # for nonemptiness and counterexamples.
             from catlib.semantic_subtyping import subset
+            from catlib.semantic_structural_copy import _example
+            constrained=any(exprs for exprs,_ in constraints.values())
+            related={coordinates[n][f] for n,(exprs,defs) in constraints.items()
+                     for expr in exprs for f in used_refs(expr,defs)}
             presence_states={'required':{'value'},'optional':{'missing','value'},
                              'absent':{'missing'},'undefined':{'undefined'}}
             comparisons=0
@@ -284,57 +287,95 @@ def _check_static_pi_group(group,models,links,limit=65536):
                 source_by_coordinate={c:endpoint_fields[a][f] for f,c in coordinates[a].items()}
                 for b in receivers:
                     for f,target_row in endpoint_fields[b].items():
-                        source_row=source_by_coordinate.get(coordinates[b][f])
+                        coord=coordinates[b][f]
+                        if coord in related:continue
+                        source_row=source_by_coordinate.get(coord)
                         ps=presence_states[_effective_presence(models[a[0]],a[2],source_row)] if source_row is not None else {'missing'}
                         pt=presence_states[_effective_presence(models[b[0]],b[2],target_row)]
                         if not ps<=pt:return pending(reason)
                         if 'value' in ps and subset(source_row['domain'],target_row['domain']) is not True:
                             return pending(reason)
                     comparisons+=1
-            return {'model_inclusion_status':'proved','receiver_comparisons':comparisons,
-                    'scope':'declared-structural-state-space-union-to-intersection'}
+            if not constrained:
+                return {'model_inclusion_status':'proved','receiver_comparisons':comparisons,
+                        'scope':'declared-structural-state-space-union-to-intersection'}
+            # Require a nonempty independent factor. Do not drop even an
+            # unmatched source field from the declared provider state.
+            witnesses={}
+            for a in providers:
+                witnesses[a]={}
+                for f,row in endpoint_fields[a].items():
+                    if coordinates[a][f] in related:continue
+                    presence=_effective_presence(models[a[0]],a[2],row)
+                    if presence in ('optional','absent'):value=typed.MISSING
+                    elif presence=='undefined':value=typed.UNDEFINED
+                    elif presence=='required':
+                        domain=row['domain']
+                        values=typed.finite_values(domain,max_values=1)
+                        value=values[0] if values else _example(domain,empty=True)
+                    else:return pending('unsupported Presence')
+                    if not typed.check_presence(row['domain'],presence,value)[1]:
+                        return pending('independent provider factor has no verified witness')
+                    witnesses[a][f]=value
+            if not any(witnesses.values()):return pending(reason)
+            return finite_check(witnesses)
 
-        comparisons=0;states=0;budget_used=0
-        for a in providers:
-            model=models[a[0]];fs=endpoint_fields[a];names=sorted(fs);dims=[]
-            for f in names:
-                row=fs[f];presence=_effective_presence(model,a[2],row)
-                if presence not in ('required','optional','absent','undefined'):return pending('unsupported Presence')
-                if presence=='absent':values=[typed.MISSING]
-                elif presence=='undefined':values=[typed.UNDEFINED]
-                else:
-                    values=typed.finite_values(row['domain'],max_values=limit)
-                    if values is None:return structural_fallback('nonfinite provider Domain')
-                    if not values:return pending('empty provider Domain')
-                    if presence=='optional':values=[typed.MISSING,*values]
-                dims.append(values)
-            budget_used+=prod(map(len,dims))*len(receivers)
-            if budget_used>limit:
-                return structural_fallback('static state-space comparison capacity exceeded')
-            exprs,defs=constraints[a];valid=0
-            for values in product(*dims):
-                env={f:v for f,v in zip(names,values) if v is not typed.MISSING}
-                results=[eval_expr(e,env,defs) for e in exprs]
-                if any(type(v) is not bool for v in results):return pending('nonboolean provider constraint')
-                if not all(results):continue
-                valid+=1;states+=1
-                common={coordinates[a][f]:v for f,v in env.items()}
-                for b in receivers:
-                    received={f:common[c] for f,c in coordinates[b].items() if c in common}
-                    exprs_b,defs_b=constraints[b]
-                    compatible=all(typed.check_presence(row['domain'],_effective_presence(models[b[0]],b[2],row),
-                                                        received.get(f,typed.MISSING))[1]
-                                   for f,row in endpoint_fields[b].items())
-                    checks=[eval_expr(e,received,defs_b) for e in exprs_b] if compatible else []
-                    if any(type(v) is not bool for v in checks):return pending('nonboolean receiver constraint')
-                    if not compatible or not all(checks):
-                        return {'model_inclusion_status':'refuted','reason':'declared provider state violates receiving PI',
-                                'source':group_endpoint(a),'target':group_endpoint(b),
-                                'provider_state':counterexample(env),'receiver_state':counterexample(received)}
-                    comparisons+=1
-            if not valid:return pending('no valid declared provider state; cannot certify inconsistent/empty PI')
-        return {'model_inclusion_status':'proved','provider_states_checked':states,'receiver_comparisons':comparisons,
-                'scope':'declared-finite-state-space-union-to-intersection'}
+        def finite_check(witnesses=None):
+            factorized=witnesses is not None
+            comparisons=0;states=0;budget_used=0
+            def fallback(reason):return pending(reason) if factorized else structural_fallback(reason)
+            for a in providers:
+                model=models[a[0]];fs=endpoint_fields[a];names=sorted(fs);dims=[]
+                for f in names:
+                    row=fs[f];presence=_effective_presence(model,a[2],row)
+                    if presence not in ('required','optional','absent','undefined'):return pending('unsupported Presence')
+                    if factorized and f in witnesses[a]:values=[witnesses[a][f]]
+                    elif presence=='absent':values=[typed.MISSING]
+                    elif presence=='undefined':values=[typed.UNDEFINED]
+                    else:
+                        values=typed.finite_values(row['domain'],max_values=limit)
+                        if values is None:return fallback('nonfinite provider Domain')
+                        if not values:return pending('empty provider Domain')
+                        if presence=='optional':values=[typed.MISSING,*values]
+                    dims.append(values)
+                budget_used+=prod(map(len,dims))*len(receivers)
+                if budget_used>limit:
+                    return fallback('static state-space comparison capacity exceeded')
+                exprs,defs=constraints[a];valid=0
+                for values in product(*dims):
+                    env={f:v for f,v in zip(names,values) if v is not typed.MISSING}
+                    results=[eval_expr(e,env,defs) for e in exprs]
+                    if any(type(v) is not bool for v in results):return pending('nonboolean provider constraint')
+                    if not all(results):continue
+                    valid+=1;states+=1
+                    common={coordinates[a][f]:v for f,v in env.items()}
+                    for b in receivers:
+                        received={f:common[c] for f,c in coordinates[b].items() if c in common}
+                        exprs_b,defs_b=constraints[b]
+                        compatible=all(typed.check_presence(row['domain'],_effective_presence(models[b[0]],b[2],row),
+                                                            received.get(f,typed.MISSING))[1]
+                                       for f,row in endpoint_fields[b].items())
+                        checks=[eval_expr(e,received,defs_b) for e in exprs_b] if compatible else []
+                        if any(type(v) is not bool for v in checks):return pending('nonboolean receiver constraint')
+                        if not compatible or not all(checks):
+                            result={'model_inclusion_status':'refuted','reason':'declared provider state violates receiving PI',
+                                    'source':group_endpoint(a),'target':group_endpoint(b),
+                                    'provider_state':counterexample(env),'receiver_state':counterexample(received)}
+                            # Factorized witnesses may use an exact carrier not
+                            # representable by the existing JSON counterexample.
+                            # Never issue an unserializable or approximated receipt.
+                            if factorized:
+                                try:json.dumps(result,allow_nan=False)
+                                except (TypeError,ValueError):return pending('factorized counterexample transport unsupported')
+                            return result
+                        comparisons+=1
+                if not valid:return pending('no valid declared provider state; cannot certify inconsistent/empty PI')
+            return {'model_inclusion_status':'proved',
+                    ('provider_projected_states_checked' if factorized else 'provider_states_checked'):states,
+                    'receiver_comparisons':comparisons,
+                    'scope':('declared-factorized-state-space-union-to-intersection' if factorized else
+                             'declared-finite-state-space-union-to-intersection')}
+        return finite_check()
     except (Blocked,typed.DomainError,ValueError,KeyError,TypeError,ArithmeticError,RecursionError):
         return pending('unsupported static PI expression or state space')
 
