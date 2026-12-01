@@ -57,8 +57,52 @@ def _source_input_presence(rule, fields, operations, overrides):
                           else 'optional' if statuses else baseline)
     return result
 
-def _symbolic(expr, target, fields):
+def _exact_arithmetic(expr, fields, guard):
+    """Reconstruct exact numeric typing and denominator safety from Source."""
+    def excludes_zero(term, condition):
+        if set(term)=={'literal'}:return type(term['literal']) is int and term['literal']!=0
+        if term.get('op')=='rational' and len(term.get('args',[]))==2:
+            return all(excludes_zero(x,condition) for x in term['args'])
+        if set(term)!={'ref'}:return False
+        domain=fields.get(term['ref'],{}).get('domain',{})
+        if domain.get('type')=='integer' and (domain.get('min',0)>0 or domain.get('max',0)<0):return True
+        op=condition.get('op');children=condition.get('args',[])
+        if op in ('and','or'):
+            proofs=[excludes_zero(term,x) for x in children]
+            return any(proofs) if op=='and' else bool(proofs) and all(proofs)
+        if op=='not' and len(children)==1 and children[0].get('op')=='eq':
+            op='ne';children=children[0].get('args',[])
+        if len(children)!=2 or op not in ('lt','gt','ne'):return False
+        for index in (0,1):
+            other=children[1-index]
+            if children[index]==term and set(other)=={'literal'} and type(other['literal']) is int and other['literal']==0:return True
+        return False
+    def derive(node):
+        if set(node)=={'literal'}:return ('integer',False) if type(node['literal']) is int else None
+        if set(node)=={'ref'}:
+            field=fields.get(node['ref'],{})
+            if field.get('role') not in ('input','state','observation'):return None
+            d=field['domain']
+            while d.get('type')=='reference' and d.get('resolved'):d=d['of']
+            kind=d.get('type')
+            return (kind,kind=='rational') if kind in ('integer','rational') else None
+        children=node.get('args',[]);op=node.get('op')
+        facts=[derive(x) for x in children]
+        if not facts or None in facts:return None
+        kinds,flags=zip(*facts);q='rational' in kinds
+        if op=='rational':return ('rational',True) if kinds==('integer','integer') and excludes_zero(children[1],guard or {}) else None
+        if op=='div':return ('rational',True) if len(facts)==2 and q and excludes_zero(children[1],guard or {}) else None
+        if op in ('add','sub','mul') and (len(facts)==2 if op=='sub' else len(facts)>1):return ('rational' if q else 'integer',any(flags))
+        if len(facts)==1 and op in ('floor','abs'):return ('integer' if op=='floor' else kinds[0],any(flags))
+        return None
+    result=derive(expr)
+    return {'type':result[0]} if result and result[1] else None
+
+
+def _symbolic(expr, target, fields, guard=None):
     """An independent sufficient condition for exact integer/Set closure."""
+    exact=_exact_arithmetic(expr,fields,guard)
+    if exact is not None:return subtyping.subset(exact,target) is True
     op=expr.get('op')
     args=expr.get('args',[])
     if op=='utf16-length' and isinstance(args,list) and len(args)==1 and set(args[0])=={'ref'}:
@@ -90,6 +134,8 @@ def _symbolic(expr, target, fields):
         if set(node)=={'ref'}:
             source=fields.get(node['ref'],{})
             return source.get('role') in ('input','state','observation') and subtyping.subset(source['domain'],domain) is True
+        exact=_exact_arithmetic(node,fields,guard)
+        if exact is not None:return subtyping.subset(exact,domain) is True
         if node.get('op')!='record-value':return False
         while domain.get('type')=='reference' and domain.get('resolved'):domain=domain['of']
         if domain.get('type')=='union':
@@ -234,7 +280,7 @@ def _certifies(rule,write,fields,definitions,presence_map,limit=4096):
             source=operator_domain(expr,fields)
             return source is not None and subtyping.subset(source,domain) is True
         guarded={ref:{**field,'domain':_guard_domain(field['domain'],rule['when'],ref)} for ref,field in fields.items()}
-        if _symbolic(expr,domain,guarded):return True
+        if _symbolic(expr,domain,guarded,rule['when']):return True
         dimensions=[]
         for ref in refs:
             values=types.finite_values(_guard_domain(fields[ref]['domain'],rule['when'],ref),max_values=limit)
