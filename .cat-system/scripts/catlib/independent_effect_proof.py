@@ -186,22 +186,38 @@ def _indexed_element(expr,fields,guard):
     """Independently verify projection type and the two index inequalities."""
     if set(expr)!={'op','args'} or expr.get('op')!='sequence-at':return None
     args=expr.get('args',[])
-    if len(args)!=2 or set(args[0])!={'ref'}:return None
+    if len(args)!=2:return None
     sequence,idx=args
-    owner=fields.get(sequence['ref'],{})
-    if owner.get('role') not in ('input','state','observation'):return None
-    domain=owner['domain']
+    def readable_domain(term):
+        if set(term)=={'ref'}:
+            owner=fields.get(term['ref'],{})
+            if owner.get('role') not in ('input','state','observation'):return None
+            return owner['domain']
+        if term.get('op')!='member':return None
+        operands=term.get('args',[])
+        if len(operands)!=2 or set(operands[0])!={'ref'} or set(operands[1])!={'literal'}:return None
+        parent=fields.get(operands[0]['ref'],{})
+        if parent.get('role')!='input' or parent.get('presence','required')!='required':return None
+        shape=parent['domain']
+        while shape.get('type')=='reference' and shape.get('resolved'):shape=shape['of']
+        if shape.get('type')!='record' or not shape.get('resolved'):return None
+        members=[m for m in shape['fields'] if m['id']==operands[1]['literal'] and m['presence']=='required']
+        if len(members)!=1:return None
+        d=members[0]['domain']
+        while d.get('type')=='reference' and d.get('resolved'):d=d['of']
+        return d
+    domain=readable_domain(sequence)
+    if domain is None:return None
     if domain.get('type')!='sequence':return None
     from catlib.semantic_named_types import _resolved
     if not _resolved(domain):return None
     if set(idx)=={'literal'} and type(idx['literal']) is int:
         if idx['literal']<0:return None
         lo=hi=idx['literal']
-    elif set(idx)=={'ref'}:
-        f=fields.get(idx['ref'],{})
-        if f.get('role') not in ('input','state','observation') or f['domain'].get('type')!='integer':return None
-        lo,hi=f['domain'].get('min'),f['domain'].get('max')
-    else:return None
+    else:
+        d=readable_domain(idx)
+        if d is None or d.get('type')!='integer':return None
+        lo,hi=d.get('min'),d.get('max')
     size={'op':'length','args':[sequence]}
     def constant(term):
         return term['literal'] if set(term)=={'literal'} and type(term['literal']) is int else None

@@ -113,7 +113,8 @@ def _source_bind_member_refs(expr,roles,domains,presences):
                 require(len(selected)==1 and selected[0]['presence']=='required','Source member not declared required')
                 d=selected[0]['domain']
                 while d.get('type')=='reference' and d.get('resolved'):d=d['of']
-                require(d.get('type') in ('boolean','integer','real','rational','string','enum'),'Source member is not a supported scalar')
+                from catlib.semantic_named_types import _resolved
+                require(d.get('type') in ('boolean','integer','real','rational','string','enum','sequence') and _resolved(d),'Source member Domain unsupported or unresolved')
                 expr.clear();expr.update(op='member',args=[{'ref':prefix},{'literal':name}]);return {prefix}
     if expr.get('op')=='member':
         raise Blocked('Source member notation must be a declared dotted reference')
