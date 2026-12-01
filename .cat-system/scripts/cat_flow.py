@@ -624,6 +624,8 @@ def record_conformance_evidence(wpath, w, kind, result):
     if kind == 'implementation-conformance':
         payload['repo_state_sha256'] = _implementation_repository_fingerprint(wpath, w)
         payload['technology_results'] = result.get('technology_results', [])
+        if 'tce_test_evidence' in result:
+            payload['tce_test_evidence']=result['tce_test_evidence']
         if result.get('runtime_boundary_evidence'):
             path=Path(result['runtime_boundary_evidence'])
             payload['runtime_boundary_evidence']={'path':str(path),'sha256':sha(path.read_bytes())}
@@ -916,7 +918,29 @@ def conformance_work(wpath, w, kind):
             boundary_path.write_bytes(json_bytes(boundary))
         except (Blocked,ValueError,OSError,KeyError,TypeError,subprocess.TimeoutExpired) as exc:
             return {'gate':kind,'status':'blocked','reason':'runtime boundary observation rejected: '+str(exc)}
+    # Execution completion is a separate check from the obligation inventory.
+    # A valid receipt for a rule is not evidence that the entire current
+    # deterministic selection was executed. Preserve known obligation
+    # failures even if the TCE test check is incomplete.
+    tce_test_evidence={'status':'not-run','reason':'TDD Queue is missing'}
+    if queue is not None:
+        queue_items=queue.get('items',[])
+        remaining=sum(x.get('status')!='done' for x in queue_items)
+        verified_count=sum(len(refs) for refs in verified_green.values())
+        tce_test_evidence={'status':'inconclusive','selected':len(queue_items),
+                           'verified':verified_count,'remaining':remaining,
+                           'reason':'complete canonical selection with verified Green receipts required'}
+        if queue_items and not remaining and verified_count==len(queue_items):
+            try:
+                selection_check=compile_work(wpath,w,'vectors',check=True)
+                if selection_check['status']=='passed' and selection_check.get('normative'):
+                    tce_test_evidence.update(status='passed',reason='all canonical selected vectors have verified Green receipts')
+                else:
+                    tce_test_evidence.update(status='blocked',reason=selection_check.get('stderr') or 'canonical normative vector selection check failed')
+            except (Blocked,ValueError,KeyError,OSError,TypeError,subprocess.TimeoutExpired) as exc:
+                tce_test_evidence.update(status='blocked',reason='canonical normative vector selection check failed: '+str(exc))
     data=obligation_runtime.aggregate(skeleton,queue,tech['results'],model_gate,rule_verification,verified_green,boundary)
+    data['tce_test_evidence']=tce_test_evidence
     evaluated=runtime/'implementation-obligations-evaluated.json'
     evaluated.write_bytes(json_bytes(data))
     items=data.get('items')
@@ -937,13 +961,15 @@ def conformance_work(wpath, w, kind):
         categories.add(item['category'])
     missing=sorted(required-categories)
     base={'missing_categories':missing,'technology_results':tech['results'],
-          'evaluated_obligations':str(evaluated)}
+          'evaluated_obligations':str(evaluated),'tce_test_evidence':tce_test_evidence}
     if effect_correlation is not None:
         base['effect_correlation_evidence']=effect_correlation['path']
     if boundary_path is not None:
         base['runtime_boundary_evidence']=str(boundary_path)
     if any(x['status']=='failed' for x in items):
         return {'gate':kind,'status':'blocked','reason':'one or more implementation obligations failed',**base}
+    if tce_test_evidence['status']=='blocked':
+        return {'gate':kind,'status':'blocked','reason':tce_test_evidence['reason'],**base}
     if missing or any(x['status'] in ('inconclusive','not-run') for x in items):
         return {'gate':kind,'status':'inconclusive','reason':'obligations are incomplete or not machine-decidable',**base}
     if tech['status'] != 'passed':
@@ -958,6 +984,8 @@ def conformance_work(wpath, w, kind):
         # Even checked-out driver bytes do not attest runner execution.
         return {'gate':kind,'status':'inconclusive',
                 'reason':'Effect/trace receipt identities are consistent but provider authenticity and normative meaning are unproved',**base}
+    if tce_test_evidence['status']!='passed':
+        return {'gate':kind,'status':'inconclusive','reason':tce_test_evidence['reason'],**base}
     return {'gate':kind,'status':'passed',
             'reason':'all CAT implementation obligations, predecessor Gates and technology inspectors passed',**base}
 

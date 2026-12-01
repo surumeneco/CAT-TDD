@@ -1,0 +1,95 @@
+"""Final implementation gate must independently require the complete canonical test selection."""
+import json
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'.cat-system'/'scripts'))
+import cat_compile_v2 as compiler
+import cat_flow
+import cat_queue
+from catlib.common import json_bytes,sha
+from test_domain_rule_responsibility import fixture
+
+
+class ImplementationTestCompletion(unittest.TestCase):
+    def prepare(self,root):
+        p,pi,tce,_=fixture(root)
+        pi.write_text(pi.read_text(encoding='utf-8').replace('| input.extra | receive | boolean | optional |\n',''),encoding='utf-8')
+        model=compiler.load(p,pi,tce,allow_partial=True)
+        self.assertEqual(model['status'],'confirmed')
+        model_path=root/'Model.json'
+        compiler.write(model_path,compiler._model_content(model,model_path),False)
+        vectors=compiler.selection_vectors(model)
+        self.assertGreaterEqual(len(vectors['cases']),2)
+        skeleton={'schema':'cat-implementation-obligations/v1','items':[]}
+        for category in ('interface','capability','behavior','invariant','cross-process','domain','implementation-constraint'):
+            skeleton['items'].append({'id':category,'category':category,'source_ref':'fixture#'+category,'method':'model-conformance','status':'passed','evidence':'fixture','limitation':'isolated non-test obligations'})
+        (root/'Obligations.json').write_bytes(json_bytes(skeleton))
+        w={'id':'demo.work','scope':{'process_ids':['demo.process']},'technologies':[], 'repositories':[], 'compilation':{'process':p.name,'pi':pi.name,'tce':tce.name,'model':model_path.name,'vectors':'Vectors.json','queue':'Queue.json','obligations':'Obligations.json','allow_partial':True,'allow_draft':False}}
+        wp=root/'Work.json';wp.write_bytes(json_bytes(w))
+        return wp,w,model,vectors
+
+    def queue(self,wp,model,vectors,done):
+        root=wp.parent;vpath=root/'Vectors.json';qpath=root/'Queue.json'
+        compiler.write(vpath,compiler.decimal_integer.dumps(vectors,sort_keys=True,ensure_ascii=False,indent=2)+'\n',False)
+        queue=compiler.make_queue(model,vectors,(root/'Model.json').read_bytes(),vpath.read_bytes())
+        qpath.write_bytes(json_bytes(queue))
+        evidence_dir=root/'.cat-flow'/'evidence';evidence_dir.mkdir(parents=True,exist_ok=True)
+        for i in range(done):
+            current=cat_queue.current(cat_queue.load(qpath)[1]);ep=evidence_dir/f'green-{i}.json'
+            ep.write_bytes(json_bytes({'schema':'cat-flow-evidence/v1','work_id':'demo.work','stage':'green','verdict':'passed','queue_context':{'current_item_id':current['id'],'sha256':sha(qpath.read_bytes())}}))
+            cat_queue.done_from_green(qpath,ep,expected_work_id='demo.work',allowed_evidence_root=evidence_dir)
+
+    def gate(self,wp,w):
+        # Isolate the actual test completion/receipt checks from unrelated
+        # interface, technology and independently proved model obligations.
+        with patch.object(cat_flow,'obligations_work',return_value={'status':'passed'}),patch.object(cat_flow,'conformance_evidence_status',return_value={'status':'passed','evidence':'fixture'}):
+            return cat_flow.conformance_work(wp,w,'implementation-conformance')
+
+    def test_partial_queue_cannot_pass_even_if_other_obligations_pass(self):
+        with tempfile.TemporaryDirectory() as td:
+            wp,w,m,v=self.prepare(Path(td));self.queue(wp,m,v,1)
+            result=self.gate(wp,w)
+            self.assertEqual(result['status'],'inconclusive',result)
+            self.assertEqual(result['tce_test_evidence']['remaining'],len(v['cases'])-1)
+
+    def test_no_queue_cannot_pass(self):
+        with tempfile.TemporaryDirectory() as td:
+            wp,w,m,v=self.prepare(Path(td));w['compilation'].pop('queue')
+            result=self.gate(wp,w)
+            self.assertEqual(result['status'],'inconclusive',result)
+            self.assertEqual(result['tce_test_evidence']['status'],'not-run')
+
+    def test_valid_but_noncanonical_vector_selection_is_rejected(self):
+        with tempfile.TemporaryDirectory() as td:
+            wp,w,m,v=self.prepare(Path(td))
+            v['cases'][0]['state']['state.ready']=not v['cases'][0]['state']['state.ready']
+            # Valid concrete witnesses and exact Green receipts do not prove
+            # the current deterministic selection was executed.
+            self.queue(wp,m,v,len(v['cases']))
+            result=self.gate(wp,w)
+            self.assertEqual(result['status'],'blocked',result)
+            self.assertEqual(result['tce_test_evidence']['status'],'blocked')
+
+    def test_effect_trace_reason_is_not_hidden_by_missing_queue(self):
+        with tempfile.TemporaryDirectory() as td:
+            wp,w,m,v=self.prepare(Path(td));w['compilation'].pop('queue')
+            w['compilation']['effect_trace']='trace.json'
+            with patch.object(cat_flow,'implementation_effect_preflight',return_value={'path':'trace.json'}):
+                result=self.gate(wp,w)
+            self.assertEqual(result['status'],'inconclusive',result)
+            self.assertIn('Effect/trace receipt identities',result['reason'])
+            self.assertEqual(result['tce_test_evidence']['status'],'not-run')
+
+    def test_complete_canonical_selection_has_its_own_verdict(self):
+        with tempfile.TemporaryDirectory() as td:
+            wp,w,m,v=self.prepare(Path(td));self.queue(wp,m,v,len(v['cases']))
+            result=self.gate(wp,w)
+            self.assertEqual(result['status'],'passed',result)
+            self.assertEqual(result['tce_test_evidence']['status'],'passed')
+            self.assertEqual(result['tce_test_evidence']['verified'],len(v['cases']))
+            self.assertEqual(result['tce_test_evidence']['remaining'],0)
+
+if __name__=='__main__':unittest.main()
