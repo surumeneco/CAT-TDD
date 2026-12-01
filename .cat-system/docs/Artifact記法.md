@@ -236,7 +236,7 @@ PI全体の既定Presenceと操作別の例外を区別する場合、必要な�
 
 `markdown-v2`のPI制約／TCE Condition・Effectでは、例えばPIが`input.request : record<id:string,expected_version:integer[1..]>`をrequiredで宣言した場合、`input.request.expected_version == state.version`や`input.request.id == state.target_id`と記述できる。既存の完全なField IDが一致する場合はそのFieldを優先する。そうでなければ、末尾の1要素を親recordの宣言済みrequired memberに束縛し、IRの`{"op":"member","args":[{"ref":"input.request"},{"literal":"expected_version"}]}`として保持する。Markdown TestModelでは`member[input.request, "expected_version"]`と表示する。親record自体とmemberのDomain・Presence、所有PI・当該受付Operationを元Sourceから独立に検査し、親の実値から読み取る。新しいPI Fieldやwire項目を追加する意味はない。
 
-初期契約は一段のrequired・非nullable scalar member（boolean/integer/real/string/enum）と一意の受付Operationに限定する。未宣言member、非required親／member、Operation別の非required上書き、他PI入力、曖昧な操作、未解決型、型違いの比較、hidden DomainRule、複数段や提供応答の射影は拒否する。Effectの直接member参照は宣言Domain包含を独立検査する。比較式を許すことと全域証明・Effect全域証明は別であり、判定不能な式は閉包を証明しない。旧whole-recordの参照・型・wire表現は変更しない。
+契約は一段のrequired・非nullable member（boolean/integer/real/rational/string/enum、解決済みsequence）と一意の受付Operationに限定する。列memberは `length(input.request.vertices)` や `sequence_at(input.request.vertices, input.request.index)` で使用できる。Guardの長さ比較は直接整数literalまたは全列挙可能な有限整数参照の場合に限って既存の分割証明を適用する。列内容の比較や無界添字との比較の一般閉包を証明済みとはしない。未宣言member、非required親／member、Operation別の非required上書き、他PI入力、曖昧な操作、未解決型、型違いの比較、hidden DomainRule、複数段や提供応答の射影は拒否する。Effectの直接member参照は宣言Domain包含を独立検査する。比較式を許すことと全域証明・Effect全域証明は別であり、判定不能な式は閉包を証明しない。旧whole-recordの参照・型・wire表現は変更しない。
 
 ### 複数peerに対するOperationの明示対応
 
@@ -377,7 +377,7 @@ Effectの `target = expression` は命令ではない。左辺が最終的に成
 
 レコード値のkeyは重複のない文字列literalとし、宣言済み閉じたrecordの必須・任意・不在・undefinedを区別する。値にliteral、直接参照等の仕様式を置ける。
 
-列要素参照は宣言済みの列sの0始まり整数位置iの要素値を返す。`0 <= i` かつ `i < length(s)` が成立する場合に限り定義され、範囲外の値をnull・末尾・既定値等に読み替えない。Guard/Domainによる全域性と要素Domainの包含を別々に検査する。現行の型検査対象は直接列参照と整数literalまたは直接整数参照であり、動的添字を含むGuardの一般閉包証明や任意の式に対する射影は別能力である。
+列要素参照は宣言済みの列sの0始まり整数位置iの要素値を返す。`0 <= i` かつ `i < length(s)` が成立する場合に限り定義され、範囲外の値をnull・末尾・既定値等に読み替えない。Guard/Domainによる全域性と要素Domainの包含を別々に検査する。現行の型検査対象は直接列参照またはrequired recordの一段の列memberと、整数literal・直接整数参照・required recordの一段の整数memberであり、動的添字を含むGuardの一般閉包証明や任意の式に対する射影は別能力である。
 
 列末尾追加は既存順序と全要素を保持し、要素xを末尾に1個追加する。列位置交換は0始まりの整数位置i,jが共に範囲内ならその2要素のみを交換し、どちらかが範囲外なら列全体を変更しない。同じ位置の交換も不変。列要素の項目更新は範囲内の位置iにあるrecordの宣言済み必須member一つのみを更新し、範囲外では不変。いずれも元の値を変更せず、新しい列値を表す。IDの一意性、採番、選択位置と業務IDの対応、追加上限等はこの演算の保証ではない。
 

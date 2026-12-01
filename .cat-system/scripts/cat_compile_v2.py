@@ -688,8 +688,9 @@ def _member_domain(expr,fields):
     require(member and member['presence']=='required','member projection requires declared required member')
     domain=member['domain']
     while domain.get('type')=='reference' and domain.get('resolved'):domain=domain['of']
-    require(domain.get('type') in ('boolean','integer','real','rational','string','enum'),
-            'member projection supports only nonnullable scalar Domain')
+    require(domain.get('type') in ('boolean','integer','real','rational','string','enum','sequence')
+            and not _unresolved_domain(domain),
+            'member projection requires a supported resolved nonnullable Domain')
     return domain
 
 
@@ -1254,16 +1255,25 @@ def _bounded_numeric_domain(expr,fields,guard):
 def _sequence_at_element_domain(expr,fields):
     """Static type of a direct ordered sequence projection; not totality."""
     args=expr.get('args',[])
-    if set(expr)!={'op','args'} or expr.get('op')!='sequence-at' or len(args)!=2 or set(args[0])!={'ref'}:return None
-    source=fields.get(args[0]['ref'],{})
-    if source.get('role') not in ('input','state','observation'):return None
-    domain=source['domain']
+    if set(expr)!={'op','args'} or expr.get('op')!='sequence-at' or len(args)!=2:return None
+    if set(args[0])=={'ref'}:
+        source=fields.get(args[0]['ref'],{})
+        if source.get('role') not in ('input','state','observation'):return None
+        domain=source['domain']
+    elif args[0].get('op')=='member':
+        try:domain=_member_domain(args[0],fields)
+        except Blocked:return None
+    else:return None
     if domain.get('type')!='sequence' or _unresolved_domain(domain):return None
     idx=args[1]
     if set(idx)=={'literal'} and type(idx['literal']) is int:return domain['element']
     if set(idx)=={'ref'}:
         f=fields.get(idx['ref'],{})
         if f.get('role') in ('input','state','observation') and f['domain'].get('type')=='integer':return domain['element']
+    if idx.get('op')=='member':
+        try:
+            if _member_domain(idx,fields).get('type')=='integer':return domain['element']
+        except Blocked:return None
     return None
 
 
@@ -1272,6 +1282,7 @@ def _sequence_at_proved_domain(expr,fields,guard):
     if element is None:return None
     owner,index=expr['args'];length={'op':'length','args':[owner]}
     if set(index)=={'literal'}:bounds={'min':index['literal'],'max':index['literal']}
+    elif index.get('op')=='member':bounds=_member_domain(index,fields)
     else:bounds=fields[index['ref']]['domain']
     # Each atom supplies a sufficient bound; all OR branches must imply it.
     def implies(node,predicate):
@@ -1760,7 +1771,7 @@ def _record_projection_values(fields,names,predicates,presence,definitions,membe
             if member['presence']!='required':return {}
             d=member['domain']
             while d.get('type')=='reference' and d.get('resolved'):d=d['of']
-            if d.get('type') not in ('boolean','integer','real','rational','string','enum') and not (guard_only and d.get('type') in ('json','instant')):return {}
+            if d.get('type') not in ('boolean','integer','real','rational','string','enum','sequence','record') and not (guard_only and d.get('type') in ('json','instant')):return {}
             keys[parent,mid]=key;groups[parent].append((mid,key))
             flat[key]={'id':key,'domain':d,'role':'input','presence':'required'}
             flat_presence[key]='required'
@@ -1805,6 +1816,20 @@ def _record_projection_values(fields,names,predicates,presence,definitions,membe
         if candidates is None:
             candidates=_presence_cases(domain,pr) if name in flat_presence else typed.finite_values(domain)
         if candidates is None and name not in used and pr=='optional':candidates=[typed.MISSING]
+        if candidates is None and pr=='required' and domain.get('type')=='record' and name not in used:
+            # An unread sibling is a concrete legal value, never a truth-class
+            # abstraction of a nested record that the Guard actually reads.
+            from catlib.semantic_structural_copy import _example
+            try:
+                example=_example(domain,empty=True)
+                if typed.contains(domain,example):candidates=[example]
+            except (ValueError,TypeError,KeyError,IndexError,RecursionError):pass
+        if candidates is None and pr=='required' and domain.get('type')=='sequence':
+            candidates=semantic_interval_partition.sequence_length_values(domain,name,clauses) if name in used else [[]]
+            if candidates is None:
+                exact_indices={n:flat[n]['domain'] for n in used if flat_presence.get(n,'required')=='required'
+                               and n not in integer_pair and n not in integer_range}
+                candidates=semantic_interval_partition.sequence_index_length_values(domain,name,clauses,exact_indices)
         if guard_only and candidates is None and name not in used and pr=='required':
             # Whole-record reads/calls have already been rejected. These
             # representatives witness nonempty unread sibling Domains only.
