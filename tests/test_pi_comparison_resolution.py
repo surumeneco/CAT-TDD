@@ -244,6 +244,44 @@ class StaticPIStateSpace(unittest.TestCase):
                 self.assertEqual(proof['scope'],'declared-structural-state-space-union-to-intersection')
                 self.assertNotIn('provider_states_checked',proof)
 
+    def test_factorized_finite_correlation_and_unbounded_independent_field(self):
+        m,links=self.setup_pair()
+        for pid,role in [('a','output'),('b','input')]:
+            m[pid]['fields'].append({'id':role+'.text','source_pi':pid+'.pi','role':role,
+                                     'presence':'required','domain':{'type':'string'}})
+        links[0]['field_links'].append({'source_field':'output.text','target_field':'input.text'})
+        self.constraint(m,'a','a.pi','output.x == output.y')
+        self.constraint(m,'b','b.pi','input.x == input.y')
+        proof=self.proof(m,links)
+        self.assertEqual(proof['model_inclusion_status'],'proved',proof)
+        self.assertEqual(proof['scope'],'declared-factorized-state-space-union-to-intersection')
+        self.assertEqual(proof['provider_projected_states_checked'],2)
+        self.assertNotIn('provider_states_checked',proof)
+        m['a']['pi_constraint_scopes']=[]
+        proof=self.proof(m,links)
+        self.assertEqual(proof['model_inclusion_status'],'refuted',proof)
+        self.assertNotEqual(proof['provider_state']['output.x'],proof['provider_state']['output.y'])
+        self.assertIsInstance(proof['provider_state']['output.text'],str)
+        self.assertEqual(proof['receiver_state']['input.text'],proof['provider_state']['output.text'])
+
+    def test_factorized_does_not_discard_nonfinite_constraints_or_independent_presence(self):
+        m,links=self.setup_pair()
+        for pid,role in [('a','output'),('b','input')]:
+            m[pid]['fields'].append({'id':role+'.text','source_pi':pid+'.pi','role':role,
+                                     'presence':'required','domain':{'type':'string'}})
+        links[0]['field_links'].append({'source_field':'output.text','target_field':'input.text'})
+        self.constraint(m,'a','a.pi','output.x == output.y')
+        self.constraint(m,'b','b.pi','input.x == input.y')
+        m['a']['fields'][-1]['presence']='optional'
+        self.assertEqual(self.proof(m,links)['model_inclusion_status'],'inconclusive')
+        m['b']['fields'][-1]['presence']='optional'
+        self.assertEqual(self.proof(m,links)['model_inclusion_status'],'proved')
+        self.constraint(m,'b','b.pi','input.text == "x"')
+        self.assertEqual(self.proof(m,links)['model_inclusion_status'],'inconclusive')
+        m['b']['pi_constraint_scopes']=[]
+        self.constraint(m,'a','a.pi','false')
+        self.assertEqual(self.proof(m,links)['model_inclusion_status'],'inconclusive')
+
     def test_unbounded_structural_proof_does_not_ignore_constraints_or_presence(self):
         m,links=self.setup_pair()
         m['a']['fields'][0]['domain']=m['b']['fields'][0]['domain']={'type':'integer'}
@@ -353,6 +391,31 @@ class StaticPIStateSpace(unittest.TestCase):
             self.assertEqual(model_only['pi_comparison_groups'][0]['static_pi_proof']['model_inclusion_status'],'refuted')
             self.assertEqual(model_only['pi_comparison_groups'][0]['static_inclusion_status'],'inconclusive')
             self.assertEqual(model_only['status'],'inconclusive')
+
+    def test_factorized_proof_retains_source_authority(self):
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td);paths,bp,binding=self.source_pair(root)
+            for pid,role,direction in [('demo.a','output','send'),('demo.b','input','receive')]:
+                pi=root/pid/'PI.md';text=pi.read_text(encoding='utf-8')
+                suffix=' |' if direction=='send' else ''
+                text=text.replace(f'| {role}.x | {direction} | boolean | required |{suffix}',
+                                  f'| {role}.x | {direction} | boolean | required |{suffix}\n| {role}.text | {direction} | string | required |{suffix}')
+                pi.write_text(text+f'| `{role}.x == true` |\n',encoding='utf-8')
+            tce=root/'demo.a'/'TCE.md';tce.write_text(tce.read_text(encoding='utf-8').replace('output.x = true','output.x = true; output.text = "ok"'),encoding='utf-8')
+            binding['links'][0]['field_links'].append({'source_field':'output.text','target_field':'input.text'})
+            self.refresh_assembly(root,paths,bp,binding,'demo.a')
+            self.refresh_assembly(root,paths,bp,binding,'demo.b')
+            result=compose(paths,bp);g=result['pi_comparison_groups'][0]
+            self.assertEqual(g['static_inclusion_status'],'proved',g)
+            self.assertEqual(g['static_evidence_scope'],'source-bound')
+            self.assertEqual(g['static_pi_proof']['scope'],'declared-factorized-state-space-union-to-intersection')
+            pi=root/'demo.a'/'PI.md';pi.write_text(pi.read_text(encoding='utf-8').replace('| `output.x == true` |\n',''),encoding='utf-8')
+            self.refresh_assembly(root,paths,bp,binding,'demo.a')
+            result=compose(paths,bp);g=result['pi_comparison_groups'][0]
+            self.assertEqual(g['static_inclusion_status'],'refuted',g)
+            self.assertEqual(result['status'],'blocked')
+            self.assertEqual(g['static_pi_proof']['provider_state']['output.x'],False)
+            self.assertIsInstance(g['static_pi_proof']['provider_state']['output.text'],str)
 
     def test_correlated_provider_constraint_can_narrow_marginal_domain(self):
         with tempfile.TemporaryDirectory() as td:
