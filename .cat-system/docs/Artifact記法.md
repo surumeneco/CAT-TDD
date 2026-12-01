@@ -407,6 +407,15 @@ DomainRuleは式関数であり、DOM、視覚、統計、複数実行間の関�
 
 ### CommonRule / DomainSpecで証明できる機械規則の限定語彙
 
+規則表には任意の `Responsibility`（`責務`）列を置ける。省略時の `model` は従来のモデル規範義務であり、閉包に必要な証明を要求する。`domain-conformance` は承認済みDomainSpecの**領域別実装適合条件**だけに使用する。構造・視覚・複数実行間の追加適合条件を表す。振る舞い、状態遷移、値域、許容Outcomeを制約する規範はPI/TCEに保持し、ここへ退避させない。`Condition` / `Requirement` / `Verification` は引き続き必須で、責務欄は検査手段や合格を宣言するものではない。CommonRule、`@cat:`のモデル命題、`cat:intrinsic-model/`の機械証明契約に `domain-conformance` を付与すること、未知・空の責務、重複責務列は拒否する。既存規則を自動分類しない。自由文の参照・矛盾・振る舞い混入はSource承認時に確認する必要があり、ラベルだけで意味の妥当性を証明したとは扱わない。宣言元Process・Scope・型解決・重複ID・Sourceの確認要件は維持する。
+
+~~~md
+## Rules
+| ID | Condition | Requirement | Verification | Responsibility |
+| --- | --- | --- | --- | --- |
+| layout.legibility | assembled-process | Layout is legible | view inspection | domain-conformance |
+~~~
+
 任意の自然言語Ruleを機械証明へ変換しない。規範Artifactを正当にConfirmedにした上で、次の**完全一致の表現**だけを `cat:intrinsic-model/v1` の意味として扱う。これはあくまで**組み立て済みCATモデルに関する性質**であり、外部システムが実際に送信・反映・表示を行った証明ではない。
 
 ~~~md
@@ -672,7 +681,7 @@ Candidateは `Observation / Source / Proposed semantics / Unknown / Status` を�
 
 一回の決定論的compileではsemantic contractを混在させない。新規Artifact・fixture・例はv2を使用する。
 
-コンパイラ非対応の意味要素は、別の意味へ縮約して通さない。Artifactとして保持したまま `unsupported / BLOCKED` とし、production TestModelをAIで作成・補正しない。とくにCommonRule / DomainSpecをWorkが宣言しているのに現在のnormative compiler / deterministic verifierへ写像されていない場合、そのWorkのnormative compileとCAT適合性Gateを停止する。Compiler / schema改善Work、または仕様上定義された領域別検証へ分離する。
+コンパイラ非対応の意味要素は、別の意味へ縮約して通さない。Artifactとして保持したまま `unsupported / BLOCKED` とし、production TestModelをAIで作成・補正しない。とくにCommonRule / DomainSpecのモデル規範義務が現在のnormative compilerへ写像されていない場合、必要な仕様Gateを停止する。Compiler / schema改善Workへ分離する。明示的な `domain-conformance` はModelへの出典付き意味保存・型/Scope等の整合を要求し、実装適合未証明は後段の義務として保持する。
 
 ## 16. confirmed昇格
 

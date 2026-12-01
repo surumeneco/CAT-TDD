@@ -2562,8 +2562,14 @@ def load(process_path,pi_path,tce_path,domain_path=None,allow_draft=False,common
     for rule in rule_obligations:
         if rule['id'] in proven_rule_ids:
             rule['verification_status']='intrinsic-proved'
+    unverified_domain_rule_ids=sorted(r['id'] for r in rule_obligations
+        if r.get('responsibility')==semantic_rules.DOMAIN_RESPONSIBILITY
+        and r['verification_status']!='not-applicable')
+    # Domain implementation conformance is not a predicate on the assembled
+    # PI/TCE model. Keep the obligations and their pending status, but do not
+    # turn missing implementation evidence into a failed specification model.
     unverified_rule_ids=sorted({r['id'] for r in rule_obligations
-                                if r['verification_status']!='not-applicable'}-proven_rule_ids)
+                                if r['verification_status']!='not-applicable'}-proven_rule_ids-set(unverified_domain_rule_ids))
     # Guard coverage does not prove all Effect expressions total and in Domain.
     unverified_effect_ids=sorted(key for key,proof in effect_checks.items()
                                  if proof['result']!='proved')
@@ -2591,6 +2597,7 @@ def load(process_path,pi_path,tce_path,domain_path=None,allow_draft=False,common
                                       'sha256':d['sha256']} for d in rule_docs]
     result['named_type_definitions']=resolved_type_definitions
     result['unverified_rule_ids']=unverified_rule_ids
+    if unverified_domain_rule_ids:result['unverified_domain_rule_ids']=unverified_domain_rule_ids
     result['effect_checks']=effect_checks
     result['unverified_effect_ids']=unverified_effect_ids
     result['intrinsic_rule_proofs']=intrinsic_proofs
@@ -3514,10 +3521,15 @@ def render_model_markdown(model):
     for source in model.get('normative_rule_inputs',[]):
         lines.append(f"| {_md(source['id'])} | {_md(source['kind'])} | "
                      f"{_md(source['process'])} | `{source['sha256']}` |")
+    # A responsibility is Source semantics, not a reviewer waiver.
+    explicit_responsibility=any(r.get('responsibility') for r in model.get('rule_obligations',[]))
     lines += ['',('## 規範Rule義務' if ja else '## Normative rule obligations'),'',
               ('| ID | 出典Artifact | 出典種別 | 適用条件 | 要求 | 検証契約 | 検証状態 | 出典SHA-256 | 適用範囲束縛 |' if ja else
                '| ID | Source artifact | Source kind | Condition | Requirement | Verification contract | Verification status | Source SHA-256 | Scope binding |'),
               '| --- | --- | --- | --- | --- | --- | --- | --- | --- |']
+    if explicit_responsibility:
+        lines[-2]+=(' 責務 |' if ja else ' Responsibility |')
+        lines[-1]+=' --- |'
     for rule in model.get('rule_obligations',[]):
         scope=rule.get('scope_binding')
         scope_text=('—' if scope is None else
@@ -3527,6 +3539,8 @@ def render_model_markdown(model):
                      f"{_md(rule['verification_contract'])} | "
                      f"{_md(rule.get('verification_status','unverified'))} | "
                      f"{_md(rule.get('source_sha256') or '—')} | {_md(scope_text)} |")
+        if explicit_responsibility:
+            lines[-1]+=' '+_md(rule.get('responsibility',semantic_rules.MODEL_RESPONSIBILITY))+' |'
     # Exact typed declarations are not equivalent to display-only Domain names.
     # Preserve full resolved definitions, including their Source and SHA.
     lines += ['',('## 解決済み名前付き型' if ja else '## Resolved named types'),'',

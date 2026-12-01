@@ -115,6 +115,8 @@ def generate(process_path, pi_path, tce_paths, domain_path=None, technologies=()
             rule['source_artifact']+'#'+rule['id'],
             'normative-rule-verifier',
         ))
+        if rule.get('responsibility')=='domain-conformance':
+            obligations[-1]['responsibility']='domain-conformance'
 
     if model.get('definitions'):
         for definition in model['definitions']:
@@ -160,7 +162,8 @@ def generate(process_path, pi_path, tce_paths, domain_path=None, technologies=()
         'source_sha256': {x['id']: x['sha256'] for x in source_records},
         'model_semantic_authority': model.get('semantic_authority'),
         'model_status': model.get('status'),
-        'unresolved_rule_ids': model.get('unverified_rule_ids',[]),
+        'unresolved_rule_ids': sorted(set(model.get('unverified_rule_ids',[]))
+                                      | set(model.get('unverified_domain_rule_ids',[]))),
         # A source-bound Model proof is not a runtime implementation effect.
         'unresolved_effect_ids': model.get('unverified_effect_ids',[]),
         # Script-owned, source-digest-bound structural proofs. Observed runner
@@ -238,7 +241,8 @@ def aggregate(document, queue=None, technology_results=(), model_conformance=Non
                           evidence='cat-verifier-result/v1:'+receipt['registry_sha256']+':'+rid,
                           reason='registered verifier fixture/runner failed; normative meaning remains unproved')
                 limitation='failed fixture/runner evidence does not disprove the source Rule'
-            elif model_pass and source_hash and len(proofs)==1:
+            elif (model_pass and source_hash and len(proofs)==1
+                  and ob.get('responsibility')!='domain-conformance'):
                 ob.update(status='passed',evidence='cat:intrinsic-model/v1:'+rid)
                 ob.pop('reason',None)
                 limitation='source-bound model predicate only; no external implementation effect is proved'

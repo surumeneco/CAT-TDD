@@ -18,6 +18,8 @@ import xml.etree.ElementTree as ET
 from pathlib import Path, PurePath
 
 from catlib.common import Blocked, json_bytes, read_json, require, sha
+from catlib import semantic_rules
+from catlib.markdown import parse_frontmatter
 from catlib.work import ALL_GATES, CONFORMANCE_GATES, EXTERNAL_GATES, ID, STAGES, read_work_markdown, render_work_markdown, validate, work_file
 import cat_queue
 import cat_project_typecheck as project_typecheck
@@ -530,7 +532,21 @@ def conformance_input_hashes(wpath, w, kind):
     if kind in ('process-closure','implementation-conformance') and conf.get('verifier_registry'):
         registry_path=Path(compilation_path(wpath,w,conf,'verifier_registry',True))
         registry=read_json(registry_path)
+        deferred=set()
+        if kind=='process-closure' and len(w['scope']['process_ids'])==1:
+            # Source, not submitted Model labels, determines which verifier
+            # dependencies belong to this Gate. Keep the registry itself bound.
+            paths=compilation_paths(wpath,w,conf,'common_rules','common_rule',True)+compilation_paths(wpath,w,conf,'domain_specs','domain_spec',True)
+            try:
+                process=Path(compilation_path(wpath,w,conf,'process',True))
+                docs=semantic_rules.load_many(paths,parse_frontmatter(process)['process'],False)
+            except (ValueError,OSError,KeyError):
+                # An invalid Source never earns an exemption from hashing.
+                docs=[]
+            deferred={r['id'] for doc in docs for r in doc['rules']
+                      if r.get('responsibility')==semantic_rules.DOMAIN_RESPONSIBILITY}
         for i,entry in enumerate(registry.get('entries',[]),1):
+            if entry.get('rule_id') in deferred:continue
             for label in ('fixture','runner'):
                 if not entry.get(label):continue
                 try:dep=verifier_runtime.resolve(registry_path.parent,entry[label]['path'])
@@ -600,6 +616,8 @@ def record_conformance_evidence(wpath, w, kind, result):
         'supporting_evidence': supporting,
         'verifier_evidence':result.get('verifier_evidence'),
         'source_model_evidence':result.get('source_model_evidence'),
+        **({'unverified_domain_rule_ids':result['unverified_domain_rule_ids']}
+           if result.get('unverified_domain_rule_ids') else {}),
         'composition_evidence':result.get('composition_evidence'),
         'effect_correlation_evidence':result.get('effect_correlation_evidence'),
     }
@@ -772,7 +790,7 @@ def conformance_work(wpath, w, kind):
             if conf.get('verifier_registry'):
                 try:
                     registry_path=compilation_path(wpath,w,conf,'verifier_registry',True)
-                    verified=verifier_runtime.evaluate(runtime/'process-closure.model.json',registry_path)
+                    verified=verifier_runtime.evaluate(runtime/'process-closure.model.json',registry_path,phase='model')
                     verifier_path=runtime/'process-closure-verifiers.json'
                     verifier_path.write_bytes(json_bytes(verified))
                     verifier_evidence=str(verifier_path)
@@ -800,7 +818,9 @@ def conformance_work(wpath, w, kind):
             return {'gate':kind,'status':'passed','evidence':str(runtime/'process-closure.model.json'),
                     'verifier_evidence':verifier_evidence,
                     'source_model_evidence':str(source_receipt),
-                    'reason':'independent Source-to-Model conformance and finite closed-world coverage passed; all applicable normative Rules have source-bound intrinsic proofs'}
+                    **({'unverified_domain_rule_ids':model['unverified_domain_rule_ids']}
+                       if model.get('unverified_domain_rule_ids') else {}),
+                    'reason':'independent Source-to-Model conformance and finite closed-world coverage passed; all applicable model Rules have source-bound intrinsic proofs'}
         msg=(p.stderr or p.stdout).strip()
         inconclusive_markers=('currently supports','unproven','non-finite','requires a technology','unsupported')
         status='inconclusive' if any(x in msg for x in inconclusive_markers) else 'blocked'

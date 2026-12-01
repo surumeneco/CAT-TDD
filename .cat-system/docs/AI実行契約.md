@@ -57,7 +57,7 @@ execution evidenceはRunner / Validator / Providerが生成する。AI Agentはe
 
 confirmed assembled specificationを入口とする。process-closure、model-conformance、implementation-conformanceを独立Gateとして扱う。
 
-TestModelはCompiler所有、具体vectorはdeterministic test-selector所有、TDD Execution QueueはQueue Compiler / State Manager所有、generated testはRenderer所有であり、AIが直接補正しない。normative pathでは`rule-witness/v1`の再生成結果とvectorが一致しなければQueue/test生成を拒否する。機械変換不能な意味をAIでproduction oracleへ補完せずblockedとする。対象仕様にCommonRule / DomainSpecが含まれる場合も、対応するdeterministic mapping / verifierが無ければ同様に停止する。
+TestModelはCompiler所有、具体vectorはdeterministic test-selector所有、TDD Execution QueueはQueue Compiler / State Manager所有、generated testはRenderer所有であり、AIが直接補正しない。normative pathでは`rule-witness/v1`の再生成結果とvectorが一致しなければQueue/test生成を拒否する。機械変換不能な意味をAIでproduction oracleへ補完せずblockedとする。CommonRule / DomainSpecのモデル規範義務は対応するdeterministic mapping / proofが無ければ同様に停止する。明示された `domain-conformance` の規則は元の出典・未検証状態を保持した領域別実装適合義務とし、仕様閉包・テスト同期に実装観測を強制しない（`Artifact記法.md` / `機械的変換.md`参照）。
 
 current Queue item 1件ごとの標準TDD cycleで、原則必須のLLM invocationは`tdd-implementer`だけとする。Green evidenceはcurrent item IDとQueue hashへ結び付け、`cat_flow.py queue-state`だけがdone化と次current選択を行う。Red理由が機械判定不能な時だけ`tdd-checker`を起動する。
 
