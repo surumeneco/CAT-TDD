@@ -612,6 +612,39 @@ def _guard_domain(domain,guard,ref):
         return domain["of"]
     return _integer_guard_domain(domain,guard,ref)
 
+def _finite_result_relation_certifies(rule,write,fields,definitions,presence_map,limit):
+    """Independently enumerate every Guard-active context and every candidate."""
+    from cat_compile_v2 import _result_relation_scope
+    expr=write['expr'];target=fields[write['target']]
+    if target['role']!='output':return False
+    carrier,key,predicate=_result_relation_scope(expr,fields,definitions)
+    candidates=types.finite_values(carrier,limit)
+    if not candidates:return False
+    refs=sorted(used_refs(rule['when'],definitions)|used_refs(expr,definitions))
+    dimensions=[]
+    for ref in refs:
+        field=fields[ref]
+        if field['role'] not in ('input','state','observation') or presence_map.get(ref,field.get('presence','required'))!='required':return False
+        values=types.finite_values(field['domain'],limit)
+        if not values:return False
+        dimensions.append(values)
+    if math.prod(map(len,dimensions))*len(candidates)>limit:return False
+    found=False
+    for values in itertools.product(*dimensions):
+        env=dict(zip(refs,values));active=eval_expr(rule['when'],env,definitions)
+        if type(active) is not bool:return False
+        if not active:continue
+        found=True;nonempty=False
+        for value in candidates:
+            permitted=eval_expr(predicate,{**env,key:value},definitions)
+            if type(permitted) is not bool:return False
+            if permitted:
+                nonempty=True
+                if not types.contains(target['domain'],value):return False
+        if not nonempty:return False
+    return found
+
+
 def _certifies(rule,write,fields,definitions,presence_map,limit=4096):
     target=fields.get(write.get('target'))
     expr=write.get('expr')
@@ -619,6 +652,7 @@ def _certifies(rule,write,fields,definitions,presence_map,limit=4096):
     domain=target.get('domain')
     if not isinstance(domain,dict):return False
     try:
+        if expr.get('op')=='result-where':return _finite_result_relation_certifies(rule,write,fields,definitions,presence_map,limit)
         refs=sorted(used_refs(expr,definitions))
         for ref in refs:
             field=fields.get(ref)

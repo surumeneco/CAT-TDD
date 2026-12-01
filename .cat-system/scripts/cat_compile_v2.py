@@ -251,7 +251,7 @@ def parse_domain_text(text):
 def _normalize_expr_language(text):
     """Translate language aliases token-wise without modifying quoted strings."""
     aliases={'真':'True','偽':'False','なし':'None','かつ':'and','または':'or',
-             '有理数':'rational','長さ':'length','UTF16長':'utf16_length','整数化':'to_int','連結':'concat','集合追加':'set_add','集合削除':'set_remove','列参照':'sequence_at','項目参照':'record_get','添字総和':'sum_indices','添字全称':'all_indices','添字存在':'any_indices','列追加':'sequence_append','列交換':'sequence_swap','列項目更新':'sequence_replace_member','否定':'not_fn'}
+             '有理数':'rational','長さ':'length','UTF16長':'utf16_length','整数化':'to_int','連結':'concat','集合追加':'set_add','集合削除':'set_remove','列参照':'sequence_at','項目参照':'record_get','添字総和':'sum_indices','添字全称':'all_indices','添字存在':'any_indices','結果関係':'result_where','列追加':'sequence_append','列交換':'sequence_swap','列項目更新':'sequence_replace_member','否定':'not_fn'}
     try:
         tokens=[]
         for tok in tokenize.generate_tokens(io.StringIO(text).readline):
@@ -279,7 +279,7 @@ def parse_expr_text(text, params=()):
     builtin={'rational':'rational','length':'length','len':'length','utf16_length':'utf16-length','abs':'abs','floor':'floor','to_int':'to-int',
              'concat':'concat','set_add':'set-add','set_remove':'set-remove','sequence_at':'sequence-at','record_get':'record-get','sequence_append':'sequence-append','sequence_swap':'sequence-swap','sequence_replace_member':'sequence-replace-member','not_fn':'not',
              'is_missing':'is-missing','is_undefined':'is-undefined','is_present':'is-present',
-             'filter_by':'filter-by','stable_sort_by':'stable-sort-by','sum_indices':'sum-indices','all_indices':'all-indices','any_indices':'any-indices'}
+             'filter_by':'filter-by','stable_sort_by':'stable-sort-by','sum_indices':'sum-indices','all_indices':'all-indices','any_indices':'any-indices','result_where':'result-where'}
     compare={ast.Eq:'eq',ast.NotEq:'ne',ast.Lt:'lt',ast.LtE:'le',ast.Gt:'gt',ast.GtE:'ge'}
     binary={ast.Add:'add',ast.Sub:'sub',ast.Mult:'mul',ast.Div:'div',ast.Mod:'mod'}
     def cv(n):
@@ -776,6 +776,90 @@ def _sum_indices_domain(expr,fields,guard):
     return None
 
 
+def _result_relation_scope(expr,fields,definitions):
+    """Typed candidate carrier, distinct from the receiving output Domain."""
+    require(set(expr)=={'op','args'} and expr['op']=='result-where'
+            and len(expr['args'])==3,'result_where requires carrier, local name, predicate')
+    carrier,name,predicate=expr['args']
+    require(set(carrier)=={'literal'} and type(carrier['literal']) is str,
+            'result_where carrier must be a Domain literal')
+    require(set(name)=={'literal'} and type(name['literal']) is str and name['literal'].isidentifier(),
+            'result_where requires a simple local name')
+    key='local.'+name['literal']
+    require(key not in fields,'result_where local name collides with declared field')
+    try:
+        domain=typed.parse(carrier['literal']);typed.validate(domain)
+    except typed.DomainError as exc:raise Blocked('invalid result_where carrier Domain') from exc
+    require(not _unresolved_domain(domain),'unresolved result_where carrier Domain')
+    def safe(node):
+        return (node.get('op') not in ('call','result-where','sum-indices','all-indices','any-indices')
+                and all(safe(a) for a in node.get('args',[])))
+    require(safe(predicate),'unsupported nested binder or call in result_where')
+    scoped={**fields,key:{'id':key,'role':'state','domain':domain,'presence':'required'}}
+    require(inspect_expr(predicate,scoped,definitions)=='boolean','result_where predicate must be boolean')
+    require(all(fields.get(r,{}).get('role') in ('input','state','observation')
+                for r in used_refs(predicate,definitions)-{key}), 'result_where reads unavailable field')
+    return domain,key,predicate
+
+
+def result_values(expr,env,definitions,limit=4096):
+    """All satisfying candidates, not a selected witness or target-clipped set."""
+    carrier,name,predicate=expr['args']
+    key='local.'+name['literal']
+    require(key not in env,'result_where local name collides with environment')
+    candidates=typed.finite_values(typed.parse(carrier['literal']),limit)
+    require(candidates is not None,'result_where needs finite carrier within proof capacity')
+    result=[]
+    for value in candidates:
+        valid=eval_expr(predicate,{**env,key:value},definitions)
+        require(type(valid) is bool,'result_where predicate not boolean')
+        if valid:result.append(value)
+    require(bool(result),'result_where has no allowed result')
+    return result
+
+
+def effect_assignments(outcome,env,definitions,selected_targets=None):
+    """Expand finite relational writes while retaining simultaneous pre-state semantics."""
+    writes=[w for w in outcome['write'] if selected_targets is None or w['target'] in selected_targets]
+    relations=[w for w in writes if w['expr'].get('op')=='result-where']
+    require(len(relations)<=1,'only one result relation per Outcome is supported')
+    common={w['target']:eval_expr(w['expr'],env,definitions) for w in writes if w not in relations}
+    if not relations:return [common]
+    write=relations[0]
+    return [{**common,write['target']:v} for v in result_values(write['expr'],env,definitions)]
+
+
+def _finite_result_relation_check(rule,write,fields,definitions,limit):
+    try:
+        require(fields[write['target']]['role']=='output','result_where requires output target')
+        carrier,_,_=_result_relation_scope(write['expr'],fields,definitions)
+        candidates=typed.finite_values(carrier,limit)
+        require(bool(candidates),'result_where carrier not finite within proof capacity')
+        refs=sorted(used_refs(rule['when'],definitions)|used_refs(write['expr'],definitions))
+        dimensions=[]
+        for ref in refs:
+            field=fields[ref]
+            require(field['role'] in ('input','state','observation') and field.get('presence','required')=='required',
+                    'result_where requires readable required input context')
+            vals=typed.finite_values(field['domain'],limit)
+            require(bool(vals),'result_where input context not finite within proof capacity')
+            dimensions.append(vals)
+        require(__import__('math').prod(map(len,dimensions))*len(candidates)<=limit,'result_where proof capacity exceeded')
+        active=0
+        for concrete in itertools.product(*dimensions):
+            env=dict(zip(refs,concrete));guard=eval_expr(rule['when'],env,definitions)
+            require(type(guard) is bool,'result_where Guard is not boolean')
+            if not guard:continue
+            active+=1
+            allowed=result_values(write['expr'],env,definitions,limit)
+            require(all(typed.contains(fields[write['target']]['domain'],value) for value in allowed),
+                    'result_where permits value outside target Domain')
+        require(active>0,'result_where has no active finite input context')
+        return {'result':'proved','proof_method':'finite-result-relation/v1'}
+    except (Blocked,typed.DomainError,ValueError,TypeError,KeyError,IndexError,ArithmeticError) as exc:
+        return {'result':'unproven','reason':str(exc)}
+
+
 def inspect_expr(expr, fields, definitions, params=(), stack=()):
     """Conservative AST type checker; unsupported conversions fail, never coerce."""
     require(isinstance(expr,dict),'expression must be AST object')
@@ -1153,7 +1237,7 @@ def used_refs(expr, definitions, result=None, stack=()):
         if not expr['ref'].startswith('param.'):result.add(expr['ref'])
     elif 'op' in expr:
         if (expr['op']=='sum-indices' and len(expr['args'])==4 or
-                expr['op'] in ('all-indices','any-indices') and len(expr['args'])==3):
+                expr['op'] in ('all-indices','any-indices','result-where') and len(expr['args'])==3):
             source,name=expr['args'][:2];body=expr['args'][-1]
             used_refs(source,definitions,result,stack)
             if expr['op']=='sum-indices':used_refs(expr['args'][2],definitions,result,stack)
@@ -1742,6 +1826,9 @@ def _effect_totality_checks(rules, fields, definitions, max_combinations=4096,
                 domain=fields[target]['domain']
                 if _unresolved_domain(domain):
                     checks[ident]={'result':'unproven','reason':'Effect target Domain unresolved'}
+                    continue
+                if expr.get('op')=='result-where':
+                    checks[ident]=_finite_result_relation_check(rule,write,fields,definitions,max_combinations)
                     continue
                 if 'literal' in expr:
                     checks[ident]={'result':'proved'}  # checked against full Domain during parsing
@@ -2632,6 +2719,13 @@ def load(process_path,pi_path,tce_path,domain_path=None,allow_draft=False,common
                     require(e['target'] in fields and fields[e['target']]['role'] in ('state','output','action'),'Effect target not declared/actuable '+str(e['target']))
                     if contract=='markdown-v2':_bind_member_refs(e['expr'],fields)
                     else:require(not _member_parents(e['expr']),'record projection requires markdown-v2 Source')
+                    if e['expr'].get('op')=='result-where':
+                        require(contract=='markdown-v2' and fields[e['target']]['role']=='output',
+                                'result_where requires a markdown-v2 output Effect')
+                        require(sum(w['expr'].get('op')=='result-where' for w in outcome['write'])==1,
+                                'only one result relation per Outcome is supported')
+                        _result_relation_scope(e['expr'],fields,definitions)
+                        targets.append(e['target']);continue
                     produced=inspect_expr(e['expr'],fields,definitions)
                     expected=fields[e['target']]['domain']['type']
                     # Direct references preserve their full declared Domain, not only
@@ -3473,31 +3567,31 @@ def expand_cases(model, vectors):
         allowed=[]
         for index,out in enumerate(rule['allowed']):
             if explicit:output_frames=alternative_frames[index]
-            after={key:deepcopy(env[key]) for key in states}; emitted={}
-            for write in out['write']:
-                target=write['target'];val=eval_expr(write['expr'],env,defs)
-                require(in_domain(fields[target]['domain'],val),f'{test["id"]}: output {target} out of declared domain')
-                if fields[target]['role']=='state':after[target]=val
-                else:emitted[target]=val
-            if model.get('output_frames') or output_frames or _provided_output_frames(fields,model.get('pi_operations',[]),
-                    model.get('operation_presence',[]),test['trigger']) == {}:
-                require(all(fields[target].get('source_pi') in output_frames
-                            for target in emitted if fields[target]['role']=='output'),
-                        'output Effect belongs to another provided PI')
-                for field in fields.values():
-                    owner=field.get('source_pi')
-                    if field['role']!='output' or owner not in output_frames:
-                        continue
-                    output_operation=output_frames[owner]
-                    pres=_vector_field_presence(model,output_operation,field)
-                    require(pres!='undefined',
-                            'undefined output effect requires explicit technology transport')
-                    require(pres!='required' or field['id'] in emitted,
-                            'required output missing for operation '+output_operation['id']+': '+field['id'])
-                    require(pres!='absent' or field['id'] not in emitted,
-                            'absent output emitted by operation '+output_operation['id']+': '+field['id'])
-            allowed.append({'state':{k:(_encode_vector_value(fields[k]['domain'],v) if exact_values else v) for k,v in after.items()},'output':{k:(_encode_vector_value(fields[k]['domain'],v) if exact_values else v) for k,v in emitted.items()},'unchanged':out['unchanged'],'absent_outputs':out['absent_outputs'],
-                            **({'output_operations':sorted(op['id'] for op in output_frames.values())} if explicit else {})})
+            for assignments in effect_assignments(out,env,defs):
+                after={key:deepcopy(env[key]) for key in states}; emitted={}
+                for target,val in assignments.items():
+                    require(in_domain(fields[target]['domain'],val),f'{test["id"]}: output {target} out of declared domain')
+                    if fields[target]['role']=='state':after[target]=val
+                    else:emitted[target]=val
+                if model.get('output_frames') or output_frames or _provided_output_frames(fields,model.get('pi_operations',[]),
+                        model.get('operation_presence',[]),test['trigger']) == {}:
+                    require(all(fields[target].get('source_pi') in output_frames
+                                for target in emitted if fields[target]['role']=='output'),
+                            'output Effect belongs to another provided PI')
+                    for field in fields.values():
+                        owner=field.get('source_pi')
+                        if field['role']!='output' or owner not in output_frames:
+                            continue
+                        output_operation=output_frames[owner]
+                        pres=_vector_field_presence(model,output_operation,field)
+                        require(pres!='undefined',
+                                'undefined output effect requires explicit technology transport')
+                        require(pres!='required' or field['id'] in emitted,
+                                'required output missing for operation '+output_operation['id']+': '+field['id'])
+                        require(pres!='absent' or field['id'] not in emitted,
+                                'absent output emitted by operation '+output_operation['id']+': '+field['id'])
+                allowed.append({'state':{k:(_encode_vector_value(fields[k]['domain'],v) if exact_values else v) for k,v in after.items()},'output':{k:(_encode_vector_value(fields[k]['domain'],v) if exact_values else v) for k,v in emitted.items()},'unchanged':out['unchanged'],'absent_outputs':out['absent_outputs'],
+                                **({'output_operations':sorted(op['id'] for op in output_frames.values())} if explicit else {})})
         case_data={'id':test['id'],'source_tce':rule['id'],'trigger':test['trigger'],
                    'input':test['input'],'initial_state':test['state'],'allowed':allowed}
         if observation_ids:case_data['observations']=payload
@@ -4045,8 +4139,8 @@ def format_expr(expr, params=(), language='en'):
     if op=='not':return ('否定('+args[0]+')') if language=='ja' else '(not '+args[0]+')'
     if op in ('is-missing','is-undefined','is-present'):
         return op.replace('-','_')+'('+args[0]+')'
-    funcs_en={'all-indices':'all_indices','any-indices':'any_indices','sum-indices':'sum_indices','rational':'rational','floor':'floor','abs':'abs','length':'length','utf16-length':'utf16_length','concat':'concat','to-int':'to_int','set-add':'set_add','set-remove':'set_remove','sequence-at':'sequence_at','record-get':'record_get','sequence-append':'sequence_append','sequence-swap':'sequence_swap','sequence-replace-member':'sequence_replace_member'}
-    funcs_ja={'all-indices':'添字全称','any-indices':'添字存在','sum-indices':'添字総和','rational':'有理数','floor':'floor','abs':'abs','length':'長さ','utf16-length':'UTF16長','concat':'連結','to-int':'整数化','set-add':'集合追加','set-remove':'集合削除','sequence-at':'列参照','record-get':'項目参照','sequence-append':'列追加','sequence-swap':'列交換','sequence-replace-member':'列項目更新'}
+    funcs_en={'result-where':'result_where','all-indices':'all_indices','any-indices':'any_indices','sum-indices':'sum_indices','rational':'rational','floor':'floor','abs':'abs','length':'length','utf16-length':'utf16_length','concat':'concat','to-int':'to_int','set-add':'set_add','set-remove':'set_remove','sequence-at':'sequence_at','record-get':'record_get','sequence-append':'sequence_append','sequence-swap':'sequence_swap','sequence-replace-member':'sequence_replace_member'}
+    funcs_ja={'result-where':'結果関係','all-indices':'添字全称','any-indices':'添字存在','sum-indices':'添字総和','rational':'有理数','floor':'floor','abs':'abs','length':'長さ','utf16-length':'UTF16長','concat':'連結','to-int':'整数化','set-add':'集合追加','set-remove':'集合削除','sequence-at':'列参照','record-get':'項目参照','sequence-append':'列追加','sequence-swap':'列交換','sequence-replace-member':'列項目更新'}
     if op=='call':return expr['name']+'('+', '.join(args)+')'
     if op in collection_relation.OPERATORS:return op.replace('-','_')+'('+', '.join(args)+')'
     funcs=funcs_ja if language=='ja' else funcs_en

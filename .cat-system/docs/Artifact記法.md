@@ -372,6 +372,7 @@ Effectの `target = expression` は命令ではない。左辺が最終的に成
 | 有限添字総和 | `sum_indices(s, "i", zero, expression)` | `添字総和(s, "i", zero, expression)` |
 | 有限添字全称 | `all_indices(s, "i", predicate)` | `添字全称(s, "i", predicate)` |
 | 有限添字存在 | `any_indices(s, "i", predicate)` | `添字存在(s, "i", predicate)` |
+| 有限許容結果関係（出力Effect専用） | `result_where("Domain", "r", predicate)` | `結果関係("Domain", "r", predicate)` |
 | 列末尾追加 | `sequence_append(s, x)` | `列追加(s, x)` |
 | 列位置交換 | `sequence_swap(s, i, j)` | `列交換(s, i, j)` |
 | 列要素の項目更新 | `sequence_replace_member(s, i, "key", x)` | `列項目更新(s, i, "key", x)` |
@@ -389,6 +390,8 @@ Effectの `target = expression` は命令ではない。左辺が最終的に成
 `record_get(r, "key")` は解決済みrecord値の宣言済みrequired項目を参照する。rはrequired PI入力record、`sequence_at` のrecord結果、又は別の `record_get` のrecord結果とし、keyは文字列literalに限る。元の列参照の添字有効性を含む全域性を保持し、optional・absent・undefined・未宣言項目を補完しない。現行の対応結果Domainはinteger/real/rational/boolean/string/record/sequenceに限定する。既存の一段のドット記法とwire形式は変更しない。複合射影を含むGuardの一般的な閉包は別能力である。
 
 `sum_indices(s, "i", zero, expression)` は列sの全添字 `0 <= local.i < length(s)` における式の値の数学的総和を表す。局所名は単純identifierの文字列literalで、`local.i` は本体の内部だけで束縛される。既存のFieldとの衝突、入れ子の束縛、DomainRule呼出は現行fragmentでは認めない。sは直接参照する解決済みrequired列又はrequired recordの一段の列memberとする。zeroは厳密整数 `0` または有理数 `rational(0,1)` で、本体は同じ厳密型を返す。空列の結果はその加法単位元。全反復で本体の全域性を要求する。製品の反復順序・アルゴリズムや列長上限は指定しない。総和に対する一般の入れ子・Guard証明とは区別する。
+
+`output.x = result_where("integer[0..3]", "r", local.r <= 2)` は単一の値を計算する式ではなく、候補Domain内でpredicateが真となる全結果を許容する出力Effectである。候補Domainは出力先Domainとは別に明示し、出力先の範囲外を暗黙に除外しない。局所変数は関係の本体内に限る。現行の有限fragmentでは、各有効入力に少なくとも一つの許容結果が存在し、すべての許容結果が出力先Domainに包含されることを全候補の列挙で証明する。1 Outcomeにつき1出力関係を許し、他のEffectと同一評価断面を維持する。通常の式・Guard・DomainRuleに関係自体を埋め込まず、未対応の入れ子束縛・外部呼出・非有限Domainは未証明又は記法検査で拒否する。検証器の列挙上限は製品の仕様上限ではない。
 
 `all_indices(s, "i", predicate)`／`any_indices(s, "i", predicate)` は同じ有効添字範囲における全称／存在量化である。本体は全有効添字で定義されたboolean式とし、空列の全称は真、存在は偽。異なる局所名での入れ子の量化は可とし、外側の局所名を参照できる。同名の束縛・宣言済みFieldとの衝突・未束縛参照を禁止する。対応する本体はboolean値・安全な射影・厳密整数/有理数の比較・boolean論理式・対応する入れ子の量化。現行fragmentではDomainRule呼出、総和との入れ子、非有限精度を伴う比較の一般証明を扱わない。全域性の証明と、量化結果に依存するGuardの網羅性・排他性・到達性の証明は別である。
 

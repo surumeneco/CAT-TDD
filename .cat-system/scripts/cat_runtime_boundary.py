@@ -18,7 +18,7 @@ import time
 from pathlib import Path
 
 import cat_process_composition as composition
-from cat_compile_v2 import eval_expr, _active_pi_constraints
+from cat_compile_v2 import eval_expr, effect_assignments, _active_pi_constraints
 from catlib import semantic_types as typed
 from catlib.common import Blocked, require, read_json, sha, json_bytes
 
@@ -162,10 +162,10 @@ def _allowed(model, profile, values):
         writes=outcome['write']
         require(len(writes)==len(outs) and {w['target'] for w in writes}==set(outs),
                 'runtime boundary requires the complete output tuple')
-        emitted={w['target']:eval_expr(w['expr'],values,{}) for w in writes}
-        require(all(typed.contains(f['domain'],emitted[k]) for k,f in outs.items()),
-                'runtime boundary output outside declared type')
-        result.append(emitted)
+        for emitted in effect_assignments(outcome,values,{}):
+            require(all(typed.contains(f['domain'],emitted[k]) for k,f in outs.items()),
+                    'runtime boundary output outside declared type')
+            result.append(emitted)
     require(bool(result),'runtime boundary has no allowed output')
     return result
 
