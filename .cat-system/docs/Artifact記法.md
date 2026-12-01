@@ -677,7 +677,7 @@ Queue itemにScenario、Expected Result、Oracle、Condition、Effect、input/ou
 
 ### Implementation obligations
 
-`cat-implementation-obligations/v1`は実装適合性GateのLifecycle/Evidence Artifactである。categoryは `interface / capability / behavior / invariant / cross-process / domain / implementation-constraint` を使用する。各obligationは少なくとも `category / source_ref / method / status / limitation` を持ち、`passed / failed` は具体的な `evidence`、`inconclusive / not-run` は `reason` を持つ。normative Gateでは骨格をconfirmed sourceから再生成して完全一致を確認してから、Script/Provider evidenceで評価する。Green/CIの結果だけを全categoryへ複製しない。
+`cat-implementation-obligations/v1`は実装適合性GateのLifecycle/Evidence Artifactである。categoryは `interface / capability / cross-process / domain / implementation-constraint` を使用する。TCE由来の振る舞い・許容Outcome集合への所属は `tce_test_evidence` の責務であり、旧 `behavior / invariant.allowed-set` を現在の実装適合義務として再生成しない。各obligationは少なくとも `category / source_ref / method / status / limitation` を持ち、`passed / failed` は具体的な `evidence`、`inconclusive / not-run` は `reason` を持つ。normative Gateでは骨格をconfirmed sourceから再生成して完全一致を確認してから、Script/Provider evidenceで評価する。Green/CIの結果だけを全categoryへ複製しない。
 
 ## 14. Candidate・Gate
 

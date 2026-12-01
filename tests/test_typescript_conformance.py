@@ -16,7 +16,7 @@ import cat_implementation_obligations as obligations
 import cat_typescript_conformance as inspector
 
 
-CATEGORIES = ('interface','capability','behavior','invariant',
+CATEGORIES = ('interface','capability',
               'cross-process','domain','implementation-constraint')
 
 
@@ -226,7 +226,7 @@ export function provideResult() { return false; }
             self.assertEqual({x['category'] for x in data['items']},set(CATEGORIES))
             self.assertTrue(all(x['status']=='not-run' for x in data['items']))
 
-    def test_obligation_aggregator_uses_queue_and_technology_evidence(self):
+    def test_obligation_aggregator_does_not_reaggregate_tce_queue_evidence(self):
         with tempfile.TemporaryDirectory() as td:
             root=Path(td);process,pi,tce=self.confirmed_sources(root)
             model=compiler.load(process,pi,[tce],allow_draft=False)
@@ -245,8 +245,11 @@ export function provideResult() { return false; }
             status_by_category={}
             for obligation in evaluated['items']:
                 status_by_category.setdefault(obligation['category'],set()).add(obligation['status'])
-            for category in ('behavior','invariant','domain'):
-                self.assertEqual(status_by_category[category],{'passed'})
+            self.assertNotIn('behavior',status_by_category)
+            self.assertNotIn('invariant',status_by_category)
+            self.assertEqual(status_by_category['domain'],{'passed'})
+            self.assertEqual(evaluated,obligations.aggregate(
+                skeleton,queue,tech,{'status':'passed','evidence':'evidence:model-conformance'}))
             self.assertEqual(status_by_category['implementation-constraint'],{'inconclusive'})
             for category in ('interface','capability','cross-process'):
                 self.assertEqual(status_by_category[category],{'inconclusive'})

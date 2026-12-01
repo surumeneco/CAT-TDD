@@ -70,18 +70,9 @@ def generate(process_path, pi_path, tce_paths, domain_path=None, technologies=()
 
     for rule in model['rules']:
         source = rule.get('source_artifact') or pf['id']
-        obligations.append(item(
-            'behavior.' + rule['id'],
-            'behavior',
-            source + '#' + rule['id'],
-            'generated-test',
-        ))
-        obligations.append(item(
-            'invariant.' + rule['id'] + '.allowed-set',
-            'invariant',
-            source + '#' + rule['id'],
-            'generated-test-allowed-set',
-        ))
+        # TCE behavior and allowed-set membership belong to the canonical
+        # selected-vector execution evidence, not a second implementation
+        # obligation. Preserve the Source-to-Model frame correspondence.
         for n, _ in enumerate(rule['allowed'], 1):
             model_outcome_frames.append({
                 'rule_id': rule['id'],
@@ -177,7 +168,7 @@ def generate(process_path, pi_path, tce_paths, domain_path=None, technologies=()
 
 def aggregate(document, queue=None, technology_results=(), model_conformance=None,
               rule_verification=None, verified_green=None, verified_boundary=None):
-    """Aggregate only independently checked Green receipts; Queue flags are not proof."""
+    """Evaluate non-TCE obligations; legacy receipt aggregation is for historical documents only."""
     result=json.loads(json.dumps(document))
     items=result.get('items',[])
     # The caller must verify model/vectors hashes, pre-transition Queue SHA and
@@ -254,6 +245,8 @@ def aggregate(document, queue=None, technology_results=(), model_conformance=Non
                 ob.pop('evidence',None)
                 limitation='fixture/runner evidence cannot discharge free-text semantics without a source-bound proof'
         elif method in ('generated-test','generated-test-allowed-set'):
+            # Historical reports only. Current skeleton generation never
+            # emits these methods, and the final Gate rechecks that skeleton.
             rule=source.split('#',1)[1] if '#' in source else ''
             evidence=done_by_rule.get(rule,[])
             if evidence and (method=='generated-test' or model_pass):

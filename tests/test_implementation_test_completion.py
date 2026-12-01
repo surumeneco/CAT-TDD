@@ -24,7 +24,7 @@ class ImplementationTestCompletion(unittest.TestCase):
         vectors=compiler.selection_vectors(model)
         self.assertGreaterEqual(len(vectors['cases']),2)
         skeleton={'schema':'cat-implementation-obligations/v1','items':[]}
-        for category in ('interface','capability','behavior','invariant','cross-process','domain','implementation-constraint'):
+        for category in ('interface','capability','cross-process','domain','implementation-constraint'):
             skeleton['items'].append({'id':category,'category':category,'source_ref':'fixture#'+category,'method':'model-conformance','status':'passed','evidence':'fixture','limitation':'isolated non-test obligations'})
         (root/'Obligations.json').write_bytes(json_bytes(skeleton))
         w={'id':'demo.work','scope':{'process_ids':['demo.process']},'technologies':[], 'repositories':[], 'compilation':{'process':p.name,'pi':pi.name,'tce':tce.name,'model':model_path.name,'vectors':'Vectors.json','queue':'Queue.json','obligations':'Obligations.json','allow_partial':True,'allow_draft':False}}
