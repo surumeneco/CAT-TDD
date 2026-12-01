@@ -109,6 +109,22 @@ class ExactRational(unittest.TestCase):
         self.assertEqual(next(iter(c._effect_totality_checks([rule],fields,{}).values()))['result'],'unproven')
         self.assertFalse(_certifies(rule,rule['allowed'][0]['write'][0],fields,{}, {'input.d':'optional','input.q':'required','input.n':'required'}))
 
+    def test_required_record_rational_rounding_and_guard(self):
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td);p,pi,tce,_=fixture(root)
+            pi.write_text(pi.read_text(encoding='utf-8').replace('| input.enabled | receive | boolean | required |','| input.q | receive | record<value:rational> | required |').replace('| input.extra | receive | boolean | optional |\n','').replace('| output.accepted | send | boolean | required |','| output.accepted | send | union<record<kind:enum{ok},value:integer>,record<kind:enum{invalid},reason:string>> | required |'),encoding='utf-8')
+            header=tce.read_text(encoding='utf-8').split('| demo.accept |')[0]
+            for clauses in [('true',),('input.q.value < 0','input.q.value >= 0')]:
+                with self.subTest(clauses=clauses):
+                    tce.write_text(header+''.join(f'| demo.rule{i} | submit | `{g}` | 1 | `output.accepted = {{"kind":"ok","value":floor(input.q.value + rational(1,2))}}` |\n' for i,g in enumerate(clauses)),encoding='utf-8')
+                    m=c.load(p,pi,tce,allow_partial=True);self.assertEqual(m['status'],'confirmed',m.get('unverified_effect_ids'))
+                    for name,body in [('Model.json',json.dumps(m)),('Model.md',c.render_model_markdown(m))]:
+                        out=root/name;out.write_text(body,encoding='utf-8');self.assertEqual(validate(p,pi,tce,out)['status'],'passed')
+                    vectors=c.selection_vectors(m);cases=c.expand_cases(m,vectors)
+                    self.assertEqual(len(cases),len(clauses))
+            tce.write_text(header+'| demo.bad | submit | `true` | 1 | `output.accepted = {"kind":"ok","value":floor(1 / input.q.value)}` |\n',encoding='utf-8')
+            with self.assertRaisesRegex(c.Blocked,'Domain inclusion unproved'):c.load(p,pi,tce,allow_partial=True)
+
     def test_exact_vector_carrier_and_forgery(self):
         domain=typed.parse('record<q:rational>')
         q=Fraction(9007199254740993,7)
