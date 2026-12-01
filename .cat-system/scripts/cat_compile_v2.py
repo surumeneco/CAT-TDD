@@ -114,6 +114,8 @@ def _table_from_section(sec, label, required=True):
         require(not required, f'## {label}: table required')
         return []
     header=_split_md_row(lines[0])
+    if label=='Fields/項目':
+        require(sum(c in ('Definition reason','定義理由') for c in header)<=1,'duplicate PI definition reason column')
     require(len(lines)>=2 and len(_split_md_row(lines[1]))==len(header),'invalid Markdown table header')
     sep=_split_md_row(lines[1])
     require(all(re.fullmatch(r':?-{3,}:?',x.strip()) for x in sep),'invalid Markdown table separator')
@@ -448,8 +450,11 @@ def _readable_spec_v2(path, kind, fm):
             fdir=_canon(_cell(row,'Direction','direction','方向'),{'receive':{'受信'},'send':{'送信'}},'PI field direction')
             presence=_canon(_cell(row,'Presence','presence','存在'),
                             {'required':{'必須'},'optional':{'任意'},'absent':{'不在'},'undefined':{'未定義'}},'PI field presence')
+            require(sum(k in row for k in ('Definition reason','定義理由'))<=1,'duplicate PI definition reason column')
+            reason=_cell(row,'Definition reason','定義理由',required=False)
             fields.append({'id':semantic_ident(_cell(row,'ID','Id','id'),'PI field'),'role':'input' if fdir=='receive' else 'output',
-                           'direction':fdir,'presence':presence,'domain':parse_domain_text(_cell(row,'Domain','domain'))})
+                           'direction':fdir,'presence':presence,'domain':parse_domain_text(_cell(row,'Domain','domain')),
+                           **({'definition_reason':reason} if reason else {})})
         operations=[]
         for row in _table_any(body,('Operations','操作'),required=False):
             odir=_canon(_cell(row,'Direction','direction','方向'),{'accept':{'受付'},'provide':{'提供'}},'PI operation direction')
@@ -2016,7 +2021,9 @@ def load(process_path,pi_path,tce_path,domain_path=None,allow_draft=False,common
         require(isinstance(pi['fields'],list) and pi['fields'],'PI fields required')
         for field in pi['fields']:
             if contract=='markdown-v2':
-                check_keys(field,['id','role','direction','presence','domain'],where='PI field')
+                check_keys(field,['id','role','direction','presence','domain'],['definition_reason'],where='PI field')
+                if 'definition_reason' in field:
+                    require(isinstance(field['definition_reason'],str) and bool(field['definition_reason'].strip()),'PI definition reason must be nonempty text')
                 require(field['role'] in ('input','output'),'PI field role invalid')
                 require(field['direction'] in ('receive','send'),'PI field direction invalid')
                 require(field['presence'] in ('required','optional','absent','undefined'),'PI field presence invalid')
@@ -3638,11 +3645,13 @@ def render_model_markdown(model):
             lines.append(row)
     lines += ['',('## 起点' if ja else '## Triggers'),'',('| ID | 由来 |' if ja else '| ID | Origin |'),'| --- | --- |']
     for t in model['triggers']:lines.append(f"| {_md(t['id'])} | {_md(t['origin'])} |")
-    lines += ['',('## 仕様要素' if ja else '## Fields'),'',('| ID | 役割 | Domain | Presence | 出典PI |' if ja else '| ID | Role | Domain | Presence | Source PI |'),'| --- | --- | --- | --- | --- |']
+    has_definition_reason=any(f.get('definition_reason') for f in model['fields'])
+    reason_heading=(' 定義理由 |' if ja else ' Definition reason |') if has_definition_reason else ''
+    lines += ['',('## 仕様要素' if ja else '## Fields'),'',('| ID | 役割 | Domain | Presence | 出典PI |' if ja else '| ID | Role | Domain | Presence | Source PI |')+reason_heading,'| --- | --- | --- | --- | --- |'+(' --- |' if has_definition_reason else '')]
     role_ja={'input':'受信','output':'送信','state':'状態','observation':'観測','action':'作用'}
     for f in model['fields']:
         is_pi_field=f['role'] in ('input','output')
-        lines.append(f"| {_md(f['id'])} | {_md(role_ja.get(f['role'],f['role']) if ja else f['role'])} | `{_md(format_domain(f['domain'],lang))}` | {_md(f.get('presence','required') if is_pi_field else '—')} | {_md((f.get('source_pi') or '—') if is_pi_field else '—')} |")
+        lines.append(f"| {_md(f['id'])} | {_md(role_ja.get(f['role'],f['role']) if ja else f['role'])} | `{_md(format_domain(f['domain'],lang))}` | {_md(f.get('presence','required') if is_pi_field else '—')} | {_md((f.get('source_pi') or '—') if is_pi_field else '—')} |"+(' '+_md(f.get('definition_reason',''))+' |' if has_definition_reason else ''))
     if model['pi_constraints']:
         lines += ['',('## PI制約' if ja else '## PI constraints'),'',('| 式 |' if ja else '| Expression |'),'| --- |']
         for c in model['pi_constraints']:lines.append(f'| `{_md(format_expr(c,language=lang))}` |')

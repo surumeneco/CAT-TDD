@@ -73,6 +73,8 @@ def table(text, *names):
     lines = [line for line in sec.splitlines() if line.strip().startswith('|')]
     require(len(lines) >= 2, 'table missing in ' + '/'.join(names))
     header = split_row(lines[0])
+    if 'Fields' in names or '仕様要素' in names:
+        require(sum(c in ('Definition reason','定義理由') for c in header)<=1,'duplicate model definition reason column')
     return [dict(zip(header, split_row(line))) for line in lines[2:]]
 
 
@@ -174,6 +176,7 @@ def source_semantics(process_path, pi_path, tce_path, domain_path=None, common_r
     domains={}
     presence={}
     field_owners={}
+    definition_reasons={}
     for _,pif,pi in pi_docs:
         for item in pi['fields']:
             require(item['id'] not in fields,'duplicate PI field '+item['id'])
@@ -181,6 +184,7 @@ def source_semantics(process_path, pi_path, tce_path, domain_path=None, common_r
             domains[item['id']]=resolve_domain(item['domain'])
             presence[item['id']]=item.get('presence','required')
             field_owners[item['id']]=pif['id']
+            if 'definition_reason' in item:definition_reasons[item['id']]=item['definition_reason']
     for item in p.get('state_fields', []):
         fields[item['id']] = 'state'
         domains[item['id']]=resolve_domain(item['domain'])
@@ -441,6 +445,7 @@ def source_semantics(process_path, pi_path, tce_path, domain_path=None, common_r
                              for item in artifact.get('operations', [])},
         'triggers': {item['id']: item['origin'] for item in p['triggers']},
         'fields': fields, 'domains':domains, 'presence':presence,'field_owners':field_owners,
+        'definition_reasons':definition_reasons,
         'observation_availability':observation_availability,
         'normative_rule_inputs': {d['id']:(d['kind'],d['process'],d['sha256']) for d in rule_docs},
         'named_type_definitions':named_type_definitions,
@@ -813,7 +818,7 @@ def markdown_model(path):
         require(ident not in triggers, 'duplicate Markdown Trigger')
         triggers[ident]=cell(row, 'Origin', '由来')
 
-    fields = {};markdown_domains={};presence={};field_owners={}
+    fields = {};markdown_domains={};presence={};field_owners={};definition_reasons={}
     for row in table(text, 'Fields', '仕様要素'):
         role = cell(row, 'Role', '役割')
         ident=cell(row,'ID')
@@ -823,6 +828,11 @@ def markdown_model(path):
         markdown_domains[ident]=clean_expr(cell(row,'Domain'))
         base=cell(row,'Presence')
         owner=cell(row,'Source PI','出典PI')
+        require(sum(k in row for k in ('Definition reason','定義理由'))<=1,'duplicate model definition reason column')
+        reason=row.get('Definition reason',row.get('定義理由','')).strip()
+        if reason:
+            require(role in ('input','output'),'Process-owned field cannot carry PI definition reason')
+            definition_reasons[ident]=reason
         if role in ('input','output'):
             presence[ident]=base
             field_owners[ident]=owner
@@ -890,6 +900,7 @@ def markdown_model(path):
             'operations': operations, 'operation_owners':operation_owners,
             'triggers': triggers, 'fields': fields,
             'presence':presence, 'field_owners':field_owners,
+            'definition_reasons':definition_reasons,
             'constraints': constraints, 'constraint_bindings':sorted(constraint_bindings),
             'definitions': definitions, 'rules': rules,
             'effects': effects, 'frames': frames}
@@ -947,6 +958,12 @@ def json_model(path):
     domains = {item['id']: item['domain'] for item in model.get('fields', [])}
     presence = {item['id']: item.get('presence','required') for item in model.get('fields', []) if item['role'] in ('input','output')}
     field_owners={item['id']:item.get('source_pi') for item in model.get('fields', []) if item['role'] in ('input','output')}
+    definition_reasons={}
+    for item in model.get('fields',[]):
+        if 'definition_reason' in item:
+            reason=item['definition_reason']
+            require(item['role'] in ('input','output') and isinstance(reason,str) and bool(reason.strip()) and reason==reason.strip(),'invalid model PI definition reason')
+            definition_reasons[item['id']]=reason
     observation_availability={item['id']:(item.get('source'),tuple(item['available_on'])
                                             if 'available_on' in item else None)
                               for item in model.get('fields', []) if item['role']=='observation'}
@@ -990,6 +1007,7 @@ def json_model(path):
         'operation_owners': {item['id']:item.get('source_pi') for item in model.get('pi_operations', [])},
         'triggers': {item['id']: item['origin'] for item in model.get('triggers', [])},
         'fields': fields, 'domains':domains,'presence':presence,'field_owners':field_owners,
+        'definition_reasons':definition_reasons,
         'observation_availability':observation_availability,
         'normative_rule_inputs':{d['id']:(d['kind'],d.get('process'),d['sha256']) for d in model.get('normative_rule_inputs',[])},
         'named_type_definitions':model.get('named_type_definitions',[]),
@@ -1026,7 +1044,7 @@ def validate(process, pi, tce, model, domain_rule=None,common_rules=(),domain_sp
     mismatches = []
     if expected['unjustified_effect_proofs']:
         mismatches.append('effect_totality_independent')
-    checks = ('sources', 'interfaces', 'boundary', 'operations', 'triggers', 'fields',
+    checks = ('sources', 'interfaces', 'boundary', 'operations', 'triggers', 'fields', 'definition_reasons',
               'constraints', 'definitions', 'rules', 'effects', 'frames', 'output_frames')
     if Path(model).suffix.lower()!='.json':
         # Markdown need not carry JSON proof receipts, but it must preserve

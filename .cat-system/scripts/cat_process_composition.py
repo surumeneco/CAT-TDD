@@ -255,6 +255,20 @@ def _check_static_pi_group(group,models,links,limit=65536):
         if any(len(set(cs.values()))!=len(cs) for cs in coordinates.values()):
             return pending('field correspondence collapses distinct fields at an endpoint')
         receiving_coords=set().union(*(set(coordinates[n].values()) for n in receivers))
+        # Reasons belong to the declaring PI field, not individual links.
+        # A correspondence at any validated destination suffices, including
+        # another Operation cut of the same PI. A reason never supplies a
+        # missing required input or weakens a receiving constraint.
+        globally_mapped={(l['source_process'],l['source_pi'],mapping['source_field'])
+                         for l in links for mapping in l['field_links']}
+        for a in providers:
+            for f,row in endpoint_fields[a].items():
+                if (_effective_presence(models[a[0]],a[2],row)=='absent'
+                        or coordinates[a][f] in receiving_coords
+                        or (a[0],a[1],f) in globally_mapped):continue
+                reason=row.get('definition_reason')
+                if not isinstance(reason,str) or not reason.strip():
+                    return pending('unmapped provided field requires definition reason: '+f)
         comparisons=0;states=0;budget_used=0
         for a in providers:
             model=models[a[0]];fs=endpoint_fields[a];names=sorted(fs);dims=[]
@@ -279,7 +293,6 @@ def _check_static_pi_group(group,models,links,limit=65536):
                 if not all(results):continue
                 valid+=1;states+=1
                 common={coordinates[a][f]:v for f,v in env.items()}
-                if set(common)-receiving_coords:return pending('unmapped provided field requires definition reason')
                 for b in receivers:
                     received={f:common[c] for f,c in coordinates[b].items() if c in common}
                     exprs_b,defs_b=constraints[b]
