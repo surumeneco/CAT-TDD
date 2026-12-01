@@ -131,7 +131,7 @@ def _projection_inventory(rules,constraints,scopes=()):
     # Text rendering is not an AST proof: a forged raw ref string could
     # spell the projected expression. Compare the exact typed expression
     # structure at each Source location for the new contract.
-    def projected(n):return n.get('op') in ('member','record-get','sum-indices','all-indices','any-indices') or any(projected(a) for a in n.get('args',[]))
+    def projected(n):return n.get('op') in ('member','record-get','sum-indices','all-indices','any-indices','result-where') or any(projected(a) for a in n.get('args',[]))
     result={}
     def add(key,expr):
         if projected(expr):result[key]=expr
@@ -209,10 +209,15 @@ def source_semantics(process_path, pi_path, tce_path, domain_path=None, common_r
         source_fields={name:{'id':name,'role':role,'domain':domains[name],
                              'presence':presence.get(name,'required')} for name,role in fields.items()}
         defs={d['id']:d for d in domain['definitions']} if domain else {}
-        def bound(expr):
+        def bound(expr,target=None):
             parents=_source_bind_member_refs(expr,fields,domains,presence)
             def has_binder(node):return node.get('op') in ('sum-indices','all-indices','any-indices') or any(has_binder(a) for a in node.get('args',[]))
-            if parents or has_binder(expr):inspect_expr(expr,source_fields,defs)
+            def has_relation(node):return node.get('op')=='result-where' or any(has_relation(a) for a in node.get('args',[]))
+            if has_relation(expr):
+                require(expr.get('op')=='result-where' and fields.get(target)=='output','result_where requires an output Effect')
+                from cat_compile_v2 import _result_relation_scope
+                _result_relation_scope(expr,source_fields,defs)
+            elif parents or has_binder(expr):inspect_expr(expr,source_fields,defs)
             return parents
         def require_active(parents,trigger):
             accepts=[(fm['id'],op) for _,fm,pi in pi_docs for op in pi.get('operations',[])
@@ -236,7 +241,8 @@ def source_semantics(process_path, pi_path, tce_path, domain_path=None, common_r
             for rule in tce['rules']:
                 parents=bound(rule['when'])
                 for outcome in rule['allowed']:
-                    for effect in outcome['write']:parents.update(bound(effect['expr']))
+                    require(sum(e['expr'].get('op')=='result-where' for e in outcome['write'])<=1,'only one result relation per Outcome is supported')
+                    for effect in outcome['write']:parents.update(bound(effect['expr'],effect['target']))
                 require_active(parents,rule['trigger'])
 
     # Derive the PI-input availability constraint directly from Source. A

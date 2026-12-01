@@ -673,7 +673,7 @@ def _check_finite_connection(link,models):
     """
     from itertools import product
     from math import prod
-    from cat_compile_v2 import (Blocked,eval_expr,used_refs,_active_pi_constraints,
+    from cat_compile_v2 import (Blocked,eval_expr,used_refs,effect_assignments,_active_pi_constraints,
         _guard_invariant_exprs,_presence_accepted_operation)
     from catlib import semantic_types as typed
     def pending(reason):return {'relation_status':'inconclusive','relation_reason':reason}
@@ -728,14 +728,14 @@ def _check_finite_connection(link,models):
             if len(selected)!=1:return pending('producer Guard is not uniquely covered')
             for n,outcome in enumerate(selected[0]['allowed'],1):
                 if declared and (selected[0]['id'],n) not in active:continue
-                outputs={w['target']:eval_expr(w['expr'],env,{}) for w in outcome['write'] if w['target'] in output_fields}
-                if set(outputs)!=output_fields:return pending('producer did not emit the entire linked tuple')
-                received={b:outputs[a] for a,b in pairs}
-                if any(not typed.contains(tf[k]['domain'],v) for k,v in received.items()) or any(eval_expr(c,received,{}) is not True for c in receiving):
-                    return {'relation_status':'refuted','relation_counterexample':received,
-                            'relation_source_rule':selected[0]['id'],
-                            'relation_reason':'producer allowed tuple violates receiving Operation relation'}
-                count+=1
+                for outputs in effect_assignments(outcome,env,{},output_fields):
+                    if set(outputs)!=output_fields:return pending('producer did not emit the entire linked tuple')
+                    received={b:outputs[a] for a,b in pairs}
+                    if any(not typed.contains(tf[k]['domain'],v) for k,v in received.items()) or any(eval_expr(c,received,{}) is not True for c in receiving):
+                        return {'relation_status':'refuted','relation_counterexample':received,
+                                'relation_source_rule':selected[0]['id'],
+                                'relation_reason':'producer allowed tuple violates receiving Operation relation'}
+                    count+=1
         if not count:return pending('no nonempty producer relation')
         return {'relation_status':'proved','relation_scope':('conditional-execution-origin-local-output-to-input-constraint-inclusion' if link.get('execution_origin_context') else 'source-bound-local-output-to-input-constraint-inclusion'),
                 'relation_outcomes_checked':count}
