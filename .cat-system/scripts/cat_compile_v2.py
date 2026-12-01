@@ -2626,6 +2626,16 @@ def load(process_path,pi_path,tce_path,domain_path=None,allow_draft=False,common
                     partition_fields.append(field_id)
                     partition_kinds.add('sequence_length')
             if values is None and (field_id not in input_presence or input_presence[field_id]=='required'):
+                # Refuse to use a finite index as a threshold if another
+                # partition family would replace its full integer Domain.
+                integer_domains={n:fields[n]['domain'] for n in ordered
+                                 if input_presence.get(n,'required')=='required'
+                                 and n not in integer_pair and n not in integer_range and n not in linear_range}
+                values=semantic_interval_partition.sequence_index_length_values(field['domain'],field_id,predicates,integer_domains)
+                if values is not None:
+                    partition_fields.append(field_id)
+                    partition_kinds.add('sequence_length_finite_index')
+            if values is None and (field_id not in input_presence or input_presence[field_id]=='required'):
                 values=semantic_interval_partition.utf16_length_values(field['domain'],field_id,predicates)
                 if values is not None:
                     partition_fields.append(field_id)
@@ -2751,6 +2761,7 @@ def load(process_path,pi_path,tce_path,domain_path=None,allow_draft=False,common
                     else 'nullable-string-null-partition/v1' if partition_kinds=={'nullable_string_null'}
                     else 'nullable-reference-equality-partition/v1' if partition_kinds=={'nullable_ref_equality'}
                     else 'sequence-length-literal-partition/v1' if partition_kinds=={'sequence_length'}
+                    else 'sequence-length-finite-index-partition/v1' if partition_kinds=={'sequence_length_finite_index'}
                     else 'utf16-length-literal-partition/v1' if partition_kinds=={'utf16_length'}
                     else 'rational-literal-order-partition/v1' if partition_kinds=={'rational'}
                     else 'real-literal-order-partition/v1' if partition_kinds=={'real'}
@@ -3371,6 +3382,11 @@ def selection_vectors(model, strategy='rule-witness/v1'):
                 values=semantic_interval_partition.rational_partition_values(field['domain'],field_id,predicates,allow_unused=True)
             if values is None and (field_id not in presence or presence[field_id]=='required'):
                 values=semantic_interval_partition.sequence_length_values(field['domain'],field_id,predicates)
+            if values is None and (field_id not in presence or presence[field_id]=='required'):
+                integer_domains={n:fields[n]['domain'] for n in guard_names
+                                 if presence.get(n,'required')=='required'
+                                 and n not in integer_pair and n not in integer_range and n not in linear_range}
+                values=semantic_interval_partition.sequence_index_length_values(field['domain'],field_id,predicates,integer_domains)
             if values is None and (field_id not in presence or presence[field_id]=='required'):
                 values=semantic_interval_partition.utf16_length_values(field['domain'],field_id,predicates)
             if values is None and presence.get(field_id)=='optional':

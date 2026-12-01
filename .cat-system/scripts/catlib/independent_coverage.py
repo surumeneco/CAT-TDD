@@ -116,6 +116,41 @@ def _independent_sequence_lengths(domain, field, clauses):
         return [[value]*n for n in sorted(lengths)]
     except (ValueError,TypeError,KeyError,IndexError,RecursionError):return None
 
+def _independent_sequence_index_lengths(domain,field,clauses,integer_domains):
+    """Source-side length truth classes with exhaustive finite index values."""
+    if domain.get('type')!='sequence':return None
+    thresholds=set();indices=set()
+    def no_calls(expr):
+        return expr.get('op')!='call' and all(no_calls(x) for x in expr.get('args',[]))
+    def scan(expr):
+        if field not in used_refs(expr,{}):return True
+        op,args=expr.get('op'),expr.get('args',[])
+        if op in ('and','or','not'):return all(scan(x) for x in args)
+        if op not in ('eq','ne','lt','le','gt','ge') or len(args)!=2:return False
+        for index in (0,1):
+            lhs,rhs=args[index],args[1-index]
+            if lhs!={'op':'length','args':[{'ref':field}]}:continue
+            if set(rhs)=={'literal'} and type(rhs['literal']) is int:
+                thresholds.add(rhs['literal']);return True
+            if set(rhs)!={'ref'}:return False
+            key=rhs['ref'];d=integer_domains.get(key,{})
+            if d.get('type')!='integer':return False
+            lower,upper=d.get('min'),d.get('max')
+            if type(lower) is not int or type(upper) is not int or not 1<=upper-lower+1<=4096:return False
+            indices.add(key);thresholds.update(range(lower,upper+1));return True
+        return False
+    try:
+        if not all(no_calls(c) and scan(c) for c in clauses) or not indices:return None
+        sizes={0}
+        for cut in thresholds:sizes.update(n for n in (cut-1,cut,cut+1) if n>=0)
+        if max(sizes)>4096 or sum(sizes)>16384:return None
+        from catlib.semantic_structural_copy import _example
+        value=_example(domain['element'])
+        if not types.contains(domain['element'],value):return None
+        return [[value]*n for n in sorted(sizes)]
+    except (ValueError,TypeError,KeyError,IndexError,RecursionError):return None
+
+
 def _independent_utf16_lengths(domain, field, clauses):
     if domain!={'type':'string'}:return None
     constants=set()
@@ -934,6 +969,14 @@ def audit(process,pi_docs,tces,roles,domains,domain_rule=None,state_invariants=N
                     partition_fields.append(field)
                     partition_kinds.add('sequence_length')
             if values is None and (field not in inputs or current_presence(field)=='required'):
+                integer_domains={n:domains[n] for n in names if n in domains
+                                 and (n not in inputs or current_presence(n)=='required')
+                                 and n not in integer_pair and n not in integer_range and n not in linear_range}
+                values=_independent_sequence_index_lengths(domains[field],field,clauses,integer_domains)
+                if values is not None:
+                    partition_fields.append(field)
+                    partition_kinds.add('sequence_length_finite_index')
+            if values is None and (field not in inputs or current_presence(field)=='required'):
                 values=_independent_utf16_lengths(domains[field],field,clauses)
                 if values is not None:
                     partition_fields.append(field)
@@ -1056,6 +1099,7 @@ def audit(process,pi_docs,tces,roles,domains,domain_rule=None,state_invariants=N
                     else 'nullable-string-null-partition/v1' if partition_kinds=={'nullable_string_null'}
                     else 'nullable-reference-equality-partition/v1' if partition_kinds=={'nullable_ref_equality'}
                     else 'sequence-length-literal-partition/v1' if partition_kinds=={'sequence_length'}
+                    else 'sequence-length-finite-index-partition/v1' if partition_kinds=={'sequence_length_finite_index'}
                     else 'utf16-length-literal-partition/v1' if partition_kinds=={'utf16_length'}
                     else 'rational-literal-order-partition/v1' if partition_kinds=={'rational'}
                     else 'real-literal-order-partition/v1' if partition_kinds=={'real'}
