@@ -371,6 +371,7 @@ Effectの `target = expression` は命令ではない。左辺が最終的に成
 | record項目参照 | `record_get(r, "key")` | `項目参照(r, "key")` |
 | 有限添字総和 | `sum_indices(s, "i", zero, expression)` | `添字総和(s, "i", zero, expression)` |
 | 有限添字最小・最大 | `min_indices(s, "i", expression)` / `max_indices(s, "i", expression)` | `添字最小(s, "i", expression)` / `添字最大(s, "i", expression)` |
+| 条件付き添字内包 | `filter_map_indices(s, "i", predicate, expression)` | `添字内包(s, "i", predicate, expression)` |
 | 有限添字全称 | `all_indices(s, "i", predicate)` | `添字全称(s, "i", predicate)` |
 | 有限添字存在 | `any_indices(s, "i", predicate)` | `添字存在(s, "i", predicate)` |
 | 有限許容結果関係（出力Effect専用） | `result_where("Domain", "r", predicate)` | `結果関係("Domain", "r", predicate)` |
@@ -397,6 +398,8 @@ Effectの `target = expression` は命令ではない。左辺が最終的に成
 `output.x = result_where("integer[0..3]", "r", local.r <= 2)` は単一の値を計算する式ではなく、候補Domain内でpredicateが真となる全結果を許容する出力Effectである。候補Domainは出力先Domainとは別に明示し、出力先の範囲外を暗黙に除外しない。局所変数は関係の本体内に限る。現行の有限fragmentでは、各有効入力に少なくとも一つの許容結果が存在し、すべての許容結果が出力先Domainに包含されることを全候補の列挙で証明する。1 Outcomeにつき1出力関係を許し、他のEffectと同一評価断面を維持する。通常の式・Guard・DomainRuleに関係自体を埋め込まず、未対応の入れ子束縛・外部呼出・非有限Domainは未証明又は記法検査で拒否する。検証器の列挙上限は製品の仕様上限ではない。
 
 `all_indices(s, "i", predicate)`／`any_indices(s, "i", predicate)` は同じ有効添字範囲における全称／存在量化である。本体は全有効添字で定義されたboolean式とし、空列の全称は真、存在は偽。異なる局所名での入れ子の量化は可とし、外側の局所名を参照できる。同名の束縛・宣言済みFieldとの衝突・未束縛参照を禁止する。対応する本体はboolean値・安全な射影・厳密整数/有理数の比較・boolean論理式・対応する入れ子の量化。現行fragmentではDomainRule呼出、総和との入れ子、非有限精度を伴う比較の一般証明を扱わない。全域性の証明と、量化結果に依存するGuardの網羅性・排他性・到達性の証明は別である。
+
+`filter_map_indices(s, "i", predicate, expression)` は列sの有効添字を昇順に対応させ、predicateが真となる添字だけのexpression値を元の添字順で列にする。predicateは全有効添字で定義されたboolean式、expressionはpredicate成立時に全域であり代入先列の要素Domainに含まれる必要がある。空列・選択なしの結果は空列。局所束縛はpredicateとexpressionの内部に限り、predicate内の異名の入れ子量化を許す。製品の反復アルゴリズムを指定しない。
 
 列末尾追加は既存順序と全要素を保持し、要素xを末尾に1個追加する。列位置交換は0始まりの整数位置i,jが共に範囲内ならその2要素のみを交換し、どちらかが範囲外なら列全体を変更しない。同じ位置の交換も不変。列要素の項目更新は範囲内の位置iにあるrecordの宣言済み必須member一つのみを更新し、範囲外では不変。いずれも元の値を変更せず、新しい列値を表す。IDの一意性、採番、選択位置と業務IDの対応、追加上限等はこの演算の保証ではない。
 

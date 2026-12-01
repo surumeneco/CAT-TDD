@@ -379,7 +379,7 @@ def _sum_domain(expr,fields,guard):
     pending=[body]
     while pending:
         node=pending.pop()
-        if node.get('op') in ('call','sum-indices','all-indices','any-indices','min-indices','max-indices','result-where'):return None
+        if node.get('op') in ('call','sum-indices','all-indices','any-indices','min-indices','max-indices','result-where','filter-map-indices'):return None
         pending.extend(node.get('args',[]))
     if set(identity)=={'literal'} and type(identity['literal']) is int and identity['literal']==0:kind='integer'
     elif (identity.get('op')=='rational' and identity.get('args')==[{'literal':0},{'literal':1}]
@@ -408,7 +408,7 @@ def _extreme_domain(expr,fields,guard):
     pending=[body]
     while pending:
         node=pending.pop()
-        if node.get('op') in ('call','sum-indices','all-indices','any-indices','min-indices','max-indices','result-where'):return None
+        if node.get('op') in ('call','sum-indices','all-indices','any-indices','min-indices','max-indices','result-where','filter-map-indices'):return None
         pending.extend(node.get('args',[]))
     size={'op':'length','args':[source]}
     scoped={**fields,local:{'id':local,'role':'state','presence':'required','domain':{'type':'integer','min':0}}}
@@ -434,7 +434,7 @@ def _quantified_domain(expr,fields,guard):
     pending=[body]
     while pending:
         node=pending.pop()
-        if node.get('op') in ('call','sum-indices','min-indices','max-indices','result-where'):return None
+        if node.get('op') in ('call','sum-indices','min-indices','max-indices','result-where','filter-map-indices'):return None
         pending.extend(node.get('args',[]))
     scoped={**fields,local:{'id':local,'role':'state','presence':'required','domain':{'type':'integer','min':0}}}
     premise={'op':'and','args':[guard or {'literal':True},nonempty,{'op':'gt','args':[size,{'ref':local}]}]}
@@ -472,6 +472,40 @@ def _index_predicate(expr,fields,guard):
     return False
 
 
+def _filter_map_proof(expr,target,fields,guard):
+    if set(expr)!={'op','args'} or expr.get('op')!='filter-map-indices' or len(expr.get('args',[]))!=4:return False
+    source,name,predicate,body=expr['args']
+    if set(name)!={'literal'} or type(name['literal']) is not str or not name['literal'].isidentifier():return False
+    local='local.'+name['literal']
+    if local in fields:return False
+    if set(source)=={'ref'}:
+        f=fields.get(source['ref'],{})
+        if f.get('role') not in ('input','state','observation') or f.get('presence','required')!='required':return False
+    elif source.get('op')!='member':return False
+    size={'op':'length','args':[source]};nonempty={'op':'gt','args':[size,{'literal':0}]}
+    if _indexed_element({'op':'sequence-at','args':[source,{'literal':0}]},fields,nonempty) is None:return False
+    scoped={**fields,local:{'id':local,'role':'state','presence':'required','domain':{'type':'integer','min':0}}}
+    premise={'op':'and','args':[guard or {'literal':True},nonempty,{'op':'gt','args':[size,{'ref':local}]}]}
+    if not _index_predicate(predicate,scoped,premise):return False
+    pending=[body]
+    while pending:
+        n=pending.pop()
+        if n.get('op') in ('call','result-where','filter-map-indices','sum-indices','min-indices','max-indices','all-indices','any-indices'):return False
+        pending.extend(n.get('args',[]))
+    active={'op':'and','args':[premise,predicate]}
+    def fits(domain):
+        while domain.get('type')=='reference' and domain.get('resolved'):domain=domain['of']
+        if domain.get('type')=='union':return any(fits(v) for v in domain['variants'])
+        if domain.get('type')!='sequence':return False
+        element=domain['element']
+        if set(body)=={'literal'}:return types.contains(element,body['literal'])
+        if set(body)=={'ref'}:
+            f=scoped.get(body['ref'],{})
+            return f.get('role') in ('input','state','observation') and subtyping.subset(f['domain'],element) is True
+        return _symbolic(body,element,scoped,active) is True
+    return fits(target)
+
+
 def _symbolic(expr, target, fields, guard=None):
     """An independent sufficient condition for exact integer/Set closure."""
     exact=_exact_arithmetic(expr,fields,guard)
@@ -480,6 +514,7 @@ def _symbolic(expr, target, fields, guard=None):
     if numeric_domain is not None and subtyping.subset(numeric_domain,target) is True:return True
     op=expr.get('op')
     args=expr.get('args',[])
+    if op=='filter-map-indices':return _filter_map_proof(expr,target,fields,guard)
     if op in ('all-indices','any-indices'):
         d=_quantified_domain(expr,fields,guard)
         return d is not None and subtyping.subset(d,target) is True
@@ -528,6 +563,7 @@ def _symbolic(expr, target, fields, guard=None):
         if exact is not None:return subtyping.subset(exact,domain) is True
         numeric_domain=_independent_numeric_domain(node,fields,guard)
         if numeric_domain is not None and subtyping.subset(numeric_domain,domain) is True:return True
+        if node.get('op')=='filter-map-indices':return _filter_map_proof(node,domain,fields,guard)
         if node.get('op') in ('all-indices','any-indices'):
             d=_quantified_domain(node,fields,guard)
             return d is not None and subtyping.subset(d,domain) is True
