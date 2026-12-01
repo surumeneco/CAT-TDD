@@ -99,10 +99,61 @@ def _exact_arithmetic(expr, fields, guard):
     return {'type':result[0]} if result and result[1] else None
 
 
+def _independent_numeric_domain(expr,fields,guard):
+    """Reconstruct numeric leaves and Guard implications from Source AST."""
+    from catlib import semantic_numeric_range as nr
+    def bounds(node,domain):
+        kind=domain.get('type')
+        if kind not in ('real','integer'):return None
+        lower=[domain['min']] if 'min' in domain else []
+        upper=[domain['max']] if 'max' in domain else []
+        def visit(clause):
+            op=clause.get('op');parts=clause.get('args',[])
+            if op=='and':
+                for child in parts:visit(child)
+            elif op in ('eq','lt','le','gt','ge') and len(parts)==2:
+                for index in (0,1):
+                    if parts[index]!=node:continue
+                    other=parts[1-index]
+                    if set(other)!={'literal'} or not nr.numeric(other['literal']):continue
+                    v=other['literal']
+                    if kind=='integer' and type(v) is not int:continue
+                    if op=='eq':lower.append(v);upper.append(v)
+                    elif (op in ('gt','ge')) != bool(index):lower.append(v)
+                    else:upper.append(v)
+        visit(guard or {})
+        return nr.interval(kind,max(lower),min(upper)) if lower and upper else None
+    def derive(node):
+        if set(node)=={'literal'}:
+            v=node['literal'];return nr.interval('integer' if type(v) is int else 'real',v,v)
+        if set(node)=={'ref'}:
+            source=fields.get(node['ref'],{})
+            if source.get('role') not in ('input','state','observation'):return None
+            return bounds(node,source['domain'])
+        op=node.get('op');args=node.get('args',[])
+        if op=='member':
+            if len(args)!=2 or set(args[0])!={'ref'} or set(args[1])!={'literal'}:return None
+            f=fields.get(args[0]['ref'],{})
+            if f.get('role')!='input' or f.get('presence','required')!='required':return None
+            d=f['domain']
+            while d.get('type')=='reference' and d.get('resolved'):d=d['of']
+            if d.get('type')!='record' or not d.get('resolved'):return None
+            matched=[m for m in d['fields'] if m['id']==args[1]['literal'] and m['presence']=='required']
+            if len(matched)!=1:return None
+            d=matched[0]['domain']
+            while d.get('type')=='reference' and d.get('resolved'):d=d['of']
+            return bounds(node,d)
+        if op=='div' and (len(args)!=2 or set(args[1])!={'literal'}):return None
+        return nr.combine(op,[derive(a) for a in args])
+    return nr.as_domain(derive(expr))
+
+
 def _symbolic(expr, target, fields, guard=None):
     """An independent sufficient condition for exact integer/Set closure."""
     exact=_exact_arithmetic(expr,fields,guard)
     if exact is not None:return subtyping.subset(exact,target) is True
+    numeric_domain=_independent_numeric_domain(expr,fields,guard)
+    if numeric_domain is not None and subtyping.subset(numeric_domain,target) is True:return True
     op=expr.get('op')
     args=expr.get('args',[])
     if op=='utf16-length' and isinstance(args,list) and len(args)==1 and set(args[0])=={'ref'}:
@@ -136,6 +187,8 @@ def _symbolic(expr, target, fields, guard=None):
             return source.get('role') in ('input','state','observation') and subtyping.subset(source['domain'],domain) is True
         exact=_exact_arithmetic(node,fields,guard)
         if exact is not None:return subtyping.subset(exact,domain) is True
+        numeric_domain=_independent_numeric_domain(node,fields,guard)
+        if numeric_domain is not None and subtyping.subset(numeric_domain,domain) is True:return True
         if node.get('op')!='record-value':return False
         while domain.get('type')=='reference' and domain.get('resolved'):domain=domain['of']
         if domain.get('type')=='union':
