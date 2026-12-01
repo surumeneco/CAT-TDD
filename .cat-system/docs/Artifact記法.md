@@ -356,6 +356,7 @@ Effectの `target = expression` は命令ではない。左辺が最終的に成
 | 比較 | `==`, `!=`, `<`, `<=`, `>`, `>=` | 同左 |
 | 算術 | `+`, `-`, `*`, `/` | 同左 |
 | 長さ | `length(x)` | `長さ(x)` |
+| UTF-16 code unit長 | `utf16_length(s)` | `UTF16長(s)` |
 | 整数化 | `to_int(x)` | `整数化(x)` |
 | 連結 | `concat(a, b)` | `連結(a, b)` |
 | 集合追加 | `set_add(s, x)` | `集合追加(s, x)` |
@@ -364,6 +365,8 @@ Effectの `target = expression` は命令ではない。左辺が最終的に成
 | 列末尾追加 | `sequence_append(s, x)` | `列追加(s, x)` |
 | 列位置交換 | `sequence_swap(s, i, j)` | `列交換(s, i, j)` |
 | 列要素の項目更新 | `sequence_replace_member(s, i, "key", x)` | `列項目更新(s, i, "key", x)` |
+
+`length` の文字列長は従来どおりcode point数であり、bytes/sequence/setでは要素数を表す。`utf16_length` は文字列専用で、U+FFFF以下（受理されている孤立surrogateを含む）は1、U+10000以上は2として合計した非負整数を返す。原文の正規化、trim、書記素数、UTF-8 byte数とは別である。文字列の受理・搬送・正規化の契約自体は変更しない。
 
 レコード値のkeyは重複のない文字列literalとし、宣言済み閉じたrecordの必須・任意・不在・undefinedを区別する。値にliteral、直接参照等の仕様式を置ける。
 

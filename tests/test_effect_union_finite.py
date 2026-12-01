@@ -50,6 +50,19 @@ class FiniteEffectUnion(unittest.TestCase):
             with self.assertRaisesRegex(Blocked,'Domain inclusion unproved'):
                 load(p,pi,tce,allow_draft=True,allow_partial=True)
 
+    def test_nullable_guard_whole_union_agrees_with_compiler(self):
+        from cat_compile_v2 import _effect_totality_checks
+        from catlib.semantic_types import parse
+        fields={'input.number':{'id':'input.number','role':'input','presence':'required','domain':parse('nullable<integer[0..9]>')},
+                'output.result':{'id':'output.result','role':'output','domain':parse('union<record<value:integer[0..4]>,record<value:integer[5..9]>>')}}
+        write={'target':'output.result','expr':parse_expr_text('{"value":input.number}')}
+        for guard,expected in [('input.number != null',True),('true',False),('input.number != null or true',False)]:
+            with self.subTest(guard=guard):
+                rule={'id':'test','source_artifact':'test','trigger':'test','when':parse_expr_text(guard),'allowed':[{'write':[write]}]}
+                checks=_effect_totality_checks([rule],fields,{})
+                self.assertEqual(next(iter(checks.values()))['result']=='proved',expected)
+                self.assertEqual(_certifies(rule,write,fields,{}, {'input.number':'required'}),expected)
+
     def test_independent_refuses_missing_value(self):
         with tempfile.TemporaryDirectory() as td:
             p,pi,tce=self.fixture(Path(td))

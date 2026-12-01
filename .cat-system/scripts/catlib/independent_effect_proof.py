@@ -61,6 +61,11 @@ def _symbolic(expr, target, fields):
     """An independent sufficient condition for exact integer/Set closure."""
     op=expr.get('op')
     args=expr.get('args',[])
+    if op=='utf16-length' and isinstance(args,list) and len(args)==1 and set(args[0])=={'ref'}:
+        source=fields.get(args[0]['ref'],{})
+        return (source.get('role') in ('input','state','observation')
+                and source.get('domain',{}).get('type')=='string'
+                and subtyping.subset({'type':'integer','min':0},target) is True)
     if op=='add' and isinstance(args,list) and len(args)>=2:
         bounds=[]
         for arg in args:
@@ -184,6 +189,11 @@ def _integer_guard_domain(domain,guard,ref):
     return {'type':'integer',**({'min':max(lower)} if lower else {}),**({'max':min(upper)} if upper else {})}
 
 
+def _guard_domain(domain,guard,ref):
+    if domain.get("type")=="nullable" and _nonnull_on_true(guard,ref):
+        return domain["of"]
+    return _integer_guard_domain(domain,guard,ref)
+
 def _certifies(rule,write,fields,definitions,presence_map,limit=4096):
     target=fields.get(write.get('target'))
     expr=write.get('expr')
@@ -223,11 +233,11 @@ def _certifies(rule,write,fields,definitions,presence_map,limit=4096):
             from catlib.semantic_collection_relation import operator_domain
             source=operator_domain(expr,fields)
             return source is not None and subtyping.subset(source,domain) is True
-        guarded={ref:{**field,'domain':_integer_guard_domain(field['domain'],rule['when'],ref)} for ref,field in fields.items()}
+        guarded={ref:{**field,'domain':_guard_domain(field['domain'],rule['when'],ref)} for ref,field in fields.items()}
         if _symbolic(expr,domain,guarded):return True
         dimensions=[]
         for ref in refs:
-            values=types.finite_values(_integer_guard_domain(fields[ref]['domain'],rule['when'],ref),max_values=limit)
+            values=types.finite_values(_guard_domain(fields[ref]['domain'],rule['when'],ref),max_values=limit)
             if values is None or not values:return False
             dimensions.append(values)
         if math.prod(map(len,dimensions))>limit:return False

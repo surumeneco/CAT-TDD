@@ -44,7 +44,7 @@ CODE = re.compile(r'(?ms)^```cat-machine\s*\n(.*?)\n```\s*$')
 INT = re.compile(r'^[+-]?(?:0|[1-9][0-9]*)$')
 SAFE_INT = 9007199254740991
 OPS = {'eq','ne','lt','le','gt','ge','and','or','not','add','sub','mul',
-       'div','floor','abs','length','concat','to-int','set-add','set-remove','sequence-append','sequence-swap','sequence-replace-member','record-value','call',
+       'div','floor','abs','length','utf16-length','concat','to-int','set-add','set-remove','sequence-append','sequence-swap','sequence-replace-member','record-value','call',
        'is-missing','is-undefined','is-present','member','filter-by','stable-sort-by'}
 
 _PRESENT_GUARD_VALUE=object()
@@ -248,7 +248,7 @@ def parse_domain_text(text):
 def _normalize_expr_language(text):
     """Translate language aliases token-wise without modifying quoted strings."""
     aliases={'真':'True','偽':'False','なし':'None','かつ':'and','または':'or',
-             '長さ':'length','整数化':'to_int','連結':'concat','集合追加':'set_add','集合削除':'set_remove','列追加':'sequence_append','列交換':'sequence_swap','列項目更新':'sequence_replace_member','否定':'not_fn'}
+             '長さ':'length','UTF16長':'utf16_length','整数化':'to_int','連結':'concat','集合追加':'set_add','集合削除':'set_remove','列追加':'sequence_append','列交換':'sequence_swap','列項目更新':'sequence_replace_member','否定':'not_fn'}
     try:
         tokens=[]
         for tok in tokenize.generate_tokens(io.StringIO(text).readline):
@@ -273,7 +273,7 @@ def parse_expr_text(text, params=()):
     text=_normalize_expr_language(_unquote_code(text))
     try:root=ast.parse(text,mode='eval').body
     except SyntaxError as exc:raise Blocked('invalid CAT expression '+repr(text)) from exc
-    builtin={'length':'length','len':'length','abs':'abs','floor':'floor','to_int':'to-int',
+    builtin={'length':'length','len':'length','utf16_length':'utf16-length','abs':'abs','floor':'floor','to_int':'to-int',
              'concat':'concat','set_add':'set-add','set_remove':'set-remove','sequence_append':'sequence-append','sequence_swap':'sequence-swap','sequence_replace_member':'sequence-replace-member','not_fn':'not',
              'is_missing':'is-missing','is_undefined':'is-undefined','is_present':'is-present',
              'filter_by':'filter-by','stable_sort_by':'stable-sort-by'}
@@ -760,7 +760,7 @@ def inspect_expr(expr, fields, definitions, params=(), stack=()):
         types=[inspect_expr(a,fields,definitions,params,stack) for a in args]
         return inspect_expr(defi['body'],fields,definitions,dict(zip(defi['params'],types)),stack+(name,))
     check_keys(expr,['op','args'],where='operator expression')
-    arity={'not':1,'floor':1,'abs':1,'length':1,'to-int':1,'set-add':2,'set-remove':2,'sequence-append':2,'sequence-swap':3,'sequence-replace-member':4}
+    arity={'not':1,'floor':1,'abs':1,'length':1,'utf16-length':1,'to-int':1,'set-add':2,'set-remove':2,'sequence-append':2,'sequence-swap':3,'sequence-replace-member':4}
     if op in arity:require(len(args)==arity[op],f'{op} needs {arity[op]} args')
     elif op in ('and','or','concat','add','mul'):require(len(args)>=2,op+' needs >=2 args')
     else:require(len(args)==2,op+' needs exactly 2 args')
@@ -797,6 +797,7 @@ def inspect_expr(expr, fields, definitions, params=(), stack=()):
     if op=='floor':types_are({'integer','real'});return 'integer'
     if op=='abs':types_are({'integer','real'});return types[0]
     if op=='length':types_are({'string','set','sequence','bytes'});return 'integer'
+    if op=='utf16-length':types_are({'string'});return 'integer'
     if op=='concat':types_are({'string'});return 'string'
     if op in ('set-add','set-remove'):
         require(types[0] in ('set','parameter') and types[1] in ('string','integer','record','parameter'),
@@ -976,6 +977,9 @@ def eval_expr(expr, env, definitions, params=None):
         if op=='floor':import math;return math.floor(xs[0])
         if op=='abs':return abs(xs[0])
         if op=='length':return len(xs[0])
+        if op=='utf16-length':
+            require(len(xs)==1 and type(xs[0]) is str,'utf16-length requires one string')
+            return sum(2 if ord(ch)>0xffff else 1 for ch in xs[0])
         if op=='to-int':
             require(safe_integer_text(xs[0]),'to-int requires safe canonical signed-integer string')
             return int(xs[0])
@@ -1117,6 +1121,11 @@ def _symbolic_effect_containment(expr, target_domain, fields):
     """
     op=expr.get('op')
     args=expr.get('args',[])
+    if op=='utf16-length' and len(args)==1 and set(args[0])=={'ref'}:
+        source=fields.get(args[0]['ref'],{})
+        if source.get('role') in ('input','state','observation') and source.get('domain',{}).get('type')=='string':
+            return semantic_subtyping.subset({'type':'integer','min':0},target_domain) is True
+        return None
     if op in collection_relation.OPERATORS:
         domain=collection_relation.operator_domain(expr,fields)
         return domain is not None and semantic_subtyping.subset(domain,target_domain) is True
@@ -2403,6 +2412,11 @@ def load(process_path,pi_path,tce_path,domain_path=None,allow_draft=False,common
                 if values is not None:
                     partition_fields.append(field_id)
                     partition_kinds.add('sequence_length')
+            if values is None and (field_id not in input_presence or input_presence[field_id]=='required'):
+                values=semantic_interval_partition.utf16_length_values(field['domain'],field_id,predicates)
+                if values is not None:
+                    partition_fields.append(field_id)
+                    partition_kinds.add('utf16_length')
             if values is None and input_presence.get(field_id)=='optional':
                 present=semantic_interval_partition.integer_partition_values(
                     field['domain'],field_id,predicates,allow_presence=True)
@@ -2524,6 +2538,7 @@ def load(process_path,pi_path,tce_path,domain_path=None,allow_draft=False,common
                     else 'nullable-string-null-partition/v1' if partition_kinds=={'nullable_string_null'}
                     else 'nullable-reference-equality-partition/v1' if partition_kinds=={'nullable_ref_equality'}
                     else 'sequence-length-literal-partition/v1' if partition_kinds=={'sequence_length'}
+                    else 'utf16-length-literal-partition/v1' if partition_kinds=={'utf16_length'}
                     else 'real-literal-order-partition/v1' if partition_kinds=={'real'}
                     else 'real-reference-order-partition/v1' if partition_kinds=={'real_ref_range'}
                     else 'two-reference-linear-order-partition/v1' if partition_kinds=={'linear_order'}
@@ -3127,6 +3142,8 @@ def selection_vectors(model, strategy='rule-witness/v1'):
                 values=semantic_interval_partition.real_partition_values(field['domain'],field_id,predicates,allow_unused=True)
             if values is None and (field_id not in presence or presence[field_id]=='required'):
                 values=semantic_interval_partition.sequence_length_values(field['domain'],field_id,predicates)
+            if values is None and (field_id not in presence or presence[field_id]=='required'):
+                values=semantic_interval_partition.utf16_length_values(field['domain'],field_id,predicates)
             if values is None and presence.get(field_id)=='optional':
                 present=semantic_interval_partition.integer_partition_values(
                     field['domain'],field_id,predicates,allow_unused=True,allow_presence=True)
@@ -3492,8 +3509,8 @@ def format_expr(expr, params=(), language='en'):
     if op=='not':return ('否定('+args[0]+')') if language=='ja' else '(not '+args[0]+')'
     if op in ('is-missing','is-undefined','is-present'):
         return op.replace('-','_')+'('+args[0]+')'
-    funcs_en={'floor':'floor','abs':'abs','length':'length','concat':'concat','to-int':'to_int','set-add':'set_add','set-remove':'set_remove','sequence-append':'sequence_append','sequence-swap':'sequence_swap','sequence-replace-member':'sequence_replace_member'}
-    funcs_ja={'floor':'floor','abs':'abs','length':'長さ','concat':'連結','to-int':'整数化','set-add':'集合追加','set-remove':'集合削除','sequence-append':'列追加','sequence-swap':'列交換','sequence-replace-member':'列項目更新'}
+    funcs_en={'floor':'floor','abs':'abs','length':'length','utf16-length':'utf16_length','concat':'concat','to-int':'to_int','set-add':'set_add','set-remove':'set_remove','sequence-append':'sequence_append','sequence-swap':'sequence_swap','sequence-replace-member':'sequence_replace_member'}
+    funcs_ja={'floor':'floor','abs':'abs','length':'長さ','utf16-length':'UTF16長','concat':'連結','to-int':'整数化','set-add':'集合追加','set-remove':'集合削除','sequence-append':'列追加','sequence-swap':'列交換','sequence-replace-member':'列項目更新'}
     if op=='call':return expr['name']+'('+', '.join(args)+')'
     if op in collection_relation.OPERATORS:return op.replace('-','_')+'('+', '.join(args)+')'
     funcs=funcs_ja if language=='ja' else funcs_en
