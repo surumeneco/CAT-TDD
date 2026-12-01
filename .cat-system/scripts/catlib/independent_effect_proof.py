@@ -126,6 +126,10 @@ def _exact_arithmetic(expr, fields, guard):
             kind=d.get('type') if d else None
             return (kind,kind=='rational') if kind in ('integer','rational') else None
         if op=='mod':return ('integer',False) if _positive_modulo(node,fields,guard) is not None else None
+        if op in ('sequence-at','sum-indices'):
+            d=_indexed_element(node,fields,guard) if op=='sequence-at' else _sum_domain(node,fields,guard)
+            kind=d.get('type') if d else None
+            return (kind,kind=='rational') if kind in ('integer','rational') else None
         facts=[derive(x) for x in children]
         if not facts or None in facts:return None
         kinds,flags=zip(*facts);q='rational' in kinds
@@ -284,6 +288,7 @@ def _integer_term(term,fields,guard):
         d=_indexed_element(term,fields,guard)
         return d is not None and d.get('type')=='integer'
     if op=='mod':return _positive_modulo(term,fields,guard) is not None
+    if op=='sum-indices':return _sum_domain(term,fields,guard)=={'type':'integer'}
     if op=='length' and len(args)==1:
         child=args[0]
         if set(child)=={'ref'}:
@@ -352,6 +357,38 @@ def _record_projection(expr,fields,guard):
     return result
 
 
+def _sum_domain(expr,fields,guard):
+    if set(expr)!={'op','args'} or expr.get('op')!='sum-indices' or len(expr.get('args',[]))!=4:return None
+    source,name,identity,body=expr['args']
+    if set(name)!={'literal'} or type(name['literal']) is not str or not name['literal'].isidentifier():return None
+    local='local.'+name['literal']
+    if local in fields:return None
+    if set(source)=={'ref'}:
+        field=fields.get(source['ref'],{})
+        if field.get('role') not in ('input','state','observation') or field.get('presence','required')!='required':return None
+    elif source.get('op')!='member':return None
+    # Prove that the declared sequence is a readable resolved sequence by
+    # independently checking a synthetic valid index under the nonempty premise.
+    size={'op':'length','args':[source]}
+    nonempty={'op':'gt','args':[size,{'literal':0}]}
+    if _indexed_element({'op':'sequence-at','args':[source,{'literal':0}]},fields,nonempty) is None:return None
+    pending=[body]
+    while pending:
+        node=pending.pop()
+        if node.get('op') in ('call','sum-indices'):return None
+        pending.extend(node.get('args',[]))
+    if set(identity)=={'literal'} and type(identity['literal']) is int and identity['literal']==0:kind='integer'
+    elif (identity.get('op')=='rational' and identity.get('args')==[{'literal':0},{'literal':1}]
+          and all(type(a['literal']) is int for a in identity['args'])):kind='rational'
+    else:return None
+    scoped=dict(fields)
+    scoped[local]={'id':local,'role':'state','presence':'required','domain':{'type':'integer','min':0}}
+    premise={'op':'and','args':[guard or {'literal':True},nonempty,{'op':'gt','args':[size,{'ref':local}]}]}
+    if kind=='integer' and _integer_term(body,scoped,premise):return {'type':'integer'}
+    if kind=='rational' and _exact_arithmetic(body,scoped,premise)=={'type':'rational'}:return {'type':'rational'}
+    return None
+
+
 def _symbolic(expr, target, fields, guard=None):
     """An independent sufficient condition for exact integer/Set closure."""
     exact=_exact_arithmetic(expr,fields,guard)
@@ -360,8 +397,8 @@ def _symbolic(expr, target, fields, guard=None):
     if numeric_domain is not None and subtyping.subset(numeric_domain,target) is True:return True
     op=expr.get('op')
     args=expr.get('args',[])
-    if op=='mod':
-        d=_positive_modulo(expr,fields,guard)
+    if op in ('mod','sum-indices'):
+        d=(_positive_modulo(expr,fields,guard) if op=='mod' else _sum_domain(expr,fields,guard))
         return d is not None and subtyping.subset(d,target) is True
     if op=='record-get':
         domain=_record_projection(expr,fields,guard)
@@ -402,8 +439,8 @@ def _symbolic(expr, target, fields, guard=None):
         if exact is not None:return subtyping.subset(exact,domain) is True
         numeric_domain=_independent_numeric_domain(node,fields,guard)
         if numeric_domain is not None and subtyping.subset(numeric_domain,domain) is True:return True
-        if node.get('op')=='mod':
-            d=_positive_modulo(node,fields,guard)
+        if node.get('op') in ('mod','sum-indices'):
+            d=(_positive_modulo(node,fields,guard) if node['op']=='mod' else _sum_domain(node,fields,guard))
             return d is not None and subtyping.subset(d,domain) is True
         if node.get('op')=='record-get':
             projected=_record_projection(node,fields,guard)

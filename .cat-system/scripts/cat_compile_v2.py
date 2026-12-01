@@ -46,7 +46,7 @@ INT = re.compile(r'^[+-]?(?:0|[1-9][0-9]*)$')
 SAFE_INT = 9007199254740991
 OPS = {'eq','ne','lt','le','gt','ge','and','or','not','add','sub','mul',
        'div','mod','rational','floor','abs','length','utf16-length','concat','to-int','set-add','set-remove','sequence-at','sequence-append','sequence-swap','sequence-replace-member','record-value','call',
-       'is-missing','is-undefined','is-present','member','record-get','filter-by','stable-sort-by'}
+       'is-missing','is-undefined','is-present','member','record-get','filter-by','stable-sort-by','sum-indices'}
 
 _PRESENT_GUARD_VALUE=object()
 
@@ -251,7 +251,7 @@ def parse_domain_text(text):
 def _normalize_expr_language(text):
     """Translate language aliases token-wise without modifying quoted strings."""
     aliases={'真':'True','偽':'False','なし':'None','かつ':'and','または':'or',
-             '有理数':'rational','長さ':'length','UTF16長':'utf16_length','整数化':'to_int','連結':'concat','集合追加':'set_add','集合削除':'set_remove','列参照':'sequence_at','項目参照':'record_get','列追加':'sequence_append','列交換':'sequence_swap','列項目更新':'sequence_replace_member','否定':'not_fn'}
+             '有理数':'rational','長さ':'length','UTF16長':'utf16_length','整数化':'to_int','連結':'concat','集合追加':'set_add','集合削除':'set_remove','列参照':'sequence_at','項目参照':'record_get','添字総和':'sum_indices','列追加':'sequence_append','列交換':'sequence_swap','列項目更新':'sequence_replace_member','否定':'not_fn'}
     try:
         tokens=[]
         for tok in tokenize.generate_tokens(io.StringIO(text).readline):
@@ -279,7 +279,7 @@ def parse_expr_text(text, params=()):
     builtin={'rational':'rational','length':'length','len':'length','utf16_length':'utf16-length','abs':'abs','floor':'floor','to_int':'to-int',
              'concat':'concat','set_add':'set-add','set_remove':'set-remove','sequence_at':'sequence-at','record_get':'record-get','sequence_append':'sequence-append','sequence_swap':'sequence-swap','sequence_replace_member':'sequence-replace-member','not_fn':'not',
              'is_missing':'is-missing','is_undefined':'is-undefined','is_present':'is-present',
-             'filter_by':'filter-by','stable_sort_by':'stable-sort-by'}
+             'filter_by':'filter-by','stable_sort_by':'stable-sort-by','sum_indices':'sum-indices'}
     compare={ast.Eq:'eq',ast.NotEq:'ne',ast.Lt:'lt',ast.LtE:'le',ast.Gt:'gt',ast.GtE:'ge'}
     binary={ast.Add:'add',ast.Sub:'sub',ast.Mult:'mul',ast.Div:'div',ast.Mod:'mod'}
     def cv(n):
@@ -721,6 +721,54 @@ def _comparison_value_refs(expr, definitions):
     return set().union(*(_comparison_value_refs(a,definitions) for a in expr.get('args',[])))
 
 
+def _sum_indices_scope(expr,fields):
+    args=expr.get('args',[])
+    require(set(expr)=={'op','args'} and expr.get('op')=='sum-indices' and len(args)==4,
+            'sum_indices needs sequence, local name, exact zero, body')
+    source,name,zero,body=args
+    require(set(name)=={'literal'} and type(name['literal']) is str and name['literal'].isidentifier(),
+            'sum_indices needs a simple local name literal')
+    key='local.'+name['literal']
+    require(key not in fields,'sum_indices local name collides with a declared field')
+    if set(source)=={'ref'}:
+        field=fields.get(source['ref'],{})
+        require(field.get('role') in ('input','state','observation') and field.get('presence','required')=='required',
+                'sum_indices requires a readable required sequence')
+        domain=field['domain']
+    else:
+        require(source.get('op')=='member','sum_indices requires a direct sequence or required record member')
+        domain=_member_domain(source,fields)
+    require(domain.get('type')=='sequence' and not _unresolved_domain(domain),'sum_indices requires a resolved sequence')
+    if set(zero)=={'literal'} and type(zero['literal']) is int and zero['literal']==0:
+        kind='integer'
+    elif (zero.get('op')=='rational' and zero.get('args')==[{'literal':0},{'literal':1}]
+          and all(type(a['literal']) is int for a in zero['args'])):
+        kind='rational'
+    else:raise Blocked('sum_indices identity must be 0 or rational(0,1)')
+    def safe_scope(node):
+        return (node.get('op') not in ('call','sum-indices') and
+                all(safe_scope(a) for a in node.get('args',[])))
+    require(safe_scope(body),'nested binders and DomainRule calls in sum_indices are unsupported')
+    scoped={**fields,key:{'id':key,'role':'state','domain':{'type':'integer','min':0},'presence':'required'}}
+    length={'op':'length','args':[source]}
+    local_guard={'op':'and','args':[{'op':'lt','args':[{'ref':key},length]},
+                                    {'op':'gt','args':[length,{'literal':0}]}]}
+    return kind,body,scoped,local_guard
+
+
+def _sum_indices_domain(expr,fields,guard):
+    try:
+        kind,body,scoped,local_guard=_sum_indices_scope(expr,fields)
+        if inspect_expr(body,scoped,{})!=kind:return None
+        active={'op':'and','args':[guard or {'literal':True},local_guard]}
+        # Each index is in range for this specific sequence. Exact addition is
+        # closed on the unbounded integer/rational Domain, including empty sum.
+        if kind=='integer' and _integer_term_total(body,scoped,active):return {'type':'integer'}
+        if kind=='rational' and _rational_expression_domain(body,scoped,active)=={'type':'rational'}:return {'type':'rational'}
+    except (Blocked,KeyError,TypeError,ValueError):pass
+    return None
+
+
 def inspect_expr(expr, fields, definitions, params=(), stack=()):
     """Conservative AST type checker; unsupported conversions fail, never coerce."""
     require(isinstance(expr,dict),'expression must be AST object')
@@ -743,6 +791,10 @@ def inspect_expr(expr, fields, definitions, params=(), stack=()):
     check_keys(expr,['op','args'],['name'],where='operator expression')
     op=expr['op']; require(op in OPS,'unsupported operator '+str(op))
     args=expr['args']; require(isinstance(args,list),'operator args must be array')
+    if op=='sum-indices':
+        kind,body,scoped,_=_sum_indices_scope(expr,fields)
+        require(inspect_expr(body,scoped,definitions,params,stack)==kind,'sum_indices body and zero must have the same exact numeric type')
+        return kind
     if op=='member':return _member_domain(expr,fields)['type']
     if op=='record-get':
         domain=_record_get_domain(expr,fields)
@@ -948,6 +1000,19 @@ def eval_expr(expr, env, definitions, params=None):
                 'ordinary expression reads missing/undefined field '+v)
         return deepcopy(env[v])
     op=expr['op']
+    if op=='sum-indices':
+        source,name,zero,body=expr['args']
+        sequence=eval_expr(source,env,definitions,params)
+        require(type(sequence) is list,'sum_indices requires a sequence')
+        total=eval_expr(zero,env,definitions,params)
+        require(type(total) in (int,Fraction) and total==0,'invalid sum_indices identity')
+        key='local.'+name['literal']
+        require(key not in env,'sum_indices local name collides with environment')
+        for index in range(len(sequence)):
+            term=eval_expr(body,{**env,key:index},definitions,params)
+            require(type(term) is type(total),'sum_indices body has wrong exact numeric type')
+            total+=term
+        return total
     if op in ('is-missing','is-undefined','is-present'):
         require(len(expr['args'])==1 and set(expr['args'][0])=={'ref'},
                 'invalid Presence predicate shape')
@@ -1068,6 +1133,13 @@ def used_refs(expr, definitions, result=None, stack=()):
     if 'ref' in expr:
         if not expr['ref'].startswith('param.'):result.add(expr['ref'])
     elif 'op' in expr:
+        if expr['op']=='sum-indices' and len(expr['args'])==4:
+            source,name,zero,body=expr['args']
+            used_refs(source,definitions,result,stack);used_refs(zero,definitions,result,stack)
+            body_refs=used_refs(body,definitions,set(),stack)
+            if set(name)=={'literal'} and type(name['literal']) is str:body_refs.discard('local.'+name['literal'])
+            result.update(body_refs)
+            return result
         for a in expr['args']:used_refs(a,definitions,result,stack)
         if expr['op']=='call':
             n=expr['name'];require(n not in stack,'recursive definition')
@@ -1216,6 +1288,10 @@ def _rational_expression_domain(expr, fields, guard):
             t=d.get('type') if d else None
             return (t,t=='rational') if t in ('integer','rational') else None
         if op=='mod':return ('integer',False) if _modulo_proved_domain(node,fields,guard) is not None else None
+        if op in ('sequence-at','sum-indices'):
+            d=(_sequence_at_proved_domain(node,fields,guard) if op=='sequence-at' else _sum_indices_domain(node,fields,guard))
+            kind=d.get('type') if d else None
+            return (kind,kind=='rational') if kind in ('integer','rational') else None
         terms=[infer(a) for a in args]
         if not terms or any(x is None for x in terms):return None
         kinds=[x[0] for x in terms];exact=any(x[1] for x in terms)
@@ -1352,6 +1428,7 @@ def _integer_term_total(term,fields,guard):
         d=_sequence_at_proved_domain(term,fields,guard)
         return d is not None and d.get('type')=='integer'
     if op=='mod':return _modulo_proved_domain(term,fields,guard) is not None
+    if op=='sum-indices':return _sum_indices_domain(term,fields,guard)=={'type':'integer'}
     if op=='length' and len(args)==1:
         if set(args[0])=={'ref'}:
             f=fields.get(args[0]['ref'],{})
@@ -1426,8 +1503,8 @@ def _symbolic_effect_containment(expr, target_domain, fields, guard=None):
     if numeric_domain is not None and semantic_subtyping.subset(numeric_domain,target_domain) is True:return True
     op=expr.get('op')
     args=expr.get('args',[])
-    if op=='mod':
-        d=_modulo_proved_domain(expr,fields,guard)
+    if op in ('mod','sum-indices'):
+        d=(_modulo_proved_domain(expr,fields,guard) if op=='mod' else _sum_indices_domain(expr,fields,guard))
         return d is not None and semantic_subtyping.subset(d,target_domain) is True
     if op=='record-get':
         domain=_record_get_domain(expr,fields,guard,prove=True)
@@ -1479,8 +1556,8 @@ def _symbolic_effect_containment(expr, target_domain, fields, guard=None):
         if rational_domain is not None:return semantic_subtyping.subset(rational_domain,domain) is True
         numeric_domain=_bounded_numeric_domain(node,fields,guard)
         if numeric_domain is not None and semantic_subtyping.subset(numeric_domain,domain) is True:return True
-        if node.get('op')=='mod':
-            d=_modulo_proved_domain(node,fields,guard)
+        if node.get('op') in ('mod','sum-indices'):
+            d=(_modulo_proved_domain(node,fields,guard) if node['op']=='mod' else _sum_indices_domain(node,fields,guard))
             return d is not None and semantic_subtyping.subset(d,domain) is True
         if node.get('op')=='record-get':
             projected=_record_get_domain(node,fields,guard,prove=True)
@@ -3906,8 +3983,8 @@ def format_expr(expr, params=(), language='en'):
     if op=='not':return ('否定('+args[0]+')') if language=='ja' else '(not '+args[0]+')'
     if op in ('is-missing','is-undefined','is-present'):
         return op.replace('-','_')+'('+args[0]+')'
-    funcs_en={'rational':'rational','floor':'floor','abs':'abs','length':'length','utf16-length':'utf16_length','concat':'concat','to-int':'to_int','set-add':'set_add','set-remove':'set_remove','sequence-at':'sequence_at','record-get':'record_get','sequence-append':'sequence_append','sequence-swap':'sequence_swap','sequence-replace-member':'sequence_replace_member'}
-    funcs_ja={'rational':'有理数','floor':'floor','abs':'abs','length':'長さ','utf16-length':'UTF16長','concat':'連結','to-int':'整数化','set-add':'集合追加','set-remove':'集合削除','sequence-at':'列参照','record-get':'項目参照','sequence-append':'列追加','sequence-swap':'列交換','sequence-replace-member':'列項目更新'}
+    funcs_en={'sum-indices':'sum_indices','rational':'rational','floor':'floor','abs':'abs','length':'length','utf16-length':'utf16_length','concat':'concat','to-int':'to_int','set-add':'set_add','set-remove':'set_remove','sequence-at':'sequence_at','record-get':'record_get','sequence-append':'sequence_append','sequence-swap':'sequence_swap','sequence-replace-member':'sequence_replace_member'}
+    funcs_ja={'sum-indices':'添字総和','rational':'有理数','floor':'floor','abs':'abs','length':'長さ','utf16-length':'UTF16長','concat':'連結','to-int':'整数化','set-add':'集合追加','set-remove':'集合削除','sequence-at':'列参照','record-get':'項目参照','sequence-append':'列追加','sequence-swap':'列交換','sequence-replace-member':'列項目更新'}
     if op=='call':return expr['name']+'('+', '.join(args)+')'
     if op in collection_relation.OPERATORS:return op.replace('-','_')+'('+', '.join(args)+')'
     funcs=funcs_ja if language=='ja' else funcs_en
