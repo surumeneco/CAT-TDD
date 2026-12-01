@@ -70,6 +70,7 @@ function exactInstant(a: unknown,b: unknown): boolean {
 
 def render_vitest(model, cases, binding):
     uses_observations=any('observations' in case for case in cases)
+    uses_relations=any(a.get('relations') for c in cases for a in c['allowed'])
     if uses_observations and binding.get('observation_transport')!='js-driver-observed/v1':
         raise ValueError('Vitest renderer cannot transport observed test environment witnesses')
     lines=[
@@ -101,6 +102,49 @@ def render_vitest(model, cases, binding):
         "",
         "describe(" + _ts(model["process"] + " CAT symbolic contract") + ", () => {",
     ]
+    if uses_relations:
+        # JS strings collapse some distinct Python surrogate representations.
+        # Restrict concrete comparison operands to ASCII until an explicit
+        # exact Unicode carrier exists; never silently narrow observed strings.
+        def ascii_predicate(node):
+            return ('literal' not in node or type(node['literal']) is not str or node['literal'].isascii()) and all(ascii_predicate(a) for a in node.get('args',[]))
+        if any(not ascii_predicate(r['predicate']) for c in cases for a in c['allowed'] for r in a.get('relations',{}).values()):
+            raise ValueError('constructive relation renderer requires ASCII comparison literals or an exact Unicode transport')
+        index=next(i for i,line in enumerate(lines) if line.startswith('function accept('))
+        lines[index:index+3]=[r'''type ResultPredicate = {literal:string|boolean}|{ref:string}|{op:'eq'|'ne'|'and'|'or'|'not',args:ResultPredicate[]};
+type CATResultRelation = {carrier:{type:'string'},local:string,predicate:ResultPredicate};
+type CATAlternative = {state:Record<string,unknown>,output:Record<string,unknown>,relations?:Record<string,CATResultRelation>};
+function relationAccept(value:unknown,relation:CATResultRelation): boolean {
+  if (typeof value !== 'string' || relation.carrier.type !== 'string') return false;
+  function evaluate(node:ResultPredicate): string|boolean {
+    if ('literal' in node) return node.literal;
+    if ('ref' in node) { if (node.ref !== relation.local) throw new Error('unbound result reference'); return value as string; }
+    const args=node.args.map(evaluate);
+    if (node.op==='eq'||node.op==='ne') {
+      if(args.length!==2||args.some(v=>typeof v!=='string'))throw new Error('invalid comparison');
+      return node.op==='eq'?args[0]===args[1]:args[0]!==args[1];
+    }
+    if(args.some(v=>typeof v!=='boolean'))throw new Error('invalid predicate');
+    if(node.op==='not'&&args.length===1)return !args[0];
+    if(node.op==='and'&&args.length>=2)return args.every(v=>v===true);
+    if(node.op==='or'&&args.length>=2)return args.some(v=>v===true);
+    throw new Error('unsupported predicate');
+  }
+  try { return evaluate(relation.predicate)===true; } catch { return false; }
+}
+function accept(after: Record<string,unknown>, output: Record<string,unknown>, alternatives: CATAlternative[], declared: string[], stateSetFields: string[], outputSetFields: string[]): boolean {
+  const owns=(obj:object,key:string)=>Object.prototype.hasOwnProperty.call(obj,key);
+  return alternatives.some(expected=>{
+    const relations=expected.relations??{};
+    const fixed=Object.keys(expected.output), relational=Object.keys(relations);
+    if(relational.some(id=>owns(expected.output,id)))return false;
+    const keys=[...fixed,...relational];
+    return declared.every(id=>owns(after,id)&&equalCATValue(id,after[id],expected.state[id],stateSetFields))
+      && Object.keys(output).length===keys.length
+      && fixed.every(id=>owns(output,id)&&equalCATValue(id,output[id],expected.output[id],outputSetFields))
+      && relational.every(id=>owns(output,id)&&relationAccept(output[id],relations[id]));
+  });
+}''']
     def special(d):
         return d['type'] in ('json','instant','set') or any(special(d[k]) for k in ('of','element') if k in d) or any(special(f['domain']) for f in d.get('fields',[]))
     domains={f['id']:f['domain'] for f in model['fields'] if special(f['domain'])}
@@ -210,7 +254,7 @@ def render_vitest(model, cases, binding):
     set_fields=[f["id"] for f in model["fields"] if f["role"]=="state" and is_set_domain(f["domain"])]
     output_set_fields=[f["id"] for f in model["fields"] if f["role"]=="output" and is_set_domain(f["domain"])]
     for c in cases:
-        alt=[{"state":a["state"],"output":a["output"],**({"operations":a["output_operations"]} if explicit else {})} for a in c["allowed"]]
+        alt=[{"state":a["state"],"output":a["output"],**({"operations":a["output_operations"]} if explicit else {}),**({"relations":a["relations"]} if a.get("relations") else {})} for a in c["allowed"]]
         undefined_fields=sorted(
             id_ for id_,v in c['input'].items() if v=={'$cat_presence':'undefined'})
         if undefined_fields:
@@ -292,7 +336,7 @@ def render_vitest(model, cases, binding):
             "    for (const id of " + _ts(declared) + ") { expect(equalCATValue(id,before[id],pre[id]," + _ts(set_fields) + ")).toBe(true); }",
             *output_lines,
             "    const after = await driver.observeState()",
-            "    const allowed = " + _ts(alt) + (" as Array<{state:Record<string,unknown>,output:Record<string,unknown>,operations:string[]}> " if explicit else " as Array<{state:Record<string,unknown>,output:Record<string,unknown>}> "),
+            "    const allowed = " + _ts(alt) + ((" as Array<CATAlternative & {operations:string[]}> " if explicit else " as CATAlternative[] ") if uses_relations else (" as Array<{state:Record<string,unknown>,output:Record<string,unknown>,operations:string[]}> " if explicit else " as Array<{state:Record<string,unknown>,output:Record<string,unknown>}> ")),
             "    expect(accept(after, output, " + ("allowed.filter(a => isDeepStrictEqual(a.operations, actualOperations))" if explicit else "allowed") + ", " + _ts(declared) + ", " + _ts(set_fields) + ", " + _ts(output_set_fields) + ")).toBe(true)",
             "  })",
         ])

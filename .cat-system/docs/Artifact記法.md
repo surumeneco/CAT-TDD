@@ -375,6 +375,7 @@ Effectの `target = expression` は命令ではない。左辺が最終的に成
 | 有限添字全称 | `all_indices(s, "i", predicate)` | `添字全称(s, "i", predicate)` |
 | 有限添字存在 | `any_indices(s, "i", predicate)` | `添字存在(s, "i", predicate)` |
 | 有限許容結果関係（出力Effect専用） | `result_where("Domain", "r", predicate)` | `結果関係("Domain", "r", predicate)` |
+| 構成的許容結果関係（出力Effect専用） | `result_where("string", "r", predicate, witness)` | `結果関係("string", "r", predicate, witness)` |
 | 列末尾追加 | `sequence_append(s, x)` | `列追加(s, x)` |
 | 列位置交換 | `sequence_swap(s, i, j)` | `列交換(s, i, j)` |
 | 列要素の項目更新 | `sequence_replace_member(s, i, "key", x)` | `列項目更新(s, i, "key", x)` |
@@ -396,6 +397,8 @@ Effectの `target = expression` は命令ではない。左辺が最終的に成
 `min_indices(s, "i", expression)`／`max_indices(s, "i", expression)` は同じ局所有効添字範囲における厳密整数又は厳密有理数の最小値／最大値を表す。sが非空であることを元のGuard/Domainから証明し、全有効添字について本体の全域性と同一厳密型を確認する。空列での既定値は導入しない。現行fragmentでは総和と同じ列参照・局所名・本体の制限を適用する。製品の反復順序・探索アルゴリズムは指定しない。
 
 `output.x = result_where("integer[0..3]", "r", local.r <= 2)` は単一の値を計算する式ではなく、候補Domain内でpredicateが真となる全結果を許容する出力Effectである。候補Domainは出力先Domainとは別に明示し、出力先の範囲外を暗黙に除外しない。局所変数は関係の本体内に限る。現行の有限fragmentでは、各有効入力に少なくとも一つの許容結果が存在し、すべての許容結果が出力先Domainに包含されることを全候補の列挙で証明する。1 Outcomeにつき1出力関係を許し、他のEffectと同一評価断面を維持する。通常の式・Guard・DomainRuleに関係自体を埋め込まず、未対応の入れ子束縛・外部呼出・非有限Domainは未証明又は記法検査で拒否する。検証器の列挙上限は製品の仕様上限ではない。
+
+4引数の構成的結果関係では `witness` は存在証明用の式であり、結果の固定値でも製品の計算方法でもない。現行の限定fragmentは非有限の非書式付き `string` 候補Domain、文字列literal又はrequiredな非書式付き文字列Fieldを項とする等値・不等値、boolean定数・論理結合を対象とし、局所結果変数は述語内に限る。全有効コンテキストについて witness を候補Domainに含むこと及び述語を満たすこと、候補Domain全体が出力先Domainに含まれることを保守的に証明する。未証明の存在や包含を許容しない。`result_where("string", "r", local.r != "forbidden", "ok")` では `"ok"` のみでなく `"forbidden"` 以外の全ての文字列を許容する。非有限結果を有限個の期待値に置換しない。
 
 `all_indices(s, "i", predicate)`／`any_indices(s, "i", predicate)` は同じ有効添字範囲における全称／存在量化である。本体は全有効添字で定義されたboolean式とし、空列の全称は真、存在は偽。異なる局所名での入れ子の量化は可とし、外側の局所名を参照できる。同名の束縛・宣言済みFieldとの衝突・未束縛参照を禁止する。対応する本体はboolean値・安全な射影・厳密整数/有理数の比較・boolean論理式・対応する入れ子の量化。現行fragmentではDomainRule呼出、総和との入れ子、非有限精度を伴う比較の一般証明を扱わない。全域性の証明と、量化結果に依存するGuardの網羅性・排他性・到達性の証明は別である。
 
