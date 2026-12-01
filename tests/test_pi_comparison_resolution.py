@@ -257,27 +257,102 @@ class StaticPIStateSpace(unittest.TestCase):
         self.constraint(m,'a','a.pi','false')
         self.assertEqual(self.proof(m,links)['model_inclusion_status'],'inconclusive')
 
-    def test_independent_source_binding_preserves_static_and_runtime_verdicts(self):
+    def source_pair(self,root):
         import hashlib
         from test_domain_rule_responsibility import front
         from cat_compile_v2 import load
-        from tempfile import TemporaryDirectory
-        with TemporaryDirectory() as td:
-            root=Path(td); paths=[];assemblies={};hashes={}
-            for pid,peer,send in [('demo.a','demo.b',True),('demo.b','demo.a',False)]:
-                folder=root/pid;folder.mkdir()
-                p=folder/'Process.md';pi=folder/'PI.md';tce=folder/'TCE.md'
-                p.write_text(front('process',pid+'.contract',process=pid)+f'''\n# Process\n## Contract\nClosed world: true\n## Interfaces\n| PI |\n| --- |\n| {pid}.pi |\n## State\n| ID | Domain |\n| --- | --- |\n| state.ready | boolean |\n## Observations\n| ID | Source | Domain |\n| --- | --- | --- |\n## Actions\n| ID | Target | Domain |\n| --- | --- | --- |\n## Triggers\n| ID | Source |\n| --- | --- |\n| execute | {pid}.pi |\n''')
-                pi.write_text(front('pi',pid+'.pi',[pid+'.contract'],process=pid)+f'''\n# PI\n## Boundary\n| Peer process | Direction |\n| --- | --- |\n| {peer} | {'send' if send else 'receive'} |\n## Fields\n| ID | Direction | Domain | Presence |\n| --- | --- | --- | --- |\n| {'output.x' if send else 'input.x'} | {'send' if send else 'receive'} | boolean | required |\n## Operations\n| ID | Direction | Trigger |\n| --- | --- | --- |\n| execute | {'provide' if send else 'accept'} | execute |\n## Constraints\n| Expression |\n| --- |\n''')
-                tce.write_text(front('tce',pid+'.tce',[pid+'.pi'],process=pid)+f'''\n# TCE\nCoverage requirement: closed\n## Behaviors\n| ID | Trigger | Condition | Outcome | Effects |\n| --- | --- | --- | ---: | --- |\n| {pid}.execute | execute | `true` | 1 | `{'output.x = true' if send else 'state.ready = input.x'}` |\n''')
-                if send:
-                    source=pi.read_text().replace('| ID | Direction | Domain | Presence |','| ID | Direction | Domain | Presence | Definition reason |').replace('| --- | --- | --- | --- |','| --- | --- | --- | --- | --- |',1).replace('| output.x | send | boolean | required |','| output.x | send | boolean | required | |\n| output.extra | send | boolean | required | External recipient |')
-                    pi.write_text(source)
-                    tce.write_text(tce.read_text().replace('output.x = true','output.x = true; output.extra = false'))
-                m=load(p,pi,tce,allow_partial=True);self.assertEqual(m['status'],'confirmed');mp=folder/'Model.json';mp.write_text(json.dumps(m));paths.append(mp);hashes[pid]=hashlib.sha256(mp.read_bytes()).hexdigest();ref=lambda f:{'path':f.relative_to(root).as_posix(),'sha256':hashlib.sha256(f.read_bytes()).hexdigest()};assemblies[pid]={'process':ref(p),'pis':[ref(pi)],'tces':[ref(tce)]}
-            binding={'schema':'cat-process-bindings/v1','model_sha256':hashes,'source_assemblies':assemblies,'links':[{'source_process':'demo.a','source_pi':'demo.a.pi','source_operation':'execute','target_process':'demo.b','target_pi':'demo.b.pi','target_operation':'execute','field_links':[{'source_field':'output.x','target_field':'input.x'}]}]};bp=root/'Binding.json';bp.write_text(json.dumps(binding));result=compose(paths,bp);self.assertEqual(result['status'],'inconclusive');self.assertEqual(result['pi_comparison_groups'][0]['static_inclusion_status'],'proved');self.assertEqual(result['pi_comparison_groups'][0]['static_evidence_scope'],'source-bound');self.assertFalse(result['bindings'][0]['external_effects_verified']);self.assertEqual(result['bindings'][0]['unmapped_source_fields'],['output.extra'])
-            pi.write_text(pi.read_text()+"\n# altered\n")
+        paths=[];assemblies={};hashes={}
+        for pid,peer,send in [('demo.a','demo.b',True),('demo.b','demo.a',False)]:
+            folder=root/pid;folder.mkdir()
+            p=folder/'Process.md';pi=folder/'PI.md';tce=folder/'TCE.md'
+            p.write_text(front('process',pid+'.contract',process=pid)+f'''\n# Process\n## Contract\nClosed world: true\n## Interfaces\n| PI |\n| --- |\n| {pid}.pi |\n## State\n| ID | Domain |\n| --- | --- |\n| state.ready | boolean |\n## Observations\n| ID | Source | Domain |\n| --- | --- | --- |\n## Actions\n| ID | Target | Domain |\n| --- | --- | --- |\n## Triggers\n| ID | Source |\n| --- | --- |\n| execute | {pid}.pi |\n''')
+            pi.write_text(front('pi',pid+'.pi',[pid+'.contract'],process=pid)+f'''\n# PI\n## Boundary\n| Peer process | Direction |\n| --- | --- |\n| {peer} | {'send' if send else 'receive'} |\n## Fields\n| ID | Direction | Domain | Presence |\n| --- | --- | --- | --- |\n| {'output.x' if send else 'input.x'} | {'send' if send else 'receive'} | boolean | required |\n## Operations\n| ID | Direction | Trigger |\n| --- | --- | --- |\n| execute | {'provide' if send else 'accept'} | execute |\n## Constraints\n| Expression |\n| --- |\n''')
+            tce.write_text(front('tce',pid+'.tce',[pid+'.pi'],process=pid)+f'''\n# TCE\nCoverage requirement: closed\n## Behaviors\n| ID | Trigger | Condition | Outcome | Effects |\n| --- | --- | --- | ---: | --- |\n| {pid}.execute | execute | `true` | 1 | `{'output.x = true' if send else 'state.ready = input.x'}` |\n''')
+            if send:
+                source=pi.read_text().replace('| ID | Direction | Domain | Presence |','| ID | Direction | Domain | Presence | Definition reason |').replace('| --- | --- | --- | --- |','| --- | --- | --- | --- | --- |',1).replace('| output.x | send | boolean | required |','| output.x | send | boolean | required | |\n| output.extra | send | boolean | required | External recipient |')
+                pi.write_text(source)
+                tce.write_text(tce.read_text().replace('output.x = true','output.x = true; output.extra = false'))
+            m=load(p,pi,tce,allow_partial=True);self.assertEqual(m['status'],'confirmed');mp=folder/'Model.json';mp.write_text(json.dumps(m));paths.append(mp);hashes[pid]=hashlib.sha256(mp.read_bytes()).hexdigest();ref=lambda f:{'path':f.relative_to(root).as_posix(),'sha256':hashlib.sha256(f.read_bytes()).hexdigest()};assemblies[pid]={'process':ref(p),'pis':[ref(pi)],'tces':[ref(tce)]}
+        binding={'schema':'cat-process-bindings/v1','model_sha256':hashes,'source_assemblies':assemblies,'links':[{'source_process':'demo.a','source_pi':'demo.a.pi','source_operation':'execute','target_process':'demo.b','target_pi':'demo.b.pi','target_operation':'execute','field_links':[{'source_field':'output.x','target_field':'input.x'}]}]};bp=root/'Binding.json';bp.write_text(json.dumps(binding))
+        return paths,bp,binding
+
+    def test_independent_source_binding_preserves_static_and_runtime_verdicts(self):
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td);paths,bp,_=self.source_pair(root)
+            result=compose(paths,bp)
+            self.assertEqual(result['status'],'inconclusive')
+            self.assertEqual(result['pi_comparison_groups'][0]['static_inclusion_status'],'proved')
+            self.assertEqual(result['pi_comparison_groups'][0]['static_evidence_scope'],'source-bound')
+            self.assertFalse(result['bindings'][0]['external_effects_verified'])
+            self.assertEqual(result['bindings'][0]['unmapped_source_fields'],['output.extra'])
+            pi=root/'demo.b'/'PI.md';pi.write_text(pi.read_text(encoding='utf-8')+"\n# altered\n",encoding='utf-8')
             with self.assertRaisesRegex(CompositionError,"Source hash mismatch"):
+                compose(paths,bp)
+
+    def refresh_assembly(self,root,paths,bp,binding,process):
+        import hashlib
+        from cat_compile_v2 import load
+        folder=root/process;p,pi,tce=(folder/f for f in ('Process.md','PI.md','TCE.md'))
+        model=load(p,pi,tce,allow_partial=True)
+        mp=folder/'Model.json';mp.write_text(json.dumps(model),encoding='utf-8')
+        ref=lambda f:{'path':f.relative_to(root).as_posix(),'sha256':hashlib.sha256(f.read_bytes()).hexdigest()}
+        binding['source_assemblies'][process]={'process':ref(p),'pis':[ref(pi)],'tces':[ref(tce)]}
+        binding['model_sha256'][process]=hashlib.sha256(mp.read_bytes()).hexdigest()
+        bp.write_text(json.dumps(binding),encoding='utf-8')
+        return model
+
+    def test_honest_unclosed_tce_does_not_block_source_bound_pi_proof(self):
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td);paths,bp,binding=self.source_pair(root)
+            tce=root/'demo.a'/'TCE.md'
+            tce.write_text(tce.read_text(encoding='utf-8').replace('| `true` |','| `state.ready == true` |'),encoding='utf-8')
+            model=self.refresh_assembly(root,paths,bp,binding,'demo.a')
+            self.assertEqual(model['status'],'draft')
+            result=compose(paths,bp)
+            self.assertEqual(result['pi_comparison_groups'][0]['static_inclusion_status'],'proved')
+            self.assertEqual(result['status'],'inconclusive')
+            self.assertIn('demo.a',result['unproved_local_processes'])
+            self.assertNotEqual(result['bindings'][0].get('relation_status'),'proved')
+
+    def test_runtime_source_preflight_still_requires_closed_model_and_static_rejects_forgery(self):
+        import hashlib
+        from cat_process_composition import _conform_sources,composition_source_inputs
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td);paths,bp,binding=self.source_pair(root)
+            tce=root/'demo.a'/'TCE.md'
+            tce.write_text(tce.read_text(encoding='utf-8').replace('| `true` |','| `state.ready == true` |'),encoding='utf-8')
+            self.refresh_assembly(root,paths,bp,binding,'demo.a')
+            models={m['process']:m for m in (json.loads(x.read_bytes()) for x in paths)}
+            model_files={m['process']:x for x,m in zip(paths,models.values())}
+            assemblies,_=composition_source_inputs(bp)
+            with self.assertRaisesRegex(CompositionError,'Source-to-Model'):
+                _conform_sources(models,model_files,assemblies,binding['model_sha256'])
+            model=models['demo.a']
+            next(f for f in model['fields'] if f['id']=='output.x')['domain']={'type':'integer'}
+            mp=model_files['demo.a'];mp.write_text(json.dumps(model),encoding='utf-8')
+            binding['model_sha256']['demo.a']=hashlib.sha256(mp.read_bytes()).hexdigest()
+            bp.write_text(json.dumps(binding),encoding='utf-8')
+            with self.assertRaisesRegex(CompositionError,'Source-to-Model'):
+                compose(paths,bp)
+
+    def test_correlated_provider_constraint_can_narrow_marginal_domain(self):
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td);paths,bp,binding=self.source_pair(root)
+            pi=root/'demo.a'/'PI.md'
+            pi.write_text(pi.read_text(encoding='utf-8').replace('output.x | send | boolean','output.x | send | integer[0..1]')+'| `output.x == 0` |\n',encoding='utf-8')
+            tce=root/'demo.a'/'TCE.md';tce.write_text(tce.read_text(encoding='utf-8').replace('output.x = true','output.x = 0'),encoding='utf-8')
+            self.assertEqual(self.refresh_assembly(root,paths,bp,binding,'demo.a')['status'],'draft')
+            pi=root/'demo.b'/'PI.md';pi.write_text(pi.read_text(encoding='utf-8').replace('input.x | receive | boolean','input.x | receive | integer[0..0]'),encoding='utf-8')
+            tce=root/'demo.b'/'TCE.md';tce.write_text(tce.read_text(encoding='utf-8').replace('state.ready = input.x','state.ready = true'),encoding='utf-8')
+            self.refresh_assembly(root,paths,bp,binding,'demo.b')
+            result=compose(paths,bp)
+            self.assertEqual(result['pi_comparison_groups'][0]['static_inclusion_status'],'proved')
+            self.assertEqual(result['status'],'inconclusive')
+            self.assertNotEqual(result['bindings'][0]['status'],'structurally-matched')
+            # Removing the restriction really does admit the rejected state.
+            pi=root/'demo.a'/'PI.md';pi.write_text(pi.read_text(encoding='utf-8').replace('| `output.x == 0` |\n',''),encoding='utf-8')
+            self.refresh_assembly(root,paths,bp,binding,'demo.a')
+            with self.assertRaisesRegex(CompositionError,'typed/presence mismatch'):
                 compose(paths,bp)
 
 if __name__=='__main__':unittest.main()
