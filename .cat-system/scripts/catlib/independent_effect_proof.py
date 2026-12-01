@@ -362,8 +362,8 @@ def _record_projection(expr,fields,guard):
 
 
 def _sum_domain(expr,fields,guard):
-    if set(expr)!={'op','args'} or expr.get('op')!='sum-indices' or len(expr.get('args',[]))!=4:return None
-    source,name,identity,body=expr['args']
+    if set(expr)!={'op','args'} or expr.get('op')!='sum-indices' or len(expr.get('args',[])) not in (4,5):return None
+    args=expr['args'];source,name,identity=args[:3];body=args[-1]
     if set(name)!={'literal'} or type(name['literal']) is not str or not name['literal'].isidentifier():return None
     local='local.'+name['literal']
     if local in fields:return None
@@ -388,6 +388,10 @@ def _sum_domain(expr,fields,guard):
     scoped=dict(fields)
     scoped[local]={'id':local,'role':'state','presence':'required','domain':{'type':'integer','min':0}}
     premise={'op':'and','args':[guard or {'literal':True},nonempty,{'op':'gt','args':[size,{'ref':local}]}]}
+    if len(args)==5:
+        predicate=args[3]
+        if not _index_predicate(predicate,scoped,premise):return None
+        premise={'op':'and','args':[premise,predicate]}
     if kind=='integer' and _integer_term(body,scoped,premise):return {'type':'integer'}
     if kind=='rational' and _exact_arithmetic(body,scoped,premise)=={'type':'rational'}:return {'type':'rational'}
     return None

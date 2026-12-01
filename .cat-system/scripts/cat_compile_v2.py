@@ -724,8 +724,8 @@ def _comparison_value_refs(expr, definitions):
 def _index_scope(expr,fields):
     args=expr.get('args',[]);op=expr.get('op')
     require(set(expr)=={'op','args'} and op in ('sum-indices','all-indices','any-indices','min-indices','max-indices')
-            and len(args)==(4 if op=='sum-indices' else 3),
-            'index binder needs sequence, local name, optional sum identity, body')
+            and (len(args) in (4,5) if op=='sum-indices' else len(args)==3),
+            'index binder needs sequence, local name, optional sum identity/predicate, body')
     source,name=args[:2];body=args[-1]
     require(set(name)=={'literal'} and type(name['literal']) is str and name['literal'].isidentifier(),
             'index binder needs a simple local name literal')
@@ -756,6 +756,11 @@ def _index_scope(expr,fields):
                 all(safe_scope(a) for a in node.get('args',[])))
     require(safe_scope(body),'unsupported nested binder or DomainRule call in index expression')
     scoped={**fields,key:{'id':key,'role':'state','domain':{'type':'integer','min':0},'presence':'required'}}
+    if op=='sum-indices' and len(args)==5:
+        predicate=args[3]
+        # Use the existing quantifier scope contract for the selection condition.
+        _,_,predicate_scope,_=_index_scope({'op':'all-indices','args':[source,name,predicate]},fields)
+        require(inspect_expr(predicate,predicate_scope,{})=='boolean','sum_indices predicate must be boolean')
     if op in ('min-indices','max-indices'):
         kind=inspect_expr(body,scoped,{})
         require(kind in ('integer','rational'),'extremum body must be exact integer or rational')
@@ -771,6 +776,10 @@ def _sum_indices_domain(expr,fields,guard):
         kind,body,scoped,local_guard=_index_scope(expr,fields)
         if inspect_expr(body,scoped,{})!=kind:return None
         active={'op':'and','args':[guard or {'literal':True},local_guard]}
+        if len(expr['args'])==5:
+            predicate=expr['args'][3]
+            if not _total_index_predicate(predicate,scoped,active):return None
+            active={'op':'and','args':[active,predicate]}
         # Each index is in range for this specific sequence. Exact addition is
         # closed on the unbounded integer/rational Domain, including empty sum.
         if kind=='integer' and _integer_term_total(body,scoped,active):return {'type':'integer'}
@@ -1242,7 +1251,8 @@ def eval_expr(expr, env, definitions, params=None):
             if extreme is None or (term<extreme if op=='min-indices' else term>extreme):extreme=term
         return extreme
     if op=='sum-indices':
-        source,name,zero,body=expr['args']
+        args=expr['args'];source,name,zero=args[:3];body=args[-1]
+        predicate=args[3] if len(args)==5 else {'literal':True}
         sequence=eval_expr(source,env,definitions,params)
         require(type(sequence) is list,'sum_indices requires a sequence')
         total=eval_expr(zero,env,definitions,params)
@@ -1250,7 +1260,11 @@ def eval_expr(expr, env, definitions, params=None):
         key='local.'+name['literal']
         require(key not in env,'sum_indices local name collides with environment')
         for index in range(len(sequence)):
-            term=eval_expr(body,{**env,key:index},definitions,params)
+            scoped={**env,key:index}
+            selected=eval_expr(predicate,scoped,definitions,params)
+            require(type(selected) is bool,'sum_indices predicate must be boolean')
+            if not selected:continue
+            term=eval_expr(body,scoped,definitions,params)
             require(type(term) is type(total),'sum_indices body has wrong exact numeric type')
             total+=term
         return total
@@ -1381,13 +1395,15 @@ def used_refs(expr, definitions, result=None, stack=()):
             result.update(refs)
             used_refs(witness,definitions,result,stack)
             return result
-        if (expr['op'] in ('sum-indices','filter-map-indices') and len(expr['args'])==4 or
+        if (expr['op']=='sum-indices' and len(expr['args']) in (4,5) or
+                expr['op']=='filter-map-indices' and len(expr['args'])==4 or
                 expr['op'] in ('all-indices','any-indices','min-indices','max-indices','result-where') and len(expr['args'])==3):
             source,name=expr['args'][:2];body=expr['args'][-1]
             used_refs(source,definitions,result,stack)
             if expr['op']=='sum-indices':used_refs(expr['args'][2],definitions,result,stack)
             body_refs=used_refs(body,definitions,set(),stack)
             if expr['op']=='filter-map-indices':body_refs.update(used_refs(expr['args'][2],definitions,set(),stack))
+            if expr['op']=='sum-indices' and len(expr['args'])==5:body_refs.update(used_refs(expr['args'][3],definitions,set(),stack))
             if set(name)=={'literal'} and type(name['literal']) is str:body_refs.discard('local.'+name['literal'])
             result.update(body_refs)
             return result

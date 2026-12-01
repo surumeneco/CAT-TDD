@@ -370,6 +370,7 @@ Effectの `target = expression` は命令ではない。左辺が最終的に成
 | 列要素参照 | `sequence_at(s, i)` | `列参照(s, i)` |
 | record項目参照 | `record_get(r, "key")` | `項目参照(r, "key")` |
 | 有限添字総和 | `sum_indices(s, "i", zero, expression)` | `添字総和(s, "i", zero, expression)` |
+| 条件付き添字総和 | `sum_indices(s, "i", zero, predicate, expression)` | `添字総和(s, "i", zero, predicate, expression)` |
 | 有限添字最小・最大 | `min_indices(s, "i", expression)` / `max_indices(s, "i", expression)` | `添字最小(s, "i", expression)` / `添字最大(s, "i", expression)` |
 | 条件付き添字内包 | `filter_map_indices(s, "i", predicate, expression)` | `添字内包(s, "i", predicate, expression)` |
 | 有限添字全称 | `all_indices(s, "i", predicate)` | `添字全称(s, "i", predicate)` |
@@ -392,7 +393,7 @@ Effectの `target = expression` は命令ではない。左辺が最終的に成
 
 `record_get(r, "key")` は解決済みrecord値の宣言済みrequired項目を参照する。rはrequired PI入力record、`sequence_at` のrecord結果、又は別の `record_get` のrecord結果とし、keyは文字列literalに限る。元の列参照の添字有効性を含む全域性を保持し、optional・absent・undefined・未宣言項目を補完しない。現行の対応結果Domainはinteger/real/rational/boolean/string/record/sequenceに限定する。既存の一段のドット記法とwire形式は変更しない。複合射影を含むGuardの一般的な閉包は別能力である。
 
-`sum_indices(s, "i", zero, expression)` は列sの全添字 `0 <= local.i < length(s)` における式の値の数学的総和を表す。局所名は単純identifierの文字列literalで、`local.i` は本体の内部だけで束縛される。既存のFieldとの衝突、入れ子の束縛、DomainRule呼出は現行fragmentでは認めない。sは直接参照する解決済みrequired列又はrequired recordの一段の列memberとする。zeroは厳密整数 `0` または有理数 `rational(0,1)` で、本体は同じ厳密型を返す。空列の結果はその加法単位元。全反復で本体の全域性を要求する。製品の反復順序・アルゴリズムや列長上限は指定しない。総和に対する一般の入れ子・Guard証明とは区別する。
+`sum_indices(s, "i", zero, expression)` は列sの全添字 `0 <= local.i < length(s)` における式の値の数学的総和を表す。局所名は単純identifierの文字列literalで、`local.i` は本体の内部だけで束縛される。既存のFieldとの衝突、入れ子の束縛、DomainRule呼出は現行fragmentでは認めない。sは直接参照する解決済みrequired列又はrequired recordの一段の列memberとする。zeroは厳密整数 `0` または有理数 `rational(0,1)` で、本体は同じ厳密型を返す。空列の結果はその加法単位元。4引数では全反復で本体の全域性を要求する。5引数では同じ局所添字で全反復のboolean predicateを評価し、真の場合だけ本体を評価・加算する。predicateの全域性とその成立時の本体全域性を独立に要求し、対象が空（空列又は全件不成立）なら型付きzeroを返す。predicateには異名の有限量化を含められるが、本体の入れ子束縛は現行fragment外である。製品の反復順序・アルゴリズムや列長上限は指定しない。総和に対する一般の入れ子・Guard証明とは区別する。
 
 `min_indices(s, "i", expression)`／`max_indices(s, "i", expression)` は同じ局所有効添字範囲における厳密整数又は厳密有理数の最小値／最大値を表す。sが非空であることを元のGuard/Domainから証明し、全有効添字について本体の全域性と同一厳密型を確認する。空列での既定値は導入しない。現行fragmentでは総和と同じ列参照・局所名・本体の制限を適用する。製品の反復順序・探索アルゴリズムは指定しない。
 
