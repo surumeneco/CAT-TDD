@@ -131,7 +131,7 @@ def _projection_inventory(rules,constraints,scopes=()):
     # Text rendering is not an AST proof: a forged raw ref string could
     # spell the projected expression. Compare the exact typed expression
     # structure at each Source location for the new contract.
-    def projected(n):return n.get('op') in ('member','record-get','sum-indices','all-indices','any-indices','result-where') or any(projected(a) for a in n.get('args',[]))
+    def projected(n):return n.get('op') in ('member','record-get','sum-indices','all-indices','any-indices','min-indices','max-indices','result-where') or any(projected(a) for a in n.get('args',[]))
     result={}
     def add(key,expr):
         if projected(expr):result[key]=expr
@@ -211,7 +211,7 @@ def source_semantics(process_path, pi_path, tce_path, domain_path=None, common_r
         defs={d['id']:d for d in domain['definitions']} if domain else {}
         def bound(expr,target=None):
             parents=_source_bind_member_refs(expr,fields,domains,presence)
-            def has_binder(node):return node.get('op') in ('sum-indices','all-indices','any-indices') or any(has_binder(a) for a in node.get('args',[]))
+            def has_binder(node):return node.get('op') in ('sum-indices','all-indices','any-indices','min-indices','max-indices') or any(has_binder(a) for a in node.get('args',[]))
             def has_relation(node):return node.get('op')=='result-where' or any(has_relation(a) for a in node.get('args',[]))
             if has_relation(expr):
                 require(expr.get('op')=='result-where' and fields.get(target)=='output','result_where requires an output Effect')

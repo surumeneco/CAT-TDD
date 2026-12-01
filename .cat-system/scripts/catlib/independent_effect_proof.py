@@ -126,8 +126,8 @@ def _exact_arithmetic(expr, fields, guard):
             kind=d.get('type') if d else None
             return (kind,kind=='rational') if kind in ('integer','rational') else None
         if op=='mod':return ('integer',False) if _positive_modulo(node,fields,guard) is not None else None
-        if op in ('sequence-at','sum-indices'):
-            d=_indexed_element(node,fields,guard) if op=='sequence-at' else _sum_domain(node,fields,guard)
+        if op in ('sequence-at','sum-indices','min-indices','max-indices'):
+            d=_indexed_element(node,fields,guard) if op=='sequence-at' else _sum_domain(node,fields,guard) if op=='sum-indices' else _extreme_domain(node,fields,guard)
             kind=d.get('type') if d else None
             return (kind,kind=='rational') if kind in ('integer','rational') else None
         facts=[derive(x) for x in children]
@@ -289,6 +289,7 @@ def _integer_term(term,fields,guard):
         return d is not None and d.get('type')=='integer'
     if op=='mod':return _positive_modulo(term,fields,guard) is not None
     if op=='sum-indices':return _sum_domain(term,fields,guard)=={'type':'integer'}
+    if op in ('min-indices','max-indices'):return _extreme_domain(term,fields,guard)=={'type':'integer'}
     if op=='length' and len(args)==1:
         child=args[0]
         if set(child)=={'ref'}:
@@ -375,7 +376,7 @@ def _sum_domain(expr,fields,guard):
     pending=[body]
     while pending:
         node=pending.pop()
-        if node.get('op') in ('call','sum-indices','all-indices','any-indices'):return None
+        if node.get('op') in ('call','sum-indices','all-indices','any-indices','min-indices','max-indices','result-where'):return None
         pending.extend(node.get('args',[]))
     if set(identity)=={'literal'} and type(identity['literal']) is int and identity['literal']==0:kind='integer'
     elif (identity.get('op')=='rational' and identity.get('args')==[{'literal':0},{'literal':1}]
@@ -386,6 +387,31 @@ def _sum_domain(expr,fields,guard):
     premise={'op':'and','args':[guard or {'literal':True},nonempty,{'op':'gt','args':[size,{'ref':local}]}]}
     if kind=='integer' and _integer_term(body,scoped,premise):return {'type':'integer'}
     if kind=='rational' and _exact_arithmetic(body,scoped,premise)=={'type':'rational'}:return {'type':'rational'}
+    return None
+
+
+def _extreme_domain(expr,fields,guard):
+    if set(expr)!={'op','args'} or expr.get('op') not in ('min-indices','max-indices') or len(expr.get('args',[]))!=3:return None
+    source,name,body=expr['args']
+    if set(name)!={'literal'} or type(name['literal']) is not str or not name['literal'].isidentifier():return None
+    local='local.'+name['literal']
+    if local in fields:return None
+    if set(source)=={'ref'}:
+        f=fields.get(source['ref'],{})
+        if f.get('role') not in ('input','state','observation') or f.get('presence','required')!='required':return None
+    elif source.get('op')!='member':return None
+    # Independently prove index zero valid under the original Guard.
+    if _indexed_element({'op':'sequence-at','args':[source,{'literal':0}]},fields,guard) is None:return None
+    pending=[body]
+    while pending:
+        node=pending.pop()
+        if node.get('op') in ('call','sum-indices','all-indices','any-indices','min-indices','max-indices','result-where'):return None
+        pending.extend(node.get('args',[]))
+    size={'op':'length','args':[source]}
+    scoped={**fields,local:{'id':local,'role':'state','presence':'required','domain':{'type':'integer','min':0}}}
+    premise={'op':'and','args':[guard or {'literal':True},{'op':'gt','args':[size,{'literal':0}]},{'op':'gt','args':[size,{'ref':local}]}]}
+    if _integer_term(body,scoped,premise):return {'type':'integer'}
+    if _exact_arithmetic(body,scoped,premise)=={'type':'rational'}:return {'type':'rational'}
     return None
 
 
@@ -405,7 +431,7 @@ def _quantified_domain(expr,fields,guard):
     pending=[body]
     while pending:
         node=pending.pop()
-        if node.get('op') in ('call','sum-indices'):return None
+        if node.get('op') in ('call','sum-indices','min-indices','max-indices','result-where'):return None
         pending.extend(node.get('args',[]))
     scoped={**fields,local:{'id':local,'role':'state','presence':'required','domain':{'type':'integer','min':0}}}
     premise={'op':'and','args':[guard or {'literal':True},nonempty,{'op':'gt','args':[size,{'ref':local}]}]}
@@ -454,6 +480,9 @@ def _symbolic(expr, target, fields, guard=None):
     if op in ('all-indices','any-indices'):
         d=_quantified_domain(expr,fields,guard)
         return d is not None and subtyping.subset(d,target) is True
+    if op in ('min-indices','max-indices'):
+        d=_extreme_domain(expr,fields,guard)
+        return d is not None and subtyping.subset(d,target) is True
     if op in ('mod','sum-indices'):
         d=(_positive_modulo(expr,fields,guard) if op=='mod' else _sum_domain(expr,fields,guard))
         return d is not None and subtyping.subset(d,target) is True
@@ -498,6 +527,9 @@ def _symbolic(expr, target, fields, guard=None):
         if numeric_domain is not None and subtyping.subset(numeric_domain,domain) is True:return True
         if node.get('op') in ('all-indices','any-indices'):
             d=_quantified_domain(node,fields,guard)
+            return d is not None and subtyping.subset(d,domain) is True
+        if node.get('op') in ('min-indices','max-indices'):
+            d=_extreme_domain(node,fields,guard)
             return d is not None and subtyping.subset(d,domain) is True
         if node.get('op') in ('mod','sum-indices'):
             d=(_positive_modulo(node,fields,guard) if node['op']=='mod' else _sum_domain(node,fields,guard))
