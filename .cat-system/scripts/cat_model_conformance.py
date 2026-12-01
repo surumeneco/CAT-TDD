@@ -119,6 +119,10 @@ def _source_bind_member_refs(expr,roles,domains,presences):
     if expr.get('op')=='member':
         raise Blocked('Source member notation must be a declared dotted reference')
     result=set()
+    if expr.get('op')=='record-get' and len(expr.get('args',[]))==2 and set(expr['args'][0])=={'ref'}:
+        root=expr['args'][0]['ref']
+        require(roles.get(root)=='input' and presences.get(root)=='required','Source record-get parent must be required PI input')
+        result.add(root)
     for arg in expr.get('args',[]):result.update(_source_bind_member_refs(arg,roles,domains,presences))
     return result
 
@@ -127,7 +131,7 @@ def _projection_inventory(rules,constraints,scopes=()):
     # Text rendering is not an AST proof: a forged raw ref string could
     # spell the projected expression. Compare the exact typed expression
     # structure at each Source location for the new contract.
-    def projected(n):return n.get('op')=='member' or any(projected(a) for a in n.get('args',[]))
+    def projected(n):return n.get('op') in ('member','record-get') or any(projected(a) for a in n.get('args',[]))
     result={}
     def add(key,expr):
         if projected(expr):result[key]=expr

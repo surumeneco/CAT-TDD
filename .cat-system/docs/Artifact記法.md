@@ -367,6 +367,7 @@ Effectの `target = expression` は命令ではない。左辺が最終的に成
 | 集合削除 | `set_remove(s, x)` | `集合削除(s, x)` |
 | レコード値 | `{"id": input.id, "name": ""}` | `{"id": 入力.ID, "name": ""}` |
 | 列要素参照 | `sequence_at(s, i)` | `列参照(s, i)` |
+| record項目参照 | `record_get(r, "key")` | `項目参照(r, "key")` |
 | 列末尾追加 | `sequence_append(s, x)` | `列追加(s, x)` |
 | 列位置交換 | `sequence_swap(s, i, j)` | `列交換(s, i, j)` |
 | 列要素の項目更新 | `sequence_replace_member(s, i, "key", x)` | `列項目更新(s, i, "key", x)` |
@@ -378,6 +379,8 @@ Effectの `target = expression` は命令ではない。左辺が最終的に成
 レコード値のkeyは重複のない文字列literalとし、宣言済み閉じたrecordの必須・任意・不在・undefinedを区別する。値にliteral、直接参照等の仕様式を置ける。
 
 列要素参照は宣言済みの列sの0始まり整数位置iの要素値を返す。`0 <= i` かつ `i < length(s)` が成立する場合に限り定義され、範囲外の値をnull・末尾・既定値等に読み替えない。Guard/Domainによる全域性と要素Domainの包含を別々に検査する。現行の型検査対象は直接列参照またはrequired recordの一段の列memberと、整数literal・直接整数参照・required recordの一段の整数memberであり、動的添字を含むGuardの一般閉包証明や任意の式に対する射影は別能力である。
+
+`record_get(r, "key")` は解決済みrecord値の宣言済みrequired項目を参照する。rはrequired PI入力record、`sequence_at` のrecord結果、又は別の `record_get` のrecord結果とし、keyは文字列literalに限る。元の列参照の添字有効性を含む全域性を保持し、optional・absent・undefined・未宣言項目を補完しない。現行の対応結果Domainはinteger/real/rational/boolean/string/record/sequenceに限定する。既存の一段のドット記法とwire形式は変更しない。複合射影を含むGuardの一般的な閉包は別能力である。
 
 列末尾追加は既存順序と全要素を保持し、要素xを末尾に1個追加する。列位置交換は0始まりの整数位置i,jが共に範囲内ならその2要素のみを交換し、どちらかが範囲外なら列全体を変更しない。同じ位置の交換も不変。列要素の項目更新は範囲内の位置iにあるrecordの宣言済み必須member一つのみを更新し、範囲外では不変。いずれも元の値を変更せず、新しい列値を表す。IDの一意性、採番、選択位置と業務IDの対応、追加上限等はこの演算の保証ではない。
 

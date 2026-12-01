@@ -46,7 +46,7 @@ INT = re.compile(r'^[+-]?(?:0|[1-9][0-9]*)$')
 SAFE_INT = 9007199254740991
 OPS = {'eq','ne','lt','le','gt','ge','and','or','not','add','sub','mul',
        'div','rational','floor','abs','length','utf16-length','concat','to-int','set-add','set-remove','sequence-at','sequence-append','sequence-swap','sequence-replace-member','record-value','call',
-       'is-missing','is-undefined','is-present','member','filter-by','stable-sort-by'}
+       'is-missing','is-undefined','is-present','member','record-get','filter-by','stable-sort-by'}
 
 _PRESENT_GUARD_VALUE=object()
 
@@ -251,7 +251,7 @@ def parse_domain_text(text):
 def _normalize_expr_language(text):
     """Translate language aliases token-wise without modifying quoted strings."""
     aliases={'真':'True','偽':'False','なし':'None','かつ':'and','または':'or',
-             '有理数':'rational','長さ':'length','UTF16長':'utf16_length','整数化':'to_int','連結':'concat','集合追加':'set_add','集合削除':'set_remove','列参照':'sequence_at','列追加':'sequence_append','列交換':'sequence_swap','列項目更新':'sequence_replace_member','否定':'not_fn'}
+             '有理数':'rational','長さ':'length','UTF16長':'utf16_length','整数化':'to_int','連結':'concat','集合追加':'set_add','集合削除':'set_remove','列参照':'sequence_at','項目参照':'record_get','列追加':'sequence_append','列交換':'sequence_swap','列項目更新':'sequence_replace_member','否定':'not_fn'}
     try:
         tokens=[]
         for tok in tokenize.generate_tokens(io.StringIO(text).readline):
@@ -277,7 +277,7 @@ def parse_expr_text(text, params=()):
     try:root=ast.parse(text,mode='eval').body
     except SyntaxError as exc:raise Blocked('invalid CAT expression '+repr(text)) from exc
     builtin={'rational':'rational','length':'length','len':'length','utf16_length':'utf16-length','abs':'abs','floor':'floor','to_int':'to-int',
-             'concat':'concat','set_add':'set-add','set_remove':'set-remove','sequence_at':'sequence-at','sequence_append':'sequence-append','sequence_swap':'sequence-swap','sequence_replace_member':'sequence-replace-member','not_fn':'not',
+             'concat':'concat','set_add':'set-add','set_remove':'set-remove','sequence_at':'sequence-at','record_get':'record-get','sequence_append':'sequence-append','sequence_swap':'sequence-swap','sequence_replace_member':'sequence-replace-member','not_fn':'not',
              'is_missing':'is-missing','is_undefined':'is-undefined','is_present':'is-present',
              'filter_by':'filter-by','stable_sort_by':'stable-sort-by'}
     compare={ast.Eq:'eq',ast.NotEq:'ne',ast.Lt:'lt',ast.LtE:'le',ast.Gt:'gt',ast.GtE:'ge'}
@@ -708,6 +708,8 @@ def _bind_member_refs(expr,fields):
 
 def _member_parents(expr):
     if expr.get('op')=='member':return {expr['args'][0]['ref']}
+    if expr.get('op')=='record-get' and len(expr.get('args',[]))==2 and set(expr['args'][0])=={'ref'}:
+        return {expr['args'][0]['ref']}
     return set().union(*(_member_parents(a) for a in expr.get('args',[]))) if expr.get('args') else set()
 
 
@@ -742,6 +744,10 @@ def inspect_expr(expr, fields, definitions, params=(), stack=()):
     op=expr['op']; require(op in OPS,'unsupported operator '+str(op))
     args=expr['args']; require(isinstance(args,list),'operator args must be array')
     if op=='member':return _member_domain(expr,fields)['type']
+    if op=='record-get':
+        domain=_record_get_domain(expr,fields)
+        require(domain is not None,'record_get requires a resolved record and a declared required member')
+        return domain['type']
     if op=='sequence-at':
         domain=_sequence_at_element_domain(expr,fields)
         require(domain is not None,'sequence-at requires a declared sequence and an integer index')
@@ -971,7 +977,7 @@ def eval_expr(expr, env, definitions, params=None):
                 'gt':lambda:left>right,'ge':lambda:left>=right}[op]()
     xs=[eval_expr(x,env,definitions,params) for x in expr['args']]
     if op in collection_relation.OPERATORS:return collection_relation.evaluate(op,xs)
-    if op=='member':
+    if op in ('member','record-get'):
         require(len(xs)==2 and isinstance(xs[0],dict) and isinstance(xs[1],str) and xs[1] in xs[0]
                 and xs[0][xs[1]] is not typed.MISSING and xs[0][xs[1]] is not typed.UNDEFINED,
                 'required record member absent')
@@ -1198,6 +1204,10 @@ def _rational_expression_domain(expr, fields, guard):
             try:t=_member_domain(node,fields)['type']
             except Blocked:return None
             return (t,t=='rational') if t in ('integer','rational') else None
+        if op=='record-get':
+            d=_record_get_domain(node,fields,guard,prove=True)
+            t=d.get('type') if d else None
+            return (t,t=='rational') if t in ('integer','rational') else None
         terms=[infer(a) for a in args]
         if not terms or any(x is None for x in terms):return None
         kinds=[x[0] for x in terms];exact=any(x[1] for x in terms)
@@ -1247,6 +1257,9 @@ def _bounded_numeric_domain(expr,fields,guard):
         if op=='member':
             try:return leaf(node,_member_domain(node,fields))
             except Blocked:return None
+        if op=='record-get':
+            d=_record_get_domain(node,fields,guard,prove=True)
+            return leaf(node,d) if d else None
         if op=='div' and (len(args)!=2 or set(args[1])!={'literal'}):return None
         return nr.combine(op,[derive(a) for a in args])
     return nr.as_domain(derive(expr))
@@ -1308,6 +1321,30 @@ def _sequence_at_proved_domain(expr,fields,guard):
     return element
 
 
+def _record_get_domain(expr,fields,guard=None,*,prove=False):
+    """Type projection, or proof of total projection on the current Guard."""
+    args=expr.get('args',[])
+    if set(expr)!={'op','args'} or expr.get('op')!='record-get' or len(args)!=2:return None
+    base,key=args
+    if set(key)!={'literal'} or type(key['literal']) is not str:return None
+    if set(base)=={'ref'}:
+        field=fields.get(base['ref'],{})
+        if field.get('role')!='input' or field.get('presence','required')!='required':return None
+        domain=field['domain']
+    elif base.get('op')=='record-get':domain=_record_get_domain(base,fields,guard,prove=prove)
+    elif base.get('op')=='sequence-at':
+        domain=(_sequence_at_proved_domain(base,fields,guard) if prove else _sequence_at_element_domain(base,fields))
+    else:return None
+    shape=_record_shape(domain) if domain is not None else None
+    if shape is None:return None
+    member=next((m for m in shape['fields'] if m['id']==key['literal'] and m['presence']=='required'),None)
+    if member is None:return None
+    domain=member['domain']
+    while domain.get('type')=='reference' and domain.get('resolved'):domain=domain['of']
+    if domain.get('type') not in ('integer','real','rational','boolean','string','record','sequence') or _unresolved_domain(domain):return None
+    return domain
+
+
 def _symbolic_effect_containment(expr, target_domain, fields, guard=None):
     """Prove only exact, total integer addition and typed Set insertion/removal.
 
@@ -1321,6 +1358,9 @@ def _symbolic_effect_containment(expr, target_domain, fields, guard=None):
     if numeric_domain is not None and semantic_subtyping.subset(numeric_domain,target_domain) is True:return True
     op=expr.get('op')
     args=expr.get('args',[])
+    if op=='record-get':
+        domain=_record_get_domain(expr,fields,guard,prove=True)
+        return domain is not None and semantic_subtyping.subset(domain,target_domain) is True
     if op=='sequence-at':
         element=_sequence_at_proved_domain(expr,fields,guard)
         return element is not None and semantic_subtyping.subset(element,target_domain) is True
@@ -1368,6 +1408,9 @@ def _symbolic_effect_containment(expr, target_domain, fields, guard=None):
         if rational_domain is not None:return semantic_subtyping.subset(rational_domain,domain) is True
         numeric_domain=_bounded_numeric_domain(node,fields,guard)
         if numeric_domain is not None and semantic_subtyping.subset(numeric_domain,domain) is True:return True
+        if node.get('op')=='record-get':
+            projected=_record_get_domain(node,fields,guard,prove=True)
+            return projected is not None and semantic_subtyping.subset(projected,domain) is True
         if node.get('op')=='sequence-at':
             element=_sequence_at_proved_domain(node,fields,guard)
             return element is not None and semantic_subtyping.subset(element,domain) is True
@@ -2402,6 +2445,9 @@ def load(process_path,pi_path,tce_path,domain_path=None,allow_draft=False,common
                     elif expression.get('op') in collection_relation.OPERATORS:
                         require(semantic_subtyping.subset(collection_relation.operator_domain(expression,fields),target_domain) is True,
                                 f'Effect {e["target"]}: collection Domain mismatch')
+                    elif expression.get('op')=='record-get':
+                        require(semantic_subtyping.subset(_record_get_domain(expression,fields),target_domain) is True,
+                                f'Effect {e["target"]}: projected member Domain mismatch')
                     elif expression.get('op')=='sequence-at':
                         require(semantic_subtyping.subset(_sequence_at_element_domain(expression,fields),target_domain) is True,
                                 f'Effect {e["target"]}: sequence element Domain mismatch')
@@ -3786,8 +3832,8 @@ def format_expr(expr, params=(), language='en'):
     if op=='not':return ('否定('+args[0]+')') if language=='ja' else '(not '+args[0]+')'
     if op in ('is-missing','is-undefined','is-present'):
         return op.replace('-','_')+'('+args[0]+')'
-    funcs_en={'rational':'rational','floor':'floor','abs':'abs','length':'length','utf16-length':'utf16_length','concat':'concat','to-int':'to_int','set-add':'set_add','set-remove':'set_remove','sequence-at':'sequence_at','sequence-append':'sequence_append','sequence-swap':'sequence_swap','sequence-replace-member':'sequence_replace_member'}
-    funcs_ja={'rational':'有理数','floor':'floor','abs':'abs','length':'長さ','utf16-length':'UTF16長','concat':'連結','to-int':'整数化','set-add':'集合追加','set-remove':'集合削除','sequence-at':'列参照','sequence-append':'列追加','sequence-swap':'列交換','sequence-replace-member':'列項目更新'}
+    funcs_en={'rational':'rational','floor':'floor','abs':'abs','length':'length','utf16-length':'utf16_length','concat':'concat','to-int':'to_int','set-add':'set_add','set-remove':'set_remove','sequence-at':'sequence_at','record-get':'record_get','sequence-append':'sequence_append','sequence-swap':'sequence_swap','sequence-replace-member':'sequence_replace_member'}
+    funcs_ja={'rational':'有理数','floor':'floor','abs':'abs','length':'長さ','utf16-length':'UTF16長','concat':'連結','to-int':'整数化','set-add':'集合追加','set-remove':'集合削除','sequence-at':'列参照','record-get':'項目参照','sequence-append':'列追加','sequence-swap':'列交換','sequence-replace-member':'列項目更新'}
     if op=='call':return expr['name']+'('+', '.join(args)+')'
     if op in collection_relation.OPERATORS:return op.replace('-','_')+'('+', '.join(args)+')'
     funcs=funcs_ja if language=='ja' else funcs_en

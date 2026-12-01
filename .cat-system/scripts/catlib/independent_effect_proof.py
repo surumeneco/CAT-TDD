@@ -121,6 +121,10 @@ def _exact_arithmetic(expr, fields, guard):
             while d.get('type')=='reference' and d.get('resolved'):d=d['of']
             kind=d.get('type')
             return (kind,kind=='rational') if kind in ('integer','rational') else None
+        if op=='record-get':
+            d=_record_projection(node,fields,guard)
+            kind=d.get('type') if d else None
+            return (kind,kind=='rational') if kind in ('integer','rational') else None
         facts=[derive(x) for x in children]
         if not facts or None in facts:return None
         kinds,flags=zip(*facts);q='rational' in kinds
@@ -177,6 +181,9 @@ def _independent_numeric_domain(expr,fields,guard):
             d=matched[0]['domain']
             while d.get('type')=='reference' and d.get('resolved'):d=d['of']
             return bounds(node,d)
+        if op=='record-get':
+            domain=_record_projection(node,fields,guard)
+            return bounds(node,domain) if domain else None
         if op=='div' and (len(args)!=2 or set(args[1])!={'literal'}):return None
         return nr.combine(op,[derive(a) for a in args])
     return nr.as_domain(derive(expr))
@@ -244,6 +251,31 @@ def _indexed_element(expr,fields,guard):
     return domain['element'] if (lo is not None and lo>=0 or flags&1) and flags&2 else None
 
 
+def _record_projection(expr,fields,guard):
+    """Reconstruct each required member and its base totality from Source."""
+    if set(expr)!={'op','args'} or expr.get('op')!='record-get':return None
+    args=expr['args']
+    if len(args)!=2 or set(args[1])!={'literal'} or type(args[1]['literal']) is not str:return None
+    base=args[0]
+    if set(base)=={'ref'}:
+        field=fields.get(base['ref'],{})
+        if field.get('role')!='input' or field.get('presence','required')!='required':return None
+        shape=field['domain']
+    elif base.get('op')=='sequence-at':shape=_indexed_element(base,fields,guard)
+    elif base.get('op')=='record-get':shape=_record_projection(base,fields,guard)
+    else:return None
+    if shape is None:return None
+    while shape.get('type')=='reference' and shape.get('resolved'):shape=shape['of']
+    if shape.get('type')!='record' or not shape.get('resolved'):return None
+    selected=[f for f in shape['fields'] if f['id']==args[1]['literal'] and f['presence']=='required']
+    if len(selected)!=1:return None
+    result=selected[0]['domain']
+    while result.get('type')=='reference' and result.get('resolved'):result=result['of']
+    from catlib.semantic_named_types import _resolved
+    if result.get('type') not in ('integer','real','rational','boolean','string','record','sequence') or not _resolved(result):return None
+    return result
+
+
 def _symbolic(expr, target, fields, guard=None):
     """An independent sufficient condition for exact integer/Set closure."""
     exact=_exact_arithmetic(expr,fields,guard)
@@ -252,6 +284,9 @@ def _symbolic(expr, target, fields, guard=None):
     if numeric_domain is not None and subtyping.subset(numeric_domain,target) is True:return True
     op=expr.get('op')
     args=expr.get('args',[])
+    if op=='record-get':
+        domain=_record_projection(expr,fields,guard)
+        return domain is not None and subtyping.subset(domain,target) is True
     if op=='sequence-at':
         element=_indexed_element(expr,fields,guard)
         return element is not None and subtyping.subset(element,target) is True
@@ -288,6 +323,9 @@ def _symbolic(expr, target, fields, guard=None):
         if exact is not None:return subtyping.subset(exact,domain) is True
         numeric_domain=_independent_numeric_domain(node,fields,guard)
         if numeric_domain is not None and subtyping.subset(numeric_domain,domain) is True:return True
+        if node.get('op')=='record-get':
+            projected=_record_projection(node,fields,guard)
+            return projected is not None and subtyping.subset(projected,domain) is True
         if node.get('op')=='sequence-at':
             element=_indexed_element(node,fields,guard)
             return element is not None and subtyping.subset(element,domain) is True
