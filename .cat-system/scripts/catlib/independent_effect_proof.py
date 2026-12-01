@@ -61,8 +61,11 @@ def _exact_arithmetic(expr, fields, guard):
     """Reconstruct exact numeric typing and denominator safety from Source."""
     def excludes_zero(term, condition):
         if set(term)=={'literal'}:return type(term['literal']) is int and term['literal']!=0
-        if term.get('op')=='rational' and len(term.get('args',[]))==2:
-            return all(excludes_zero(x,condition) for x in term['args'])
+        # derive() has established the exact type and totality before this
+        # implication is used. Products and abs preserve nonzero factors.
+        operator,operands=term.get('op'),term.get('args',[])
+        if operator in ('rational','mul','abs') and operands and all(excludes_zero(x,condition) for x in operands):return True
+        domain={}
         if set(term)=={'ref'}:
             field=fields.get(term['ref'],{})
             if field.get('role') not in ('input','state','observation'):return False
@@ -78,9 +81,9 @@ def _exact_arithmetic(expr, fields, guard):
             members=[m for m in record['fields'] if m['id']==args[1]['literal'] and m['presence']=='required']
             if len(members)!=1:return False
             domain=members[0]['domain']
-        else:return False
+        elif operator not in ('rational','add','sub','mul','div','abs','floor','mod','record-get','sequence-at','sum-indices','min-indices','max-indices'):return False
         while domain.get('type')=='reference' and domain.get('resolved'):domain=domain['of']
-        if domain.get('type') not in ('integer','rational'):return False
+        if domain and domain.get('type') not in ('integer','rational'):return False
         if domain.get('type')=='integer' and (domain.get('min',0)>0 or domain.get('max',0)<0):return True
         op=condition.get('op');children=condition.get('args',[])
         if op in ('and','or'):

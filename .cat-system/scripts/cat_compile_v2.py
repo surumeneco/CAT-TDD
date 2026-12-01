@@ -1377,8 +1377,11 @@ def _rational_expression_domain(expr, fields, guard):
     def nonzero(node):
         if set(node)=={'literal'}:
             return type(node['literal']) is int and node['literal']!=0
-        if node.get('op')=='rational' and len(node.get('args',[]))==2:
-            return all(nonzero(x) for x in node['args'])
+        # The caller has already derived exact numeric type and totality for
+        # this term (and its operands). Nonzero is a separate implication.
+        op,args=node.get('op'),node.get('args',[])
+        if op in ('rational','mul','abs') and args and all(nonzero(x) for x in args):return True
+        domain={}
         if set(node)=={'ref'}:
             field=fields.get(node['ref'],{})
             if field.get('role') not in ('input','state','observation'):return False
@@ -1387,8 +1390,8 @@ def _rational_expression_domain(expr, fields, guard):
         elif node.get('op')=='member':
             try:domain=_member_domain(node,fields)
             except Blocked:return False
-        else:return False
-        if domain.get('type') not in ('integer','rational'):return False
+        elif op not in ('rational','add','sub','mul','div','abs','floor','mod','record-get','sequence-at','sum-indices','min-indices','max-indices'):return False
+        if domain and domain.get('type') not in ('integer','rational'):return False
         if domain.get('type')=='integer' and (domain.get('min',0)>0 or domain.get('max',0)<0):return True
         def implies(g):
             op=g.get('op');args=g.get('args',[])
