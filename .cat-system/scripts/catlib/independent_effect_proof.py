@@ -145,9 +145,12 @@ def _exact_arithmetic(expr, fields, guard):
     return {'type':result[0]} if result and result[1] else None
 
 
-def _independent_numeric_domain(expr,fields,guard):
+def _independent_numeric_domain(expr,fields,guard,target=None):
     """Reconstruct numeric leaves and Guard implications from Source AST."""
     from catlib import semantic_numeric_range as nr
+    import json
+    leaves={}
+    key=lambda n:json.dumps(n,sort_keys=True,ensure_ascii=False,separators=(',',':'))
     def bounds(node,domain):
         kind=domain.get('type')
         if kind not in ('real','integer'):return None
@@ -169,13 +172,17 @@ def _independent_numeric_domain(expr,fields,guard):
                     else:upper.append(v)
         visit(guard or {})
         return nr.interval(kind,max(lower),min(upper)) if lower and upper else None
+    def remember(node,domain):
+        result=bounds(node,domain)
+        if result is not None:leaves[key(node)]=result
+        return result
     def derive(node):
         if set(node)=={'literal'}:
             v=node['literal'];return nr.interval('integer' if type(v) is int else 'real',v,v)
         if set(node)=={'ref'}:
             source=fields.get(node['ref'],{})
             if source.get('role') not in ('input','state','observation'):return None
-            return bounds(node,source['domain'])
+            return remember(node,source['domain'])
         op=node.get('op');args=node.get('args',[])
         if op=='member':
             if len(args)!=2 or set(args[0])!={'ref'} or set(args[1])!={'literal'}:return None
@@ -188,13 +195,19 @@ def _independent_numeric_domain(expr,fields,guard):
             if len(matched)!=1:return None
             d=matched[0]['domain']
             while d.get('type')=='reference' and d.get('resolved'):d=d['of']
-            return bounds(node,d)
+            return remember(node,d)
         if op=='record-get':
             domain=_record_projection(node,fields,guard)
-            return bounds(node,domain) if domain else None
+            return remember(node,domain) if domain else None
         if op=='div' and (len(args)!=2 or set(args[1])!={'literal'}):return None
         return nr.combine(op,[derive(a) for a in args])
-    return nr.as_domain(derive(expr))
+    result=derive(expr)
+    direct=nr.as_domain(result)
+    if (direct is not None and target is not None and target.get('type')=='integer'
+            and subtyping.subset(direct,target) is not True):
+        refined=nr.as_domain(nr.subdivide_integer(expr,leaves,target))
+        if refined is not None:return refined
+    return direct
 
 
 def _indexed_element(expr,fields,guard):
@@ -522,7 +535,7 @@ def _symbolic(expr, target, fields, guard=None):
     if target.get('type')=='boolean' and _index_predicate(expr,fields,guard):return True
     exact=_exact_arithmetic(expr,fields,guard)
     if exact is not None:return subtyping.subset(exact,target) is True
-    numeric_domain=_independent_numeric_domain(expr,fields,guard)
+    numeric_domain=_independent_numeric_domain(expr,fields,guard,target)
     if numeric_domain is not None and subtyping.subset(numeric_domain,target) is True:return True
     op=expr.get('op')
     args=expr.get('args',[])
@@ -574,7 +587,7 @@ def _symbolic(expr, target, fields, guard=None):
         if domain.get('type')=='boolean' and _index_predicate(node,fields,guard):return True
         exact=_exact_arithmetic(node,fields,guard)
         if exact is not None:return subtyping.subset(exact,domain) is True
-        numeric_domain=_independent_numeric_domain(node,fields,guard)
+        numeric_domain=_independent_numeric_domain(node,fields,guard,domain)
         if numeric_domain is not None and subtyping.subset(numeric_domain,domain) is True:return True
         if node.get('op')=='filter-map-indices':return _filter_map_proof(node,domain,fields,guard)
         if node.get('op') in ('all-indices','any-indices'):

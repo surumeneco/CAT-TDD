@@ -61,3 +61,71 @@ def as_domain(result):
         return y
     try:return {'type':kind,'min':endpoint(lo,True),'max':endpoint(hi,False)}
     except (ValueError,OverflowError):return None
+
+
+def subdivide_integer(expr, leaves, target, budget=16384):
+    """Prove a bounded integer result by covering the entire real input box.
+
+    Each repeated readable AST leaf has one shared interval per sub-box.
+    Closed child boxes cover the parent exactly, including the split point.
+    No sample, arithmetic reassociation or new numeric semantics is used.
+    A limit or any unproved operation yields no proof.
+    """
+    from collections import Counter
+    import json
+    if target.get('type')!='integer':return None
+    low,high=target.get('min'),target.get('max')
+    if type(low) is not int or type(high) is not int:return None
+    key=lambda n:json.dumps(n,sort_keys=True,ensure_ascii=False,separators=(',',':'))
+    counts=Counter()
+    box={}
+    def compile_node(node):
+        if set(node)=={'literal'}:
+            x=node['literal']
+            v=interval('integer' if type(x) is int else 'real',x,x)
+            return ('constant',v) if v is not None else None
+        op,args=node.get('op'),node.get('args',[])
+        if set(node)=={'ref'} or op in ('member','record-get'):
+            k=key(node)
+            v=leaves.get(k)
+            if v is None:return None
+            box[k]=v;counts[k]+=1
+            return ('leaf',k)
+        if op not in ('add','sub','mul','div','floor','abs'):return None
+        if op=='div' and (len(args)!=2 or set(args[1])!={'literal'}):return None
+        children=[compile_node(a) for a in args]
+        if any(a is None for a in children):return None
+        return (op,tuple(children))
+    tree=compile_node(expr)
+    if tree is None:return None
+    widths={k:v[2]-v[1] for k,v in box.items()}
+    repeated=[k for k in counts if counts[k]>1 and box[k][0]=='real' and widths[k]>0]
+    if not repeated:return None
+    def evaluate(root,region):
+        memo={}
+        def visit(n):
+            if n not in memo:
+                op,payload=n
+                memo[n]=(payload if op=='constant' else region[payload] if op=='leaf'
+                         else combine(op,[visit(c) for c in payload]))
+            return memo[n]
+        return visit(root)
+    pending=[(box,0)]
+    minimum=maximum=None
+    while pending and budget>0:
+        region,depth=pending.pop();budget-=1
+        out=evaluate(tree,region)
+        if out is None or out[0]!='integer':return None
+        _,a,b=out
+        if a>=low and b<=high:
+            minimum=a if minimum is None else min(minimum,a)
+            maximum=b if maximum is None else max(maximum,b)
+            continue
+        if a>high or b<low or depth>=32:return None
+        split=max(repeated,key=lambda k:(region[k][2]-region[k][1])/widths[k])
+        kind,x,y=region[split];mid=(x+y)/2
+        if mid==x or mid==y:return None
+        pending.extend([({**region,split:(kind,x,mid)},depth+1),
+                        ({**region,split:(kind,mid,y)},depth+1)])
+    if pending or minimum is None:return None
+    return 'integer',minimum,maximum
