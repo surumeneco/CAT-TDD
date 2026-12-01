@@ -739,7 +739,7 @@ def conformance_work(wpath, w, kind):
             path.write_bytes(json_bytes(composed))
             return {'gate':kind,'status':'inconclusive' if composed['status']=='passed' else composed['status'],
                     'composition_evidence':str(path),
-                    'reason':'typed composition evidence recorded; independent local Model Conformance and interleaving/effect proofs remain required'}
+                    'reason':composed['reason'] if composed['status']=='blocked' else 'typed composition evidence recorded; independent local Model Conformance and interleaving/effect proofs remain required'}
         runtime = wpath.parent / '.cat-flow' / 'cache'
         runtime.mkdir(parents=True, exist_ok=True)
         def loc(key): return compilation_path(wpath, w, conf, key, False)

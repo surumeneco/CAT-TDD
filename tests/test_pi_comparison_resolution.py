@@ -335,6 +335,25 @@ class StaticPIStateSpace(unittest.TestCase):
             with self.assertRaisesRegex(CompositionError,'Source-to-Model'):
                 compose(paths,bp)
 
+    def test_source_bound_static_refutation_blocks_even_with_compatible_tce_outputs(self):
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td);paths,bp,binding=self.source_pair(root)
+            pi=root/'demo.b'/'PI.md'
+            pi.write_text(pi.read_text(encoding='utf-8')+'| `input.x == true` |\n',encoding='utf-8')
+            self.refresh_assembly(root,paths,bp,binding,'demo.b')
+            result=compose(paths,bp)
+            self.assertEqual(result['pi_comparison_groups'][0]['static_inclusion_status'],'refuted')
+            self.assertNotEqual(result['bindings'][0].get('relation_status'),'refuted')
+            self.assertEqual(result['status'],'blocked',result['reason'])
+            self.assertIn('declared PI state space',result['reason'])
+            # No provenance => an observed Model-only counterexample must not
+            # be promoted into an independently confirmed Source verdict.
+            binding.pop('source_assemblies');bp.write_text(json.dumps(binding),encoding='utf-8')
+            model_only=compose(paths,bp)
+            self.assertEqual(model_only['pi_comparison_groups'][0]['static_pi_proof']['model_inclusion_status'],'refuted')
+            self.assertEqual(model_only['pi_comparison_groups'][0]['static_inclusion_status'],'inconclusive')
+            self.assertEqual(model_only['status'],'inconclusive')
+
     def test_correlated_provider_constraint_can_narrow_marginal_domain(self):
         with tempfile.TemporaryDirectory() as td:
             root=Path(td);paths,bp,binding=self.source_pair(root)

@@ -890,11 +890,17 @@ def compose(model_paths,binding_path=None):
             for effect in _unverified_external_action_effects(model))
     # A locally type-correct Action write is not a receipt of external
     # execution, including when no PI links were declared for this assembly.
+    static_statuses={g['static_inclusion_status'] for g in resolution['groups']}
     statuses='inconclusive' if (unresolved or unproved_local or unverified_external_effects
-                                or any(not x['external_effects_verified'] for x in proven)) else 'passed'
+                                or any(not x['external_effects_verified'] for x in proven)
+                                or static_statuses-{'proved'}) else 'passed'
     reason=('typed connections match where bound; cross-Process effect/interleaving proof still required'
             if statuses=='inconclusive' else 'all declared boundaries and external effects proved')
-    if any(x.get('relation_status')=='refuted' for x in proven):
+    if 'refuted' in static_statuses:
+        statuses='blocked';reason='declared PI state space violates receiving PI relation'
+        if any(x.get('relation_status')=='refuted' for x in proven):
+            reason+='; declared output tuple violates receiving PI relation'
+    elif any(x.get('relation_status')=='refuted' for x in proven):
         statuses='blocked';reason='declared output tuple violates receiving PI relation'
     if unverified_external_effects:
         reason+='; external Action writes have no independent execution receipt'
