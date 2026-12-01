@@ -161,3 +161,22 @@ def sequence_length_values(domain, field, predicates):
         if not typed.contains(domain['element'],element):return None
         return [[element]*length for length in lengths]
     except (ValueError,TypeError,KeyError,IndexError,RecursionError):return None
+
+
+def utf16_length_values(domain, field, predicates):
+    """Exact nonnegative length truth classes for unrestricted strings.
+
+    No other read of the string may affect Guard truth. Concrete witnesses
+    intentionally include supplementary characters rather than only ASCII.
+    """
+    if domain!={'type':'string'}:return None
+    def rewrite(node):
+        if node.get('op')=='call':raise ValueError('opaque call')
+        if node.get('op')=='utf16-length' and node.get('args')==[{'ref':field}]:return {'ref':field}
+        if node.get('ref')==field:raise ValueError('value read outside UTF-16 length')
+        return ({**node,'args':[rewrite(x) for x in node['args']]} if 'args' in node else node)
+    try:
+        lengths=integer_partition_values({'type':'integer','min':0},field,[rewrite(x) for x in predicates])
+        if lengths is None or max(lengths)>4096 or sum(lengths)>16384:return None
+        return ['\U0001f600'*(n//2)+'a'*(n%2) for n in lengths]
+    except (ValueError,TypeError,KeyError,IndexError,RecursionError):return None

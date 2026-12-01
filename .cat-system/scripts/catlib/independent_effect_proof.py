@@ -61,6 +61,11 @@ def _symbolic(expr, target, fields):
     """An independent sufficient condition for exact integer/Set closure."""
     op=expr.get('op')
     args=expr.get('args',[])
+    if op=='utf16-length' and isinstance(args,list) and len(args)==1 and set(args[0])=={'ref'}:
+        source=fields.get(args[0]['ref'],{})
+        return (source.get('role') in ('input','state','observation')
+                and source.get('domain',{}).get('type')=='string'
+                and subtyping.subset({'type':'integer','min':0},target) is True)
     if op=='add' and isinstance(args,list) and len(args)>=2:
         bounds=[]
         for arg in args:
