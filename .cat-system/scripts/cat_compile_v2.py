@@ -1785,8 +1785,15 @@ def _total_index_predicate(expr,fields,guard):
            else _sequence_at_proved_domain(expr,fields,guard))
         return d is not None and d.get('type')=='boolean'
     if op in ('all-indices','any-indices'):return _quantifier_domain(expr,fields,guard) is not None
-    if op in ('and','or','not'):
-        return (len(args)==1 if op=='not' else len(args)>=2) and all(_total_index_predicate(a,fields,guard) for a in args)
+    if op=='not':return len(args)==1 and _total_index_predicate(args[0],fields,guard)
+    if op in ('and','or'):
+        if len(args)<2:return False
+        premise=guard or {'literal':True}
+        for term in args:
+            if not _total_index_predicate(term,fields,premise):return False
+            assumption=term if op=='and' else {'op':'not','args':[term]}
+            premise={'op':'and','args':[premise,assumption]}
+        return True
     if op in ('eq','ne','lt','le','gt','ge') and len(args)==2:
         def exact_numeric(term):
             return (_integer_term_total(term,fields,guard) or
@@ -1803,6 +1810,7 @@ def _symbolic_effect_containment(expr, target_domain, fields, guard=None):
     nominal alias guesses, or arbitrary function-body assumptions are used.
     None means this fragment cannot establish the proof.
     """
+    if target_domain.get('type')=='boolean' and _total_index_predicate(expr,fields,guard):return True
     rational_domain=_rational_expression_domain(expr,fields,guard)
     if rational_domain is not None:return semantic_subtyping.subset(rational_domain,target_domain) is True
     numeric_domain=_bounded_numeric_domain(expr,fields,guard)
@@ -1865,6 +1873,7 @@ def _symbolic_effect_containment(expr, target_domain, fields, guard=None):
         if set(node)=={'ref'}:
             f=fields.get(node['ref'],{})
             return f.get('role') in ('input','state','observation') and semantic_subtyping.subset(f['domain'],domain) is True
+        if domain.get('type')=='boolean' and _total_index_predicate(node,fields,guard):return True
         rational_domain=_rational_expression_domain(node,fields,guard)
         if rational_domain is not None:return semantic_subtyping.subset(rational_domain,domain) is True
         numeric_domain=_bounded_numeric_domain(node,fields,guard)
