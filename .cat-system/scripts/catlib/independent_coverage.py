@@ -1028,109 +1028,123 @@ def audit(process,pi_docs,tces,roles,domains,domain_rule=None,state_invariants=N
             from catlib.finite_truth_masks import truth_masks
             masks=truth_masks(sorted(names),dimensions,constraints,[r['when'] for r in applicable],
                               definitions,eval_expr,used_refs,Blocked)
-        if not possible or (size>LIMIT and table is None and masks is None):
+        logic=None
+        if not possible and all(n in domains for n in names):
+            from catlib import logical_guard
+            from catlib.independent_effect_proof import _index_predicate
+            logic=logical_guard.prove(
+                {n:{'id':n,'role':roles.get(n),'domain':domains[n],
+                    'presence':current_presence(n) if n in inputs else 'required'} for n in names},
+                constraints,applicable,definitions,_index_predicate,eval_expr,Blocked)
+        if logic is not None:
+            receipt=logic
+            receipt['excluded_by_pi_constraints']=has_pi_constraints
+            if state_invariants:receipt['guard_invariant_rule_ids']=sorted(state_invariants)
+            if trigger_observations:receipt['observation_relation_rule_ids']=sorted(trigger_observations)
+        elif not possible or (size>LIMIT and table is None and masks is None):
             result[ident]={'result':'unproven','unreachable_rules':sorted(r['id'] for r in applicable)}
             continue
-        gaps=overlaps=0;visited=set();unknown=False
-        admissible=0
-        uncovered_examples=[];overlap_examples=[]
-        def snapshot(env):
-            def transport(value):
-                from fractions import Fraction
-                if type(value) is Fraction:return types.encode_rational(value)
-                if type(value) is json_time.InstantValue:return json_time.encode_instant_transport(value)
-                if isinstance(value,dict):return {k:transport(v) for k,v in value.items()}
-                if isinstance(value,list):return [transport(v) for v in value]
-                return value
-            return {name:({'$cat_presence':'missing'} if value is types.MISSING else
-                          {'$cat_presence':'undefined'} if value is types.UNDEFINED else
-                          {'$cat_presence':'present'} if value is _PRESENT_CLASS else transport(value))
-                    for name,value in env.items()}
-        ordered=sorted(names)
-        if masks is not None:
-            from catlib.finite_truth_masks import row_indices, first_indices
-            accepted,regions=masks
-            admissible=accepted.bit_count();covered=overlap=0
-            for rule,region in zip(applicable,regions):
-                if region:visited.add(rule['id'])
-                overlap|=covered&region;covered|=region
-            uncovered=accepted&~covered
-            gaps=uncovered.bit_count();overlaps=overlap.bit_count()
-            def env_at(i):return {k:d[j] for k,d,j in zip(ordered,dimensions,row_indices(i,dimensions))}
-            uncovered_examples=[snapshot(env_at(i)) for i in first_indices(uncovered,64)]
-            overlap_examples=[{'state':snapshot(env_at(i)),
-                               'rules':[r['id'] for r,region in zip(applicable,regions) if (region>>i)&1]}
-                              for i in first_indices(overlap,16)]
-        rows=(() if masks is not None else
-              itertools.product(*(range(len(d)) for d in dimensions)) if table is not None
-              else itertools.product(*dimensions))
-        for items in rows:
-            env=None if table is not None else dict(zip(ordered,items))
-            try:
-                if table is not None:
-                    if not all(fn(items) for fn in table[:len(constraints)]):continue
-                    admissible+=1
-                    hit=[r['id'] for r,fn in zip(applicable,table[len(constraints):]) if fn(items)]
-                else:
-                    if not all(eval_expr(c,env,definitions) for c in constraints):continue
-                    admissible+=1
-                    hit=[r['id'] for r in applicable if eval_expr(r['when'],env,definitions)]
-            except (Blocked,TypeError,ValueError,KeyError):
-                unknown=True;break
-            if (not hit or len(hit)>1) and env is None:
-                env={k:d[i] for k,d,i in zip(ordered,dimensions,items)}
-            if len(hit)==0:
-                gaps+=1
-                if len(uncovered_examples)<64:uncovered_examples.append(snapshot(env))
-            if len(hit)>1:
-                overlaps+=1
-                if len(overlap_examples)<16:
-                    overlap_examples.append({'state':snapshot(env),'rules':hit})
-            visited.update(hit)
-        unvisited=sorted({r['id'] for r in applicable}-visited)
-        if not unknown and not admissible:
-            # Never certify the empty set as a closed, executable Trigger.
-            # This is recomputed from Source constraints, not Compiler receipts.
-            result[ident]={'result':'unproven',
-                           'reason':'no admissible Source-constrained Guard state',
-                           'guard_refs':sorted(names),
-                           'unreachable_rules':unvisited,
-                           'excluded_by_pi_constraints':has_pi_constraints}
-            continue
-        receipt={'result':'unproven' if unknown else 'conflict' if overlaps else 'uncovered' if gaps else 'proved',
-                 'guard_refs':sorted(names),'unreachable_rules':unvisited,
-                 'uncovered_count':gaps if not partition_fields else None,
-                 'overlap_count':overlaps if not partition_fields else None,
-                 'uncovered':uncovered_examples,'overlaps':overlap_examples,
-                 'excluded_by_pi_constraints':has_pi_constraints}
-        if state_invariants:receipt['guard_invariant_rule_ids']=sorted(state_invariants)
-        if trigger_observations:receipt['observation_relation_rule_ids']=sorted(trigger_observations)
-        if partition_fields:
-            method=('integer-literal-partition/v1' if partition_kinds=={'integer'}
-                    else 'string-literal-equality-partition/v1' if partition_kinds=={'string'}
-                    else 'string-reference-equality-partition/v1' if partition_kinds=={'string_ref'}
-                    else 'nullable-string-null-partition/v1' if partition_kinds=={'nullable_string_null'}
-                    else 'nullable-reference-equality-partition/v1' if partition_kinds=={'nullable_ref_equality'}
-                    else 'sequence-length-literal-partition/v1' if partition_kinds=={'sequence_length'}
-                    else 'sequence-length-finite-index-partition/v1' if partition_kinds=={'sequence_length_finite_index'}
-                    else 'utf16-length-literal-partition/v1' if partition_kinds=={'utf16_length'}
-                    else 'rational-literal-order-partition/v1' if partition_kinds=={'rational'}
-                    else 'real-literal-order-partition/v1' if partition_kinds=={'real'}
-                    else 'real-reference-order-partition/v1' if partition_kinds=={'real_ref_range'}
-                    else 'two-reference-linear-order-partition/v1' if partition_kinds=={'linear_order'}
-                    else 'required-record-member-partition/v1' if partition_kinds=={'record_member'}
-                    else 'optional-string-literal-equality-partition/v1' if partition_kinds=={'optional_string'}
-                    else 'optional-integer-literal-partition/v1' if partition_kinds=={'optional_integer'}
-                    else 'integer-reference-equality-partition/v1' if partition_kinds=={'integer_ref_pair'}
-                    else 'integer-reference-order-partition/v1' if partition_kinds=={'integer_ref_order'}
-                    else 'integer-reference-equality-partition/v2' if partition_kinds=={'integer_ref_multi_equality'}
-                    else 'integer-reference-order-partition/v2' if partition_kinds=={'integer_ref_multi_order'}
-                    else 'integer-reference-range-order-partition/v1' if partition_kinds=={'integer_ref_range'}
-                    else 'mixed-exact-predicate-partition/v1')
-            receipt.update(proof_method=method,
-                           partition_fields=partition_fields,
-                           abstract_state_count=math.prod(map(len,dimensions)),
-                           proof_scope='local-guard-truth-partition-not-effect-or-implementation')
+        else:
+            gaps=overlaps=0;visited=set();unknown=False
+            admissible=0
+            uncovered_examples=[];overlap_examples=[]
+            def snapshot(env):
+                def transport(value):
+                    from fractions import Fraction
+                    if type(value) is Fraction:return types.encode_rational(value)
+                    if type(value) is json_time.InstantValue:return json_time.encode_instant_transport(value)
+                    if isinstance(value,dict):return {k:transport(v) for k,v in value.items()}
+                    if isinstance(value,list):return [transport(v) for v in value]
+                    return value
+                return {name:({'$cat_presence':'missing'} if value is types.MISSING else
+                              {'$cat_presence':'undefined'} if value is types.UNDEFINED else
+                              {'$cat_presence':'present'} if value is _PRESENT_CLASS else transport(value))
+                        for name,value in env.items()}
+            ordered=sorted(names)
+            if masks is not None:
+                from catlib.finite_truth_masks import row_indices, first_indices
+                accepted,regions=masks
+                admissible=accepted.bit_count();covered=overlap=0
+                for rule,region in zip(applicable,regions):
+                    if region:visited.add(rule['id'])
+                    overlap|=covered&region;covered|=region
+                uncovered=accepted&~covered
+                gaps=uncovered.bit_count();overlaps=overlap.bit_count()
+                def env_at(i):return {k:d[j] for k,d,j in zip(ordered,dimensions,row_indices(i,dimensions))}
+                uncovered_examples=[snapshot(env_at(i)) for i in first_indices(uncovered,64)]
+                overlap_examples=[{'state':snapshot(env_at(i)),
+                                   'rules':[r['id'] for r,region in zip(applicable,regions) if (region>>i)&1]}
+                                  for i in first_indices(overlap,16)]
+            rows=(() if masks is not None else
+                  itertools.product(*(range(len(d)) for d in dimensions)) if table is not None
+                  else itertools.product(*dimensions))
+            for items in rows:
+                env=None if table is not None else dict(zip(ordered,items))
+                try:
+                    if table is not None:
+                        if not all(fn(items) for fn in table[:len(constraints)]):continue
+                        admissible+=1
+                        hit=[r['id'] for r,fn in zip(applicable,table[len(constraints):]) if fn(items)]
+                    else:
+                        if not all(eval_expr(c,env,definitions) for c in constraints):continue
+                        admissible+=1
+                        hit=[r['id'] for r in applicable if eval_expr(r['when'],env,definitions)]
+                except (Blocked,TypeError,ValueError,KeyError):
+                    unknown=True;break
+                if (not hit or len(hit)>1) and env is None:
+                    env={k:d[i] for k,d,i in zip(ordered,dimensions,items)}
+                if len(hit)==0:
+                    gaps+=1
+                    if len(uncovered_examples)<64:uncovered_examples.append(snapshot(env))
+                if len(hit)>1:
+                    overlaps+=1
+                    if len(overlap_examples)<16:
+                        overlap_examples.append({'state':snapshot(env),'rules':hit})
+                visited.update(hit)
+            unvisited=sorted({r['id'] for r in applicable}-visited)
+            if not unknown and not admissible:
+                # Never certify the empty set as a closed, executable Trigger.
+                # This is recomputed from Source constraints, not Compiler receipts.
+                result[ident]={'result':'unproven',
+                               'reason':'no admissible Source-constrained Guard state',
+                               'guard_refs':sorted(names),
+                               'unreachable_rules':unvisited,
+                               'excluded_by_pi_constraints':has_pi_constraints}
+                continue
+            receipt={'result':'unproven' if unknown else 'conflict' if overlaps else 'uncovered' if gaps else 'proved',
+                     'guard_refs':sorted(names),'unreachable_rules':unvisited,
+                     'uncovered_count':gaps if not partition_fields else None,
+                     'overlap_count':overlaps if not partition_fields else None,
+                     'uncovered':uncovered_examples,'overlaps':overlap_examples,
+                     'excluded_by_pi_constraints':has_pi_constraints}
+            if state_invariants:receipt['guard_invariant_rule_ids']=sorted(state_invariants)
+            if trigger_observations:receipt['observation_relation_rule_ids']=sorted(trigger_observations)
+            if partition_fields:
+                method=('integer-literal-partition/v1' if partition_kinds=={'integer'}
+                        else 'string-literal-equality-partition/v1' if partition_kinds=={'string'}
+                        else 'string-reference-equality-partition/v1' if partition_kinds=={'string_ref'}
+                        else 'nullable-string-null-partition/v1' if partition_kinds=={'nullable_string_null'}
+                        else 'nullable-reference-equality-partition/v1' if partition_kinds=={'nullable_ref_equality'}
+                        else 'sequence-length-literal-partition/v1' if partition_kinds=={'sequence_length'}
+                        else 'sequence-length-finite-index-partition/v1' if partition_kinds=={'sequence_length_finite_index'}
+                        else 'utf16-length-literal-partition/v1' if partition_kinds=={'utf16_length'}
+                        else 'rational-literal-order-partition/v1' if partition_kinds=={'rational'}
+                        else 'real-literal-order-partition/v1' if partition_kinds=={'real'}
+                        else 'real-reference-order-partition/v1' if partition_kinds=={'real_ref_range'}
+                        else 'two-reference-linear-order-partition/v1' if partition_kinds=={'linear_order'}
+                        else 'required-record-member-partition/v1' if partition_kinds=={'record_member'}
+                        else 'optional-string-literal-equality-partition/v1' if partition_kinds=={'optional_string'}
+                        else 'optional-integer-literal-partition/v1' if partition_kinds=={'optional_integer'}
+                        else 'integer-reference-equality-partition/v1' if partition_kinds=={'integer_ref_pair'}
+                        else 'integer-reference-order-partition/v1' if partition_kinds=={'integer_ref_order'}
+                        else 'integer-reference-equality-partition/v2' if partition_kinds=={'integer_ref_multi_equality'}
+                        else 'integer-reference-order-partition/v2' if partition_kinds=={'integer_ref_multi_order'}
+                        else 'integer-reference-range-order-partition/v1' if partition_kinds=={'integer_ref_range'}
+                        else 'mixed-exact-predicate-partition/v1')
+                receipt.update(proof_method=method,
+                               partition_fields=partition_fields,
+                               abstract_state_count=math.prod(map(len,dimensions)),
+                               proof_scope='local-guard-truth-partition-not-effect-or-implementation')
         result[ident]=receipt
         if outputs:
             providers=[op for op in legacy_operations if op['direction']=='provide'

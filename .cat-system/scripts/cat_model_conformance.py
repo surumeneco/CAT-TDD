@@ -1072,7 +1072,10 @@ def validate(process, pi, tce, model, domain_rule=None,common_rules=(),domain_sp
         # assumptions a submitting Model can silently strengthen or remove.
         for key,claim in (
             ('model_type','symbolic-relation'),
-            ('limits',['finite-guard-closure-only','no-general-reachability-proof',
+            ('limits',['bounded-exact-guard-proof-only' if any(
+                       c.get('proof_method')=='total-predicate-logic/v1'
+                       for c in expected['source_guard_audit']['triggers'].values())
+                       else 'finite-guard-closure-only','no-general-reachability-proof',
                        'no-process-composition']),
             ('normalized_ir','cat-machine/v2' if expected['source_authority']
                                   in ('cat-markdown/v1','cat-markdown/v2') else None),

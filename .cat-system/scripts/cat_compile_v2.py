@@ -3225,6 +3225,18 @@ def load(process_path,pi_path,tce_path,domain_path=None,allow_draft=False,common
                     else 'integer_ref_pair'))
             domainvalues.append(values)
         if any(values is None for values in domainvalues):
+            from catlib import logical_guard
+            logic=logical_guard.prove(
+                {n:{**fields[n],'presence':input_presence.get(n,'required')} for n in ordered},
+                scoped_constraints,rr,definitions,_total_index_predicate,eval_expr,Blocked)
+            if logic is not None:
+                logic['excluded_by_pi_constraints']=has_pi_constraints
+                if guard_invariants:logic['guard_invariant_rule_ids']=sorted(guard_invariants)
+                if trigger_observations:logic['observation_relation_rule_ids']=sorted(trigger_observations)
+                require(allow_draft or logic['result']!='conflict',
+                        'overlapping TCE behaviors: '+json.dumps(logic['overlaps'],ensure_ascii=False))
+                per_trigger[trigger]=logic
+                continue
             per_trigger[trigger]={'result':'unproven',
                                   'reason':'guard reads non-finite or too-large domain/Presence',
                                   'guard_refs':ordered}
@@ -3393,7 +3405,9 @@ def load(process_path,pi_path,tce_path,domain_path=None,allow_draft=False,common
             'definitions':list(definitions.values()),'coverage_requirement':'closed' if coverage_proved else 'partial',
             'local_coverage_requirements':local_coverage_requirements,
             'coverage_checks':per_trigger,'rules':rules,
-            'model_type':'symbolic-relation','limits':['finite-guard-closure-only','no-general-reachability-proof','no-process-composition']}
+            'model_type':'symbolic-relation','limits':['bounded-exact-guard-proof-only' if any(
+                c.get('proof_method')=='total-predicate-logic/v1' for c in per_trigger.values())
+                else 'finite-guard-closure-only','no-general-reachability-proof','no-process-composition']}
     result['coverage_claim']='closed' if coverage_proved else 'partial'
     result['presence_unproven']=presence_unproven
     result['unresolved_domains']=unresolved_domains
@@ -3898,6 +3912,8 @@ def selection_vectors(model, strategy='rule-witness/v1'):
                 for write in outcome['write']:
                     observed.update(used_refs(write['expr'],defs))
         guard_names=set().union(*(used_refs(predicate,defs) for predicate in predicates)) if predicates else set()
+        from catlib import logical_guard
+        logical_mode=model.get('coverage_checks',{}).get(trigger,{}).get('proof_method')==logical_guard.METHOD
         projected=_record_projection_values(fields,variable_ids,predicates,presence,defs,
             [w['expr'] for r in rules_here for outcome in r['allowed'] for w in outcome['write']])
         integer_pair=_integer_reference_equality_values(
@@ -3915,6 +3931,11 @@ def selection_vectors(model, strategy='rule-witness/v1'):
         copy_values=witness_values(model,trigger,fields,guard_names,observed,presence)
         ordered_values=_ordered_effect_witness_values(model,trigger,fields,guard_names,observed,presence,defs)
         for field_id in variable_ids:
+            if logical_mode and field_id in guard_names:
+                require(presence.get(field_id,'required')=='required','logical Guard witness requires readable field')
+                values=logical_guard.candidates(fields[field_id]['domain'],predicates)
+                require(values,'logical Guard witness domain is empty: '+field_id)
+                domains.append(values);continue
             if projected:
                 domains.append(projected[field_id]);continue
             field=fields[field_id]
@@ -3970,13 +3991,17 @@ def selection_vectors(model, strategy='rule-witness/v1'):
                 values=copy_values[field_id]
             if values is None and field_id in ordered_values:
                 values=ordered_values[field_id]
+            if values is None and logical_mode and presence.get(field_id,'required')=='required':
+                values=logical_guard.candidates(field['domain'],predicates)
             require(values is not None,
                     'rule-witness/v1 cannot enumerate or soundly partition domain/Presence of '+field_id)
             require(values,'test-selection domain is empty: '+field_id)
             domains.append(values)
         combinations=__import__('math').prod(len(x) for x in domains)
         cache=None
-        if combinations>65536:
+        if logical_mode:
+            selected=itertools.islice(itertools.product(*domains),logical_guard.LIMIT)
+        elif combinations>65536:
             require(model.get('coverage_requirement')=='closed'
                     and model.get('coverage_checks',{}).get(trigger,{}).get('result')=='proved',
                     'large test-selection requires proved source-bound Guard coverage')
@@ -4029,6 +4054,7 @@ def selection_vectors(model, strategy='rule-witness/v1'):
                 else:
                     sample['output_operations']=sorted(op['id'] for op in provide_frames.values())
             witnesses[rule['id']]=sample
+            if logical_mode and all(r['id'] in witnesses for r in rules_here):break
     missing=[r['id'] for r in model['rules'] if r['id'] not in witnesses]
     require(not missing,'test-selection produced no witness for TestModel rule(s): '+str(missing))
     return {'schema':V,'process':model['process'],'selection_rule':strategy,
