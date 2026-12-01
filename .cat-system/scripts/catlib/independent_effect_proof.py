@@ -468,8 +468,15 @@ def _index_predicate(expr,fields,guard):
         d=(_record_projection(expr,fields,guard) if op=='record-get' else _indexed_element(expr,fields,guard))
         return d is not None and d.get('type')=='boolean'
     if op in ('all-indices','any-indices'):return _quantified_domain(expr,fields,guard) is not None
-    if op in ('and','or','not'):
-        return (len(args)==1 if op=='not' else len(args)>=2) and all(_index_predicate(a,fields,guard) for a in args)
+    if op=='not':return len(args)==1 and _index_predicate(args[0],fields,guard)
+    if op in ('and','or'):
+        if len(args)<2:return False
+        premise=guard or {'literal':True}
+        for term in args:
+            if not _index_predicate(term,fields,premise):return False
+            assumption=term if op=='and' else {'op':'not','args':[term]}
+            premise={'op':'and','args':[premise,assumption]}
+        return True
     if op in ('eq','ne','lt','le','gt','ge') and len(args)==2:
         def numeric(term):return _integer_term(term,fields,guard) or _exact_arithmetic(term,fields,guard) in ({'type':'integer'},{'type':'rational'})
         return all(numeric(a) for a in args) or op in ('eq','ne') and all(_index_predicate(a,fields,guard) for a in args)
@@ -512,6 +519,7 @@ def _filter_map_proof(expr,target,fields,guard):
 
 def _symbolic(expr, target, fields, guard=None):
     """An independent sufficient condition for exact integer/Set closure."""
+    if target.get('type')=='boolean' and _index_predicate(expr,fields,guard):return True
     exact=_exact_arithmetic(expr,fields,guard)
     if exact is not None:return subtyping.subset(exact,target) is True
     numeric_domain=_independent_numeric_domain(expr,fields,guard)
@@ -563,6 +571,7 @@ def _symbolic(expr, target, fields, guard=None):
         if set(node)=={'ref'}:
             source=fields.get(node['ref'],{})
             return source.get('role') in ('input','state','observation') and subtyping.subset(source['domain'],domain) is True
+        if domain.get('type')=='boolean' and _index_predicate(node,fields,guard):return True
         exact=_exact_arithmetic(node,fields,guard)
         if exact is not None:return subtyping.subset(exact,domain) is True
         numeric_domain=_independent_numeric_domain(node,fields,guard)
