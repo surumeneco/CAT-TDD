@@ -125,6 +125,47 @@ class ExactRational(unittest.TestCase):
             tce.write_text(header+'| demo.bad | submit | `true` | 1 | `output.accepted = {"kind":"ok","value":floor(1 / input.q.value)}` |\n',encoding='utf-8')
             with self.assertRaisesRegex(c.Blocked,'Domain inclusion unproved'):c.load(p,pi,tce,allow_partial=True)
 
+    def test_nonzero_record_denominator(self):
+        fields={'input.args':{'id':'input.args','role':'input','presence':'required',
+                             'domain':typed.parse('record<n:rational,d:rational,i:integer[1..]>')},
+                'output.q':{'id':'output.q','role':'output','domain':typed.parse('rational')}}
+        for expression,guard,expected in [
+            ('input.args.n / input.args.d','input.args.d != 0',True),
+            ('input.args.n / input.args.d','0 < input.args.d',True),
+            ('input.args.n / input.args.d','input.args.d != rational(0,7)',True),
+            ('input.args.n / input.args.d','input.args.d != rational(1,7)',False),
+            ('input.args.n / input.args.d','input.args.d != rational(0,0)',False),
+            ('input.args.n / input.args.d','not (input.args.d == 0)',True),
+            ('input.args.n / input.args.d','input.args.d != 0 or input.args.d < 0',True),
+            ('input.args.n / input.args.i','true',True),
+            ('input.args.n / input.args.d','true',False),
+            ('input.args.n / input.args.d','input.args.n != 0',False),
+            ('input.args.n / input.args.d','input.args.d != 0 or true',False),
+            ('input.args.n / input.args.d','input.args.d >= 0',False),
+        ]:
+            with self.subTest(expression=expression,guard=guard):
+                expr=c.parse_expr_text(expression);condition=c.parse_expr_text(guard)
+                c._bind_member_refs(expr,fields);c._bind_member_refs(condition,fields)
+                write={'target':'output.q','expr':expr}
+                rule={'id':'demo','source_artifact':'demo','trigger':'demo','when':condition,'allowed':[{'write':[write]}]}
+                result=c._effect_totality_checks([rule],fields,{})
+                self.assertEqual(next(iter(result.values()))['result']=='proved',expected,result)
+                self.assertEqual(_certifies(rule,write,fields,{}, {'input.args':'required'}),expected)
+
+    def test_source_bound_record_denominator_vectors(self):
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td);p,pi,tce,_=fixture(root)
+            pi.write_text(pi.read_text(encoding='utf-8').replace('| input.enabled | receive | boolean | required |','| input.q | receive | record<n:rational,d:rational> | required |').replace('| input.extra | receive | boolean | optional |\n','').replace('| output.accepted | send | boolean | required |','| output.accepted | send | rational | required |'),encoding='utf-8')
+            header=tce.read_text(encoding='utf-8').split('| demo.accept |')[0]
+            tce.write_text(header+'| demo.accept | submit | `input.q.d != 0` | 1 | `output.accepted = input.q.n / input.q.d` |\n| demo.reject | submit | `input.q.d == 0` | 1 | `output.accepted = rational(0,1)` |\n',encoding='utf-8')
+            m=c.load(p,pi,tce,allow_partial=True)
+            self.assertEqual(m['status'],'confirmed',m.get('unverified_effect_ids'))
+            for name,body in [('Model.json',json.dumps(m)),('Model.md',c.render_model_markdown(m))]:
+                out=root/name;out.write_text(body,encoding='utf-8');self.assertEqual(validate(p,pi,tce,out)['status'],'passed')
+            cases=c.expand_cases(m,c.selection_vectors(m))
+            self.assertEqual(len(cases),2)
+            self.assertTrue(all(case['allowed'][0]['output']['output.accepted']['$cat_value']=='rational' for case in cases))
+
     def test_exact_vector_carrier_and_forgery(self):
         domain=typed.parse('record<q:rational>')
         q=Fraction(9007199254740993,7)

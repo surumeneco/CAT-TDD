@@ -63,8 +63,24 @@ def _exact_arithmetic(expr, fields, guard):
         if set(term)=={'literal'}:return type(term['literal']) is int and term['literal']!=0
         if term.get('op')=='rational' and len(term.get('args',[]))==2:
             return all(excludes_zero(x,condition) for x in term['args'])
-        if set(term)!={'ref'}:return False
-        domain=fields.get(term['ref'],{}).get('domain',{})
+        if set(term)=={'ref'}:
+            field=fields.get(term['ref'],{})
+            if field.get('role') not in ('input','state','observation'):return False
+            domain=field.get('domain',{})
+        elif term.get('op')=='member':
+            args=term.get('args',[])
+            if len(args)!=2 or set(args[0])!={'ref'} or set(args[1])!={'literal'}:return False
+            owner=fields.get(args[0]['ref'],{})
+            if owner.get('role')!='input' or owner.get('presence','required')!='required':return False
+            record=owner['domain']
+            while record.get('type')=='reference' and record.get('resolved'):record=record['of']
+            if record.get('type')!='record' or not record.get('resolved'):return False
+            members=[m for m in record['fields'] if m['id']==args[1]['literal'] and m['presence']=='required']
+            if len(members)!=1:return False
+            domain=members[0]['domain']
+        else:return False
+        while domain.get('type')=='reference' and domain.get('resolved'):domain=domain['of']
+        if domain.get('type') not in ('integer','rational'):return False
         if domain.get('type')=='integer' and (domain.get('min',0)>0 or domain.get('max',0)<0):return True
         op=condition.get('op');children=condition.get('args',[])
         if op in ('and','or'):
@@ -75,7 +91,12 @@ def _exact_arithmetic(expr, fields, guard):
         if len(children)!=2 or op not in ('lt','gt','ne'):return False
         for index in (0,1):
             other=children[1-index]
-            if children[index]==term and set(other)=={'literal'} and type(other['literal']) is int and other['literal']==0:return True
+            if children[index]!=term:continue
+            if set(other)=={'literal'} and type(other['literal']) is int and other['literal']==0:return True
+            if other.get('op')=='rational':
+                values=other.get('args',[])
+                if (len(values)==2 and values[0]=={'literal':0} and type(values[0]['literal']) is int
+                        and set(values[1])=={'literal'} and type(values[1]['literal']) is int and values[1]['literal']!=0):return True
         return False
     def derive(node):
         if set(node)=={'literal'}:return ('integer',False) if type(node['literal']) is int else None
