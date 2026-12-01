@@ -215,6 +215,47 @@ def sequence_length_values(domain, field, predicates):
     except (ValueError,TypeError,KeyError,IndexError,RecursionError):return None
 
 
+def sequence_index_length_values(domain,field,predicates,integer_domains):
+    """Exact length partition against all values of required finite indices.
+
+    The caller must enumerate those integer fields in full, not abstract
+    their values. All other reads of this sequence are outside the fragment.
+    """
+    from catlib import semantic_types as typed
+    from catlib.semantic_structural_copy import _example
+    if domain.get('type')!='sequence':return None
+    length_term={'op':'length','args':[{'ref':field}]}
+    cuts=set();dynamic=False
+    def opaque(node):
+        return node.get('op')=='call' or any(opaque(a) for a in node.get('args',[]))
+    def walk(node):
+        nonlocal dynamic
+        if not _reads(node,field):return True
+        op,args=node.get('op'),node.get('args',[])
+        if op in BOOLEANS:return all(walk(a) for a in args)
+        if op not in COMPARATORS or len(args)!=2:return False
+        for length,index in (args,args[::-1]):
+            if length!=length_term:continue
+            if set(index)=={'literal'} and type(index['literal']) is int:
+                cuts.add(index['literal']);return True
+            if set(index)=={'ref'} and index['ref'] in integer_domains:
+                d=integer_domains[index['ref']]
+                if d.get('type')!='integer':return False
+                vals=typed.finite_values(d,max_values=4096)
+                if vals is None or not vals:return False
+                cuts.update(vals);dynamic=True;return True
+        return False
+    try:
+        if any(opaque(p) for p in predicates) or not all(walk(p) for p in predicates) or not dynamic:return None
+        lengths={0}
+        for k in cuts:lengths.update(n for n in (k-1,k,k+1) if n>=0)
+        if max(lengths)>4096 or sum(lengths)>16384:return None
+        value=_example(domain['element'])
+        if not typed.contains(domain['element'],value):return None
+        return [[value]*n for n in sorted(lengths)]
+    except (ValueError,TypeError,KeyError,IndexError,RecursionError):return None
+
+
 def utf16_length_values(domain, field, predicates):
     """Exact nonnegative length truth classes for unrestricted strings.
 
