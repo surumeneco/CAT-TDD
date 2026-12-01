@@ -945,7 +945,7 @@ def conformance_work(wpath, w, kind):
     evaluated.write_bytes(json_bytes(data))
     items=data.get('items')
     require(isinstance(items,list) and items,'implementation obligations required')
-    required={'interface','capability','behavior','invariant','cross-process','domain','implementation-constraint'}
+    required={'interface','capability','cross-process','domain','implementation-constraint'}
     categories=set()
     for item in items:
         require(isinstance(item,dict),'obligation must be object')

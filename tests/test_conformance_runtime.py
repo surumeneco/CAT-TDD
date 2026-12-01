@@ -264,7 +264,7 @@ class ConformanceRuntimeTest(unittest.TestCase):
                 'schema': 'cat-implementation-obligations/v1',
                 'items': [
                     {'category': category, 'status': 'passed', 'evidence': 'e:' + category}
-                    for category in ('interface', 'capability', 'behavior', 'invariant',
+                    for category in ('interface', 'capability',
                                      'cross-process', 'domain', 'implementation-constraint')
                 ],
             }), encoding='utf-8')

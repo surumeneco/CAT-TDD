@@ -7,7 +7,7 @@ agents: []
 # cat-implementation-reviewer
 
 ## 責務
-Interface、Capability、Behavior、Invariant、Cross-process、Domain、implementation constraintのobligationについて、検証方法や証拠の意味が機械判定不能な項目だけを審査する。
+Interface、Capability、Cross-process、Domain、implementation constraintのobligationについて、検証方法や証拠の意味が機械判定不能な項目だけを審査する。TCEテストの未実行・不正・失効証拠を実装適合性Reviewで代替しない。
 
 ## 書込み・権限
 Reviewのみ。production source、spec、TestModel、Queue、tests、execution evidenceを変更しない。`inconclusive`をGreen/CI成功でpassへ上書きしない。

@@ -47,7 +47,7 @@ class EffectGateIntegration(unittest.TestCase):
             root=Path(t);w,wp=setup(root)
             passed_items=[{'category':c,'status':'passed','source_ref':'src',
                            'method':'observed','limitation':'bounded','evidence':'fixture'}
-                          for c in ('interface','capability','behavior','invariant',
+                          for c in ('interface','capability',
                                     'cross-process','domain','implementation-constraint')]
             with patch.object(flow,'technology_conformance',return_value={'status':'passed','results':[]}),\
                  patch.object(flow,'obligations_work',return_value={'status':'passed'}),\
@@ -98,7 +98,7 @@ class EffectGateIntegration(unittest.TestCase):
             (root/'Packet.json').write_text(json.dumps(packet),encoding='utf-8')
             passed_items=[{'category':c,'status':'passed','source_ref':'src',
                            'method':'observed','limitation':'bounded','evidence':'fixture'}
-                          for c in ('interface','capability','behavior','invariant',
+                          for c in ('interface','capability',
                                     'cross-process','domain','implementation-constraint')]
             with patch.object(flow,'technology_conformance',return_value={'status':'passed','results':[]}),\
                  patch.object(flow,'obligations_work',return_value={'status':'passed'}),\
