@@ -125,6 +125,7 @@ def _exact_arithmetic(expr, fields, guard):
             d=_record_projection(node,fields,guard)
             kind=d.get('type') if d else None
             return (kind,kind=='rational') if kind in ('integer','rational') else None
+        if op=='mod':return ('integer',False) if _positive_modulo(node,fields,guard) is not None else None
         facts=[derive(x) for x in children]
         if not facts or None in facts:return None
         kinds,flags=zip(*facts);q='rational' in kinds
@@ -218,6 +219,9 @@ def _indexed_element(expr,fields,guard):
     if domain.get('type')!='sequence':return None
     from catlib.semantic_named_types import _resolved
     if not _resolved(domain):return None
+    if idx.get('op')=='mod':
+        if idx.get('args',[])[1:]!=[{'op':'length','args':[sequence]}]:return None
+        return domain['element'] if _positive_modulo(idx,fields,guard) is not None else None
     if set(idx)=={'literal'} and type(idx['literal']) is int:
         if idx['literal']<0:return None
         lo=hi=idx['literal']
@@ -249,6 +253,78 @@ def _indexed_element(expr,fields,guard):
         return result
     flags=evidence(guard or {})
     return domain['element'] if (lo is not None and lo>=0 or flags&1) and flags&2 else None
+
+
+def _integer_term(term,fields,guard):
+    if set(term)=={'literal'}:return type(term['literal']) is int
+    if set(term)=={'ref'}:
+        field=fields.get(term['ref'],{})
+        return field.get('role') in ('input','state','observation') and field['domain'].get('type')=='integer'
+    op,args=term.get('op'),term.get('args',[])
+    def direct_member(node):
+        operands=node.get('args',[])
+        if node.get('op')!='member' or len(operands)!=2 or set(operands[0])!={'ref'} or set(operands[1])!={'literal'}:return None
+        owner=fields.get(operands[0]['ref'],{})
+        if owner.get('role')!='input' or owner.get('presence','required')!='required':return None
+        shape=owner['domain']
+        while shape.get('type')=='reference' and shape.get('resolved'):shape=shape['of']
+        if shape.get('type')!='record' or not shape.get('resolved'):return None
+        matches=[m for m in shape['fields'] if m['id']==operands[1]['literal'] and m['presence']=='required']
+        if len(matches)!=1:return None
+        domain=matches[0]['domain']
+        while domain.get('type')=='reference' and domain.get('resolved'):domain=domain['of']
+        return domain
+    if op=='member':
+        d=direct_member(term)
+        return d is not None and d.get('type')=='integer'
+    if op=='record-get':
+        d=_record_projection(term,fields,guard)
+        return d is not None and d.get('type')=='integer'
+    if op=='sequence-at':
+        d=_indexed_element(term,fields,guard)
+        return d is not None and d.get('type')=='integer'
+    if op=='mod':return _positive_modulo(term,fields,guard) is not None
+    if op=='length' and len(args)==1:
+        child=args[0]
+        if set(child)=={'ref'}:
+            f=fields.get(child['ref'],{})
+            return f.get('role') in ('input','state','observation') and f['domain'].get('type')=='sequence'
+        d=direct_member(child)
+        return d is not None and d.get('type')=='sequence'
+    if op=='sub' and len(args)!=2:return False
+    return op in ('add','sub','mul') and len(args)>=2 and all(_integer_term(x,fields,guard) for x in args)
+
+
+def _positive_modulo(expr,fields,guard):
+    children=expr.get('args',[])
+    if expr.get('op')!='mod' or len(children)!=2 or not all(_integer_term(a,fields,guard) for a in children):return None
+    divisor=children[1]
+    if set(divisor)=={'literal'}:
+        return {'type':'integer','min':0,'max':divisor['literal']-1} if divisor['literal']>0 else None
+    def guaranteed(node):
+        op,args=node.get('op'),node.get('args',[])
+        if op=='and':return any(guaranteed(a) for a in args)
+        if op=='or':return bool(args) and all(guaranteed(a) for a in args)
+        if len(args)!=2:return False
+        for i in (0,1):
+            if args[i]!=divisor:continue
+            other=args[1-i]
+            if set(other)!={'literal'} or type(other['literal']) is not int:continue
+            if op=='eq' and other['literal']>0:return True
+            if (op==('gt' if i==0 else 'lt') and other['literal']>=0
+                    or op==('ge' if i==0 else 'le') and other['literal']>0):return True
+        return False
+    d={}
+    if set(divisor)=={'ref'}:d=fields[divisor['ref']]['domain']
+    elif divisor.get('op')=='member':
+        parent,key=divisor['args'];shape=fields[parent['ref']]['domain']
+        while shape.get('type')=='reference' and shape.get('resolved'):shape=shape['of']
+        d=next(m['domain'] for m in shape['fields'] if m['id']==key['literal'])
+        while d.get('type')=='reference' and d.get('resolved'):d=d['of']
+    if not (d.get('min',0)>0 or guaranteed(guard or {})):return None
+    result={'type':'integer','min':0}
+    if type(d.get('max')) is int:result['max']=d['max']-1
+    return result
 
 
 def _record_projection(expr,fields,guard):
@@ -284,6 +360,9 @@ def _symbolic(expr, target, fields, guard=None):
     if numeric_domain is not None and subtyping.subset(numeric_domain,target) is True:return True
     op=expr.get('op')
     args=expr.get('args',[])
+    if op=='mod':
+        d=_positive_modulo(expr,fields,guard)
+        return d is not None and subtyping.subset(d,target) is True
     if op=='record-get':
         domain=_record_projection(expr,fields,guard)
         return domain is not None and subtyping.subset(domain,target) is True
@@ -323,6 +402,9 @@ def _symbolic(expr, target, fields, guard=None):
         if exact is not None:return subtyping.subset(exact,domain) is True
         numeric_domain=_independent_numeric_domain(node,fields,guard)
         if numeric_domain is not None and subtyping.subset(numeric_domain,domain) is True:return True
+        if node.get('op')=='mod':
+            d=_positive_modulo(node,fields,guard)
+            return d is not None and subtyping.subset(d,domain) is True
         if node.get('op')=='record-get':
             projected=_record_projection(node,fields,guard)
             return projected is not None and subtyping.subset(projected,domain) is True

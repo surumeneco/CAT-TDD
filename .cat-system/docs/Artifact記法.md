@@ -358,6 +358,7 @@ Effectの `target = expression` は命令ではない。左辺が最終的に成
 | 否定 | `not(x)` / `not x` | `否定(x)` |
 | 比較 | `==`, `!=`, `<`, `<=`, `>`, `>=` | 同左 |
 | 算術 | `+`, `-`, `*`, `/` | 同左 |
+| 整数剰余 | `a % b` | 同左 |
 | 厳密有理数構築 | `rational(n,d)` | `有理数(n,d)` |
 | 長さ | `length(x)` | `長さ(x)` |
 | UTF-16 code unit長 | `utf16_length(s)` | `UTF16長(s)` |
@@ -379,6 +380,8 @@ Effectの `target = expression` は命令ではない。左辺が最終的に成
 レコード値のkeyは重複のない文字列literalとし、宣言済み閉じたrecordの必須・任意・不在・undefinedを区別する。値にliteral、直接参照等の仕様式を置ける。
 
 列要素参照は宣言済みの列sの0始まり整数位置iの要素値を返す。`0 <= i` かつ `i < length(s)` が成立する場合に限り定義され、範囲外の値をnull・末尾・既定値等に読み替えない。Guard/Domainによる全域性と要素Domainの包含を別々に検査する。現行の型検査対象は直接列参照またはrequired recordの一段の列memberと、整数literal・直接整数参照・required recordの一段の整数memberであり、動的添字を含むGuardの一般閉包証明や任意の式に対する射影は別能力である。
+
+整数剰余 `a % b` は整数a、正の整数bに対する数学的な非負剰余（`0 <= a % b < b`）を返す。負のaでも同じ範囲となる。bが0または負のときは未定義であり、Guard/Domainから正であることを証明する。`sequence_at(s, i % length(s))` はs自身が非空であることを証明した場合の明示的な巡回添字で、通常の列要素参照の範囲外動作を変更しない。
 
 `record_get(r, "key")` は解決済みrecord値の宣言済みrequired項目を参照する。rはrequired PI入力record、`sequence_at` のrecord結果、又は別の `record_get` のrecord結果とし、keyは文字列literalに限る。元の列参照の添字有効性を含む全域性を保持し、optional・absent・undefined・未宣言項目を補完しない。現行の対応結果Domainはinteger/real/rational/boolean/string/record/sequenceに限定する。既存の一段のドット記法とwire形式は変更しない。複合射影を含むGuardの一般的な閉包は別能力である。
 
