@@ -161,6 +161,29 @@ def _nonnull_on_true(node, ref):
         a=={'ref':ref} and b=={'literal':None} for a,b in (children,children[::-1]))
 
 
+def _integer_guard_domain(domain,guard,ref):
+    # Independently collect bounds implied by each true conjunction term.
+    if domain.get('type')!='integer':return domain
+    lower=[] if 'min' not in domain else [domain['min']]
+    upper=[] if 'max' not in domain else [domain['max']]
+    def visit(node):
+        op=node.get('op');children=node.get('args',[])
+        if op=='and':
+            for child in children:visit(child)
+            return
+        if op not in ('eq','lt','le','gt','ge') or len(children)!=2:return
+        a,b=children
+        for position,(field,literal) in enumerate(((a,b),(b,a))):
+            if field!={'ref':ref} or set(literal)!={'literal'} or type(literal['literal']) is not int:continue
+            value=literal['literal']
+            if op=='eq':lower.append(value);upper.append(value)
+            elif (op in ('gt','ge')) != bool(position):lower.append(value+(op in ('lt','gt')))
+            else:upper.append(value-(op in ('lt','gt')))
+    visit(guard)
+    if lower and upper and max(lower)>min(upper):return domain
+    return {'type':'integer',**({'min':max(lower)} if lower else {}),**({'max':min(upper)} if upper else {})}
+
+
 def _certifies(rule,write,fields,definitions,presence_map,limit=4096):
     target=fields.get(write.get('target'))
     expr=write.get('expr')
@@ -180,7 +203,7 @@ def _certifies(rule,write,fields,definitions,presence_map,limit=4096):
             return types.contains(domain,expr['literal'])
         if set(expr)=={'ref'}:
             source=fields[expr['ref']]['domain']
-            if subtyping.subset(source,domain) is True: return True
+            if subtyping.subset(_integer_guard_domain(source,rule['when'],expr['ref']),domain) is True: return True
             return (source.get('type')=='nullable' and _nonnull_on_true(rule['when'],expr['ref'])
                     and subtyping.subset(source['of'],domain) is True)
         if expr.get('op')=='member':
@@ -200,7 +223,8 @@ def _certifies(rule,write,fields,definitions,presence_map,limit=4096):
             from catlib.semantic_collection_relation import operator_domain
             source=operator_domain(expr,fields)
             return source is not None and subtyping.subset(source,domain) is True
-        if _symbolic(expr,domain,fields):return True
+        guarded={ref:{**field,'domain':_integer_guard_domain(field['domain'],rule['when'],ref)} for ref,field in fields.items()}
+        if _symbolic(expr,domain,guarded):return True
         dimensions=[]
         for ref in refs:
             values=types.finite_values(fields[ref]['domain'],max_values=limit)
