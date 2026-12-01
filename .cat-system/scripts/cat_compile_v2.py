@@ -46,7 +46,7 @@ INT = re.compile(r'^[+-]?(?:0|[1-9][0-9]*)$')
 SAFE_INT = 9007199254740991
 OPS = {'eq','ne','lt','le','gt','ge','and','or','not','add','sub','mul',
        'div','mod','rational','floor','abs','length','utf16-length','concat','to-int','set-add','set-remove','sequence-at','sequence-append','sequence-swap','sequence-replace-member','record-value','call',
-       'is-missing','is-undefined','is-present','member','record-get','filter-by','stable-sort-by','sum-indices','all-indices','any-indices','min-indices','max-indices'}
+       'is-missing','is-undefined','is-present','member','record-get','filter-by','stable-sort-by','sum-indices','all-indices','any-indices','min-indices','max-indices','filter-map-indices'}
 
 _PRESENT_GUARD_VALUE=object()
 
@@ -251,7 +251,7 @@ def parse_domain_text(text):
 def _normalize_expr_language(text):
     """Translate language aliases token-wise without modifying quoted strings."""
     aliases={'真':'True','偽':'False','なし':'None','かつ':'and','または':'or',
-             '有理数':'rational','長さ':'length','UTF16長':'utf16_length','整数化':'to_int','連結':'concat','集合追加':'set_add','集合削除':'set_remove','列参照':'sequence_at','項目参照':'record_get','添字総和':'sum_indices','添字最小':'min_indices','添字最大':'max_indices','添字全称':'all_indices','添字存在':'any_indices','結果関係':'result_where','列追加':'sequence_append','列交換':'sequence_swap','列項目更新':'sequence_replace_member','否定':'not_fn'}
+             '有理数':'rational','長さ':'length','UTF16長':'utf16_length','整数化':'to_int','連結':'concat','集合追加':'set_add','集合削除':'set_remove','列参照':'sequence_at','項目参照':'record_get','添字総和':'sum_indices','添字内包':'filter_map_indices','添字最小':'min_indices','添字最大':'max_indices','添字全称':'all_indices','添字存在':'any_indices','結果関係':'result_where','列追加':'sequence_append','列交換':'sequence_swap','列項目更新':'sequence_replace_member','否定':'not_fn'}
     try:
         tokens=[]
         for tok in tokenize.generate_tokens(io.StringIO(text).readline):
@@ -279,7 +279,7 @@ def parse_expr_text(text, params=()):
     builtin={'rational':'rational','length':'length','len':'length','utf16_length':'utf16-length','abs':'abs','floor':'floor','to_int':'to-int',
              'concat':'concat','set_add':'set-add','set_remove':'set-remove','sequence_at':'sequence-at','record_get':'record-get','sequence_append':'sequence-append','sequence_swap':'sequence-swap','sequence_replace_member':'sequence-replace-member','not_fn':'not',
              'is_missing':'is-missing','is_undefined':'is-undefined','is_present':'is-present',
-             'filter_by':'filter-by','stable_sort_by':'stable-sort-by','sum_indices':'sum-indices','min_indices':'min-indices','max_indices':'max-indices','all_indices':'all-indices','any_indices':'any-indices','result_where':'result-where'}
+             'filter_by':'filter-by','stable_sort_by':'stable-sort-by','sum_indices':'sum-indices','filter_map_indices':'filter-map-indices','min_indices':'min-indices','max_indices':'max-indices','all_indices':'all-indices','any_indices':'any-indices','result_where':'result-where'}
     compare={ast.Eq:'eq',ast.NotEq:'ne',ast.Lt:'lt',ast.LtE:'le',ast.Gt:'gt',ast.GtE:'ge'}
     binary={ast.Add:'add',ast.Sub:'sub',ast.Mult:'mul',ast.Div:'div',ast.Mod:'mod'}
     def cv(n):
@@ -749,7 +749,7 @@ def _index_scope(expr,fields):
               and all(type(a['literal']) is int for a in zero['args'])):
             kind='rational'
         else:raise Blocked('sum_indices identity must be 0 or rational(0,1)')
-    forbidden={'call','sum-indices','min-indices','max-indices','result-where'}
+    forbidden={'call','sum-indices','min-indices','max-indices','result-where','filter-map-indices'}
     if op in ('sum-indices','min-indices','max-indices'):forbidden.update(('all-indices','any-indices'))
     def safe_scope(node):
         return (node.get('op') not in forbidden and
@@ -793,6 +793,40 @@ def _extreme_indices_domain(expr,fields,guard):
     return None
 
 
+def _filter_map_scope(expr,fields):
+    require(set(expr)=={'op','args'} and expr['op']=='filter-map-indices' and len(expr['args'])==4,
+            'filter_map_indices requires sequence, local name, predicate and body')
+    source,name,predicate,body=expr['args']
+    _,_,scoped,local_guard=_index_scope({'op':'all-indices','args':[source,name,predicate]},fields)
+    require(inspect_expr(predicate,scoped,{})=='boolean','filter_map_indices predicate must be boolean')
+    def safe(node):
+        return (node.get('op') not in ('call','result-where','filter-map-indices','sum-indices','min-indices','max-indices','all-indices','any-indices')
+                and all(safe(a) for a in node.get('args',[])))
+    require(safe(body),'unsupported nested binder or call in filter_map_indices body')
+    inspect_expr(body,scoped,{})
+    return predicate,body,scoped,local_guard
+
+
+def _filter_map_contains(expr,target,fields,guard):
+    try:
+        predicate,body,scoped,local_guard=_filter_map_scope(expr,fields)
+        premise={'op':'and','args':[guard or {'literal':True},local_guard]}
+        if not _total_index_predicate(predicate,scoped,premise):return False
+        active={'op':'and','args':[premise,predicate]}
+        def fits(domain):
+            while domain.get('type')=='reference' and domain.get('resolved'):domain=domain['of']
+            if domain.get('type')=='union':return any(fits(v) for v in domain['variants'])
+            if domain.get('type')!='sequence' or _unresolved_domain(domain):return False
+            element=domain['element']
+            if set(body)=={'literal'}:return typed.contains(element,body['literal'])
+            if set(body)=={'ref'}:
+                f=scoped.get(body['ref'],{})
+                return f.get('role') in ('input','state','observation') and semantic_subtyping.subset(f['domain'],element) is True
+            return _symbolic_effect_containment(body,element,scoped,active) is True
+        return fits(target)
+    except (Blocked,typed.DomainError,KeyError,TypeError,ValueError):return False
+
+
 def _result_relation_scope(expr,fields,definitions):
     """Typed candidate carrier, distinct from the receiving output Domain."""
     require(set(expr)=={'op','args'} and expr['op']=='result-where'
@@ -809,7 +843,7 @@ def _result_relation_scope(expr,fields,definitions):
     except typed.DomainError as exc:raise Blocked('invalid result_where carrier Domain') from exc
     require(not _unresolved_domain(domain),'unresolved result_where carrier Domain')
     def safe(node):
-        return (node.get('op') not in ('call','result-where','sum-indices','all-indices','any-indices','min-indices','max-indices')
+        return (node.get('op') not in ('call','result-where','sum-indices','all-indices','any-indices','min-indices','max-indices','filter-map-indices')
                 and all(safe(a) for a in node.get('args',[])))
     require(safe(predicate),'unsupported nested binder or call in result_where')
     scoped={**fields,key:{'id':key,'role':'state','domain':domain,'presence':'required'}}
@@ -903,6 +937,9 @@ def inspect_expr(expr, fields, definitions, params=(), stack=()):
         kind,body,scoped,_=_index_scope(expr,fields)
         require(inspect_expr(body,scoped,definitions,params,stack)==kind,'index binder body must have the declared exact numeric or boolean type')
         return kind
+    if op=='filter-map-indices':
+        _filter_map_scope(expr,fields)
+        return 'sequence'
     if op=='member':return _member_domain(expr,fields)['type']
     if op=='record-get':
         domain=_record_get_domain(expr,fields)
@@ -1120,6 +1157,19 @@ def eval_expr(expr, env, definitions, params=None):
             require(type(term) is bool,'quantifier body must be boolean')
             if term is not universal:return not universal
         return universal
+    if op=='filter-map-indices':
+        source,name,predicate,body=expr['args']
+        sequence=eval_expr(source,env,definitions,params)
+        require(type(sequence) is list,'filter_map_indices requires a sequence')
+        key='local.'+name['literal']
+        require(key not in env,'filter_map_indices local name collides with environment')
+        result=[]
+        for index in range(len(sequence)):
+            scoped={**env,key:index}
+            selected=eval_expr(predicate,scoped,definitions,params)
+            require(type(selected) is bool,'filter_map_indices predicate must be boolean')
+            if selected:result.append(eval_expr(body,scoped,definitions,params))
+        return result
     if op in ('min-indices','max-indices'):
         source,name,body=expr['args']
         sequence=eval_expr(source,env,definitions,params)
@@ -1265,12 +1315,13 @@ def used_refs(expr, definitions, result=None, stack=()):
     if 'ref' in expr:
         if not expr['ref'].startswith('param.'):result.add(expr['ref'])
     elif 'op' in expr:
-        if (expr['op']=='sum-indices' and len(expr['args'])==4 or
+        if (expr['op'] in ('sum-indices','filter-map-indices') and len(expr['args'])==4 or
                 expr['op'] in ('all-indices','any-indices','min-indices','max-indices','result-where') and len(expr['args'])==3):
             source,name=expr['args'][:2];body=expr['args'][-1]
             used_refs(source,definitions,result,stack)
             if expr['op']=='sum-indices':used_refs(expr['args'][2],definitions,result,stack)
             body_refs=used_refs(body,definitions,set(),stack)
+            if expr['op']=='filter-map-indices':body_refs.update(used_refs(expr['args'][2],definitions,set(),stack))
             if set(name)=={'literal'} and type(name['literal']) is str:body_refs.discard('local.'+name['literal'])
             result.update(body_refs)
             return result
@@ -1676,6 +1727,7 @@ def _symbolic_effect_containment(expr, target_domain, fields, guard=None):
     if numeric_domain is not None and semantic_subtyping.subset(numeric_domain,target_domain) is True:return True
     op=expr.get('op')
     args=expr.get('args',[])
+    if op=='filter-map-indices':return _filter_map_contains(expr,target_domain,fields,guard)
     if op in ('all-indices','any-indices'):
         d=_quantifier_domain(expr,fields,guard)
         return d is not None and semantic_subtyping.subset(d,target_domain) is True
@@ -1735,6 +1787,7 @@ def _symbolic_effect_containment(expr, target_domain, fields, guard=None):
         if rational_domain is not None:return semantic_subtyping.subset(rational_domain,domain) is True
         numeric_domain=_bounded_numeric_domain(node,fields,guard)
         if numeric_domain is not None and semantic_subtyping.subset(numeric_domain,domain) is True:return True
+        if node.get('op')=='filter-map-indices':return _filter_map_contains(node,domain,fields,guard)
         if node.get('op') in ('all-indices','any-indices'):
             d=_quantifier_domain(node,fields,guard)
             return d is not None and semantic_subtyping.subset(d,domain) is True
@@ -4178,8 +4231,8 @@ def format_expr(expr, params=(), language='en'):
     if op=='not':return ('否定('+args[0]+')') if language=='ja' else '(not '+args[0]+')'
     if op in ('is-missing','is-undefined','is-present'):
         return op.replace('-','_')+'('+args[0]+')'
-    funcs_en={'result-where':'result_where','all-indices':'all_indices','any-indices':'any_indices','sum-indices':'sum_indices','min-indices':'min_indices','max-indices':'max_indices','rational':'rational','floor':'floor','abs':'abs','length':'length','utf16-length':'utf16_length','concat':'concat','to-int':'to_int','set-add':'set_add','set-remove':'set_remove','sequence-at':'sequence_at','record-get':'record_get','sequence-append':'sequence_append','sequence-swap':'sequence_swap','sequence-replace-member':'sequence_replace_member'}
-    funcs_ja={'result-where':'結果関係','all-indices':'添字全称','any-indices':'添字存在','sum-indices':'添字総和','min-indices':'添字最小','max-indices':'添字最大','rational':'有理数','floor':'floor','abs':'abs','length':'長さ','utf16-length':'UTF16長','concat':'連結','to-int':'整数化','set-add':'集合追加','set-remove':'集合削除','sequence-at':'列参照','record-get':'項目参照','sequence-append':'列追加','sequence-swap':'列交換','sequence-replace-member':'列項目更新'}
+    funcs_en={'result-where':'result_where','all-indices':'all_indices','any-indices':'any_indices','sum-indices':'sum_indices','filter-map-indices':'filter_map_indices','min-indices':'min_indices','max-indices':'max_indices','rational':'rational','floor':'floor','abs':'abs','length':'length','utf16-length':'utf16_length','concat':'concat','to-int':'to_int','set-add':'set_add','set-remove':'set_remove','sequence-at':'sequence_at','record-get':'record_get','sequence-append':'sequence_append','sequence-swap':'sequence_swap','sequence-replace-member':'sequence_replace_member'}
+    funcs_ja={'result-where':'結果関係','all-indices':'添字全称','any-indices':'添字存在','sum-indices':'添字総和','filter-map-indices':'添字内包','min-indices':'添字最小','max-indices':'添字最大','rational':'有理数','floor':'floor','abs':'abs','length':'長さ','utf16-length':'UTF16長','concat':'連結','to-int':'整数化','set-add':'集合追加','set-remove':'集合削除','sequence-at':'列参照','record-get':'項目参照','sequence-append':'列追加','sequence-swap':'列交換','sequence-replace-member':'列項目更新'}
     if op=='call':return expr['name']+'('+', '.join(args)+')'
     if op in collection_relation.OPERATORS:return op.replace('-','_')+'('+', '.join(args)+')'
     funcs=funcs_ja if language=='ja' else funcs_en
