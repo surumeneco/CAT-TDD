@@ -220,6 +220,9 @@ def _example(domain, variant=0, empty=False):
         return decode_offset_datetime('1970-01-01T00:00:00Z' if empty else '1970-01-02T00:00:00.000000123Z')
     if kind=='null':return None
     if kind=='boolean':return bool(variant)
+    if kind=='rational':
+        from fractions import Fraction
+        return Fraction(variant,2)
     if kind=='integer':
         lo,hi=domain.get('min'),domain.get('max')
         base=lo if lo is not None else min(0,hi) if hi is not None else 0

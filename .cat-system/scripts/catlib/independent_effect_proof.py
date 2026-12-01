@@ -182,6 +182,52 @@ def _independent_numeric_domain(expr,fields,guard):
     return nr.as_domain(derive(expr))
 
 
+def _indexed_element(expr,fields,guard):
+    """Independently verify projection type and the two index inequalities."""
+    if set(expr)!={'op','args'} or expr.get('op')!='sequence-at':return None
+    args=expr.get('args',[])
+    if len(args)!=2 or set(args[0])!={'ref'}:return None
+    sequence,idx=args
+    owner=fields.get(sequence['ref'],{})
+    if owner.get('role') not in ('input','state','observation'):return None
+    domain=owner['domain']
+    if domain.get('type')!='sequence':return None
+    from catlib.semantic_named_types import _resolved
+    if not _resolved(domain):return None
+    if set(idx)=={'literal'} and type(idx['literal']) is int:
+        if idx['literal']<0:return None
+        lo=hi=idx['literal']
+    elif set(idx)=={'ref'}:
+        f=fields.get(idx['ref'],{})
+        if f.get('role') not in ('input','state','observation') or f['domain'].get('type')!='integer':return None
+        lo,hi=f['domain'].get('min'),f['domain'].get('max')
+    else:return None
+    size={'op':'length','args':[sequence]}
+    def constant(term):
+        return term['literal'] if set(term)=={'literal'} and type(term['literal']) is int else None
+    # The bits track universally implied lower and upper bounds.
+    def evidence(term):
+        op=term.get('op');children=term.get('args',[])
+        if op=='and':
+            result=0
+            for child in children:result|=evidence(child)
+            return result
+        if op=='or':
+            result=3 if children else 0
+            for child in children:result&=evidence(child)
+            return result
+        if op not in ('eq','lt','le','gt','ge') or len(children)!=2:return 0
+        result=0
+        for a,b,operator in [(children[0],children[1],op),(children[1],children[0],{'eq':'eq','lt':'gt','le':'ge','gt':'lt','ge':'le'}[op])]:
+            v=constant(b)
+            if a==idx and operator in ('eq','gt','ge') and v is not None and v+(operator=='gt')>=0:result|=1
+            if a==size and operator in ('eq','gt','ge') and v is not None and hi is not None and v+(operator=='gt')>hi:result|=2
+            if a==size and b==idx and operator=='gt':result|=2
+        return result
+    flags=evidence(guard or {})
+    return domain['element'] if (lo is not None and lo>=0 or flags&1) and flags&2 else None
+
+
 def _symbolic(expr, target, fields, guard=None):
     """An independent sufficient condition for exact integer/Set closure."""
     exact=_exact_arithmetic(expr,fields,guard)
@@ -190,6 +236,9 @@ def _symbolic(expr, target, fields, guard=None):
     if numeric_domain is not None and subtyping.subset(numeric_domain,target) is True:return True
     op=expr.get('op')
     args=expr.get('args',[])
+    if op=='sequence-at':
+        element=_indexed_element(expr,fields,guard)
+        return element is not None and subtyping.subset(element,target) is True
     if op=='utf16-length' and isinstance(args,list) and len(args)==1 and set(args[0])=={'ref'}:
         source=fields.get(args[0]['ref'],{})
         return (source.get('role') in ('input','state','observation')
@@ -223,6 +272,9 @@ def _symbolic(expr, target, fields, guard=None):
         if exact is not None:return subtyping.subset(exact,domain) is True
         numeric_domain=_independent_numeric_domain(node,fields,guard)
         if numeric_domain is not None and subtyping.subset(numeric_domain,domain) is True:return True
+        if node.get('op')=='sequence-at':
+            element=_indexed_element(node,fields,guard)
+            return element is not None and subtyping.subset(element,domain) is True
         if node.get('op')!='record-value':return False
         while domain.get('type')=='reference' and domain.get('resolved'):domain=domain['of']
         if domain.get('type')=='union':
