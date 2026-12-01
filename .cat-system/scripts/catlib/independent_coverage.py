@@ -135,6 +135,41 @@ def _independent_utf16_lengths(domain, field, clauses):
     if max(lengths)>4096 or sum(lengths)>16384:return None
     return [''.join([chr(0x1f600)]*(n//2)+['a']*(n%2)) for n in sorted(lengths)]
 
+def _independent_rational_cells(domain,field,clauses):
+    """Reconstruct the exact Q cut points directly from normative expressions."""
+    from fractions import Fraction
+    if domain!={'type':'rational'}:return None
+    points=set()
+    def legal(node):
+        # Walk even unused branches for opaque calls, whose bodies might
+        # introduce hidden dependencies on this field.
+        if node.get('op')=='call':return False
+        op,args=node.get('op'),node.get('args',[])
+        if op in ('and','or','not'):
+            if (op=='not' and len(args)!=1) or (op!='not' and len(args)<2):return False
+            return all(legal(part) for part in args)
+        def call_free(n):return n.get('op')!='call' and all(call_free(x) for x in n.get('args',[]))
+        if not call_free(node):return False
+        if field not in used_refs(node,{}):return True
+        if op not in ('eq','ne','lt','le','gt','ge') or len(args)!=2:return False
+        for left,right in (args,args[::-1]):
+            if left!={'ref':field}:continue
+            if set(right)=={'literal'} and type(right['literal']) is int:
+                points.add(Fraction(right['literal']));return True
+            values=right.get('args',[])
+            if (right.get('op')=='rational' and set(right)=={'op','args'} and len(values)==2
+                    and all(set(v)=={'literal'} and type(v['literal']) is int for v in values)):
+                n,d=(v['literal'] for v in values)
+                if d==0:return False
+                points.add(Fraction(n,d));return True
+        return False
+    if not all(legal(c) for c in clauses) or not points or 2*len(points)+1>LIMIT:return None
+    bounds=sorted(points)
+    witnesses={bounds[0]-1,bounds[-1]+1,*bounds}
+    witnesses.update((a+b)/2 for a,b in zip(bounds,bounds[1:]))
+    return sorted(witnesses)
+
+
 def _independent_real_cells(domain, field, clauses):
     """Reconstruct ordered real cells from Source, not compiler receipts."""
     from fractions import Fraction
@@ -886,6 +921,11 @@ def audit(process,pi_docs,tces,roles,domains,domain_rule=None,state_invariants=N
                     partition_fields.append(field)
                     partition_kinds.add('real')
             if values is None and (field not in inputs or current_presence(field)=='required'):
+                values=_independent_rational_cells(domains[field],field,clauses)
+                if values is not None:
+                    partition_fields.append(field)
+                    partition_kinds.add('rational')
+            if values is None and (field not in inputs or current_presence(field)=='required'):
                 values=_independent_sequence_lengths(domains[field],field,clauses)
                 if values is not None:
                     partition_fields.append(field)
@@ -937,6 +977,8 @@ def audit(process,pi_docs,tces,roles,domains,domain_rule=None,state_invariants=N
         uncovered_examples=[];overlap_examples=[]
         def snapshot(env):
             def transport(value):
+                from fractions import Fraction
+                if type(value) is Fraction:return types.encode_rational(value)
                 if type(value) is json_time.InstantValue:return json_time.encode_instant_transport(value)
                 if isinstance(value,dict):return {k:transport(v) for k,v in value.items()}
                 if isinstance(value,list):return [transport(v) for v in value]
@@ -1012,6 +1054,7 @@ def audit(process,pi_docs,tces,roles,domains,domain_rule=None,state_invariants=N
                     else 'nullable-reference-equality-partition/v1' if partition_kinds=={'nullable_ref_equality'}
                     else 'sequence-length-literal-partition/v1' if partition_kinds=={'sequence_length'}
                     else 'utf16-length-literal-partition/v1' if partition_kinds=={'utf16_length'}
+                    else 'rational-literal-order-partition/v1' if partition_kinds=={'rational'}
                     else 'real-literal-order-partition/v1' if partition_kinds=={'real'}
                     else 'real-reference-order-partition/v1' if partition_kinds=={'real_ref_range'}
                     else 'two-reference-linear-order-partition/v1' if partition_kinds=={'linear_order'}

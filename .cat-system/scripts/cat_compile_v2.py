@@ -1975,6 +1975,7 @@ def _large_finite_predicate_cache(ordered, dimensions, predicates, definitions):
 
 def _debug_presence_env(env):
     def transport(value):
+        if type(value) is Fraction:return typed.encode_rational(value)
         if type(value) is json_time.InstantValue:return json_time.encode_instant_transport(value)
         if isinstance(value,dict):return {k:transport(v) for k,v in value.items()}
         if isinstance(value,list):return [transport(v) for v in value]
@@ -2487,6 +2488,11 @@ def load(process_path,pi_path,tce_path,domain_path=None,allow_draft=False,common
                     partition_fields.append(field_id)
                     partition_kinds.add('real')
             if values is None and (field_id not in input_presence or input_presence[field_id]=='required'):
+                values=semantic_interval_partition.rational_partition_values(field['domain'],field_id,predicates)
+                if values is not None:
+                    partition_fields.append(field_id)
+                    partition_kinds.add('rational')
+            if values is None and (field_id not in input_presence or input_presence[field_id]=='required'):
                 values=semantic_interval_partition.sequence_length_values(field['domain'],field_id,predicates)
                 if values is not None:
                     partition_fields.append(field_id)
@@ -2618,6 +2624,7 @@ def load(process_path,pi_path,tce_path,domain_path=None,allow_draft=False,common
                     else 'nullable-reference-equality-partition/v1' if partition_kinds=={'nullable_ref_equality'}
                     else 'sequence-length-literal-partition/v1' if partition_kinds=={'sequence_length'}
                     else 'utf16-length-literal-partition/v1' if partition_kinds=={'utf16_length'}
+                    else 'rational-literal-order-partition/v1' if partition_kinds=={'rational'}
                     else 'real-literal-order-partition/v1' if partition_kinds=={'real'}
                     else 'real-reference-order-partition/v1' if partition_kinds=={'real_ref_range'}
                     else 'two-reference-linear-order-partition/v1' if partition_kinds=={'linear_order'}
@@ -3232,6 +3239,8 @@ def selection_vectors(model, strategy='rule-witness/v1'):
                 values=semantic_string_partition.nullable_string_null_partition(field['domain'],field_id,predicates)
             if values is None and (field_id not in presence or presence[field_id]=='required'):
                 values=semantic_interval_partition.real_partition_values(field['domain'],field_id,predicates,allow_unused=True)
+            if values is None and (field_id not in presence or presence[field_id]=='required'):
+                values=semantic_interval_partition.rational_partition_values(field['domain'],field_id,predicates,allow_unused=True)
             if values is None and (field_id not in presence or presence[field_id]=='required'):
                 values=semantic_interval_partition.sequence_length_values(field['domain'],field_id,predicates)
             if values is None and (field_id not in presence or presence[field_id]=='required'):

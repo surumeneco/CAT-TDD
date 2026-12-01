@@ -140,6 +140,58 @@ def real_partition_values(domain,field,predicates,allow_unused=False):
     return result if result and len(result)<=MAX_PARTITION_VALUES else None
 
 
+def rational_partition_values(domain,field,predicates,allow_unused=False):
+    """Exact truth cells of Q for direct integer/rational constant comparisons.
+
+    Q is dense: each strict interval between distinct exact thresholds has
+    a rational midpoint. No float conversion, inferred real coercion, opaque
+    DomainRule or arithmetic involving the field is admitted.
+    """
+    from fractions import Fraction
+    if domain!={'type':'rational'}:return None
+    def constant(node):
+        if set(node)=={'literal'} and type(node['literal']) is int:
+            return Fraction(node['literal'])
+        args=node.get('args',[])
+        if (set(node)=={'op','args'} and node['op']=='rational' and len(args)==2
+                and all(set(a)=={'literal'} and type(a['literal']) is int for a in args)
+                and args[1]['literal']!=0):
+            return Fraction(args[0]['literal'],args[1]['literal'])
+        return None
+    def opaque(node):
+        return node.get('op')=='call' or any(opaque(a) for a in node.get('args',[]))
+    def walk(node):
+        if opaque(node):return None
+        if not _reads(node,field):return []
+        op,args=node.get('op'),node.get('args',[])
+        if op in BOOLEANS:
+            if len(args)<(1 if op=='not' else 2) or (op=='not' and len(args)!=1):return None
+            cuts=[]
+            for a in args:
+                values=walk(a)
+                if values is None:return None
+                cuts.extend(values)
+            return cuts
+        if op in COMPARATORS and len(args)==2:
+            for a,b in (args,args[::-1]):
+                if a=={'ref':field}:
+                    value=constant(b)
+                    if value is not None:return [value]
+        return None
+    cuts=set()
+    for predicate in predicates:
+        values=walk(predicate)
+        if values is None:return None
+        cuts.update(values)
+        if 2*len(cuts)+1>MAX_PARTITION_VALUES:return None
+    if not cuts:return [Fraction(0)] if allow_unused else None
+    points=sorted(cuts)
+    result=[points[0]-1,points[0]]
+    for left,right in zip(points,points[1:]):result.extend(((left+right)/2,right))
+    result.append(points[-1]+1)
+    return result
+
+
 def sequence_length_values(domain, field, predicates):
     """Exact length truth classes, witnessed by concrete in-domain sequences.
 
