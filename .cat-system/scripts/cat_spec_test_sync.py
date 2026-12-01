@@ -49,7 +49,11 @@ def render_suite(work_path, work, prefix):
                           tces, domain, False,
                           common_rules=paths.get("common_rules", []),
                           domain_specs=paths.get("domain_specs", []))
-    obligations=model.get("rule_obligations", [])
+    # Test synchronization consumes the behavior model, not the results of
+    # later domain implementation inspections or source-bound nonapplicability.
+    obligations=[o for o in model.get("rule_obligations", [])
+                 if o.get('verification_status')!='not-applicable'
+                 and o.get('responsibility')!='domain-conformance']
     proofs=model.get("intrinsic_rule_proofs", [])
     if (model.get("unverified_rule_ids")
             or len(proofs)!=len(obligations)
