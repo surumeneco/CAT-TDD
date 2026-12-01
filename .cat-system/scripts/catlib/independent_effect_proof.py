@@ -87,6 +87,19 @@ def _exact_arithmetic(expr, fields, guard):
             kind=d.get('type')
             return (kind,kind=='rational') if kind in ('integer','rational') else None
         children=node.get('args',[]);op=node.get('op')
+        if op=='member':
+            if len(children)!=2 or set(children[0])!={'ref'} or set(children[1])!={'literal'}:return None
+            f=fields.get(children[0]['ref'],{})
+            if f.get('role')!='input' or f.get('presence','required')!='required':return None
+            d=f['domain']
+            while d.get('type')=='reference' and d.get('resolved'):d=d['of']
+            if d.get('type')!='record' or not d.get('resolved'):return None
+            matches=[m for m in d['fields'] if m['id']==children[1]['literal'] and m['presence']=='required']
+            if len(matches)!=1:return None
+            d=matches[0]['domain']
+            while d.get('type')=='reference' and d.get('resolved'):d=d['of']
+            kind=d.get('type')
+            return (kind,kind=='rational') if kind in ('integer','rational') else None
         facts=[derive(x) for x in children]
         if not facts or None in facts:return None
         kinds,flags=zip(*facts);q='rational' in kinds

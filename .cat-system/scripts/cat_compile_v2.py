@@ -1172,6 +1172,10 @@ def _rational_expression_domain(expr, fields, guard):
             while d.get('type')=='reference' and d.get('resolved'):d=d['of']
             t=d.get('type');return (t,t=='rational') if t in ('integer','rational') else None
         op=node.get('op');args=node.get('args',[])
+        if op=='member':
+            try:t=_member_domain(node,fields)['type']
+            except Blocked:return None
+            return (t,t=='rational') if t in ('integer','rational') else None
         terms=[infer(a) for a in args]
         if not terms or any(x is None for x in terms):return None
         kinds=[x[0] for x in terms];exact=any(x[1] for x in terms)
@@ -1683,7 +1687,7 @@ def _record_projection_values(fields,names,predicates,presence,definitions,membe
             if member['presence']!='required':return {}
             d=member['domain']
             while d.get('type')=='reference' and d.get('resolved'):d=d['of']
-            if d.get('type') not in ('boolean','integer','real','string','enum') and not (guard_only and d.get('type') in ('json','instant')):return {}
+            if d.get('type') not in ('boolean','integer','real','rational','string','enum') and not (guard_only and d.get('type') in ('json','instant')):return {}
             keys[parent,mid]=key;groups[parent].append((mid,key))
             flat[key]={'id':key,'domain':d,'role':'input','presence':'required'}
             flat_presence[key]='required'
@@ -1734,7 +1738,7 @@ def _record_projection_values(fields,names,predicates,presence,definitions,membe
             if domain.get('type')=='json':candidates=[{} if domain['root']=='object' else None]
             elif domain.get('type')=='instant':candidates=[json_time.decode_offset_datetime('1970-01-01T00:00:00Z')]
         if candidates is None and pr=='required':
-            for solver in (semantic_interval_partition.integer_partition_values,semantic_string_partition.string_partition_values,semantic_interval_partition.real_partition_values):
+            for solver in (semantic_interval_partition.integer_partition_values,semantic_string_partition.string_partition_values,semantic_interval_partition.real_partition_values,semantic_interval_partition.rational_partition_values):
                 candidates=solver(domain,name,clauses,allow_unused=name not in used)
                 if candidates is not None:break
         if candidates is None or not candidates:return {}
