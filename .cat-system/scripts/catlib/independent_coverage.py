@@ -666,7 +666,7 @@ def _independent_record_cells(names,domains,roles,inputs,current_presence,clause
             if m['presence']!='required':return {}
             domain=m['domain']
             while domain.get('type')=='reference' and domain.get('resolved'):domain=domain['of']
-            if domain.get('type') not in ('boolean','integer','real','rational','string','enum','sequence') and not (domain.get('type') in ('json','instant') and (p,member) not in pairs):return {}
+            if domain.get('type') not in ('boolean','integer','real','rational','string','enum','sequence') and not (domain.get('type') in ('json','instant','record') and (p,member) not in pairs):return {}
             ident='@member:'+p+':'+member
             if ident in domains or ident in scalar_domains:return {}
             mapping[p,member]=ident;record.append((member,ident));scalar_domains[ident]=domain
@@ -725,6 +725,12 @@ def _independent_record_cells(names,domains,roles,inputs,current_presence,clause
                     from fractions import Fraction
                     v=[Fraction(0)]
                 elif d.get('type')=='sequence':v=[[]]
+                elif d.get('type')=='record':
+                    from catlib.semantic_structural_copy import _example
+                    try:
+                        example=_example(d,empty=True)
+                        if types.contains(d,example):v=[example]
+                    except (ValueError,TypeError,KeyError,IndexError,RecursionError):pass
                 elif d.get('type')=='json':v=[{} if d['root']=='object' else None]
                 elif d.get('type')=='instant':v=[json_time.decode_offset_datetime('1970-01-01T00:00:00Z')]
         if v is None and pr=='required' and d.get('type')=='sequence':

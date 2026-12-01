@@ -1771,7 +1771,7 @@ def _record_projection_values(fields,names,predicates,presence,definitions,membe
             if member['presence']!='required':return {}
             d=member['domain']
             while d.get('type')=='reference' and d.get('resolved'):d=d['of']
-            if d.get('type') not in ('boolean','integer','real','rational','string','enum','sequence') and not (guard_only and d.get('type') in ('json','instant')):return {}
+            if d.get('type') not in ('boolean','integer','real','rational','string','enum','sequence','record') and not (guard_only and d.get('type') in ('json','instant')):return {}
             keys[parent,mid]=key;groups[parent].append((mid,key))
             flat[key]={'id':key,'domain':d,'role':'input','presence':'required'}
             flat_presence[key]='required'
@@ -1816,6 +1816,14 @@ def _record_projection_values(fields,names,predicates,presence,definitions,membe
         if candidates is None:
             candidates=_presence_cases(domain,pr) if name in flat_presence else typed.finite_values(domain)
         if candidates is None and name not in used and pr=='optional':candidates=[typed.MISSING]
+        if candidates is None and pr=='required' and domain.get('type')=='record' and name not in used:
+            # An unread sibling is a concrete legal value, never a truth-class
+            # abstraction of a nested record that the Guard actually reads.
+            from catlib.semantic_structural_copy import _example
+            try:
+                example=_example(domain,empty=True)
+                if typed.contains(domain,example):candidates=[example]
+            except (ValueError,TypeError,KeyError,IndexError,RecursionError):pass
         if candidates is None and pr=='required' and domain.get('type')=='sequence':
             candidates=semantic_interval_partition.sequence_length_values(domain,name,clauses) if name in used else [[]]
             if candidates is None:

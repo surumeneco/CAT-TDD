@@ -45,6 +45,18 @@ class SequenceMemberProjection(unittest.TestCase):
                 r=case['input']['input.request'];i=r['index']
                 if i<len(r['vertices']):self.assertEqual(case['allowed'][0]['output']['output.accepted'],r['vertices'][i])
 
+    def test_unread_required_record_sibling(self):
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td);p,pi,tce=self.source(root)
+            pi.write_text(pi.read_text(encoding='utf-8').replace('phase:string','point:record<x:integer[-5..5],z:integer[-5..5]>'),encoding='utf-8')
+            m=c.load(p,pi,tce,allow_partial=True)
+            self.assertEqual(m['status'],'confirmed',m.get('coverage_checks'))
+            out=root/'Model.json';out.write_text(json.dumps(m),encoding='utf-8');self.assertEqual(validate(p,pi,tce,out)['status'],'passed')
+            cases=c.expand_cases(m,c.selection_vectors(m));self.assertEqual(len(cases),2)
+            for case in cases:
+                point=case['input']['input.request']['point']
+                self.assertTrue(typed.contains(typed.parse('record<x:integer[-5..5],z:integer[-5..5]>'),point))
+
     def fields(self):
         return {'input.request':{'id':'input.request','role':'input','presence':'required','domain':typed.parse('record<vertices:sequence<integer[0..5]>,other:sequence<integer>,index:integer[0..2]>')},'output.v':{'id':'output.v','role':'output','domain':typed.parse('integer[0..5]')}}
 
