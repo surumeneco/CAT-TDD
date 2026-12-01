@@ -972,8 +972,6 @@ def conformance_work(wpath, w, kind):
         return {'gate':kind,'status':'blocked','reason':tce_test_evidence['reason'],**base}
     if missing or any(x['status'] in ('inconclusive','not-run') for x in items):
         return {'gate':kind,'status':'inconclusive','reason':'obligations are incomplete or not machine-decidable',**base}
-    if tce_test_evidence['status']!='passed':
-        return {'gate':kind,'status':'inconclusive','reason':tce_test_evidence['reason'],**base}
     if tech['status'] != 'passed':
         return {'gate':kind,'status':'inconclusive','reason':tech['reason'],**base}
     predecessor=conformance_evidence_status(wpath,w,'process-closure')
@@ -986,6 +984,8 @@ def conformance_work(wpath, w, kind):
         # Even checked-out driver bytes do not attest runner execution.
         return {'gate':kind,'status':'inconclusive',
                 'reason':'Effect/trace receipt identities are consistent but provider authenticity and normative meaning are unproved',**base}
+    if tce_test_evidence['status']!='passed':
+        return {'gate':kind,'status':'inconclusive','reason':tce_test_evidence['reason'],**base}
     return {'gate':kind,'status':'passed',
             'reason':'all CAT implementation obligations, predecessor Gates and technology inspectors passed',**base}
 
