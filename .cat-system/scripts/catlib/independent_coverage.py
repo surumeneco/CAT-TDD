@@ -480,7 +480,7 @@ def _finite_truth_tables(names,dimensions,clauses,definitions):
 
 
 def _independent_null_cells(domain,field,clauses):
-    if domain!={'type':'nullable','of':{'type':'string'}}:return None
+    if domain.get('type')!='nullable':return None
     found=False
     def audit(node):
         nonlocal found
@@ -498,7 +498,13 @@ def _independent_null_cells(domain,field,clauses):
         return all(audit(arg) for arg in args)
     def opaque(node):return node.get('op')=='call' or any(opaque(a) for a in node.get('args',[]))
     if any(opaque(c) for c in clauses):return None
-    return [None,''] if all(audit(c) for c in clauses) and found else None
+    if not all(audit(c) for c in clauses) or not found:return None
+    from catlib.semantic_structural_copy import _example
+    try:
+        witness=_example(domain['of'],empty=True)
+        if witness is None or not types.contains(domain['of'],witness):return None
+    except (ValueError,TypeError,KeyError,IndexError,RecursionError):return None
+    return [None,witness]
 
 
 def _independent_string_cells(domain, field, clauses, allow_presence=False):
@@ -1036,7 +1042,7 @@ def audit(process,pi_docs,tces,roles,domains,domain_rule=None,state_invariants=N
                 values=_independent_null_cells(domains[field],field,clauses)
                 if values is not None:
                     partition_fields.append(field)
-                    partition_kinds.add('nullable_string_null')
+                    partition_kinds.add('nullable_string_null' if domains[field]=={'type':'nullable','of':{'type':'string'}} else 'nullable_null')
             if values is None and (field not in inputs or current_presence(field)=='required'):
                 values=_independent_real_cells(domains[field],field,clauses)
                 if values is not None:
@@ -1194,6 +1200,7 @@ def audit(process,pi_docs,tces,roles,domains,domain_rule=None,state_invariants=N
                         else 'string-literal-equality-partition/v1' if partition_kinds=={'string'}
                         else 'string-reference-equality-partition/v1' if partition_kinds=={'string_ref'}
                         else 'nullable-string-null-partition/v1' if partition_kinds=={'nullable_string_null'}
+                        else 'nullable-null-partition/v1' if partition_kinds=={'nullable_null'}
                         else 'nullable-reference-equality-partition/v1' if partition_kinds=={'nullable_ref_equality'}
                         else 'sequence-length-literal-partition/v1' if partition_kinds=={'sequence_length'}
                         else 'sequence-length-finite-index-partition/v1' if partition_kinds=={'sequence_length_finite_index'}
