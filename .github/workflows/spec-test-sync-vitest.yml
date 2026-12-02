@@ -40,7 +40,8 @@ jobs:
       - name: Install an isolated real Vitest runner
         working-directory: .cat-vitest-smoke
         run: |
-          printf '{"private":true,"type":"module","devDependencies":{"vitest":"2.1.9","typescript":"5.8.3"}}\n' > package.json
+          # Pin the smoke runner's transitive Rollup release, not product dependencies.
+          printf '{"private":true,"type":"module","devDependencies":{"vitest":"2.1.9","typescript":"5.8.3"},"overrides":{"rollup":"4.69.0"}}\n' > package.json
           npm install --no-audit --no-fund
       - name: Verify generated tests accept conforming implementation
         working-directory: .cat-vitest-smoke
@@ -201,4 +202,25 @@ jobs:
                   count=total if mode=='wrong' else 0
                   assert len(failures)==count and (run.returncode!=0)==bool(count),(profile,mode,run.returncode,failures)
                   print('actual recursive-copy Vitest:',profile,mode,'validated')
+          PY
+
+      - name: Generate constructive bytes membership tests
+        env:
+          CAT_CONSTRUCTIVE_BYTES_VITEST_SMOKE_DIR: ${{ github.workspace }}/.cat-vitest-smoke/tests/constructive-bytes
+        run: python -m unittest discover -s tests -p test_constructive_bytes.py -v
+      - name: Verify actual bytes membership using Vitest
+        working-directory: .cat-vitest-smoke
+        run: |
+          python - <<'PY'
+          import os, subprocess
+          import xml.etree.ElementTree as ET
+          for mode in ('direct','alternate','typed','wrong','invalid','sparse','empty'):
+              report='constructive-bytes-'+mode+'.xml'
+              run=subprocess.run(['npx','vitest','run','tests/constructive-bytes','--reporter=junit','--outputFile='+report],env={**os.environ,'CAT_BYTES_MODE':mode})
+              cases=ET.parse(report).getroot().findall('.//testcase')
+              assert len(cases)==2 and not any(c.find('error') is not None or c.find('skipped') is not None for c in cases),(mode,cases)
+              failures=[c.find('failure') for c in cases if c.find('failure') is not None]
+              good=mode in ('direct','alternate','typed')
+              assert len(failures)==(0 if good else 1) and (run.returncode==0)==good,(mode,run.returncode,failures)
+              print('constructive bytes Vitest:',mode,'validated')
           PY

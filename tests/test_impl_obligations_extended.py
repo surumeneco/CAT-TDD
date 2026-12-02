@@ -104,7 +104,7 @@ Closed world: true
    self.assertEqual(by['normative-rule.demo.common.one']['status'],'inconclusive')
    self.assertEqual(by['cross-process.boundary.demo.process.first.peer.first']['status'],'inconclusive')
    self.assertEqual(by['normative-rule.demo.domain.two']['status'],'inconclusive')
- def test_non_deterministic_allowed_set_is_one_runtime_obligation_not_per_outcome_reachability(self):
+ def test_non_deterministic_allowed_set_is_test_responsibility_not_runtime_obligation(self):
   with tempfile.TemporaryDirectory() as tmp:
    root=Path(tmp);p,a,b,t,cr,ds=self.setup(root)
    old='| demo.yes | submit | `input.ready` | 1 | `output.result = true` |'
@@ -114,33 +114,23 @@ Closed world: true
    t.write_text(data.replace(old,new),encoding='utf-8')
    doc=impl.generate(p,[a,b],[t])
    ids={x['id'] for x in doc['items']}
-   self.assertIn('behavior.demo.yes',ids)
-   self.assertIn('invariant.demo.yes.allowed-set',ids)
+   self.assertNotIn('behavior.demo.yes',ids)
+   self.assertNotIn('invariant.demo.yes.allowed-set',ids)
    self.assertNotIn('invariant.demo.yes.1',ids)
    self.assertNotIn('invariant.demo.yes.2',ids)
    frames=[x for x in doc['model_outcome_frames']
            if x['rule_id']=='demo.yes']
    self.assertEqual(len(frames),2)
    self.assertEqual([x['source_ref'].split(':outcome:')[1] for x in frames],['1','2'])
-   # One Green for a selected input establishes only observed membership,
-   # not that both allowed alternatives ever happened.
+   # Per-rule Green is test evidence and does not evaluate the separate
+   # implementation obligations, nor establish occurrence of each alternative.
    observed=impl.aggregate(doc,
       verified_green={'demo.yes':['queue:observed-a']},
       model_conformance={'status':'passed','evidence':'model-source-proof'})
-   by={x['id']:x for x in observed['items']}
-   self.assertEqual(by['behavior.demo.yes']['status'],'passed')
-   self.assertEqual(by['invariant.demo.yes.allowed-set']['status'],'passed')
-   self.assertIn('allowed set',by['invariant.demo.yes.allowed-set']['limitation'])
-   self.assertNotIn('invariant.demo.yes.2',by)
+   unobserved=impl.aggregate(doc,
+      model_conformance={'status':'passed','evidence':'model-source-proof'})
+   self.assertEqual(observed,unobserved)
    self.assertTrue(all('status' not in frame and 'evidence' not in frame for frame in frames))
-   without_model=impl.aggregate(doc,
-      verified_green={'demo.yes':['queue:observed-a']})
-   by={x['id']:x for x in without_model['items']}
-   self.assertEqual(by['behavior.demo.yes']['status'],'passed')
-   self.assertEqual(by['invariant.demo.yes.allowed-set']['status'],'inconclusive')
-   unobserved=impl.aggregate(doc,model_conformance={'status':'passed'})
-   by={x['id']:x for x in unobserved['items']}
-   self.assertEqual(by['invariant.demo.yes.allowed-set']['status'],'inconclusive')
    legacy={'schema':doc['schema'],'source_sha256':doc['source_sha256'],
            'items':[impl.item('invariant.demo.yes.2','invariant',
                    'demo.process.tce#demo.yes:outcome:2','generated-test-frame')]}
@@ -159,7 +149,25 @@ Closed world: true
    dr.write_text(dr.read_text().replace('process: demo.process','process: demo'))
    t.write_text(t.read_text().replace('"demo.process.second"]','"demo.process.second", "demo.shared"]'))
    doc=impl.generate(p,[a,b],[t],domain_path=dr,common_rules=[cr],domain_specs=[ds])
-   self.assertIn('domain.add_one',{x['id'] for x in doc['items']})
+   ids={x['id'] for x in doc['items']}
+   self.assertNotIn('domain.add_one',ids)
+   self.assertIn('domain.semantic-map',ids)
+   self.assertIn('normative-rule.demo.common.one',ids)
+   self.assertIn('normative-rule.demo.domain.two',ids)
+   self.assertIn('demo.shared',doc['source_sha256'])
+   model=load(p,[a,b],[t],dr,common_rules=[cr],domain_specs=[ds],allow_partial=True)
+   self.assertEqual([d['id'] for d in model['definitions']],['add_one'])
+   self.assertFalse(any(x['method']=='deterministic-domain-verifier' for x in doc['items']))
+   for evidence,expected in [(None,'inconclusive'),({'status':'passed','evidence':'source-model'},'passed')]:
+    result=impl.aggregate(doc,model_conformance=evidence)
+    by={x['id']:x for x in result['items']}
+    self.assertEqual(by['domain.semantic-map']['status'],expected)
+    self.assertEqual(by['normative-rule.demo.domain.two']['status'],'inconclusive')
+   legacy={'schema':doc['schema'],'source_sha256':doc['source_sha256'],
+           'items':[impl.item('domain.add_one','domain','demo.shared#add_one','deterministic-domain-verifier')]}
+   stale=impl.aggregate(legacy,model_conformance={'status':'passed','evidence':'source-model'})
+   self.assertEqual(stale['items'][0]['status'],'inconclusive')
+   self.assertIn('regeneration',stale['items'][0]['reason'])
    dr.write_text(dr.read_text().replace('["demo.process"]','[]'))
    with self.assertRaisesRegex(ValueError,'shared DomainRule must explicitly reference'):
     impl.generate(p,[a,b],[t],domain_path=dr,common_rules=[cr],domain_specs=[ds])
@@ -285,7 +293,7 @@ Closed world: true
         'items':[{'id':'normative-rule.demo.rule','category':'domain',
                   'source_ref':'demo.spec#demo.rule','method':'normative-rule-verifier',
                   'status':'not-run','reason':'pending','limitation':'pending'}]}
-   for category in ('interface','capability','behavior','invariant',
+   for category in ('interface','capability',
                     'cross-process','implementation-constraint'):
     doc['items'].append({'id':'other.'+category,'category':category,
                          'source_ref':'demo.spec','method':'model-conformance',

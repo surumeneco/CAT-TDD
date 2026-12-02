@@ -252,8 +252,11 @@ def explain(model,raw):
                         'evidence_scope':'submitted-TestModel-only'})
 
     unverified=model.get('unverified_rule_ids',[])
-    require(isinstance(unverified,list) and len(unverified)==len(set(unverified)),
+    domain_pending=model.get('unverified_domain_rule_ids',[])
+    require(isinstance(unverified,list) and isinstance(domain_pending,list)
+            and len(unverified+domain_pending)==len(set(unverified+domain_pending)),
             'invalid unverified Rule inventory')
+    unverified=unverified+domain_pending
     rule_reasons=[]
     for rid in sorted(unverified):
         rule=rule_registry.get(rid)
@@ -262,7 +265,7 @@ def explain(model,raw):
         require(source_id in sources,'unbound Rule Source '+rid)
         rule_reasons.append({'rule_id':rid,'source_artifact':source_id,
                              'source_sha256':sources[source_id],
-                             'category':'unverified-normative-rule',
+                             'category':'unverified-domain-conformance' if rid in domain_pending else 'unverified-normative-rule',
                              'verification_status':rule.get('verification_status','unverified'),
                              'verification_contract':rule.get('verification_contract')})
     return {'schema':SCHEMA,'status':'diagnostic',

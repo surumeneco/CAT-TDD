@@ -70,18 +70,9 @@ def generate(process_path, pi_path, tce_paths, domain_path=None, technologies=()
 
     for rule in model['rules']:
         source = rule.get('source_artifact') or pf['id']
-        obligations.append(item(
-            'behavior.' + rule['id'],
-            'behavior',
-            source + '#' + rule['id'],
-            'generated-test',
-        ))
-        obligations.append(item(
-            'invariant.' + rule['id'] + '.allowed-set',
-            'invariant',
-            source + '#' + rule['id'],
-            'generated-test-allowed-set',
-        ))
+        # TCE behavior and allowed-set membership belong to the canonical
+        # selected-vector execution evidence, not a second implementation
+        # obligation. Preserve the Source-to-Model frame correspondence.
         for n, _ in enumerate(rule['allowed'], 1):
             model_outcome_frames.append({
                 'rule_id': rule['id'],
@@ -115,22 +106,19 @@ def generate(process_path, pi_path, tce_paths, domain_path=None, technologies=()
             rule['source_artifact']+'#'+rule['id'],
             'normative-rule-verifier',
         ))
+        if rule.get('responsibility')=='domain-conformance':
+            obligations[-1]['responsibility']='domain-conformance'
 
-    if model.get('definitions'):
-        for definition in model['definitions']:
-            obligations.append(item(
-                'domain.' + definition['id'],
-                'domain',
-                (model.get('source_semantic_map', {}).get('domain_rule', {}).get('artifact') or pf['id']) + '#' + definition['id'],
-                'deterministic-domain-verifier',
-            ))
-    else:
-        obligations.append(item(
-            'domain.semantic-map',
-            'domain',
-            pf['id'],
-            'model-conformance',
-        ))
+    # DomainRule definitions are expressions in the Source/Model relation,
+    # not required runtime functions. The existing semantic-map obligation
+    # covers their correspondence; TCE-derived tests own observed behavior.
+    # Independent normative CommonRule/DomainSpec obligations above remain.
+    obligations.append(item(
+        'domain.semantic-map',
+        'domain',
+        pf['id'],
+        'model-conformance',
+    ))
 
     techs = sorted(set(technologies))
     if techs:
@@ -160,7 +148,8 @@ def generate(process_path, pi_path, tce_paths, domain_path=None, technologies=()
         'source_sha256': {x['id']: x['sha256'] for x in source_records},
         'model_semantic_authority': model.get('semantic_authority'),
         'model_status': model.get('status'),
-        'unresolved_rule_ids': model.get('unverified_rule_ids',[]),
+        'unresolved_rule_ids': sorted(set(model.get('unverified_rule_ids',[]))
+                                      | set(model.get('unverified_domain_rule_ids',[]))),
         # A source-bound Model proof is not a runtime implementation effect.
         'unresolved_effect_ids': model.get('unverified_effect_ids',[]),
         # Script-owned, source-digest-bound structural proofs. Observed runner
@@ -174,7 +163,7 @@ def generate(process_path, pi_path, tce_paths, domain_path=None, technologies=()
 
 def aggregate(document, queue=None, technology_results=(), model_conformance=None,
               rule_verification=None, verified_green=None, verified_boundary=None):
-    """Aggregate only independently checked Green receipts; Queue flags are not proof."""
+    """Evaluate non-TCE obligations; legacy receipt aggregation is for historical documents only."""
     result=json.loads(json.dumps(document))
     items=result.get('items',[])
     # The caller must verify model/vectors hashes, pre-transition Queue SHA and
@@ -238,7 +227,8 @@ def aggregate(document, queue=None, technology_results=(), model_conformance=Non
                           evidence='cat-verifier-result/v1:'+receipt['registry_sha256']+':'+rid,
                           reason='registered verifier fixture/runner failed; normative meaning remains unproved')
                 limitation='failed fixture/runner evidence does not disprove the source Rule'
-            elif model_pass and source_hash and len(proofs)==1:
+            elif (model_pass and source_hash and len(proofs)==1
+                  and ob.get('responsibility')!='domain-conformance'):
                 ob.update(status='passed',evidence='cat:intrinsic-model/v1:'+rid)
                 ob.pop('reason',None)
                 limitation='source-bound model predicate only; no external implementation effect is proved'
@@ -250,6 +240,8 @@ def aggregate(document, queue=None, technology_results=(), model_conformance=Non
                 ob.pop('evidence',None)
                 limitation='fixture/runner evidence cannot discharge free-text semantics without a source-bound proof'
         elif method in ('generated-test','generated-test-allowed-set'):
+            # Historical reports only. Current skeleton generation never
+            # emits these methods, and the final Gate rechecks that skeleton.
             rule=source.split('#',1)[1] if '#' in source else ''
             evidence=done_by_rule.get(rule,[])
             if evidence and (method=='generated-test' or model_pass):
@@ -300,9 +292,11 @@ def aggregate(document, queue=None, technology_results=(), model_conformance=Non
                 ob.pop('evidence',None)
                 limitation='semantic mapping cannot substitute for implementation evidence'
         elif method=='deterministic-domain-verifier':
-            ob.update(status='inconclusive',reason='domain definition requires separately bound runtime verifier')
+            # Historical skeletons are not upgraded to passed. The current
+            # Gate independently requires regeneration of the skeleton.
+            ob.update(status='inconclusive',reason='legacy per-definition obligation requires skeleton regeneration')
             ob.pop('evidence',None)
-            limitation='model correspondence is not runtime domain-function verification'
+            limitation='DomainRule expression correspondence belongs to Model Conformance; TCE owns observed behavior'
         elif method=='integration-contract':
             # Only cat_flow's fresh independent runtime evaluator supplies this
             # parameter. A submitted trace, Queue flag or inspector result is

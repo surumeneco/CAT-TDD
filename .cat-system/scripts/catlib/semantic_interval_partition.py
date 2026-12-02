@@ -84,6 +84,29 @@ def integer_partition_values(domain,field,predicates,allow_unused=False,allow_pr
     return values if values and len(values)<=MAX_PARTITION_VALUES else None
 
 
+def _scaled_real_values(domain,field,predicates):
+    from catlib import scaled_real_partition as sr
+    atoms=[];scaled=False
+    def walk(node):
+        nonlocal scaled
+        if node.get('op')=='call':return False
+        if not _reads(node,field):return True
+        op,args=node.get('op'),node.get('args',[])
+        if op in BOOLEANS:return all(walk(a) for a in args)
+        if op not in ('lt','le','gt','ge') or len(args)!=2:return False
+        for term,constant in (args,args[::-1]):
+            if set(constant)!={'literal'} or not sr.number(constant['literal']):continue
+            if term=={'ref':field}:
+                atoms.append((1,constant['literal']));return True
+            if term.get('op')!='mul' or len(term.get('args',[]))!=2:continue
+            a,b=term['args']
+            if b=={'ref':field}:a,b=b,a
+            if a=={'ref':field} and set(b)=={'literal'} and type(b['literal']) is int and 1<=b['literal']<=2**53:
+                atoms.append((b['literal'],constant['literal']));scaled=True;return True
+        return False
+    return sr.cells(domain,atoms) if all(walk(c) for c in predicates) and scaled else None
+
+
 def real_partition_values(domain,field,predicates,allow_unused=False):
     """Exact order cells for direct real-vs-numeric-literal comparisons.
 
@@ -116,7 +139,7 @@ def real_partition_values(domain,field,predicates,allow_unused=False):
     cuts=[]
     for clause in predicates:
         part=cuts_of(clause)
-        if part is None:return None
+        if part is None:return _scaled_real_values(domain,field,predicates)
         cuts.extend(part)
     if not cuts:
         if not allow_unused:return None
@@ -140,6 +163,58 @@ def real_partition_values(domain,field,predicates,allow_unused=False):
     return result if result and len(result)<=MAX_PARTITION_VALUES else None
 
 
+def rational_partition_values(domain,field,predicates,allow_unused=False):
+    """Exact truth cells of Q for direct integer/rational constant comparisons.
+
+    Q is dense: each strict interval between distinct exact thresholds has
+    a rational midpoint. No float conversion, inferred real coercion, opaque
+    DomainRule or arithmetic involving the field is admitted.
+    """
+    from fractions import Fraction
+    if domain!={'type':'rational'}:return None
+    def constant(node):
+        if set(node)=={'literal'} and type(node['literal']) is int:
+            return Fraction(node['literal'])
+        args=node.get('args',[])
+        if (set(node)=={'op','args'} and node['op']=='rational' and len(args)==2
+                and all(set(a)=={'literal'} and type(a['literal']) is int for a in args)
+                and args[1]['literal']!=0):
+            return Fraction(args[0]['literal'],args[1]['literal'])
+        return None
+    def opaque(node):
+        return node.get('op')=='call' or any(opaque(a) for a in node.get('args',[]))
+    def walk(node):
+        if opaque(node):return None
+        if not _reads(node,field):return []
+        op,args=node.get('op'),node.get('args',[])
+        if op in BOOLEANS:
+            if len(args)<(1 if op=='not' else 2) or (op=='not' and len(args)!=1):return None
+            cuts=[]
+            for a in args:
+                values=walk(a)
+                if values is None:return None
+                cuts.extend(values)
+            return cuts
+        if op in COMPARATORS and len(args)==2:
+            for a,b in (args,args[::-1]):
+                if a=={'ref':field}:
+                    value=constant(b)
+                    if value is not None:return [value]
+        return None
+    cuts=set()
+    for predicate in predicates:
+        values=walk(predicate)
+        if values is None:return None
+        cuts.update(values)
+        if 2*len(cuts)+1>MAX_PARTITION_VALUES:return None
+    if not cuts:return [Fraction(0)] if allow_unused else None
+    points=sorted(cuts)
+    result=[points[0]-1,points[0]]
+    for left,right in zip(points,points[1:]):result.extend(((left+right)/2,right))
+    result.append(points[-1]+1)
+    return result
+
+
 def sequence_length_values(domain, field, predicates):
     """Exact length truth classes, witnessed by concrete in-domain sequences.
 
@@ -160,4 +235,64 @@ def sequence_length_values(domain, field, predicates):
         element=_example(domain['element'])
         if not typed.contains(domain['element'],element):return None
         return [[element]*length for length in lengths]
+    except (ValueError,TypeError,KeyError,IndexError,RecursionError):return None
+
+
+def sequence_index_length_values(domain,field,predicates,integer_domains):
+    """Exact length partition against all values of required finite indices.
+
+    The caller must enumerate those integer fields in full, not abstract
+    their values. All other reads of this sequence are outside the fragment.
+    """
+    from catlib import semantic_types as typed
+    from catlib.semantic_structural_copy import _example
+    if domain.get('type')!='sequence':return None
+    length_term={'op':'length','args':[{'ref':field}]}
+    cuts=set();dynamic=False
+    def opaque(node):
+        return node.get('op')=='call' or any(opaque(a) for a in node.get('args',[]))
+    def walk(node):
+        nonlocal dynamic
+        if not _reads(node,field):return True
+        op,args=node.get('op'),node.get('args',[])
+        if op in BOOLEANS:return all(walk(a) for a in args)
+        if op not in COMPARATORS or len(args)!=2:return False
+        for length,index in (args,args[::-1]):
+            if length!=length_term:continue
+            if set(index)=={'literal'} and type(index['literal']) is int:
+                cuts.add(index['literal']);return True
+            if set(index)=={'ref'} and index['ref'] in integer_domains:
+                d=integer_domains[index['ref']]
+                if d.get('type')!='integer':return False
+                vals=typed.finite_values(d,max_values=4096)
+                if vals is None or not vals:return False
+                cuts.update(vals);dynamic=True;return True
+        return False
+    try:
+        if any(opaque(p) for p in predicates) or not all(walk(p) for p in predicates) or not dynamic:return None
+        lengths={0}
+        for k in cuts:lengths.update(n for n in (k-1,k,k+1) if n>=0)
+        if max(lengths)>4096 or sum(lengths)>16384:return None
+        value=_example(domain['element'])
+        if not typed.contains(domain['element'],value):return None
+        return [[value]*n for n in sorted(lengths)]
+    except (ValueError,TypeError,KeyError,IndexError,RecursionError):return None
+
+
+def utf16_length_values(domain, field, predicates):
+    """Exact nonnegative length truth classes for unrestricted strings.
+
+    No other read of the string may affect Guard truth. Concrete witnesses
+    intentionally include supplementary characters rather than only ASCII.
+    """
+    if domain!={'type':'string'}:return None
+    def rewrite(node):
+        if node.get('op')=='call':raise ValueError('opaque call')
+        if node.get('op')=='utf16-length' and node.get('args')==[{'ref':field}]:return {'ref':field}
+        if node.get('ref')==field:raise ValueError('value read outside UTF-16 length')
+        return ({**node,'args':[rewrite(x) for x in node['args']]} if 'args' in node else node)
+    try:
+        lengths=integer_partition_values({'type':'integer','min':0},field,[rewrite(x) for x in predicates])
+        if lengths is None or max(lengths)>4096 or sum(lengths)>16384:return None
+        return ['\U0001f600'*(n//2)+'a'*(n%2) for n in lengths]
     except (ValueError,TypeError,KeyError,IndexError,RecursionError):return None

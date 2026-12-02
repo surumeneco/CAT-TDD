@@ -1,0 +1,158 @@
+"""Conservative interval primitives for the existing integer/real semantics.
+
+This module knows no Source, Fields or Guards. Compiler and independent
+Source audit each derive their own leaf domains and true-Guard bounds.
+Intervals are exact Fractions; a mixed/native floating operation includes
+both the exact mathematical interval and its binary64-rounded endpoints.
+Only bounded operands and results within the exact-integer conversion
+range are admitted for floating arithmetic. The bound limits proof, not
+specification or implementation values.
+"""
+from fractions import Fraction
+import math
+
+SAFE=2**53
+
+
+def numeric(value):
+    return type(value) is int or type(value) is float and math.isfinite(value)
+
+
+def interval(kind,lo,hi):
+    if kind not in ('integer','real') or not numeric(lo) or not numeric(hi) or lo>hi:return None
+    if kind=='integer' and (type(lo) is not int or type(hi) is not int):return None
+    return kind,Fraction(lo),Fraction(hi)
+
+
+def combine(op,terms):
+    if any(t is None for t in terms):return None
+    if op in ('floor','abs') and len(terms)==1:
+        kind,a,b=terms[0]
+        if op=='floor':return 'integer',Fraction(math.floor(a)),Fraction(math.floor(b))
+        return kind,(Fraction(0) if a<=0<=b else min(abs(a),abs(b))),max(abs(a),abs(b))
+    if op not in ('add','sub','mul','div') or len(terms)!=2:return None
+    (ka,a,b),(kb,c,d)=terms
+    kind='integer' if ka==kb=='integer' and op!='div' else 'real'
+    if kind=='real' and max(abs(x) for x in (a,b,c,d))>SAFE:return None
+    if op=='add':lo,hi=a+c,b+d
+    elif op=='sub':lo,hi=a-d,b-c
+    elif op=='mul':
+        endpoints=(a*c,a*d,b*c,b*d);lo,hi=min(endpoints),max(endpoints)
+    else:
+        if c<=0<=d:return None
+        endpoints=(a/c,a/d,b/c,b/d);lo,hi=min(endpoints),max(endpoints)
+    if kind=='real':
+        # Correctly rounded binary64 is monotone; include the rounded extrema
+        # and the exact endpoints (integer-only paths of a real Domain).
+        if max(abs(lo),abs(hi))>SAFE:return None
+        lo=min(lo,Fraction(float(lo)));hi=max(hi,Fraction(float(hi)))
+    return kind,lo,hi
+
+
+def as_domain(result):
+    if result is None:return None
+    kind,lo,hi=result
+    def endpoint(x,lower):
+        if x.denominator==1:return x.numerator
+        y=float(x)
+        if not math.isfinite(y):raise ValueError('nonfinite interval')
+        if (lower and Fraction(y)>x) or (not lower and Fraction(y)<x):
+            y=math.nextafter(y,-math.inf if lower else math.inf)
+        return y
+    try:return {'type':kind,'min':endpoint(lo,True),'max':endpoint(hi,False)}
+    except (ValueError,OverflowError):return None
+
+
+def subdivide_integer(expr, leaves, target, budget=16384):
+    """Prove a bounded integer result by covering the entire real input box.
+
+    Each repeated readable AST leaf has one shared interval per sub-box.
+    Closed child boxes cover the parent exactly, including the split point.
+    No sample, arithmetic reassociation or new numeric semantics is used.
+    A limit or any unproved operation yields no proof.
+    """
+    from collections import Counter
+    import json
+    if target.get('type')!='integer':return None
+    low,high=target.get('min'),target.get('max')
+    if type(low) is not int or type(high) is not int:return None
+    key=lambda n:json.dumps(n,sort_keys=True,ensure_ascii=False,separators=(',',':'))
+    counts=Counter()
+    box={}
+    def compile_node(node):
+        if set(node)=={'literal'}:
+            x=node['literal']
+            v=interval('integer' if type(x) is int else 'real',x,x)
+            return ('constant',v) if v is not None else None
+        op,args=node.get('op'),node.get('args',[])
+        if set(node)=={'ref'} or op in ('member','record-get'):
+            k=key(node)
+            v=leaves.get(k)
+            if v is None:return None
+            box[k]=v;counts[k]+=1
+            return ('leaf',k)
+        if op not in ('add','sub','mul','div','floor','abs'):return None
+        if op=='div' and (len(args)!=2 or set(args[1])!={'literal'}):return None
+        children=[compile_node(a) for a in args]
+        if any(a is None for a in children):return None
+        return (op,tuple(children))
+    tree=compile_node(expr)
+    if tree is None:return None
+    widths={k:v[2]-v[1] for k,v in box.items()}
+    repeated=[k for k in counts if counts[k]>1 and box[k][0]=='real' and widths[k]>0]
+    if not repeated:return None
+    def evaluate(root,region):
+        memo={}
+        def visit(n):
+            if n not in memo:
+                op,payload=n
+                memo[n]=(payload if op=='constant' else region[payload] if op=='leaf'
+                         else combine(op,[visit(c) for c in payload]))
+            return memo[n]
+        return visit(root)
+    pending=[(box,0)]
+    minimum=maximum=None
+    while pending and budget>0:
+        region,depth=pending.pop();budget-=1
+        out=evaluate(tree,region)
+        if out is None or out[0]!='integer':return None
+        _,a,b=out
+        if a>=low and b<=high:
+            minimum=a if minimum is None else min(minimum,a)
+            maximum=b if maximum is None else max(maximum,b)
+            continue
+        if a>high or b<low or depth>=32:return None
+        split=max(repeated,key=lambda k:(region[k][2]-region[k][1])/widths[k])
+        kind,x,y=region[split];mid=(x+y)/2
+        if mid==x or mid==y:return None
+        pending.extend([({**region,split:(kind,x,mid)},depth+1),
+                        ({**region,split:(kind,mid,y)},depth+1)])
+    if pending or minimum is None:return None
+    return 'integer',minimum,maximum
+
+
+def ordered_integer_difference(left,right,divisor=None):
+    """Range of a-b, or a/d-b/d, when two bounded integers satisfy a>b.
+
+    The caller proves the strict comparison and identical operand identity.
+    For native division preserve both rounded quotients and subtraction, not
+    the algebraically reassociated (a-b)/d. For each feasible b, monotonicity
+    makes max(a_min,b+1) and a_max the extrema in a. The global upper
+    extremum occurs at a_max,b_min; scan only the bounded b lattice for the
+    lower extremum. This is a complete one-dimensional extremum argument.
+    """
+    if left is None or right is None or left[0]!='integer' or right[0]!='integer':
+        return None
+    _,al,ah=left;_,bl,bh=right
+    if any(v.denominator!=1 for v in (al,ah,bl,bh)):return None
+    al,ah,bl,bh=map(int,(al,ah,bl,bh))
+    bh=min(bh,ah-1)
+    if bl>bh:return None
+    if divisor is None:
+        return interval('integer',max(1,al-bh),ah-bl)
+    if (type(divisor) is not int or not 1<=divisor<=SAFE
+            or max(map(abs,(al,ah,bl,bh)))>SAFE or bh-bl+1>4096):
+        return None
+    lower=min(max(al,b+1)/divisor-b/divisor for b in range(bl,bh+1))
+    upper=ah/divisor-bl/divisor
+    return interval('real',lower,upper)

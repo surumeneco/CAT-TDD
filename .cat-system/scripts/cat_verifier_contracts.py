@@ -17,9 +17,6 @@ from catlib import semantic_types
 from catlib.semantic_rules import explicit_process_targets
 
 SCHEMA='cat-verifier-registry/v1'
-SUBJECTS={'static','structural','http','dom','database','discord','bluemap',
-          'notification','migration','cross-process'}
-EXTERNAL=SUBJECTS-{'static','structural'}
 OPERATORS={'eq','ne','present','absent','contains','length'}
 PATH=re.compile(r'[A-Za-z_][A-Za-z0-9_-]*(?:\.[A-Za-z_][A-Za-z0-9_-]*|\[[0-9]+\])*')
 MISSING=object()
@@ -91,22 +88,6 @@ def assertion(assertion_,observed):
     return {'id':aid,'status':'passed' if ok else 'failed','path':assertion_['path'],
             'op':op,'expected':expected,'actual':{'missing':True} if actual is MISSING else actual}
 
-def _scope_check(rule,subject):
-    contract=rule.get('verification_contract','').lower()
-    # Detect clear responsibility mismatches. Text that is ambiguous needs
-    # an explicit binding decision; no positive semantic inference from prose.
-    hints={
-        'discord':('discord','discord配送','bot配送'),
-        'dom':('dom','css','ブラウザ'),
-        'database':('database','データベース','sql','db検証'),
-        'bluemap':('bluemap',),
-    }
-    explicit={key for key,words in hints.items() if any(w.lower() in contract for w in words)}
-    if subject=='dom' and 'discord' in explicit and 'dom' not in explicit:
-        raise VerifierError('DOM verifier cannot prove Discord delivery')
-    if subject=='discord' and 'dom' in explicit and 'discord' not in explicit:
-        raise VerifierError('Discord verifier cannot prove DOM rendering')
-
 def _run(entry,root,fixture,fixture_sha):
     runner=entry.get('runner')
     if not runner:
@@ -134,7 +115,8 @@ def _run(entry,root,fixture,fixture_sha):
         raise VerifierError('verifier runner output identity mismatch')
     return result['observed'],'passed','runner executed against fixed fixture'
 
-def evaluate(model_file,registry_file):
+def evaluate(model_file,registry_file,*,phase='all'):
+    if phase not in ('all','model'):raise VerifierError('invalid verification phase')
     model_file=Path(model_file).resolve(strict=True)
     registry_file=Path(registry_file).resolve(strict=True)
     root=registry_file.parent
@@ -178,6 +160,14 @@ def evaluate(model_file,registry_file):
         if source_id not in docs:
             raise VerifierError('unbound normative rule source '+rid)
         source=docs[source_id]
+        responsibility=rule.get('responsibility','model')
+        if responsibility not in ('model','domain-conformance'):
+            raise VerifierError('unknown Rule responsibility '+rid)
+        if responsibility=='domain-conformance' and (
+                source.get('kind')!='domain-spec'
+                or str(rule.get('requirement','')).startswith('@cat:')
+                or str(rule.get('verification_contract','')).startswith('cat:intrinsic-model/')):
+            raise VerifierError('invalid domain-conformance responsibility '+rid)
         # A Registry with a rehashed Model is only internal consistency
         # evidence. Check the Rule's own provenance, including applicable
         # Source-bound Process scopes, before evaluating even a test fixture.
@@ -254,6 +244,16 @@ def evaluate(model_file,registry_file):
             'scope_binding':scope,'verification_scope':'explicit-process-scope-only',
             'normative_rule_sha256':digest(json.dumps(rule,sort_keys=True,ensure_ascii=False).encode('utf-8')),
         }
+    deferred={rid for rid,rule in rules.items()
+              if phase=='model' and rule.get('responsibility')=='domain-conformance'
+              and rid not in not_applicable}
+    def deferred_result(rid):
+        rule=rules[rid]
+        return {'rule_id':rid,'source_artifact':rule['source_artifact'],
+                'source_sha256':rule['source_sha256'],'scope_binding':rule.get('scope_binding'),
+                'status':'not-run','normative_status':'inconclusive',
+                'verification_scope':'domain-conformance-deferred',
+                'reason':'domain conformance belongs to implementation verification'}
     seen=set();out=[]
     for e in entries:
         if not isinstance(e,dict) or not {'rule_id','source_artifact','source_sha256','subject','verifier_id','fixture','assertions'}<=set(e):
@@ -269,9 +269,15 @@ def evaluate(model_file,registry_file):
         if rule['source_artifact']!=e['source_artifact'] or source is None or source['sha256']!=e['source_sha256']:
             raise VerifierError('rule/source hash mismatch '+rid)
         subject=e['subject']
-        if subject not in SUBJECTS or not isinstance(e['verifier_id'],str) or not e['verifier_id']:
-            raise VerifierError('invalid verifier responsibility')
-        _scope_check(rule,subject)
+        # The subject is an observation identity label, not a proof of
+        # responsibility. Source ID/hash/Process scope and the runner's
+        # exact observation identity are checked separately. Free text
+        # and a fixed list of technologies cannot establish equivalence.
+        if (not isinstance(subject,str) or not subject.strip()
+                or not isinstance(e['verifier_id'],str) or not e['verifier_id'].strip()):
+            raise VerifierError('invalid verifier identity label')
+        if rid in deferred:
+            out.append(deferred_result(rid));continue
         fixture=e['fixture']
         if not isinstance(fixture,dict) or set(fixture)!={'path','sha256'}:
             raise VerifierError('fixture must bind path and SHA256')
@@ -309,6 +315,8 @@ def evaluate(model_file,registry_file):
     for rid in sorted(set(rules)-seen):
         if rid in not_applicable:
             out.append(not_applicable[rid])
+        elif rid in deferred:
+            out.append(deferred_result(rid))
         else:
             obligation=rules[rid]
             source=docs[obligation['source_artifact']]
@@ -317,12 +325,13 @@ def evaluate(model_file,registry_file):
                         'scope_binding':obligation.get('scope_binding'),
                         'normative_rule_sha256':digest(json.dumps(obligation,sort_keys=True,ensure_ascii=False).encode('utf-8')),
                         'status':'not-run','reason':'no registered verifier for normative rule'})
-    statuses=[e['status'] for e in out if e['status']!='not-applicable']
+    statuses=[e['status'] for e in out if e['status']!='not-applicable' and e['rule_id'] not in deferred]
     if 'failed' in statuses:status='failed'
     elif 'not-run' in statuses:status='inconclusive'
     elif statuses and all(s=='passed' for s in statuses):status='passed'
     else:status='inconclusive'
     return {'schema':'cat-verifier-result/v1','status':status,
+            **({'evaluation_phase':'model'} if phase=='model' else {}),
             # The status above is only the fixture assertion verdict.
             # No arbitrary runner/registry can prove source-text equivalence.
             'normative_status':'inconclusive',

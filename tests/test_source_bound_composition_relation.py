@@ -7,7 +7,7 @@ from cat_compile_v2 import load
 from cat_process_composition import compose, CompositionError
 
 
-def fixture(root,wrong=False):
+def fixture(root,wrong=False,receiver_constraint=True):
     models=[];assemblies={}
     for name in ('producer','consumer'):
         folder=root/name;folder.mkdir();p,pi,t=write_v2(folder,False)
@@ -16,7 +16,7 @@ def fixture(root,wrong=False):
             pi.write_text(pi.read_text().replace('| output.accepted | send | boolean | required |','| output.accepted | send | boolean | required |\n| output.copy | send | boolean | required |').replace('| submit_op | accept | submit |','| submit_op | accept | submit |\n| reply_op | provide | submit |'),encoding='utf8')
             t.write_text(t.read_text().replace('output.accepted = true','output.accepted = true; output.copy = '+('false' if wrong else 'true')).replace('output.accepted = false','output.accepted = false; output.copy = false'),encoding='utf8')
         else:
-            pi.write_text(pi.read_text().replace('bidirectional','receive').replace('| output.accepted | send | boolean | required |','| input.copy | receive | boolean | required |')+'\n| `input.enabled == input.copy` |\n',encoding='utf8')
+            pi.write_text(pi.read_text().replace('bidirectional','receive').replace('| output.accepted | send | boolean | required |','| input.copy | receive | boolean | required |')+('\n| `input.enabled == input.copy` |\n' if receiver_constraint else ''),encoding='utf8')
             t.write_text(t.read_text().replace('state.ready = true; output.accepted = true','state.ready = true').replace('output.accepted = false','state.ready = false'),encoding='utf8')
         model=folder/'Model.json';model.write_text(json.dumps(load(p,pi,t)),encoding='utf8');models.append(model)
         def entry(f):return {'path':f.relative_to(root).as_posix(),'sha256':hashlib.sha256(f.read_bytes()).hexdigest()}
@@ -26,25 +26,29 @@ def fixture(root,wrong=False):
 
 class SourceBoundCompositionRelation(unittest.TestCase):
     def test_joint_relation_and_counterexample(self):
-        for wrong in (False,True):
-            with self.subTest(wrong=wrong),tempfile.TemporaryDirectory() as d:
-                models,binding,_=fixture(Path(d),wrong);result=compose(models,binding)
+        for constrained,wrong in ((False,False),(False,True),(True,False),(True,True)):
+            with self.subTest(constrained=constrained,wrong=wrong),tempfile.TemporaryDirectory() as d:
+                models,binding,_=fixture(Path(d),wrong,constrained);result=compose(models,binding)
                 link=result['bindings'][0];self.assertEqual(link['status'],'structurally-matched')
-                self.assertEqual(link['relation_status'],'refuted' if wrong else 'proved')
-                self.assertEqual(result['status'],'blocked' if wrong else 'inconclusive')
-                if wrong:self.assertEqual(link['relation_counterexample'],{'input.enabled':True,'input.copy':False})
+                self.assertEqual(link['relation_status'],'refuted' if constrained and wrong else 'proved')
+                self.assertEqual(result['pi_comparison_groups'][0]['static_inclusion_status'],'refuted' if constrained else 'proved')
+                self.assertEqual(result['status'],'blocked' if constrained else 'inconclusive')
+                if constrained:self.assertIn('declared PI state space',result['reason'])
+                if constrained and wrong:self.assertEqual(link['relation_counterexample'],{'input.enabled':True,'input.copy':False})
                 self.assertEqual(set(result['source_conformance']),{'demo.producer','demo.consumer'})
     def test_canonical_gate_keeps_interleaving_open_and_rejects_bad_tuple(self):
-        for wrong in (False,True):
-            with self.subTest(wrong=wrong),tempfile.TemporaryDirectory() as d:
-                root=Path(d);models,path,_=fixture(root,wrong)
+        for constrained,wrong in ((False,False),(False,True),(True,False),(True,True)):
+            with self.subTest(constrained=constrained,wrong=wrong),tempfile.TemporaryDirectory() as d:
+                root=Path(d);models,path,_=fixture(root,wrong,constrained)
                 work={'schema':'cat-work/v1','id':'demo.composition.work','entry':'confirmed-spec','mode':'implementation','flow':'spec-implementation','work_kind':'implementation','parent':'','depends_on':[],'issue_ref':'spec-entry','project_entry_ref':'project-entry','normative':[{'uri':'spec'}],'evidence':[{'uri':'evidence'}],'specification':{'status':'confirmed','decision_ref':'decision','artifact_refs':['demo.tce']},'scope':{'process_ids':['demo.producer','demo.consumer'],'changed_ids':[],'preserved_ids':[]},'technologies':[],'repositories':[],'checks':[],'gates':[],'compilation':{'schema':'cat-compile/v2','process':'producer/Process.md','pi':'producer/PI.md','tce':'producer/TCE.md','model':'producer/Model.json','allow_draft':False,'allow_partial':True,'composition_models':[x.relative_to(root).as_posix() for x in models],'composition_binding':'Bindings.json'}}
                 w=root/'Work.json';w.write_text(json.dumps(work),encoding='utf8')
                 run=subprocess.run([sys.executable,str(Path(__file__).resolve().parents[1]/'.cat-system/scripts/cat_flow.py'),'conformance','--work',str(w),'--kind','process-closure'],text=True,capture_output=True,timeout=75)
-                self.assertEqual(run.returncode,2 if wrong else 0,run.stderr)
-                gate=json.loads(run.stdout);self.assertEqual(gate['status'],'blocked' if wrong else 'inconclusive',gate)
+                self.assertEqual(run.returncode,2 if constrained else 0,run.stderr)
+                gate=json.loads(run.stdout);self.assertEqual(gate['status'],'blocked' if constrained else 'inconclusive',gate)
                 receipt=json.loads((root/'.cat-flow/cache/process-composition.json').read_text())
-                self.assertEqual(receipt['bindings'][0]['relation_status'],'refuted' if wrong else 'proved')
+                self.assertEqual(receipt['bindings'][0]['relation_status'],'refuted' if constrained and wrong else 'proved')
+                self.assertEqual(receipt['pi_comparison_groups'][0]['static_inclusion_status'],'refuted' if constrained else 'proved')
+                if constrained:self.assertIn('declared PI state space',gate['reason'])
                 print('COMPOSITION-RELATION-GATE',json.dumps({'status':gate['status'],'relation_status':receipt['bindings'][0]['relation_status'],'binding_sha256':receipt['binding_sha256'],'model_sha256':receipt['model_sha256'],'receipt_sha256':hashlib.sha256((root/'.cat-flow/cache/process-composition.json').read_bytes()).hexdigest()},sort_keys=True),flush=True)
 
     def test_explicit_execution_origin_conditional_relation(self):

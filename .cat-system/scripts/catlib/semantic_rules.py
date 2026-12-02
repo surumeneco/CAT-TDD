@@ -11,6 +11,10 @@ from catlib.markdown import parse_frontmatter
 class RuleError(ValueError):
     pass
 
+
+MODEL_RESPONSIBILITY='model'
+DOMAIN_RESPONSIBILITY='domain-conformance'
+
 def _row(text):
     if not text.startswith('|') or not text.endswith('|'):
         raise RuleError('invalid Markdown table')
@@ -69,7 +73,12 @@ def load(path, process, allow_draft=False):
         if not heading or not line.startswith('|'):continue
         cells=_row(line)
         if all(c.replace(':','').strip('-')=='' for c in cells):continue
-        if header is None:header=cells;continue
+        if header is None:
+            header=cells
+            normalized=[('responsibility' if c=='責務' else c.lower()) for c in header]
+            if normalized.count('responsibility')>1:
+                raise RuleError('duplicate rule responsibility column')
+            continue
         if cells==header:continue
         if len(cells)!=len(header):raise RuleError('rule table width mismatch')
         row={k.lower():v for k,v in zip(header,cells)}
@@ -80,9 +89,21 @@ def load(path, process, allow_draft=False):
         if not all((rid,condition,requirement,verification)):
             raise RuleError('rule must have ID/scope/requirement/verification')
         if any(r['id']==rid for r in rules):raise RuleError('duplicate rule '+rid)
-        rules.append({'id':rid,'condition':condition,'requirement':requirement,
-                      'verification_contract':verification,'verification_status':'unverified',
-                      'source_artifact':fm['id'],'source_kind':fm['kind']})
+        responsibility=row.get('responsibility',row.get('責務',MODEL_RESPONSIBILITY))
+        if responsibility not in (MODEL_RESPONSIBILITY,DOMAIN_RESPONSIBILITY):
+            raise RuleError('unsupported rule responsibility: '+responsibility)
+        if responsibility==DOMAIN_RESPONSIBILITY:
+            # A model predicate must never evade its closure obligation by
+            # acquiring an implementation responsibility label. Legacy rules
+            # keep their previous semantics until the Source owner migrates them.
+            if (fm['kind']!='domain-spec' or requirement.startswith('@cat:')
+                    or verification.startswith('cat:intrinsic-model/')):
+                raise RuleError('domain-conformance responsibility requires a non-model DomainSpec rule')
+        rule={'id':rid,'condition':condition,'requirement':requirement,
+              'verification_contract':verification,'verification_status':'unverified',
+              'source_artifact':fm['id'],'source_kind':fm['kind']}
+        if responsibility==DOMAIN_RESPONSIBILITY:rule['responsibility']=responsibility
+        rules.append(rule)
     if not rules and not (fm['kind']=='domain-spec' and types):raise RuleError('no rules or type definitions found')
     scope=fm.get('process')
     if not isinstance(scope,str) or not scope:raise RuleError('missing scope')

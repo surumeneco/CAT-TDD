@@ -123,6 +123,8 @@ def review(root,assembly,allow_draft=False):
                     'coverage_claim':model['coverage_claim'],
                     'source_count':len(model['source_records']),
                     'unverified_rule_count':len(model.get('unverified_rule_ids',[])),
+                    **({'unverified_domain_rule_count':len(model['unverified_domain_rule_ids'])}
+                       if model.get('unverified_domain_rule_ids') else {}),
                     'model_sha256':sha(out.read_bytes()),'input_sha256':local_shas,
                     'process_closure':'not-run','implementation_conformance':'not-run',
                     'unassembled_domain_rules':unassembled})

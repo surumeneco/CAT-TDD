@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Cross-Process typed composition check, independent from local Process closure.
 
-Bindings are explicit. No edge, operation, field or effect is invented from
-similar names. Unmapped external peers and unproved effects stay inconclusive.
+Explicit bindings take precedence. Unique reciprocal declared operations
+can resolve endpoints without a redundant group declaration; field identity
+and runtime effects are never inferred from names or domains.
 """
 from __future__ import annotations
 import argparse
@@ -41,6 +42,402 @@ def _bounds(model):
 def _bound(model,pi,peer,direction):
     return any(x['source_pi']==pi and x['target_process'] in (peer,peer_binding.ORIGIN)
                and x['direction']==direction for x in _bounds(model))
+
+
+def _resolve_pi_comparisons(models, links):
+    """Derive static comparison candidates from declared peers and Operations.
+
+    A node includes Process, PI, Operation and direction. Peer context is
+    retained in the candidate inventory, not used to guess type compatibility.
+    Only a pair unique on both sides of the complete reciprocal inventory
+    may be derived without a binding. A preexisting explicit binding need
+    not be exclusive. Neither similar IDs nor matching Domains establish
+    which fields correspond. Dynamic execution-origin is never made static.
+    """
+    def endpoint(node):
+        return dict(zip(('process','pi','operation','direction'),node))
+
+    inventory={}
+    dynamic_inventory={}
+    unresolved=[]
+    for pid,model in sorted(models.items()):
+        for edge in _bounds(model):
+            pi,peer,direction=edge['source_pi'],edge['target_process'],edge['direction']
+            role={'send':'provide','receive':'accept'}.get(direction)
+            if role is None:
+                raise CompositionError('unsupported PI boundary direction')
+            operations=[op for op in model.get('pi_operations',[])
+                        if op.get('source_pi')==pi and op.get('direction')==role]
+            for op in operations:
+                node=(pid,pi,op['id'],direction)
+                if peer==peer_binding.ORIGIN or op.get('peer')==peer_binding.ORIGIN:
+                    unresolved.append({'endpoint':endpoint(node),'peer':peer,'reason':'dynamic-peer'})
+                    # A runtime-selected counterpart cannot establish uniqueness
+                    # of a static pairing for a concrete peer.
+                    for concrete in models:
+                        if concrete!=pid and _operation(model,op['id'],pi,role,concrete)=='dynamic':
+                            dynamic_inventory.setdefault((pid,concrete,direction),set()).add(node)
+                elif _operation(model,op['id'],pi,role,peer)=='static':
+                    if peer not in models:
+                        unresolved.append({'endpoint':endpoint(node),'peer':peer,'reason':'external-peer'})
+                    else:
+                        inventory.setdefault((pid,peer,direction),set()).add(node)
+    # An explicit correspondence may be many-to-many. Only static endpoints
+    # appear in the static comparison graph. Validation of links by _link is
+    # retained by the caller; this graph cannot certify typed compatibility.
+    connections={}
+    bound=set()
+    for link in links:
+        a=(link['source_process'],link['source_pi'],link['source_operation'],'send')
+        b=(link['target_process'],link['target_pi'],link['target_operation'],'receive')
+        if a not in inventory.get((a[0],b[0],'send'),set()) or b not in inventory.get((b[0],a[0],'receive'),set()):
+            continue
+        connections[a,b]={'origin':'explicit-binding','field_mapping_status':'declared'}
+        bound.update(((a,b[0]),(b,a[0])))
+    derived=[]
+    for (pid,peer,direction),nodes in sorted(inventory.items()):
+        reverse='receive' if direction=='send' else 'send'
+        others=inventory.get((peer,pid,reverse),set())
+        for node in sorted(nodes):
+            if (node,peer) in bound:
+                continue
+            dynamic=dynamic_inventory.get((pid,peer,direction),set())|dynamic_inventory.get((peer,pid,reverse),set())
+            if len(nodes)==len(others)==1 and not dynamic:
+                other=next(iter(others))
+                a,b=(node,other) if direction=='send' else (other,node)
+                # With no fields at either cut there is literally no mapping
+                # to declare. Otherwise an explicit inventory is still needed.
+                fieldless=not any(f.get('source_pi')==n[1] and f.get('role')==role
+                                  for n,role in ((a,'output'),(b,'input'))
+                                  for f in models[n[0]].get('fields',[]))
+                connections[a,b]={'origin':'unique-reciprocal-operation',
+                                  'field_mapping_status':'not-needed' if fieldless else 'required'}
+                if fieldless:
+                    derived.append({'source_process':a[0],'source_pi':a[1],'source_operation':a[2],
+                                    'target_process':b[0],'target_pi':b[1],'target_operation':b[2],
+                                    'field_links':[]})
+                else:
+                    unresolved.append({'endpoint':endpoint(a),'counterpart':endpoint(b),
+                                       'peer':b[0],'reason':'field-mapping-required'})
+                bound.update(((a,b[0]),(b,a[0])))
+            else:
+                unresolved.append({'endpoint':endpoint(node),'peer':peer,
+                                   'reason':'dynamic-counterpart' if dynamic else 'ambiguous-counterpart' if others else 'missing-counterpart',
+                                   'candidates':[endpoint(x) for x in sorted(others|dynamic)]})
+    # Connected components of resolved correspondences, not all PIs with
+    # the same peer, same direction, name or type. Preserve operation cuts.
+    neighbours={}
+    for a,b in connections:
+        neighbours.setdefault(a,set()).add(b)
+        neighbours.setdefault(b,set()).add(a)
+    # A shared PI defines a common state space, not peer-specific types.
+    # Its single operation per concrete peer can identify the same cut in
+    # the static comparison graph if the effective Presence inventories
+    # agree. Do not conflate separate operations for one peer or turn a
+    # differing declaration into a positive equivalence claim.
+    by_pi={}
+    for (pid,peer,direction),nodes in inventory.items():
+        for node in nodes:
+            by_pi.setdefault((pid,node[1],direction),{}).setdefault(peer,set()).add(node)
+    shared=[]
+    for (pid,pi,direction),peers in sorted(by_pi.items()):
+        if len(peers)<2:continue
+        if any(len(nodes)!=1 for nodes in peers.values()):
+            unresolved.append({'process':pid,'pi':pi,'direction':direction,
+                               'reason':'shared-pi-operation-cuts-ambiguous'})
+            continue
+        nodes=sorted(set().union(*peers.values()))
+        role='output' if direction=='send' else 'input'
+        fields=[f for f in models[pid].get('fields',[])
+                if f.get('source_pi')==pi and f.get('role')==role]
+        signatures={tuple(sorted((f['id'],_effective_presence(models[pid],node[2],f))
+                                 for f in fields)) for node in nodes}
+        if len(signatures)!=1:
+            unresolved.append({'process':pid,'pi':pi,'direction':direction,
+                               'reason':'shared-pi-peer-presence-equivalence-unproved',
+                               'operations':[endpoint(n) for n in nodes]})
+            continue
+        # Do not invent a corresponding peer PI for a missing connection.
+        connected=[n for n in nodes if n in neighbours]
+        if len(connected)>1:
+            shared.append(connected)
+            for n in connected:
+                neighbours[n].update(set(connected)-{n})
+    groups=[];remaining=set(neighbours)
+    while remaining:
+        component=set();stack=[min(remaining)]
+        while stack:
+            node=stack.pop()
+            if node in component:continue
+            component.add(node);stack.extend(neighbours[node]-component)
+        remaining-=component
+        groups.append({'providers':[endpoint(n) for n in sorted(component) if n[3]=='send'],
+                       'receivers':[endpoint(n) for n in sorted(component) if n[3]=='receive'],
+                       'connections':[{'source':endpoint(a),'target':endpoint(b),**connections[a,b]}
+                                      for a,b in sorted(connections) if a in component],
+                       'shared_pi_operation_cuts':[[endpoint(n) for n in ns] for ns in shared
+                                                   if set(ns)<=component],
+                       'static_inclusion_status':'not-run'})
+    return {'groups':groups,'unresolved':unresolved,'derived_bindings':derived}
+
+
+def _check_static_pi_group(group,models,links,limit=65536):
+    """Check declared state spaces, not selected TCE results or runtime delivery.
+
+    Each mapped field equivalence class is a coordinate of the common space.
+    For every provider's full valid tuple, test every receiver's constraints.
+    Unrecorded field identities, unknown/oversize domains, nonlocal relations
+    and unexplained surplus values remain inconclusive. This bounded proof
+    does not establish provenance: the caller reports it as Model-only unless
+    the exact Source assembly has independently conformed.
+    """
+    from itertools import product
+    from math import prod
+    from cat_compile_v2 import Blocked,eval_expr,used_refs
+    from catlib import semantic_types as typed
+    from catlib.semantic_named_types import _resolved
+    def pending(reason):return {'model_inclusion_status':'inconclusive','reason':reason}
+    def node(e):return tuple(e[k] for k in ('process','pi','operation','direction'))
+    providers=[node(e) for e in group['providers']]
+    receivers=[node(e) for e in group['receivers']]
+    endpoint_fields={};constraints={};parent={}
+    def find(k):
+        while parent[k]!=k:
+            parent[k]=parent[parent[k]];k=parent[k]
+        return k
+    def unite(a,b):
+        a,b=find(a),find(b)
+        if a!=b:parent[max(a,b)]=min(a,b)
+    def counterexample(env):
+        return {k:({'$cat_presence':'undefined'} if v is typed.UNDEFINED else v)
+                for k,v in env.items() if v is not typed.MISSING}
+    try:
+        if not providers or not receivers:return pending('empty comparison group')
+        for n in providers+receivers:
+            pid,pi,op,direction=n;model=models[pid];role='output' if direction=='send' else 'input'
+            fields={}
+            for f in model.get('fields',[]):
+                if f.get('source_pi')!=pi or f.get('role')!=role:continue
+                if f['id'] in fields:return pending('duplicate endpoint field')
+                typed.validate(f['domain'])
+                if not _resolved(f['domain']):return pending('unresolved endpoint Domain')
+                fields[f['id']]=f;parent[n,f['id']]=(n,f['id'])
+            endpoint_fields[n]=fields
+            defs={d['id']:d for d in model.get('definitions',[])}
+            scopes=model.get('pi_constraint_scopes')
+            if scopes is None and model.get('pi_constraints'):
+                return pending('PI constraint owner not recorded')
+            exprs=[]
+            opposite={f['id'] for f in model.get('fields',[]) if f.get('source_pi')==pi
+                      and f.get('role')==('input' if role=='output' else 'output')}
+            for scope in scopes or []:
+                if scope['source_pi']!=pi:continue
+                expr=scope['expr'];refs=used_refs(expr,defs)
+                if refs<=set(fields):exprs.append(expr)
+                elif not refs<=opposite:return pending('constraint is not local to this direction')
+            constraints[n]=(exprs,defs)
+        # Exact field identity through explicit links and a shared PI's own
+        # declaration. Never infer identity by Domain or unqualified name.
+        for cuts in group.get('shared_pi_operation_cuts',[]):
+            ns=[node(e) for e in cuts]
+            for n in ns[1:]:
+                if set(endpoint_fields[ns[0]])!=set(endpoint_fields[n]):return pending('shared PI field inventory differs')
+                for f in endpoint_fields[n]:unite((ns[0],f),(n,f))
+        bindings={(l['source_process'],l['source_pi'],l['source_operation'],l['target_process'],l['target_pi'],l['target_operation']):l for l in links}
+        for c in group['connections']:
+            a,b=node(c['source']),node(c['target'])
+            if c['field_mapping_status']=='required':return pending('field correspondence is not declared')
+            if c['field_mapping_status']=='not-needed':continue
+            l=bindings[a[:3]+b[:3]]
+            for mapping in l['field_links']:
+                unite((a,mapping['source_field']),(b,mapping['target_field']))
+        coordinates={n:{f:find((n,f)) for f in fs} for n,fs in endpoint_fields.items()}
+        if any(len(set(cs.values()))!=len(cs) for cs in coordinates.values()):
+            return pending('field correspondence collapses distinct fields at an endpoint')
+        receiving_coords=set().union(*(set(coordinates[n].values()) for n in receivers))
+        # Reasons belong to the declaring PI field, not individual links.
+        # A correspondence at any validated destination suffices, including
+        # another Operation cut of the same PI. A reason never supplies a
+        # missing required input or weakens a receiving constraint.
+        globally_mapped={(l['source_process'],l['source_pi'],mapping['source_field'])
+                         for l in links for mapping in l['field_links']}
+        for a in providers:
+            for f,row in endpoint_fields[a].items():
+                if (_effective_presence(models[a[0]],a[2],row)=='absent'
+                        or coordinates[a][f] in receiving_coords
+                        or (a[0],a[1],f) in globally_mapped):continue
+                reason=row.get('definition_reason')
+                if not isinstance(reason,str) or not reason.strip():
+                    return pending('unmapped provided field requires definition reason: '+f)
+        def nullness_classes(a,f,row):
+            """A required nonfinite coordinate read only by null equality.
+
+            Both endpoints must use only nullness of this coordinate; each
+            class retains its entire Domain for the receiving inclusion check.
+            A witness establishes a real counterexample or nonemptiness only.
+            """
+            from catlib.semantic_structural_copy import _example
+            coordinate=coordinates[a][f]
+            observed=False
+            for n,cs in coordinates.items():
+                matches=[name for name,key in cs.items() if key==coordinate]
+                for name in matches:
+                    exprs,defs=constraints[n]
+                    def allowed(expr):
+                        nonlocal observed
+                        if name not in used_refs(expr,defs):return True
+                        op,args=expr.get('op'),expr.get('args',[])
+                        if op in ('and','or','not'):return all(allowed(x) for x in args)
+                        if op in ('eq','ne') and (args==[{'ref':name},{'literal':None}]
+                                or args==[{'literal':None},{'ref':name}]):
+                            observed=True;return True
+                        return False
+                    if not all(allowed(e) for e in exprs):return None
+            if not observed:return None
+            domain=row['domain']
+            while domain.get('type')=='reference' and domain.get('resolved'):domain=domain['of']
+            if domain.get('type')=='nullable':
+                inner=domain['of']
+                if typed.contains(inner,None):return None
+                parts=[{'type':'null'},inner]
+            elif not typed.contains(domain,None):
+                parts=[domain]
+            else:return None
+            result=[]
+            for part in parts:
+                vals=typed.finite_values(part,max_values=1)
+                witness=vals[0] if vals else _example(part,empty=True)
+                if not typed.contains(part,witness) or not typed.contains(row['domain'],witness):return None
+                result.append((witness,part))
+            return result
+
+        def structural_fallback(reason):
+            # Project only coordinates used by a constraint anywhere in the
+            # comparison group. All remaining dimensions are independent;
+            # their full Presence/Domain inclusion is a componentwise theorem,
+            # not a sample-based proof. Keep a legal concrete witness solely
+            # for nonemptiness and counterexamples.
+            from catlib.semantic_subtyping import subset
+            from catlib.semantic_structural_copy import _example
+            constrained=any(exprs for exprs,_ in constraints.values())
+            related={coordinates[n][f] for n,(exprs,defs) in constraints.items()
+                     for expr in exprs for f in used_refs(expr,defs)}
+            presence_states={'required':{'value'},'optional':{'missing','value'},
+                             'absent':{'missing'},'undefined':{'undefined'}}
+            comparisons=0
+            for a in providers:
+                source_by_coordinate={c:endpoint_fields[a][f] for f,c in coordinates[a].items()}
+                for b in receivers:
+                    for f,target_row in endpoint_fields[b].items():
+                        coord=coordinates[b][f]
+                        if coord in related:continue
+                        source_row=source_by_coordinate.get(coord)
+                        ps=presence_states[_effective_presence(models[a[0]],a[2],source_row)] if source_row is not None else {'missing'}
+                        pt=presence_states[_effective_presence(models[b[0]],b[2],target_row)]
+                        if not ps<=pt:return pending(reason)
+                        if 'value' in ps and subset(source_row['domain'],target_row['domain']) is not True:
+                            return pending(reason)
+                    comparisons+=1
+            if not constrained:
+                return {'model_inclusion_status':'proved','receiver_comparisons':comparisons,
+                        'scope':'declared-structural-state-space-union-to-intersection'}
+            # Require a nonempty independent factor. Do not drop even an
+            # unmatched source field from the declared provider state.
+            witnesses={}
+            for a in providers:
+                witnesses[a]={}
+                for f,row in endpoint_fields[a].items():
+                    if coordinates[a][f] in related:continue
+                    presence=_effective_presence(models[a[0]],a[2],row)
+                    if presence in ('optional','absent'):value=typed.MISSING
+                    elif presence=='undefined':value=typed.UNDEFINED
+                    elif presence=='required':
+                        domain=row['domain']
+                        values=typed.finite_values(domain,max_values=1)
+                        value=values[0] if values else _example(domain,empty=True)
+                    else:return pending('unsupported Presence')
+                    if not typed.check_presence(row['domain'],presence,value)[1]:
+                        return pending('independent provider factor has no verified witness')
+                    witnesses[a][f]=value
+            return finite_check(witnesses)
+
+        def finite_check(witnesses=None):
+            factorized=witnesses is not None
+            comparisons=0;states=0;budget_used=0;used_nullness=False
+            def fallback(reason):return pending(reason) if factorized else structural_fallback(reason)
+            for a in providers:
+                model=models[a[0]];fs=endpoint_fields[a];names=sorted(fs);dims=[];abstract_fields=set()
+                for f in names:
+                    row=fs[f];presence=_effective_presence(model,a[2],row)
+                    if presence not in ('required','optional','absent','undefined'):return pending('unsupported Presence')
+                    if factorized and f in witnesses[a]:values=[witnesses[a][f]]
+                    elif presence=='absent':values=[typed.MISSING]
+                    elif presence=='undefined':values=[typed.UNDEFINED]
+                    else:
+                        values=typed.finite_values(row['domain'],max_values=limit)
+                        if values is None:
+                            if not factorized:return fallback('nonfinite provider Domain')
+                            if presence!='required':return pending('nonfinite constrained Presence')
+                            values=nullness_classes(a,f,row)
+                            if values is None:return pending('nonfinite provider Domain')
+                            abstract_fields.add(f);used_nullness=True
+                        if not values:return pending('empty provider Domain')
+                        if presence=='optional':values=[typed.MISSING,*values]
+                    dims.append(values)
+                budget_used+=prod(map(len,dims))*len(receivers)
+                if budget_used>limit:
+                    return fallback('static state-space comparison capacity exceeded')
+                exprs,defs=constraints[a];valid=0
+                for values in product(*dims):
+                    env={f:(v[0] if f in abstract_fields else v) for f,v in zip(names,values) if v is not typed.MISSING}
+                    class_domains={coordinates[a][f]:v[1] for f,v in zip(names,values) if f in abstract_fields}
+                    results=[eval_expr(e,env,defs) for e in exprs]
+                    if any(type(v) is not bool for v in results):return pending('nonboolean provider constraint')
+                    if not all(results):continue
+                    valid+=1;states+=1
+                    common={coordinates[a][f]:v for f,v in env.items()}
+                    for b in receivers:
+                        received={f:common[c] for f,c in coordinates[b].items() if c in common}
+                        exprs_b,defs_b=constraints[b]
+                        compatible=all(typed.check_presence(row['domain'],_effective_presence(models[b[0]],b[2],row),
+                                                            received.get(f,typed.MISSING))[1]
+                                       for f,row in endpoint_fields[b].items())
+                        checks=[eval_expr(e,received,defs_b) for e in exprs_b] if compatible else []
+                        if any(type(v) is not bool for v in checks):return pending('nonboolean receiver constraint')
+                        if not compatible or not all(checks):
+                            result={'model_inclusion_status':'refuted','reason':'declared provider state violates receiving PI',
+                                    'source':group_endpoint(a),'target':group_endpoint(b),
+                                    'provider_state':counterexample(env),'receiver_state':counterexample(received)}
+                            # Factorized witnesses may use an exact carrier not
+                            # representable by the existing JSON counterexample.
+                            # Never issue an unserializable or approximated receipt.
+                            if factorized:
+                                try:json.dumps(result,allow_nan=False)
+                                except (TypeError,ValueError):return pending('factorized counterexample transport unsupported')
+                            return result
+                        # Checking only the witness is insufficient: every
+                        # value in each retained nonfinite class must fit.
+                        if class_domains:
+                            from catlib.semantic_subtyping import subset
+                            for f,row in endpoint_fields[b].items():
+                                coord=coordinates[b][f]
+                                if coord in class_domains and subset(class_domains[coord],row['domain']) is not True:
+                                    return pending('nonfinite nullness class Domain inclusion unproved')
+                        comparisons+=1
+                if not valid:return pending('no valid declared provider state; cannot certify inconsistent/empty PI')
+            return {'model_inclusion_status':'proved',
+                    ('provider_projected_states_checked' if factorized else 'provider_states_checked'):states,
+                    'receiver_comparisons':comparisons,
+                    'scope':('declared-nullness-factorized-state-space-union-to-intersection' if used_nullness else
+                             'declared-factorized-state-space-union-to-intersection' if factorized else
+                             'declared-finite-state-space-union-to-intersection')}
+        return finite_check()
+    except (Blocked,typed.DomainError,ValueError,KeyError,TypeError,ArithmeticError,RecursionError):
+        return pending('unsupported static PI expression or state space')
+
+
+def group_endpoint(node):
+    return dict(zip(('process','pi','operation','direction'),node))
 
 def _field(model,id_,role,pi):
     entries=[f for f in model.get('fields',[])
@@ -88,7 +485,7 @@ def _effective_presence(model, operation, field):
 from catlib.semantic_subtyping import subset as _type_subset
 
 
-def _link(binding,models):
+def _link(binding,models,allow_marginal_mismatch=False):
     source=models.get(binding['source_process'])
     target=models.get(binding['target_process'])
     if source is None or target is None:raise CompositionError('binding targets a missing Process')
@@ -138,33 +535,44 @@ def _link(binding,models):
         # Their declared Domains are irrelevant, not mutually incompatible.
         transfers_value='value' in states[f_presence]
         inclusion=_type_subset(f['domain'],t['domain']) if transfers_value else True
-        if inclusion is False or not presences_ok:
+        mismatch=inclusion is False or not presences_ok
+        if mismatch and not allow_marginal_mismatch:
             raise CompositionError('typed/presence mismatch on '+pair[0]+' -> '+pair[1])
-        proof='matched' if inclusion is True else 'inconclusive'
+        # A marginal mismatch may be explained by a proven source-bound
+        # constraint on the entire PI state space, never by a TCE sample.
+        proof='marginal-mismatch' if mismatch else 'matched' if inclusion is True else 'inconclusive'
         checks.append({'source_field':f['id'],'target_field':t['id'],
                        'type':f['domain'],'target_type':t['domain'],
                        'presence':(f_presence,t_presence),'status':proof,
                        'value_domain_proof':('proved' if transfers_value and inclusion is True
                                              else 'not-applicable' if not transfers_value
                                              else 'inconclusive')})
-    # A field link is a declared connection, not an implicit projection. The
-    # receiver's unbound Inputs and the producer's unbound Outputs must both
-    # remain visible unless the linked Operation guarantees they are absent.
-    # In particular, an extra required/optional/undefined output cannot be
-    # silently omitted merely because all receiver Inputs are bound.
+    # A field link is a declared connection, not an implicit projection.
+    # An extra required/optional/undefined output cannot be silently omitted
+    # merely because every receiver Input is bound or accepts missing.
     seen_sources={source_id for source_id,_ in seen}
     unmapped_source_fields=sorted(f['id'] for f in source.get('fields',[])
         if f.get('role')=='output' and f.get('source_pi')==a
         and _effective_presence(source,source_op,f)!='absent'
         and f.get('id') not in seen_sources)
-    unmapped_target_fields=sorted(f['id'] for f in target.get('fields',[])
-        if f.get('role')=='input' and f.get('source_pi')==b
-        and _effective_presence(target,target_op,f)!='absent'
-        and f.get('id') not in seen_targets)
+    # An explicit link inventory with no corresponding producer field supplies
+    # missing, not undefined or an invented value. Keep accepted omissions
+    # distinct from unresolved links. Operation overrides take precedence.
+    unprovided_target_fields=[];unmapped_target_fields=[]
+    for f in target.get('fields',[]):
+        if f.get('role')!='input' or f.get('source_pi')!=b or f['id'] in seen_targets:
+            continue
+        presence=_effective_presence(target,target_op,f)
+        if presence not in ('required','optional','absent','undefined'):
+            raise CompositionError('unsupported boundary presence')
+        (unprovided_target_fields if presence in ('optional','absent')
+         else unmapped_target_fields).append(f['id'])
+    unprovided_target_fields.sort();unmapped_target_fields.sort()
     return {'source_process':source['process'],'target_process':target['process'],
             'source_pi':a,'target_pi':b,'source_operation':source_op,
             'target_operation':target_op,'field_links':checks,
             'unmapped_target_fields':unmapped_target_fields,
+            'unprovided_target_fields':unprovided_target_fields,
             'unmapped_source_fields':unmapped_source_fields,
             'operation_peer_binding':{'source':source_binding,'target':target_binding},
             'status':'structurally-matched' if not unmapped_source_fields and not unmapped_target_fields
@@ -290,7 +698,7 @@ def composition_source_inputs(binding_path):
     return resolved,hashes
 
 
-def _conform_sources(models,model_files,assemblies,model_hashes):
+def _conform_sources(models,model_files,assemblies,model_hashes,require_local_closure=True):
     from cat_model_conformance import validate
     from cat_compile_v2 import Blocked
     if set(models)!=set(assemblies):raise CompositionError('Source assembly Process inventory mismatch')
@@ -301,8 +709,17 @@ def _conform_sources(models,model_files,assemblies,model_hashes):
                            entry.get('domain_rule'),entry.get('common_rules',[]),entry.get('domain_specs',[]))
         except (Blocked,ValueError,KeyError,TypeError) as exc:
             raise CompositionError('Source-to-Model conformance failed: '+process) from exc
-        if proof['status']!='passed' or proof['model_sha256']!=model_hashes[process] or not _local_claim_consistent(models[process]):
+        if (proof['status']!='passed' or proof['model_sha256']!=model_hashes[process]
+                or (require_local_closure and not _local_claim_consistent(models[process]))):
             raise CompositionError('Source-to-Model conformance failed: '+process)
+        # Source-to-Model identity and behavioral closure are independent.
+        # Retain an honest Draft Model for static PI checks, but require the
+        # complete declared PI inventory; never infer absent interfaces.
+        model=models[process]
+        interfaces=model.get('process_interfaces',[])
+        pi_ids=[b['artifact'] for b in model.get('pi_boundaries',[])]
+        if len(interfaces)!=len(set(interfaces)) or len(pi_ids)!=len(set(pi_ids)) or set(interfaces)!=set(pi_ids):
+            raise CompositionError('incomplete Source PI inventory: '+process)
         result[process]=proof
     return result
 
@@ -353,7 +770,7 @@ def _check_finite_connection(link,models):
     """
     from itertools import product
     from math import prod
-    from cat_compile_v2 import (Blocked,eval_expr,used_refs,_active_pi_constraints,
+    from cat_compile_v2 import (Blocked,eval_expr,used_refs,effect_assignments,_active_pi_constraints,
         _guard_invariant_exprs,_presence_accepted_operation)
     from catlib import semantic_types as typed
     def pending(reason):return {'relation_status':'inconclusive','relation_reason':reason}
@@ -377,6 +794,9 @@ def _check_finite_connection(link,models):
     if any(_effective_presence(source,so['id'],sf[a])!='required' or _effective_presence(target,to['id'],tf[b])!='required' for a,b in pairs):
         return pending('finite relation v1 requires required linked values')
     output_fields={a for a,b in pairs};input_fields={b for a,b in pairs}
+    # The accepted unprovided fields are intentionally absent from received.
+    # Presence predicates observe missing; ordinary reads still fail closed.
+    input_fields.update(link['unprovided_target_fields'])
     rows=[r for r in source['rules'] if r['trigger']==trigger]
     try:
         source_constraints=[*_active_pi_constraints(source,trigger),*_guard_invariant_exprs(source.get('intrinsic_rule_proofs',[])).values()]
@@ -405,14 +825,14 @@ def _check_finite_connection(link,models):
             if len(selected)!=1:return pending('producer Guard is not uniquely covered')
             for n,outcome in enumerate(selected[0]['allowed'],1):
                 if declared and (selected[0]['id'],n) not in active:continue
-                outputs={w['target']:eval_expr(w['expr'],env,{}) for w in outcome['write'] if w['target'] in output_fields}
-                if set(outputs)!=output_fields:return pending('producer did not emit the entire linked tuple')
-                received={b:outputs[a] for a,b in pairs}
-                if any(not typed.contains(tf[k]['domain'],v) for k,v in received.items()) or any(eval_expr(c,received,{}) is not True for c in receiving):
-                    return {'relation_status':'refuted','relation_counterexample':received,
-                            'relation_source_rule':selected[0]['id'],
-                            'relation_reason':'producer allowed tuple violates receiving Operation relation'}
-                count+=1
+                for outputs in effect_assignments(outcome,env,{},output_fields):
+                    if set(outputs)!=output_fields:return pending('producer did not emit the entire linked tuple')
+                    received={b:outputs[a] for a,b in pairs}
+                    if any(not typed.contains(tf[k]['domain'],v) for k,v in received.items()) or any(eval_expr(c,received,{}) is not True for c in receiving):
+                        return {'relation_status':'refuted','relation_counterexample':received,
+                                'relation_source_rule':selected[0]['id'],
+                                'relation_reason':'producer allowed tuple violates receiving Operation relation'}
+                    count+=1
         if not count:return pending('no nonempty producer relation')
         return {'relation_status':'proved','relation_scope':('conditional-execution-origin-local-output-to-input-constraint-inclusion' if link.get('execution_origin_context') else 'source-bound-local-output-to-input-constraint-inclusion'),
                 'relation_outcomes_checked':count}
@@ -442,9 +862,14 @@ def compose(model_paths,binding_path=None):
         assemblies,source_hashes=composition_source_inputs(binding_path)
         if binding.get('model_sha256')!=hashes:
             raise CompositionError('Source-bound composition requires exact model hash inventory')
-        source_conformance=_conform_sources(models,model_files,assemblies,hashes)
+        source_conformance=_conform_sources(models,model_files,assemblies,hashes,require_local_closure=False)
         if composition_source_inputs(binding_path)[1]!=source_hashes:
             raise CompositionError('composition Source changed during conformance')
+    local_conformance={pid for pid in source_conformance if _local_claim_consistent(models[pid])}
+    def relation(verified):
+        if {verified['source_process'],verified['target_process']}<=local_conformance:
+            return _check_finite_connection(verified,models)
+        return {'relation_status':'inconclusive','relation_reason':'local behavioral closure not proved'}
     edges=[]
     for model in models.values():edges.extend(_bounds(model))
     unresolved=[];proven=[];seen=set()
@@ -455,15 +880,45 @@ def compose(model_paths,binding_path=None):
              link.get('target_pi'),link.get('source_operation'),link.get('target_operation'))
         if key in seen:raise CompositionError('duplicate connection link')
         seen.add(key)
-        verified=_link(link,models)
+        verified=_link(link,models,allow_marginal_mismatch=bool(source_conformance))
         if source_conformance:
             context=_origin_context(link,binding['links'],models)
             if context is not None:
                 verified['execution_origin_context']=context
                 verified['conditional_structure_status']=('proved' if not verified['unmapped_source_fields'] and not verified['unmapped_target_fields'] and all(c['status']=='matched' for c in verified['field_links']) else 'inconclusive')
-            verified.update(_check_finite_connection(verified,models))
+            verified.update(relation(verified))
         elif link.get('execution_origin') is not None:raise CompositionError('execution-origin context requires independently conformed Sources')
         proven.append(verified)
+    resolution=_resolve_pi_comparisons(models,binding['links'])
+    for link in resolution['derived_bindings']:
+        verified=_link(link,models)
+        verified['binding_origin']='unique-reciprocal-operation'
+        if source_conformance:
+            verified.update(relation(verified))
+        proven.append(verified)
+    for group in resolution['groups']:
+        proof=_check_static_pi_group(group,models,binding['links'])
+        group['static_pi_proof']=proof
+        group['static_inclusion_status']=(proof['model_inclusion_status'] if source_conformance else 'inconclusive')
+        group['static_evidence_scope']='source-bound' if source_conformance else 'model-only'
+    # Preserve legacy strict rejection for undeclared or truly incompatible
+    # marginals. The only exception is a complete, Source-bound proof of
+    # the comparison group, which does not grant a runtime structural pass.
+    static_connections=set()
+    for group in resolution['groups']:
+        if group['static_inclusion_status']!='proved':continue
+        for connection in group['connections']:
+            a,b=connection['source'],connection['target']
+            static_connections.add((a['process'],a['pi'],a['operation'],b['process'],b['pi'],b['operation']))
+    for link in proven:
+        mismatches=[c for c in link['field_links'] if c['status']=='marginal-mismatch']
+        if not mismatches:continue
+        key=tuple(link[k] for k in ('source_process','source_pi','source_operation','target_process','target_pi','target_operation'))
+        if key not in static_connections:
+            c=mismatches[0]
+            raise CompositionError('typed/presence mismatch on '+c['source_field']+' -> '+c['target_field'])
+        link['static_constraint_inclusion']='proved'
+
     # Each validated link discharges both the sender's outgoing declaration
     # and the receiver's incoming declaration; neither proves external effects.
     bound_pairs=set()
@@ -532,17 +987,25 @@ def compose(model_paths,binding_path=None):
             for effect in _unverified_external_action_effects(model))
     # A locally type-correct Action write is not a receipt of external
     # execution, including when no PI links were declared for this assembly.
+    static_statuses={g['static_inclusion_status'] for g in resolution['groups']}
     statuses='inconclusive' if (unresolved or unproved_local or unverified_external_effects
-                                or any(not x['external_effects_verified'] for x in proven)) else 'passed'
+                                or any(not x['external_effects_verified'] for x in proven)
+                                or static_statuses-{'proved'}) else 'passed'
     reason=('typed connections match where bound; cross-Process effect/interleaving proof still required'
             if statuses=='inconclusive' else 'all declared boundaries and external effects proved')
-    if any(x.get('relation_status')=='refuted' for x in proven):
+    if 'refuted' in static_statuses:
+        statuses='blocked';reason='declared PI state space violates receiving PI relation'
+        if any(x.get('relation_status')=='refuted' for x in proven):
+            reason+='; declared output tuple violates receiving PI relation'
+    elif any(x.get('relation_status')=='refuted' for x in proven):
         statuses='blocked';reason='declared output tuple violates receiving PI relation'
     if unverified_external_effects:
         reason+='; external Action writes have no independent execution receipt'
     return {'schema':'cat-process-composition/v1','status':statuses,
             'model_sha256':hashes,'binding_sha256':binding_hash,
             'bindings':proven,'unresolved_connections':unresolved,
+            'pi_comparison_groups':resolution['groups'],
+            'pi_comparison_unresolved':resolution['unresolved'],
             'unproved_local_processes':unproved_local,
             'unverified_external_effects':unverified_external_effects,
             **({'source_conformance':source_conformance,'source_sha256':source_hashes} if source_conformance else {}),

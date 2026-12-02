@@ -166,6 +166,8 @@ PIはProcess間の境界状態空間であり、実装上の型定義そのも�
 | `入力.x != "" または 入力.z != ""` |
 ~~~
 
+`項目 / Fields` 表には任意の `定義理由 / Definition reason` 列を追加できる。全接続先に対応しない提供項目の存在理由を非空の自由文で記述するためのもので、項目のDomain・Presence・制約・許容結果・接続対応・実装手段を変更するものではない。空白は理由なしとする。同じ項目に対する理由を接続先ごとに重複記述しない。Compilerは理由をPI所有Fieldの `definition_reason` に保持し、JSON/Markdown TestModelから独立Source照合する。理由の意味上の妥当性は仕様承認者が判断する。
+
 ### 境界方向
 
 | English | 日本語 | 意味 |
@@ -234,7 +236,7 @@ PI全体の既定Presenceと操作別の例外を区別する場合、必要な�
 
 `markdown-v2`のPI制約／TCE Condition・Effectでは、例えばPIが`input.request : record<id:string,expected_version:integer[1..]>`をrequiredで宣言した場合、`input.request.expected_version == state.version`や`input.request.id == state.target_id`と記述できる。既存の完全なField IDが一致する場合はそのFieldを優先する。そうでなければ、末尾の1要素を親recordの宣言済みrequired memberに束縛し、IRの`{"op":"member","args":[{"ref":"input.request"},{"literal":"expected_version"}]}`として保持する。Markdown TestModelでは`member[input.request, "expected_version"]`と表示する。親record自体とmemberのDomain・Presence、所有PI・当該受付Operationを元Sourceから独立に検査し、親の実値から読み取る。新しいPI Fieldやwire項目を追加する意味はない。
 
-初期契約は一段のrequired・非nullable scalar member（boolean/integer/real/string/enum）と一意の受付Operationに限定する。未宣言member、非required親／member、Operation別の非required上書き、他PI入力、曖昧な操作、未解決型、型違いの比較、hidden DomainRule、複数段や提供応答の射影は拒否する。Effectの直接member参照は宣言Domain包含を独立検査する。比較式を許すことと全域証明・Effect全域証明は別であり、判定不能な式は閉包を証明しない。旧whole-recordの参照・型・wire表現は変更しない。
+契約は一段のrequired・非nullable member（boolean/integer/real/rational/string/enum、解決済みsequence）と一意の受付Operationに限定する。列memberは `length(input.request.vertices)` や `sequence_at(input.request.vertices, input.request.index)` で使用できる。Guardの長さ比較は直接整数literalまたは全列挙可能な有限整数参照の場合に限って既存の分割証明を適用する。列内容の比較や無界添字との比較の一般閉包を証明済みとはしない。未宣言member、非required親／member、Operation別の非required上書き、他PI入力、曖昧な操作、未解決型、型違いの比較、hidden DomainRule、複数段や提供応答の射影は拒否する。Effectの直接member参照は宣言Domain包含を独立検査する。比較式を許すことと全域証明・Effect全域証明は別であり、判定不能な式は閉包を証明しない。旧whole-recordの参照・型・wire表現は変更しない。
 
 ### 複数peerに対するOperationの明示対応
 
@@ -289,6 +291,7 @@ PI全体の既定Presenceと操作別の例外を区別する場合、必要な�
 | --- | --- | --- |
 | 真偽値 | `boolean` | `真偽` |
 | 整数 | `integer`, `integer[0..100]` | `整数`, `整数[0..100]` |
+| 厳密有理数 | `rational` | `有理数` |
 | JSON構造値 | json | JSON値 |
 | JSON属性object | json-object | JSONオブジェクト |
 | 瞬間の抽象値 | instant | 瞬間値 |
@@ -355,17 +358,62 @@ Effectの `target = expression` は命令ではない。左辺が最終的に成
 | 否定 | `not(x)` / `not x` | `否定(x)` |
 | 比較 | `==`, `!=`, `<`, `<=`, `>`, `>=` | 同左 |
 | 算術 | `+`, `-`, `*`, `/` | 同左 |
+| 整数剰余 | `a % b` | 同左 |
+| 厳密有理数構築 | `rational(n,d)` | `有理数(n,d)` |
 | 長さ | `length(x)` | `長さ(x)` |
+| UTF-16 code unit長 | `utf16_length(s)` | `UTF16長(s)` |
 | 整数化 | `to_int(x)` | `整数化(x)` |
 | 連結 | `concat(a, b)` | `連結(a, b)` |
 | 集合追加 | `set_add(s, x)` | `集合追加(s, x)` |
 | 集合削除 | `set_remove(s, x)` | `集合削除(s, x)` |
 | レコード値 | `{"id": input.id, "name": ""}` | `{"id": 入力.ID, "name": ""}` |
+| bytes型等値 | `bytes_equal(a,b)` | `バイト列等値(a,b)` |
+| bytes・オクテット列の明示変換 | `bytes_octets(b)` / `octets_bytes(s)` | `オクテット列(b)` / `バイト列化(s)` |
+| 固定幅基数コード | `radix_match(text,alphabet,aliases,width,prefix)` / `radix_decode(text,alphabet,aliases,width,prefix)` / `radix_encode(n,alphabet,width,prefix)` | `基数一致` / `基数復号` / `基数符号化` |
+| 半開区間・列連結・一段平坦化 | `sequence_slice(s,start,end)` / `sequence_concat(a,b,...)` / `sequence_flatten(s)` | `列区間` / `列連結` / `列平坦化` |
+| 列要素参照 | `sequence_at(s, i)` | `列参照(s, i)` |
+| record項目参照 | `record_get(r, "key")` | `項目参照(r, "key")` |
+| 有限添字総和 | `sum_indices(s, "i", zero, expression)` | `添字総和(s, "i", zero, expression)` |
+| 条件付き添字総和 | `sum_indices(s, "i", zero, predicate, expression)` | `添字総和(s, "i", zero, predicate, expression)` |
+| 有限添字最小・最大 | `min_indices(s, "i", expression)` / `max_indices(s, "i", expression)` | `添字最小(s, "i", expression)` / `添字最大(s, "i", expression)` |
+| 条件付き添字内包 | `filter_map_indices(s, "i", predicate, expression)` | `添字内包(s, "i", predicate, expression)` |
+| 有限添字全称 | `all_indices(s, "i", predicate)` | `添字全称(s, "i", predicate)` |
+| 有限添字存在 | `any_indices(s, "i", predicate)` | `添字存在(s, "i", predicate)` |
+| 有限許容結果関係（出力Effect専用） | `result_where("Domain", "r", predicate)` | `結果関係("Domain", "r", predicate)` |
+| 構成的許容結果関係（出力Effect専用） | `result_where("string", "r", predicate, witness)` | `結果関係("string", "r", predicate, witness)` |
 | 列末尾追加 | `sequence_append(s, x)` | `列追加(s, x)` |
 | 列位置交換 | `sequence_swap(s, i, j)` | `列交換(s, i, j)` |
 | 列要素の項目更新 | `sequence_replace_member(s, i, "key", x)` | `列項目更新(s, i, "key", x)` |
 
+`rational` は厳密な有理数値のDomainであり、`rational(n,d)` は整数の分子nと非零整数の分母dから値を構築する。値は既約分数・正の分母で一意に表され、整数/realの値をそのままDomainに入れることはない。有理数を含む整数との `+ - * /`、比較、`abs`、`floor` は厳密に評価する（floorは整数を返す）。整数同士の従来の `/` とrealの意味は変更しない。有理数とrealの暗黙変換を認めない。分母の非零性はDomainまたはGuardから証明する必要があり、証明できない式は未証明とする。必須有理数参照と整数literalまたは定数 `rational(n,d)` との直接の等値・不等値・大小比較及びBoolean結合は、厳密な点・開区間のGuard分割とVector生成に対応する。任意の有理数範囲・参照間比較・算術を含むGuardの一般証明・丸め変換・製品言語への搬送は未対応。
+
+`length` の文字列長は従来どおりcode point数であり、bytes/sequence/setでは要素数を表す。`utf16_length` は文字列専用で、U+FFFF以下（受理されている孤立surrogateを含む）は1、U+10000以上は2として合計した非負整数を返す。原文の正規化、trim、書記素数、UTF-8 byte数とは別である。文字列の受理・搬送・正規化の契約自体は変更しない。
+
 レコード値のkeyは重複のない文字列literalとし、宣言済み閉じたrecordの必須・任意・不在・undefinedを区別する。値にliteral、直接参照等の仕様式を置ける。
+
+列要素参照は宣言済みの列sの0始まり整数位置iの要素値を返す。`0 <= i` かつ `i < length(s)` が成立する場合に限り定義され、範囲外の値をnull・末尾・既定値等に読み替えない。Guard/Domainによる全域性と要素Domainの包含を別々に検査する。現行fragmentは直接の必須列・必須recordの列memberと、`record_get`、`bytes_octets`、区間射影、連結、対応する内包、平坦化による型付き派生列を扱う。算出整数添字は添字式自体の全域性と同一sourceの範囲を別々に証明する。別の列から読んだ添字を使う場合も、その読取元の安全性を先に証明する。任意の式・Guardの一般閉包証明は含めない。
+
+整数剰余 `a % b` は整数a、正の整数bに対する数学的な非負剰余（`0 <= a % b < b`）を返す。負のaでも同じ範囲となる。bが0または負のときは未定義であり、Guard/Domainから正であることを証明する。`sequence_at(s, i % length(s))` はs自身が非空であることを証明した場合の明示的な巡回添字で、通常の列要素参照の範囲外動作を変更しない。
+
+`record_get(r, "key")` は解決済みrecord値の宣言済み項目を参照する。rはrequired PI入力record、`sequence_at` のrecord結果、又は別の `record_get` のrecord結果とし、keyは文字列literalに限る。必須PI入力recordの直接optional項目は同じ式への真 `is_present(record_get(r,"key"))` の含意がある場合のみ全域な値読取として扱う。`is_missing`／`is_undefined`／`is_present` はこの直接項目のPresenceを値読取なしで判定できる。元の列参照の添字有効性を含む全域性を保持し、optional・absent・undefined・未宣言項目を補完しない。現行の対応結果Domainはinteger/real/rational/boolean/string/record/sequence/bytes等の実装済み射影fragmentに限定する。既存の一段のドット記法とwire形式は変更しない。複合射影を含むGuardの一般的な閉包は別能力である。
+
+`sum_indices(s, "i", zero, expression)` は列sの全添字 `0 <= local.i < length(s)` における式の値の数学的総和を表す。局所名は単純identifierの文字列literalで、`local.i` は本体の内部だけで束縛される。既存のField・外側束縛との同名衝突、未束縛参照、任意DomainRule呼出は認めない。異なる名前の有限添字集約・量化・対応する派生列の合成は可とし、元Guardで全域なsource式から局所有効添字を導く。zeroは厳密整数 `0` または有理数 `rational(0,1)` で、本体は同じ厳密型を返す。空列の結果はその加法単位元。4引数では全反復で本体の全域性を要求する。5引数では同じ局所添字で全反復のboolean predicateを評価し、真の場合だけ本体を評価・加算する。predicateの全域性とその成立時の本体全域性を独立に要求し、対象が空（空列又は全件不成立）なら型付きzeroを返す。predicate・本体はそれぞれ既存の型・全域性fragment内で異名の入れ子の有限集約や量化を含められる。製品の反復順序・アルゴリズムや列長上限は指定しない。総和に対する一般の入れ子・Guard証明とは区別する。
+
+`min_indices(s, "i", expression)`／`max_indices(s, "i", expression)` は同じ局所有効添字範囲における厳密整数又は厳密有理数の最小値／最大値を表す。sが非空であることを元のGuard/Domainから証明し、全有効添字について本体の全域性と同一厳密型を確認する。空列での既定値は導入しない。現行fragmentでは総和と同じ列参照・局所名・本体の制限を適用する。製品の反復順序・探索アルゴリズムは指定しない。
+
+`output.x = result_where("integer[0..3]", "r", local.r <= 2)` は単一の値を計算する式ではなく、候補Domain内でpredicateが真となる全結果を許容する出力Effectである。候補Domainは出力先Domainとは別に明示し、出力先の範囲外を暗黙に除外しない。局所変数は関係の本体内に限る。現行の有限fragmentでは、各有効入力に少なくとも一つの許容結果が存在し、すべての許容結果が出力先Domainに包含されることを全候補の列挙で証明する。1 Outcomeにつき1出力関係を許し、他のEffectと同一評価断面を維持する。通常の式・Guard・DomainRuleに関係自体を埋め込まず、未対応の入れ子束縛・外部呼出・後述の構成的fragmentに含まれない非有限Domainは未証明又は記法検査で拒否する。検証器の列挙上限は製品の仕様上限ではない。
+
+4引数の構成的結果関係では `witness` は存在証明用の式であり、結果の固定値でも製品の計算方法でもない。現行の限定fragmentは非有限の非書式付き `string` 候補Domainと `bytes` 候補Domainを対象とする。stringでは文字列literal又はrequiredな非書式付き文字列Fieldを項とする等値・不等値、bytesではrequired bytes参照又は `octets_bytes` による合法なオクテット列literalを項とする `bytes_equal` を用い、それぞれboolean定数・論理結合を扱う。局所結果変数は述語内に限り、witnessには局所結果を参照しない。全有効コンテキストについて witness を候補Domainに含むこと及び述語を満たすこと、候補Domain全体が出力先Domainに含まれることを保守的に証明する。未証明の存在や包含を許容しない。`result_where("string", "r", local.r != "forbidden", "ok")` では `"ok"` のみでなく `"forbidden"` 以外の全ての文字列を許容する。非有限結果を有限個の期待値に置換しない。
+
+`all_indices(s, "i", predicate)`／`any_indices(s, "i", predicate)` は同じ有効添字範囲における全称／存在量化である。本体は全有効添字で定義されたboolean式とし、空列の全称は真、存在は偽。異なる局所名での入れ子の量化は可とし、外側の局所名を参照できる。同名の束縛・宣言済みFieldとの衝突・未束縛参照を禁止する。対応する本体はboolean値・安全な射影・厳密整数/有理数の比較・boolean論理式・対応する入れ子の量化。対応する厳密総和・最小最大・派生列との入れ子も可とする。現行fragmentでは任意DomainRule呼出、再帰、非有限精度を伴う比較の一般証明を扱わない。全域性の証明と、量化結果に依存するGuardの網羅性・排他性・到達性の証明は別である。
+
+`filter_map_indices(s, "i", predicate, expression)` は列sの有効添字を昇順に対応させ、predicateが真となる添字だけのexpression値を元の添字順で列にする。predicateは全有効添字で定義されたboolean式、expressionはpredicate成立時に全域であり代入先列の要素Domainに含まれる必要がある。空列・選択なしの結果は空列。局所束縛はpredicateとexpressionの内部に限り、predicate内の異名の量化、選択時bodyの対応する入れ子内包及び全域な派生列の合成を許す。内包を別の列sourceとする場合は要素Domainを導出し、全域性と包含を再確認する。製品の反復アルゴリズムを指定しない。
+
+`sequence_slice(s,start,end)` は0始まり半開区間[start,end)を順序どおり返し、`0 <= start <= end <= length(s)` を証明する。`sequence_concat` は二列以上の順序と多重度を保存し、共通上位要素Domainを必要とする。`sequence_flatten` は `sequence<sequence<T>>` の一段のみを順序・多重度を保って `sequence<T>` にする。空列・空区間は合法だが、未定義sourceや範囲外を暗黙に補正しない。
+
+`bytes_equal` はbytes Domainの値に対する順序付きオクテット同値で、型なし等値やsequenceとの区別は不変。`bytes_octets` は0..255整数列への明示射影、`octets_bytes` はその要素Domain包含が証明された列からの明示変換。実装carrierや画像形式を強制しない。
+
+固定幅基数コードのmatch/decodeはSourceに指定した接頭辞、桁数、canonical alphabet及び同位置のaliasesでのみ判定する。decodeには同一文法の真match又は合法literalを、encodeには0..base^width-1の整数包含を必要とする。先頭0を保持し、暗黙trim・大小変換・Unicode正規化を行わない。具体的な証明fragmentと容量は機械的変換の該当節を参照。
 
 列末尾追加は既存順序と全要素を保持し、要素xを末尾に1個追加する。列位置交換は0始まりの整数位置i,jが共に範囲内ならその2要素のみを交換し、どちらかが範囲外なら列全体を変更しない。同じ位置の交換も不変。列要素の項目更新は範囲内の位置iにあるrecordの宣言済み必須member一つのみを更新し、範囲外では不変。いずれも元の値を変更せず、新しい列値を表す。IDの一意性、採番、選択位置と業務IDの対応、追加上限等はこの演算の保証ではない。
 
@@ -388,6 +436,23 @@ Effectの `target = expression` は命令ではない。左辺が最終的に成
 
 DomainRuleは式関数であり、DOM、視覚、統計、複数実行間の関係等を無理に押し込まない。
 
+型付き部分式は既存定義表の任意の第4列 `結果Domain`（英語 `Result Domain`）で宣言できる。引数列では各引数を `名前: Domain` として明示する。旧3列と結果Domainが「—」の行は従来の型なし定義を維持する。
+
+| ID | 引数 | 式 | 結果Domain |
+| --- | --- | --- | --- |
+| Twice | x: 整数 | x + x | 整数 |
+| FourTimes | x: 整数 | Twice(x) + Twice(x) | 整数 |
+
+証明fragmentは整数・有理数・真偽・bytesと、それらを再帰的に含む必須項目のみの匿名record・sequenceの純粋式、非循環の型付き定義間呼出、TCEの直接Effect呼出及び全域なBoolean Guardに限定する。引数区切りはDomain内部のカンマとは区別する。既存の添字量化・集約・派生列・record射影の証明を再利用できる。添字に依存しない全域な同一呼出は量化元と本体で同じ証明座標を共有する。全引数Domainに対する本体の全域性・結果包含を確認し、呼出時に各引数の全域性・宣言Domain包含及び結果Domainの出力先包含を検査する。未証明、外部参照、再帰、型なし定義への依存、任意外部関数、局所添字依存呼出は、量化・集約・列内包の本体全体を占める直接呼出に限り、実際の局所添字と対象列長の範囲及び全域性証明済みの選択条件から各引数の全域性・Domain包含を証明する。異なる反復の結果値の相関や具体値を仮定しない。TCE Guardでは型付き呼出の全域性を有効Operationの値域・Presenceで確認し、既存の論理網羅・排他と具体到達性検査へ接続する。Guard自身を引数前提に用いない。PI制約、未対応の本体内の複合/入れ子呼出、名前付き型・非必須項目は非合格。型付き定義表には任意の第5列 `前提条件`（英語 `Precondition`）を追加できる。省略・「—」は従来の全引数Domain上の全域定義。初期対応は整数引数・整数literal・列引数のlengthの比較と論理積。前提述語の全域性、真の場合の式全域性と結果包含、呼出元での前提条件の成立をそれぞれ検査する。呼出元の必須Domain、同一列の局所添字範囲、全域な選択述語及びEffectの真Guardの直接比較を使用し、異なる列・未証明条件・Guard自身を仮定する循環は拒否する。型付き定義と呼出をModelへ保存する。記法上の定義は製品実装の関数名・分割・キャッシュを要求しない。
+
+~~~md
+| ID | Parameters | Expression | Result Domain | Precondition |
+| --- | --- | --- | --- | --- |
+| At | xs: sequence<integer>, i: integer | sequence_at(xs,i) | integer | i>=0 and i<length(xs) |
+~~~
+
+有限の決定的な区画長関係を表す `partition_offsets(s)`／`区画境界(s)` は整数列sの位置0から開始し、現在位置iでs[i]を区画長とする。正長かつ終端を超えない場合のみ次境界i+s[i]へ進む。終端length(s)へ到達すれば0と終端を含む全境界の昇順列を返し、非正長・終端超過なら空列を返す。空入力の正常結果は[0]であり不正の空列と区別する。連続する境界間が正長半開区間で、正常時は隙間・重複なく入力全域を被覆する。sはraw入力の各位置と一対一対応する候補区画長列として製品の明示式から導出できるが、演算自体は画像形式、分類、文法、一意性一般を推定しない。区画開始でない位置の値は参照しない。各位置に複数の合法長が存在する関係をこの演算で一意に縮約しない。未対応の関係は未証明とする。
+
 ## 10. Common Rule
 
 `kind: common-rule` は複数PI/TCEへ横断適用される**プロダクト固有**の共通規則を保持する。CAT理論そのもののClosed-world規則を各プロジェクトへ複製しない。
@@ -406,6 +471,15 @@ DomainRuleは式関数であり、DOM、視覚、統計、複数実行間の関�
 `nullable-reference-equality-partition/v1` は同一の非null基底Domain（制約なしstringまたは同じ整数区間）のrequired参照とそのnullable参照の直接 `==` / `!=` に限定する。Boolean結合の下で、参照比較による連結成分ごとに最大5参照、少なくとも1つnullable参照を含む場合、全比較定数・null（nullableのみ）・参照数以下の相異なる非null代表を用いて全等値パターンを保存する。有限基底区間は実在値を超えて代表を作らない。nullableの単独参照と非null定数の比較も同じ分割で扱う（既存のnullのみの文字列分割は維持）。別連結成分は独立に分割し、通常の証明予算を適用する。これは任意のIDや改訂値の具体列挙ではない。optional/absent/undefinedとの混同、異種基底型間比較、順序・加工・非対応関数の混在はこのprofileでは証明しない。独立Source検査が同じ許容真理値類を再導出する。局所Guardの証明に限定し、観測元の真正性、Effectの全域適合、任意の外部作用、到達可能性を証明しない。
 
 ### CommonRule / DomainSpecで証明できる機械規則の限定語彙
+
+規則表には任意の `Responsibility`（`責務`）列を置ける。省略時の `model` は従来のモデル規範義務であり、閉包に必要な証明を要求する。`domain-conformance` は承認済みDomainSpecの**領域別実装適合条件**だけに使用する。構造・視覚・複数実行間の追加適合条件を表す。振る舞い、状態遷移、値域、許容Outcomeを制約する規範はPI/TCEに保持し、ここへ退避させない。`Condition` / `Requirement` / `Verification` は引き続き必須で、責務欄は検査手段や合格を宣言するものではない。CommonRule、`@cat:`のモデル命題、`cat:intrinsic-model/`の機械証明契約に `domain-conformance` を付与すること、未知・空の責務、重複責務列は拒否する。既存規則を自動分類しない。自由文の参照・矛盾・振る舞い混入はSource承認時に確認する必要があり、ラベルだけで意味の妥当性を証明したとは扱わない。宣言元Process・Scope・型解決・重複ID・Sourceの確認要件は維持する。
+
+~~~md
+## Rules
+| ID | Condition | Requirement | Verification | Responsibility |
+| --- | --- | --- | --- | --- |
+| layout.legibility | assembled-process | Layout is legible | view inspection | domain-conformance |
+~~~
 
 任意の自然言語Ruleを機械証明へ変換しない。規範Artifactを正当にConfirmedにした上で、次の**完全一致の表現**だけを `cat:intrinsic-model/v1` の意味として扱う。これはあくまで**組み立て済みCATモデルに関する性質**であり、外部システムが実際に送信・反映・表示を行った証明ではない。
 
@@ -656,7 +730,7 @@ Queue itemにScenario、Expected Result、Oracle、Condition、Effect、input/ou
 
 ### Implementation obligations
 
-`cat-implementation-obligations/v1`は実装適合性GateのLifecycle/Evidence Artifactである。categoryは `interface / capability / behavior / invariant / cross-process / domain / implementation-constraint` を使用する。各obligationは少なくとも `category / source_ref / method / status / limitation` を持ち、`passed / failed` は具体的な `evidence`、`inconclusive / not-run` は `reason` を持つ。normative Gateでは骨格をconfirmed sourceから再生成して完全一致を確認してから、Script/Provider evidenceで評価する。Green/CIの結果だけを全categoryへ複製しない。
+`cat-implementation-obligations/v1`は実装適合性GateのLifecycle/Evidence Artifactである。categoryは `interface / capability / cross-process / domain / implementation-constraint` を使用する。TCE由来の振る舞い・許容Outcome集合への所属は `tce_test_evidence` の責務であり、旧 `behavior / invariant.allowed-set` を現在の実装適合義務として再生成しない。各obligationは少なくとも `category / source_ref / method / status / limitation` を持ち、`passed / failed` は具体的な `evidence`、`inconclusive / not-run` は `reason` を持つ。normative Gateでは骨格をconfirmed sourceから再生成して完全一致を確認してから、Script/Provider evidenceで評価する。Green/CIの結果だけを全categoryへ複製しない。
 
 ## 14. Candidate・Gate
 
@@ -672,7 +746,7 @@ Candidateは `Observation / Source / Proposed semantics / Unknown / Status` を�
 
 一回の決定論的compileではsemantic contractを混在させない。新規Artifact・fixture・例はv2を使用する。
 
-コンパイラ非対応の意味要素は、別の意味へ縮約して通さない。Artifactとして保持したまま `unsupported / BLOCKED` とし、production TestModelをAIで作成・補正しない。とくにCommonRule / DomainSpecをWorkが宣言しているのに現在のnormative compiler / deterministic verifierへ写像されていない場合、そのWorkのnormative compileとCAT適合性Gateを停止する。Compiler / schema改善Work、または仕様上定義された領域別検証へ分離する。
+コンパイラ非対応の意味要素は、別の意味へ縮約して通さない。Artifactとして保持したまま `unsupported / BLOCKED` とし、production TestModelをAIで作成・補正しない。とくにCommonRule / DomainSpecのモデル規範義務が現在のnormative compilerへ写像されていない場合、必要な仕様Gateを停止する。Compiler / schema改善Workへ分離する。明示的な `domain-conformance` はModelへの出典付き意味保存・型/Scope等の整合を要求し、実装適合未証明は後段の義務として保持する。
 
 ## 16. confirmed昇格
 

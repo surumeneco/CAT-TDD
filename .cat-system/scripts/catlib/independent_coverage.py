@@ -116,6 +116,126 @@ def _independent_sequence_lengths(domain, field, clauses):
         return [[value]*n for n in sorted(lengths)]
     except (ValueError,TypeError,KeyError,IndexError,RecursionError):return None
 
+def _independent_sequence_index_lengths(domain,field,clauses,integer_domains):
+    """Source-side length truth classes with exhaustive finite index values."""
+    if domain.get('type')!='sequence':return None
+    thresholds=set();indices=set()
+    def no_calls(expr):
+        return expr.get('op')!='call' and all(no_calls(x) for x in expr.get('args',[]))
+    def scan(expr):
+        if field not in used_refs(expr,{}):return True
+        op,args=expr.get('op'),expr.get('args',[])
+        if op in ('and','or','not'):return all(scan(x) for x in args)
+        if op not in ('eq','ne','lt','le','gt','ge') or len(args)!=2:return False
+        for index in (0,1):
+            lhs,rhs=args[index],args[1-index]
+            if lhs!={'op':'length','args':[{'ref':field}]}:continue
+            if set(rhs)=={'literal'} and type(rhs['literal']) is int:
+                thresholds.add(rhs['literal']);return True
+            if set(rhs)!={'ref'}:return False
+            key=rhs['ref'];d=integer_domains.get(key,{})
+            if d.get('type')!='integer':return False
+            lower,upper=d.get('min'),d.get('max')
+            if type(lower) is not int or type(upper) is not int or not 1<=upper-lower+1<=4096:return False
+            indices.add(key);thresholds.update(range(lower,upper+1));return True
+        return False
+    try:
+        if not all(no_calls(c) and scan(c) for c in clauses) or not indices:return None
+        sizes={0}
+        for cut in thresholds:sizes.update(n for n in (cut-1,cut,cut+1) if n>=0)
+        if max(sizes)>4096 or sum(sizes)>16384:return None
+        from catlib.semantic_structural_copy import _example
+        value=_example(domain['element'])
+        if not types.contains(domain['element'],value):return None
+        return [[value]*n for n in sorted(sizes)]
+    except (ValueError,TypeError,KeyError,IndexError,RecursionError):return None
+
+
+def _independent_utf16_lengths(domain, field, clauses):
+    if domain!={'type':'string'}:return None
+    constants=set()
+    def legal(node):
+        if node.get('op')=='call':return False
+        if field not in used_refs(node,{}):return True
+        op=node.get('op');args=node.get('args',[])
+        if op in ('and','or','not'):return all(legal(child) for child in args)
+        if op not in ('eq','ne','lt','le','gt','ge') or len(args)!=2:return False
+        for a,b in (args,args[::-1]):
+            if a=={'op':'utf16-length','args':[{'ref':field}]} and set(b)=={'literal'} and type(b['literal']) is int:
+                constants.add(b['literal']);return True
+        return False
+    if not all(legal(c) for c in clauses) or not constants:return None
+    lengths={0}
+    for point in constants:lengths.update(x for x in (point-1,point,point+1) if x>=0)
+    if max(lengths)>4096 or sum(lengths)>16384:return None
+    return [''.join([chr(0x1f600)]*(n//2)+['a']*(n%2)) for n in sorted(lengths)]
+
+def _independent_rational_cells(domain,field,clauses):
+    """Reconstruct the exact Q cut points directly from normative expressions."""
+    from fractions import Fraction
+    if domain!={'type':'rational'}:return None
+    points=set()
+    def legal(node):
+        # Walk even unused branches for opaque calls, whose bodies might
+        # introduce hidden dependencies on this field.
+        if node.get('op')=='call':return False
+        op,args=node.get('op'),node.get('args',[])
+        if op in ('and','or','not'):
+            if (op=='not' and len(args)!=1) or (op!='not' and len(args)<2):return False
+            return all(legal(part) for part in args)
+        def call_free(n):return n.get('op')!='call' and all(call_free(x) for x in n.get('args',[]))
+        if not call_free(node):return False
+        if field not in used_refs(node,{}):return True
+        if op not in ('eq','ne','lt','le','gt','ge') or len(args)!=2:return False
+        for left,right in (args,args[::-1]):
+            if left!={'ref':field}:continue
+            if set(right)=={'literal'} and type(right['literal']) is int:
+                points.add(Fraction(right['literal']));return True
+            values=right.get('args',[])
+            if (right.get('op')=='rational' and set(right)=={'op','args'} and len(values)==2
+                    and all(set(v)=={'literal'} and type(v['literal']) is int for v in values)):
+                n,d=(v['literal'] for v in values)
+                if d==0:return False
+                points.add(Fraction(n,d));return True
+        return False
+    if not all(legal(c) for c in clauses) or not points or 2*len(points)+1>LIMIT:return None
+    bounds=sorted(points)
+    witnesses={bounds[0]-1,bounds[-1]+1,*bounds}
+    witnesses.update((a+b)/2 for a,b in zip(bounds,bounds[1:]))
+    return sorted(witnesses)
+
+
+def _independent_scaled_cells(domain,field,clauses):
+    from catlib import scaled_real_partition as sr
+    factors=[];has_product=False
+    def mentions(n):
+        return n.get('ref')==field or any(mentions(c) for c in n.get('args',[]))
+    def visit(n):
+        nonlocal has_product
+        if n.get('op')=='call':return False
+        if not mentions(n):return True
+        op,children=n.get('op'),n.get('args',[])
+        if op in ('and','or','not'):return all(visit(c) for c in children)
+        if op not in ('lt','le','gt','ge') or len(children)!=2:return False
+        for index in (0,1):
+            side,threshold=children[index],children[1-index]
+            if set(threshold)!={'literal'} or not sr.number(threshold['literal']):continue
+            if set(side)=={'ref'} and side['ref']==field:
+                factors.append((1,threshold['literal']));return True
+            if side.get('op')!='mul':continue
+            terms=side.get('args',[])
+            if len(terms)!=2:continue
+            for j in (0,1):
+                ref,scale=terms[j],terms[1-j]
+                if ref=={'ref':field} and set(scale)=={'literal'}:
+                    k=scale['literal']
+                    if type(k) is int and 0<k<=2**53:
+                        factors.append((k,threshold['literal']));has_product=True;return True
+        return False
+    if not all(visit(c) for c in clauses) or not has_product:return None
+    return sr.cells(domain,factors)
+
+
 def _independent_real_cells(domain, field, clauses):
     """Reconstruct ordered real cells from Source, not compiler receipts."""
     from fractions import Fraction
@@ -134,7 +254,7 @@ def _independent_real_cells(domain, field, clauses):
             if a=={'ref':field} and set(b)=={'literal'} and numeric(b['literal']):
                 constants.add(Fraction(b['literal']));return True
         return False
-    if not all(legal(c) for c in clauses) or not constants:return None
+    if not all(legal(c) for c in clauses) or not constants:return _independent_scaled_cells(domain,field,clauses)
     if any(x is not None and not numeric(x) for x in (lo,hi)):return None
     lower=Fraction(lo) if lo is not None else None
     upper=Fraction(hi) if hi is not None else None
@@ -360,7 +480,7 @@ def _finite_truth_tables(names,dimensions,clauses,definitions):
 
 
 def _independent_null_cells(domain,field,clauses):
-    if domain!={'type':'nullable','of':{'type':'string'}}:return None
+    if domain.get('type')!='nullable':return None
     found=False
     def audit(node):
         nonlocal found
@@ -378,7 +498,13 @@ def _independent_null_cells(domain,field,clauses):
         return all(audit(arg) for arg in args)
     def opaque(node):return node.get('op')=='call' or any(opaque(a) for a in node.get('args',[]))
     if any(opaque(c) for c in clauses):return None
-    return [None,''] if all(audit(c) for c in clauses) and found else None
+    if not all(audit(c) for c in clauses) or not found:return None
+    from catlib.semantic_structural_copy import _example
+    try:
+        witness=_example(domain['of'],empty=True)
+        if witness is None or not types.contains(domain['of'],witness):return None
+    except (ValueError,TypeError,KeyError,IndexError,RecursionError):return None
+    return [None,witness]
 
 
 def _independent_string_cells(domain, field, clauses, allow_presence=False):
@@ -549,13 +675,22 @@ def _independent_has_order_comparison(expr):
 
 def _independent_record_cells(names,domains,roles,inputs,current_presence,clauses,definitions):
     """Independent exact scalar relation projection from normative ASTs."""
-    pairs=set()
+    pairs=set();presence_pairs=set()
     def collect(node):
+        args=node.get('args',[])
         if node.get('op')=='member':
             pairs.add((node['args'][0]['ref'],node['args'][1]['literal']))
+        elif node.get('op') in ('is-missing','is-undefined','is-present') and len(args)==1 and args[0].get('op')=='record-get':
+            term=args[0].get('args',[])
+            if len(term)!=2 or set(term[0])!={'ref'} or set(term[1])!={'literal'} or type(term[1]['literal']) is not str:
+                raise ValueError('invalid direct member Presence')
+            key=(term[0]['ref'],term[1]['literal'])
+            pairs.add(key);presence_pairs.add(key)
         else:
-            for child in node.get('args',[]):collect(child)
-    for clause in clauses:collect(clause)
+            for child in args:collect(child)
+    try:
+        for clause in clauses:collect(clause)
+    except (ValueError,KeyError,TypeError):return {}
     if not pairs:return {}
     parents={p for p,_ in pairs}
     if not parents<=names:return {}
@@ -571,20 +706,26 @@ def _independent_record_cells(names,domains,roles,inputs,current_presence,clause
         record=[]
         for m in shape['fields']:
             member=m['id']
-            if m['presence'] in ('absent','optional'):
+            pr=m['presence']
+            if pr in ('absent','optional') and (p,member) not in presence_pairs:
                 if (p,member) in pairs:return {}
                 continue
-            if m['presence']!='required':return {}
+            if pr not in ('required','optional','absent'):return {}
             domain=m['domain']
             while domain.get('type')=='reference' and domain.get('resolved'):domain=domain['of']
-            if domain.get('type') not in ('boolean','integer','real','string','enum') and not (domain.get('type') in ('json','instant') and (p,member) not in pairs):return {}
+            if domain.get('type') not in ('boolean','integer','real','rational','string','enum','sequence') and not (domain.get('type') in ('json','instant','record') and (p,member) not in pairs) and (p,member) not in presence_pairs:return {}
             ident='@member:'+p+':'+member
             if ident in domains or ident in scalar_domains:return {}
             mapping[p,member]=ident;record.append((member,ident));scalar_domains[ident]=domain
-            scalar_inputs[ident]={};statuses[ident]='required'
+            scalar_inputs[ident]={};statuses[ident]=pr
         records[p]=record
     if not pairs<=mapping.keys():return {}
     def normalize(node):
+        args=node.get('args',[])
+        if node.get('op') in ('is-missing','is-undefined','is-present') and len(args)==1 and args[0].get('op')=='record-get':
+            a,b=args[0]['args'];key=(a['ref'],b['literal'])
+            if key not in presence_pairs:raise ValueError('unresolved member Presence')
+            return {**node,'args':[{'ref':mapping[key]}]}
         if node.get('op')=='member':return {'ref':mapping[node['args'][0]['ref'],node['args'][1]['literal']]}
         if node.get('ref') in parents or node.get('op')=='call':raise ValueError('opaque record relation')
         if 'args' in node:return dict(node,args=[normalize(x) for x in node['args']])
@@ -620,6 +761,16 @@ def _independent_record_cells(names,domains,roles,inputs,current_presence,clause
     representatives={}
     for n,d in scalar_domains.items():
         pr=statuses.get(n,'required');v=ranges.get(n) or pair.get(n) or eq_values.get(n)
+        if n in {mapping[key] for key in presence_pairs} and not any(_reads_value(p,n) for p in predicates):
+            if pr=='absent':v=[types.MISSING]
+            else:
+                from catlib.semantic_structural_copy import _example
+                try:
+                    example=(d.get('min',d.get('max',0)) if d.get('type')=='real' else
+                             [] if d.get('type')=='bytes' else _example(d,empty=True))
+                    if not types.contains(d,example):return {}
+                    v=[types.MISSING,example] if pr=='optional' else [example]
+                except (ValueError,TypeError,KeyError,IndexError,RecursionError):return {}
         if v is None:
             if pr=='absent':v=[types.MISSING]
             elif pr=='undefined':v=[types.UNDEFINED]
@@ -632,10 +783,26 @@ def _independent_record_cells(names,domains,roles,inputs,current_presence,clause
                 if d.get('type')=='integer':v=[min(d.get('max',max(0,d.get('min',0))),max(0,d.get('min',0)))]
                 elif d=={'type':'string'}:v=['']
                 elif d.get('type')=='real':v=[d.get('min',d.get('max',0))]
+                elif d.get('type')=='rational':
+                    from fractions import Fraction
+                    v=[Fraction(0)]
+                elif d.get('type')=='sequence':v=[[]]
+                elif d.get('type')=='record':
+                    from catlib.semantic_structural_copy import _example
+                    try:
+                        example=_example(d,empty=True)
+                        if types.contains(d,example):v=[example]
+                    except (ValueError,TypeError,KeyError,IndexError,RecursionError):pass
                 elif d.get('type')=='json':v=[{} if d['root']=='object' else None]
                 elif d.get('type')=='instant':v=[json_time.decode_offset_datetime('1970-01-01T00:00:00Z')]
+        if v is None and pr=='required' and d.get('type')=='sequence':
+            v=_independent_sequence_lengths(d,n,predicates)
+            if v is None:
+                exact_indices={k:scalar_domains[k] for k in referenced if statuses.get(k,'required')=='required'
+                               and k not in pair and k not in ranges}
+                v=_independent_sequence_index_lengths(d,n,predicates,exact_indices)
         if v is None and pr=='required':
-            for derive in (_independent_integer_cells,_independent_string_cells,_independent_real_cells):
+            for derive in (_independent_integer_cells,_independent_string_cells,_independent_real_cells,_independent_rational_cells):
                 v=derive(d,n,predicates)
                 if v is not None:break
         if not v:return {}
@@ -644,7 +811,8 @@ def _independent_record_cells(names,domains,roles,inputs,current_presence,clause
     for parent,members in records.items():
         axes=[representatives[i] for _,i in members]
         if math.prod(map(len,axes))>LIMIT:return {}
-        concrete=[{m:v for (m,_),v in zip(members,combo)} for combo in itertools.product(*axes)]
+        concrete=[{m:v for (m,_),v in zip(members,combo) if v is not types.MISSING}
+                  for combo in itertools.product(*axes)]
         if not all(types.contains(domains[parent],x) for x in concrete):return {}
         result[parent]=concrete
     return result
@@ -792,6 +960,20 @@ def audit(process,pi_docs,tces,roles,domains,domain_rule=None,state_invariants=N
             names.update(used_refs(clause,definitions))
         dimensions=[];possible=True;partition_fields=[];partition_kinds=set()
         clauses=[*constraints,*(r['when'] for r in applicable)]
+        from catlib import typed_domain_rule
+        from catlib.independent_effect_proof import _index_predicate, _typed_rule_symbolic
+        from cat_compile_v2 import inspect_expr
+        def total_guard(expr,scope,guard):
+            if not typed_domain_rule.has_call(expr,definitions):return _index_predicate(expr,scope,guard)
+            try:return typed_domain_rule.prove_predicate(expr,scope,definitions,_typed_rule_symbolic,inspect_expr)
+            except (Blocked,ValueError,types.DomainError,KeyError,TypeError):return False
+        guard_fields={n:{'id':n,'role':roles.get(n),'domain':domains[n],
+                         'presence':current_presence(n) if n in inputs else 'required'}
+                      for n in names if n in domains}
+        if any(typed_domain_rule.has_call(expr,definitions) and not total_guard(expr,guard_fields,{'literal':True})
+               for expr in clauses):
+            result[ident]={'result':'unproven','unreachable_rules':sorted(r['id'] for r in applicable)}
+            continue
         projected=_independent_record_cells(names,domains,roles,inputs,current_presence,clauses,definitions)
         integer_pair=_independent_integer_pair_values(names,domains,inputs,current_presence,clauses,definitions)
         integer_range=({} if integer_pair else _independent_integer_range_values(
@@ -860,17 +1042,35 @@ def audit(process,pi_docs,tces,roles,domains,domain_rule=None,state_invariants=N
                 values=_independent_null_cells(domains[field],field,clauses)
                 if values is not None:
                     partition_fields.append(field)
-                    partition_kinds.add('nullable_string_null')
+                    partition_kinds.add('nullable_string_null' if domains[field]=={'type':'nullable','of':{'type':'string'}} else 'nullable_null')
             if values is None and (field not in inputs or current_presence(field)=='required'):
                 values=_independent_real_cells(domains[field],field,clauses)
                 if values is not None:
                     partition_fields.append(field)
                     partition_kinds.add('real')
             if values is None and (field not in inputs or current_presence(field)=='required'):
+                values=_independent_rational_cells(domains[field],field,clauses)
+                if values is not None:
+                    partition_fields.append(field)
+                    partition_kinds.add('rational')
+            if values is None and (field not in inputs or current_presence(field)=='required'):
                 values=_independent_sequence_lengths(domains[field],field,clauses)
                 if values is not None:
                     partition_fields.append(field)
                     partition_kinds.add('sequence_length')
+            if values is None and (field not in inputs or current_presence(field)=='required'):
+                integer_domains={n:domains[n] for n in names if n in domains
+                                 and (n not in inputs or current_presence(n)=='required')
+                                 and n not in integer_pair and n not in integer_range and n not in linear_range}
+                values=_independent_sequence_index_lengths(domains[field],field,clauses,integer_domains)
+                if values is not None:
+                    partition_fields.append(field)
+                    partition_kinds.add('sequence_length_finite_index')
+            if values is None and (field not in inputs or current_presence(field)=='required'):
+                values=_independent_utf16_lengths(domains[field],field,clauses)
+                if values is not None:
+                    partition_fields.append(field)
+                    partition_kinds.add('utf16_length')
             if values is None and field in inputs and current_presence(field)=='optional':
                 representatives=_independent_integer_cells(domains[field],field,clauses,allow_presence=True)
                 kind='optional_integer'
@@ -905,104 +1105,123 @@ def audit(process,pi_docs,tces,roles,domains,domain_rule=None,state_invariants=N
             from catlib.finite_truth_masks import truth_masks
             masks=truth_masks(sorted(names),dimensions,constraints,[r['when'] for r in applicable],
                               definitions,eval_expr,used_refs,Blocked)
-        if not possible or (size>LIMIT and table is None and masks is None):
+        logic=None
+        if not possible and all(n in domains for n in names):
+            from catlib import logical_guard
+            logic=logical_guard.prove(
+                {n:{'id':n,'role':roles.get(n),'domain':domains[n],
+                    'presence':current_presence(n) if n in inputs else 'required'} for n in names},
+                constraints,applicable,definitions,total_guard,eval_expr,Blocked)
+        if logic is not None:
+            receipt=logic
+            receipt['excluded_by_pi_constraints']=has_pi_constraints
+            if state_invariants:receipt['guard_invariant_rule_ids']=sorted(state_invariants)
+            if trigger_observations:receipt['observation_relation_rule_ids']=sorted(trigger_observations)
+        elif not possible or (size>LIMIT and table is None and masks is None):
             result[ident]={'result':'unproven','unreachable_rules':sorted(r['id'] for r in applicable)}
             continue
-        gaps=overlaps=0;visited=set();unknown=False
-        admissible=0
-        uncovered_examples=[];overlap_examples=[]
-        def snapshot(env):
-            def transport(value):
-                if type(value) is json_time.InstantValue:return json_time.encode_instant_transport(value)
-                if isinstance(value,dict):return {k:transport(v) for k,v in value.items()}
-                if isinstance(value,list):return [transport(v) for v in value]
-                return value
-            return {name:({'$cat_presence':'missing'} if value is types.MISSING else
-                          {'$cat_presence':'undefined'} if value is types.UNDEFINED else
-                          {'$cat_presence':'present'} if value is _PRESENT_CLASS else transport(value))
-                    for name,value in env.items()}
-        ordered=sorted(names)
-        if masks is not None:
-            from catlib.finite_truth_masks import row_indices, first_indices
-            accepted,regions=masks
-            admissible=accepted.bit_count();covered=overlap=0
-            for rule,region in zip(applicable,regions):
-                if region:visited.add(rule['id'])
-                overlap|=covered&region;covered|=region
-            uncovered=accepted&~covered
-            gaps=uncovered.bit_count();overlaps=overlap.bit_count()
-            def env_at(i):return {k:d[j] for k,d,j in zip(ordered,dimensions,row_indices(i,dimensions))}
-            uncovered_examples=[snapshot(env_at(i)) for i in first_indices(uncovered,64)]
-            overlap_examples=[{'state':snapshot(env_at(i)),
-                               'rules':[r['id'] for r,region in zip(applicable,regions) if (region>>i)&1]}
-                              for i in first_indices(overlap,16)]
-        rows=(() if masks is not None else
-              itertools.product(*(range(len(d)) for d in dimensions)) if table is not None
-              else itertools.product(*dimensions))
-        for items in rows:
-            env=None if table is not None else dict(zip(ordered,items))
-            try:
-                if table is not None:
-                    if not all(fn(items) for fn in table[:len(constraints)]):continue
-                    admissible+=1
-                    hit=[r['id'] for r,fn in zip(applicable,table[len(constraints):]) if fn(items)]
-                else:
-                    if not all(eval_expr(c,env,definitions) for c in constraints):continue
-                    admissible+=1
-                    hit=[r['id'] for r in applicable if eval_expr(r['when'],env,definitions)]
-            except (Blocked,TypeError,ValueError,KeyError):
-                unknown=True;break
-            if (not hit or len(hit)>1) and env is None:
-                env={k:d[i] for k,d,i in zip(ordered,dimensions,items)}
-            if len(hit)==0:
-                gaps+=1
-                if len(uncovered_examples)<64:uncovered_examples.append(snapshot(env))
-            if len(hit)>1:
-                overlaps+=1
-                if len(overlap_examples)<16:
-                    overlap_examples.append({'state':snapshot(env),'rules':hit})
-            visited.update(hit)
-        unvisited=sorted({r['id'] for r in applicable}-visited)
-        if not unknown and not admissible:
-            # Never certify the empty set as a closed, executable Trigger.
-            # This is recomputed from Source constraints, not Compiler receipts.
-            result[ident]={'result':'unproven',
-                           'reason':'no admissible Source-constrained Guard state',
-                           'guard_refs':sorted(names),
-                           'unreachable_rules':unvisited,
-                           'excluded_by_pi_constraints':has_pi_constraints}
-            continue
-        receipt={'result':'unproven' if unknown else 'conflict' if overlaps else 'uncovered' if gaps else 'proved',
-                 'guard_refs':sorted(names),'unreachable_rules':unvisited,
-                 'uncovered_count':gaps if not partition_fields else None,
-                 'overlap_count':overlaps if not partition_fields else None,
-                 'uncovered':uncovered_examples,'overlaps':overlap_examples,
-                 'excluded_by_pi_constraints':has_pi_constraints}
-        if state_invariants:receipt['guard_invariant_rule_ids']=sorted(state_invariants)
-        if trigger_observations:receipt['observation_relation_rule_ids']=sorted(trigger_observations)
-        if partition_fields:
-            method=('integer-literal-partition/v1' if partition_kinds=={'integer'}
-                    else 'string-literal-equality-partition/v1' if partition_kinds=={'string'}
-                    else 'string-reference-equality-partition/v1' if partition_kinds=={'string_ref'}
-                    else 'nullable-string-null-partition/v1' if partition_kinds=={'nullable_string_null'}
-                    else 'nullable-reference-equality-partition/v1' if partition_kinds=={'nullable_ref_equality'}
-                    else 'sequence-length-literal-partition/v1' if partition_kinds=={'sequence_length'}
-                    else 'real-literal-order-partition/v1' if partition_kinds=={'real'}
-                    else 'real-reference-order-partition/v1' if partition_kinds=={'real_ref_range'}
-                    else 'two-reference-linear-order-partition/v1' if partition_kinds=={'linear_order'}
-                    else 'required-record-member-partition/v1' if partition_kinds=={'record_member'}
-                    else 'optional-string-literal-equality-partition/v1' if partition_kinds=={'optional_string'}
-                    else 'optional-integer-literal-partition/v1' if partition_kinds=={'optional_integer'}
-                    else 'integer-reference-equality-partition/v1' if partition_kinds=={'integer_ref_pair'}
-                    else 'integer-reference-order-partition/v1' if partition_kinds=={'integer_ref_order'}
-                    else 'integer-reference-equality-partition/v2' if partition_kinds=={'integer_ref_multi_equality'}
-                    else 'integer-reference-order-partition/v2' if partition_kinds=={'integer_ref_multi_order'}
-                    else 'integer-reference-range-order-partition/v1' if partition_kinds=={'integer_ref_range'}
-                    else 'mixed-exact-predicate-partition/v1')
-            receipt.update(proof_method=method,
-                           partition_fields=partition_fields,
-                           abstract_state_count=math.prod(map(len,dimensions)),
-                           proof_scope='local-guard-truth-partition-not-effect-or-implementation')
+        else:
+            gaps=overlaps=0;visited=set();unknown=False
+            admissible=0
+            uncovered_examples=[];overlap_examples=[]
+            def snapshot(env):
+                def transport(value):
+                    from fractions import Fraction
+                    if type(value) is Fraction:return types.encode_rational(value)
+                    if type(value) is json_time.InstantValue:return json_time.encode_instant_transport(value)
+                    if isinstance(value,dict):return {k:transport(v) for k,v in value.items()}
+                    if isinstance(value,list):return [transport(v) for v in value]
+                    return value
+                return {name:({'$cat_presence':'missing'} if value is types.MISSING else
+                              {'$cat_presence':'undefined'} if value is types.UNDEFINED else
+                              {'$cat_presence':'present'} if value is _PRESENT_CLASS else transport(value))
+                        for name,value in env.items()}
+            ordered=sorted(names)
+            if masks is not None:
+                from catlib.finite_truth_masks import row_indices, first_indices
+                accepted,regions=masks
+                admissible=accepted.bit_count();covered=overlap=0
+                for rule,region in zip(applicable,regions):
+                    if region:visited.add(rule['id'])
+                    overlap|=covered&region;covered|=region
+                uncovered=accepted&~covered
+                gaps=uncovered.bit_count();overlaps=overlap.bit_count()
+                def env_at(i):return {k:d[j] for k,d,j in zip(ordered,dimensions,row_indices(i,dimensions))}
+                uncovered_examples=[snapshot(env_at(i)) for i in first_indices(uncovered,64)]
+                overlap_examples=[{'state':snapshot(env_at(i)),
+                                   'rules':[r['id'] for r,region in zip(applicable,regions) if (region>>i)&1]}
+                                  for i in first_indices(overlap,16)]
+            rows=(() if masks is not None else
+                  itertools.product(*(range(len(d)) for d in dimensions)) if table is not None
+                  else itertools.product(*dimensions))
+            for items in rows:
+                env=None if table is not None else dict(zip(ordered,items))
+                try:
+                    if table is not None:
+                        if not all(fn(items) for fn in table[:len(constraints)]):continue
+                        admissible+=1
+                        hit=[r['id'] for r,fn in zip(applicable,table[len(constraints):]) if fn(items)]
+                    else:
+                        if not all(eval_expr(c,env,definitions) for c in constraints):continue
+                        admissible+=1
+                        hit=[r['id'] for r in applicable if eval_expr(r['when'],env,definitions)]
+                except (Blocked,TypeError,ValueError,KeyError):
+                    unknown=True;break
+                if (not hit or len(hit)>1) and env is None:
+                    env={k:d[i] for k,d,i in zip(ordered,dimensions,items)}
+                if len(hit)==0:
+                    gaps+=1
+                    if len(uncovered_examples)<64:uncovered_examples.append(snapshot(env))
+                if len(hit)>1:
+                    overlaps+=1
+                    if len(overlap_examples)<16:
+                        overlap_examples.append({'state':snapshot(env),'rules':hit})
+                visited.update(hit)
+            unvisited=sorted({r['id'] for r in applicable}-visited)
+            if not unknown and not admissible:
+                # Never certify the empty set as a closed, executable Trigger.
+                # This is recomputed from Source constraints, not Compiler receipts.
+                result[ident]={'result':'unproven',
+                               'reason':'no admissible Source-constrained Guard state',
+                               'guard_refs':sorted(names),
+                               'unreachable_rules':unvisited,
+                               'excluded_by_pi_constraints':has_pi_constraints}
+                continue
+            receipt={'result':'unproven' if unknown else 'conflict' if overlaps else 'uncovered' if gaps else 'proved',
+                     'guard_refs':sorted(names),'unreachable_rules':unvisited,
+                     'uncovered_count':gaps if not partition_fields else None,
+                     'overlap_count':overlaps if not partition_fields else None,
+                     'uncovered':uncovered_examples,'overlaps':overlap_examples,
+                     'excluded_by_pi_constraints':has_pi_constraints}
+            if state_invariants:receipt['guard_invariant_rule_ids']=sorted(state_invariants)
+            if trigger_observations:receipt['observation_relation_rule_ids']=sorted(trigger_observations)
+            if partition_fields:
+                method=('integer-literal-partition/v1' if partition_kinds=={'integer'}
+                        else 'string-literal-equality-partition/v1' if partition_kinds=={'string'}
+                        else 'string-reference-equality-partition/v1' if partition_kinds=={'string_ref'}
+                        else 'nullable-string-null-partition/v1' if partition_kinds=={'nullable_string_null'}
+                        else 'nullable-null-partition/v1' if partition_kinds=={'nullable_null'}
+                        else 'nullable-reference-equality-partition/v1' if partition_kinds=={'nullable_ref_equality'}
+                        else 'sequence-length-literal-partition/v1' if partition_kinds=={'sequence_length'}
+                        else 'sequence-length-finite-index-partition/v1' if partition_kinds=={'sequence_length_finite_index'}
+                        else 'utf16-length-literal-partition/v1' if partition_kinds=={'utf16_length'}
+                        else 'rational-literal-order-partition/v1' if partition_kinds=={'rational'}
+                        else 'real-literal-order-partition/v1' if partition_kinds=={'real'}
+                        else 'real-reference-order-partition/v1' if partition_kinds=={'real_ref_range'}
+                        else 'two-reference-linear-order-partition/v1' if partition_kinds=={'linear_order'}
+                        else 'required-record-member-partition/v1' if partition_kinds=={'record_member'}
+                        else 'optional-string-literal-equality-partition/v1' if partition_kinds=={'optional_string'}
+                        else 'optional-integer-literal-partition/v1' if partition_kinds=={'optional_integer'}
+                        else 'integer-reference-equality-partition/v1' if partition_kinds=={'integer_ref_pair'}
+                        else 'integer-reference-order-partition/v1' if partition_kinds=={'integer_ref_order'}
+                        else 'integer-reference-equality-partition/v2' if partition_kinds=={'integer_ref_multi_equality'}
+                        else 'integer-reference-order-partition/v2' if partition_kinds=={'integer_ref_multi_order'}
+                        else 'integer-reference-range-order-partition/v1' if partition_kinds=={'integer_ref_range'}
+                        else 'mixed-exact-predicate-partition/v1')
+                receipt.update(proof_method=method,
+                               partition_fields=partition_fields,
+                               abstract_state_count=math.prod(map(len,dimensions)),
+                               proof_scope='local-guard-truth-partition-not-effect-or-implementation')
         result[ident]=receipt
         if outputs:
             providers=[op for op in legacy_operations if op['direction']=='provide'

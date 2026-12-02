@@ -18,6 +18,7 @@ from cat_compile_v2 import Blocked, format_expr, format_domain, read_artifact, _
 from catlib import semantic_rules
 from catlib import decimal_integer
 from catlib import semantic_types
+from catlib import typed_domain_rule
 from catlib import independent_coverage
 from catlib import independent_effect_proof
 from catlib.markdown import parse_frontmatter
@@ -73,6 +74,8 @@ def table(text, *names):
     lines = [line for line in sec.splitlines() if line.strip().startswith('|')]
     require(len(lines) >= 2, 'table missing in ' + '/'.join(names))
     header = split_row(lines[0])
+    if 'Fields' in names or '仕様要素' in names:
+        require(sum(c in ('Definition reason','定義理由') for c in header)<=1,'duplicate model definition reason column')
     return [dict(zip(header, split_row(line))) for line in lines[2:]]
 
 
@@ -111,11 +114,16 @@ def _source_bind_member_refs(expr,roles,domains,presences):
                 require(len(selected)==1 and selected[0]['presence']=='required','Source member not declared required')
                 d=selected[0]['domain']
                 while d.get('type')=='reference' and d.get('resolved'):d=d['of']
-                require(d.get('type') in ('boolean','integer','real','string','enum'),'Source member is not a supported scalar')
+                from catlib.semantic_named_types import _resolved
+                require(d.get('type') in ('boolean','integer','real','rational','string','enum','sequence') and _resolved(d),'Source member Domain unsupported or unresolved')
                 expr.clear();expr.update(op='member',args=[{'ref':prefix},{'literal':name}]);return {prefix}
     if expr.get('op')=='member':
         raise Blocked('Source member notation must be a declared dotted reference')
     result=set()
+    if expr.get('op')=='record-get' and len(expr.get('args',[]))==2 and set(expr['args'][0])=={'ref'}:
+        root=expr['args'][0]['ref']
+        require(roles.get(root)=='input' and presences.get(root)=='required','Source record-get parent must be required PI input')
+        result.add(root)
     for arg in expr.get('args',[]):result.update(_source_bind_member_refs(arg,roles,domains,presences))
     return result
 
@@ -124,7 +132,7 @@ def _projection_inventory(rules,constraints,scopes=()):
     # Text rendering is not an AST proof: a forged raw ref string could
     # spell the projected expression. Compare the exact typed expression
     # structure at each Source location for the new contract.
-    def projected(n):return n.get('op')=='member' or any(projected(a) for a in n.get('args',[]))
+    def projected(n):return n.get('op') in ('member','record-get','sum-indices','all-indices','any-indices','min-indices','max-indices','filter-map-indices','result-where') or any(projected(a) for a in n.get('args',[]))
     result={}
     def add(key,expr):
         if projected(expr):result[key]=expr
@@ -135,6 +143,18 @@ def _projection_inventory(rules,constraints,scopes=()):
         for i,outcome in enumerate(rule['allowed']):
             for j,write in enumerate(outcome['write']):add(f"effect:{rule['id']}:{i}:{j}",write['expr'])
     return result
+
+
+def _definition_display(item, language):
+    params=tuple(item['params'])
+    body=format_expr(item['body'],item['params'],language)
+    if not typed_domain_rule.is_typed(item):
+        return (params,body)
+    try:typed_domain_rule.signature(item)
+    except (ValueError,semantic_types.DomainError) as exc:raise Blocked(str(exc)) from exc
+    display=(tuple(name+': '+format_domain(d,language) for name,d in zip(params,item['param_domains'])),
+             body,format_domain(item['result_domain'],language))
+    return display+(format_expr(item['precondition'],item['params'],language),) if 'precondition' in item else display
 
 
 def source_semantics(process_path, pi_path, tce_path, domain_path=None, common_rules=(), domain_specs=(), allow_draft=False):
@@ -174,6 +194,7 @@ def source_semantics(process_path, pi_path, tce_path, domain_path=None, common_r
     domains={}
     presence={}
     field_owners={}
+    definition_reasons={}
     for _,pif,pi in pi_docs:
         for item in pi['fields']:
             require(item['id'] not in fields,'duplicate PI field '+item['id'])
@@ -181,6 +202,7 @@ def source_semantics(process_path, pi_path, tce_path, domain_path=None, common_r
             domains[item['id']]=resolve_domain(item['domain'])
             presence[item['id']]=item.get('presence','required')
             field_owners[item['id']]=pif['id']
+            if 'definition_reason' in item:definition_reasons[item['id']]=item['definition_reason']
     for item in p.get('state_fields', []):
         fields[item['id']] = 'state'
         domains[item['id']]=resolve_domain(item['domain'])
@@ -200,9 +222,28 @@ def source_semantics(process_path, pi_path, tce_path, domain_path=None, common_r
         source_fields={name:{'id':name,'role':role,'domain':domains[name],
                              'presence':presence.get(name,'required')} for name,role in fields.items()}
         defs={d['id']:d for d in domain['definitions']} if domain else {}
-        def bound(expr):
+        require(not domain or len(defs)==len(domain['definitions']),'duplicate Source DomainRule')
+        try:typed_domain_rule.verify_definitions(defs,independent_effect_proof._typed_rule_symbolic,inspect_expr)
+        except (ValueError,semantic_types.DomainError) as exc:raise Blocked(str(exc)) from exc
+        def bound(expr,target=None,guard=False):
+            typed_call=typed_domain_rule.has_call(expr,defs)
+            if typed_call:
+                require(guard or (target is not None and expr.get('op')=='call'
+                        and typed_domain_rule.is_typed(defs.get(expr.get('name'),{}))),
+                        'typed DomainRule requires TCE Guard or direct Effect invocation')
             parents=_source_bind_member_refs(expr,fields,domains,presence)
-            if parents:inspect_expr(expr,source_fields,defs)
+            if typed_call and guard:
+                try:proved=typed_domain_rule.prove_predicate(expr,source_fields,defs,independent_effect_proof._typed_rule_symbolic,inspect_expr)
+                except (ValueError,semantic_types.DomainError,KeyError,TypeError):proved=False
+                require(proved,'Source typed DomainRule Guard totality or Boolean Domain unproved')
+                return parents
+            def has_binder(node):return node.get('op') in ('sum-indices','all-indices','any-indices','min-indices','max-indices','filter-map-indices') or any(has_binder(a) for a in node.get('args',[]))
+            def has_relation(node):return node.get('op')=='result-where' or any(has_relation(a) for a in node.get('args',[]))
+            if has_relation(expr):
+                require(expr.get('op')=='result-where' and fields.get(target)=='output','result_where requires an output Effect')
+                from cat_compile_v2 import _result_relation_scope
+                _result_relation_scope(expr,source_fields,defs)
+            elif parents or has_binder(expr):inspect_expr(expr,source_fields,defs)
             return parents
         def require_active(parents,trigger):
             accepts=[(fm['id'],op) for _,fm,pi in pi_docs for op in pi.get('operations',[])
@@ -224,9 +265,10 @@ def source_semantics(process_path, pi_path, tce_path, domain_path=None, common_r
                     if op['direction']=='accept':require_active(parents,op['trigger'])
         for _,_,tce in tces:
             for rule in tce['rules']:
-                parents=bound(rule['when'])
+                parents=bound(rule['when'],guard=True)
                 for outcome in rule['allowed']:
-                    for effect in outcome['write']:parents.update(bound(effect['expr']))
+                    require(sum(e['expr'].get('op')=='result-where' for e in outcome['write'])<=1,'only one result relation per Outcome is supported')
+                    for effect in outcome['write']:parents.update(bound(effect['expr'],effect['target']))
                 require_active(parents,rule['trigger'])
 
     # Derive the PI-input availability constraint directly from Source. A
@@ -294,10 +336,7 @@ def source_semantics(process_path, pi_path, tce_path, domain_path=None, common_r
     definitions = {}
     if domain:
         for item in domain['definitions']:
-            definitions[item['id']] = (
-                tuple(item['params']),
-                format_expr(item['body'], item['params'], tf.get('language', 'en')),
-            )
+            definitions[item['id']] = _definition_display(item,tf.get('language','en'))
 
     # Effect proof inventory is derived from independent normative TCE/PI/Process
     # reads rather than trusting the submitted JSON TestModel's claimed proofs.
@@ -369,7 +408,11 @@ def source_semantics(process_path, pi_path, tce_path, domain_path=None, common_r
     source_guard_audit=independent_coverage.audit(p,pi_docs,tces,fields,domains,domain,invariants,observation_relations)
     intrinsic_ids={proof['rule_id'] for proof in intrinsic_proofs}
     all_rule_ids={rule['id'] for doc in rule_docs for rule in doc['rules']
-                  if rule.get('verification_status')!='not-applicable'}
+                  if rule.get('verification_status')!='not-applicable'
+                  and rule.get('responsibility')!=semantic_rules.DOMAIN_RESPONSIBILITY}
+    domain_rule_ids=sorted(rule['id'] for doc in rule_docs for rule in doc['rules']
+        if rule.get('verification_status')!='not-applicable'
+        and rule.get('responsibility')==semantic_rules.DOMAIN_RESPONSIBILITY)
     # The Compiler's human-facing Source-to-Model mapping is itself a
     # claim about normative provenance. Reconstruct it directly from parsed
     # Process/PI/TCE/Rule/DomainRule inputs, not from any compiler map or
@@ -437,11 +480,13 @@ def source_semantics(process_path, pi_path, tce_path, domain_path=None, common_r
                              for item in artifact.get('operations', [])},
         'triggers': {item['id']: item['origin'] for item in p['triggers']},
         'fields': fields, 'domains':domains, 'presence':presence,'field_owners':field_owners,
+        'definition_reasons':definition_reasons,
         'observation_availability':observation_availability,
         'normative_rule_inputs': {d['id']:(d['kind'],d['process'],d['sha256']) for d in rule_docs},
         'named_type_definitions':named_type_definitions,
         'intrinsic_rule_proofs':intrinsic_proofs,
         'unverified_rule_ids':sorted(all_rule_ids-intrinsic_ids),
+        'unverified_domain_rule_ids':domain_rule_ids,
         'effect_checks':effect_checks,
         'unjustified_effect_proofs':unjustified_effect_proofs,
         'unverified_effect_ids':unverified_effect_ids,
@@ -449,7 +494,8 @@ def source_semantics(process_path, pi_path, tce_path, domain_path=None, common_r
         'rule_obligations': {r['id']:(r['source_artifact'],r['source_kind'],r['condition'],r['requirement'],r['verification_contract'],
                                     ('intrinsic-proved' if r['id'] in intrinsic_ids else
                                      r.get('verification_status','unverified')),
-                                    r.get('source_sha256'),r.get('scope_binding'))
+                                    r.get('source_sha256'),r.get('scope_binding'),
+                                    r.get('responsibility',semantic_rules.MODEL_RESPONSIBILITY))
                              for d in rule_docs for r in d['rules']},
         'projection_inventory': _projection_inventory(
             [r for _,_,tce in tces for r in tce['rules']],
@@ -457,6 +503,7 @@ def source_semantics(process_path, pi_path, tce_path, domain_path=None, common_r
             [{'expr':expr} for _,_,a in pi_docs for expr in a.get('constraints',[])]),
         'constraints': tuple(format_expr(expr, language=tf.get('language', 'en')) for _,_,a in pi_docs for expr in a.get('constraints', [])),
         'definitions': definitions,
+        'typed_definition_ir':[d for d in domain['definitions'] if typed_domain_rule.is_typed(d)] if domain else [],
         'rules': rules,
         'effects': effects,
         'frames': frames,
@@ -686,6 +733,7 @@ def markdown_model(path):
             (None if cell(row,'Source SHA-256','出典SHA-256')=='—'
              else cell(row,'Source SHA-256','出典SHA-256')),
             scope,
+            row.get('Responsibility',row.get('責務',semantic_rules.MODEL_RESPONSIBILITY)),
         )
 
     # JSON code fence retains the exact typed definition graph, including
@@ -806,7 +854,7 @@ def markdown_model(path):
         require(ident not in triggers, 'duplicate Markdown Trigger')
         triggers[ident]=cell(row, 'Origin', '由来')
 
-    fields = {};markdown_domains={};presence={};field_owners={}
+    fields = {};markdown_domains={};presence={};field_owners={};definition_reasons={}
     for row in table(text, 'Fields', '仕様要素'):
         role = cell(row, 'Role', '役割')
         ident=cell(row,'ID')
@@ -816,6 +864,11 @@ def markdown_model(path):
         markdown_domains[ident]=clean_expr(cell(row,'Domain'))
         base=cell(row,'Presence')
         owner=cell(row,'Source PI','出典PI')
+        require(sum(k in row for k in ('Definition reason','定義理由'))<=1,'duplicate model definition reason column')
+        reason=row.get('Definition reason',row.get('定義理由','')).strip()
+        if reason:
+            require(role in ('input','output'),'Process-owned field cannot carry PI definition reason')
+            definition_reasons[ident]=reason
         if role in ('input','output'):
             presence[ident]=base
             field_owners[ident]=owner
@@ -835,10 +888,19 @@ def markdown_model(path):
 
     definitions = {}
     for row in table(text, 'DomainRule definitions', 'DomainRule定義'):
-        params = tuple(x.strip() for x in cell(row, 'Parameters', '引数').split(',') if x.strip() and x.strip() != '—')
+        param_text=cell(row,'Parameters','引数')
         ident=cell(row, 'ID')
         require(ident not in definitions, 'duplicate Markdown DomainRule definition')
-        definitions[ident] = (params, clean_expr(cell(row, 'Expression', '式')))
+        result=row.get('Result Domain',row.get('結果Domain','')).strip()
+        try:params=(tuple(typed_domain_rule.parameter_items(param_text)) if result not in ('','-','—')
+                    else tuple(x.strip() for x in param_text.split(',') if x.strip() and x.strip() != '—'))
+        except (ValueError,semantic_types.DomainError) as exc:raise Blocked(str(exc)) from exc
+        body=clean_expr(cell(row,'Expression','式'))
+        precondition=row.get('Precondition',row.get('前提条件','')).strip()
+        require(precondition in ('','-','—') or result not in ('','-','—'),
+                'Markdown DomainRule precondition requires typed signature')
+        display=((params,body,result) if result not in ('','-','—') else (params,body))
+        definitions[ident]=display+(clean_expr(precondition),) if precondition not in ('','-','—') else display
 
     rules = {}
     for row in table(text, 'Rules', '規則'):
@@ -883,6 +945,7 @@ def markdown_model(path):
             'operations': operations, 'operation_owners':operation_owners,
             'triggers': triggers, 'fields': fields,
             'presence':presence, 'field_owners':field_owners,
+            'definition_reasons':definition_reasons,
             'constraints': constraints, 'constraint_bindings':sorted(constraint_bindings),
             'definitions': definitions, 'rules': rules,
             'effects': effects, 'frames': frames}
@@ -940,6 +1003,12 @@ def json_model(path):
     domains = {item['id']: item['domain'] for item in model.get('fields', [])}
     presence = {item['id']: item.get('presence','required') for item in model.get('fields', []) if item['role'] in ('input','output')}
     field_owners={item['id']:item.get('source_pi') for item in model.get('fields', []) if item['role'] in ('input','output')}
+    definition_reasons={}
+    for item in model.get('fields',[]):
+        if 'definition_reason' in item:
+            reason=item['definition_reason']
+            require(item['role'] in ('input','output') and isinstance(reason,str) and bool(reason.strip()) and reason==reason.strip(),'invalid model PI definition reason')
+            definition_reasons[item['id']]=reason
     observation_availability={item['id']:(item.get('source'),tuple(item['available_on'])
                                             if 'available_on' in item else None)
                               for item in model.get('fields', []) if item['role']=='observation'}
@@ -958,9 +1027,9 @@ def json_model(path):
                 effects.add((rule['id'], number, None, None))
             frames.add((rule['id'], number, tuple(sorted(outcome.get('unchanged', []))),
                         tuple(sorted(outcome.get('absent_outputs', [])))))
-    definitions = {item['id']: (tuple(item['params']),
-                   format_expr(item['body'], item['params'], model.get('language', 'en')))
+    definitions = {item['id']: _definition_display(item,model.get('language','en'))
                    for item in model.get('definitions', [])}
+    require(len(definitions)==len(model.get('definitions',[])),'duplicate JSON DomainRule')
     operations = {item['id']: (item['direction'], item.get('trigger'), item.get('peer'))
                   for item in model.get('pi_operations', [])}
     return {
@@ -983,12 +1052,14 @@ def json_model(path):
         'operation_owners': {item['id']:item.get('source_pi') for item in model.get('pi_operations', [])},
         'triggers': {item['id']: item['origin'] for item in model.get('triggers', [])},
         'fields': fields, 'domains':domains,'presence':presence,'field_owners':field_owners,
+        'definition_reasons':definition_reasons,
         'observation_availability':observation_availability,
         'normative_rule_inputs':{d['id']:(d['kind'],d.get('process'),d['sha256']) for d in model.get('normative_rule_inputs',[])},
         'named_type_definitions':model.get('named_type_definitions',[]),
-        'rule_obligations':{r['id']:(r['source_artifact'],r.get('source_kind'),r['condition'],r['requirement'],r['verification_contract'],r.get('verification_status','unverified'),r.get('source_sha256'),r.get('scope_binding')) for r in model.get('rule_obligations',[])},
+        'rule_obligations':{r['id']:(r['source_artifact'],r.get('source_kind'),r['condition'],r['requirement'],r['verification_contract'],r.get('verification_status','unverified'),r.get('source_sha256'),r.get('scope_binding'),r.get('responsibility',semantic_rules.MODEL_RESPONSIBILITY)) for r in model.get('rule_obligations',[])},
         'intrinsic_rule_proofs':model.get('intrinsic_rule_proofs',[]),
         'unverified_rule_ids':model.get('unverified_rule_ids',[]),
+        'unverified_domain_rule_ids':model.get('unverified_domain_rule_ids',[]),
         'effect_checks':model.get('effect_checks'),
         'unverified_effect_ids':model.get('unverified_effect_ids'),
         'status':model.get('status'),
@@ -1006,6 +1077,7 @@ def json_model(path):
              for e in model.get('pi_constraint_scopes',[])),
         'unbound_pi_constraints':model.get('unbound_pi_constraints'),
         'definitions': definitions,
+        'typed_definition_ir':[d for d in model.get('definitions',[]) if typed_domain_rule.is_typed(d)],
         'rules': rules,
         'effects': effects,
         'frames': frames,
@@ -1018,7 +1090,7 @@ def validate(process, pi, tce, model, domain_rule=None,common_rules=(),domain_sp
     mismatches = []
     if expected['unjustified_effect_proofs']:
         mismatches.append('effect_totality_independent')
-    checks = ('sources', 'interfaces', 'boundary', 'operations', 'triggers', 'fields',
+    checks = ('sources', 'interfaces', 'boundary', 'operations', 'triggers', 'fields', 'definition_reasons',
               'constraints', 'definitions', 'rules', 'effects', 'frames', 'output_frames')
     if Path(model).suffix.lower()!='.json':
         # Markdown need not carry JSON proof receipts, but it must preserve
@@ -1027,14 +1099,17 @@ def validate(process, pi, tce, model, domain_rule=None,common_rules=(),domain_sp
                    'named_type_definitions','operation_presence','observation_availability',
                    'presence','field_owners','operation_owners','pi_boundaries')
     if Path(model).suffix.lower()=='.json':
-        checks += ('process','pi_boundaries','operation_owners','field_owners','operation_presence','observation_availability','normative_rule_inputs','rule_obligations','domains','presence','named_type_definitions','intrinsic_rule_proofs','unverified_rule_ids','effect_checks','unverified_effect_ids','constraint_scopes','unbound_pi_constraints')
-        checks += ('source_semantic_map','local_coverage_requirements','pi_artifacts','projection_inventory')
+        checks += ('process','pi_boundaries','operation_owners','field_owners','operation_presence','observation_availability','normative_rule_inputs','rule_obligations','domains','presence','named_type_definitions','intrinsic_rule_proofs','unverified_rule_ids','unverified_domain_rule_ids','effect_checks','unverified_effect_ids','constraint_scopes','unbound_pi_constraints')
+        checks += ('source_semantic_map','local_coverage_requirements','pi_artifacts','projection_inventory','typed_definition_ir')
     if Path(model).suffix.lower()=='.json':
         # These are fixed Compiler proof-scope declarations, not product
         # assumptions a submitting Model can silently strengthen or remove.
         for key,claim in (
             ('model_type','symbolic-relation'),
-            ('limits',['finite-guard-closure-only','no-general-reachability-proof',
+            ('limits',['bounded-exact-guard-proof-only' if any(
+                       c.get('proof_method')=='total-predicate-logic/v1'
+                       for c in expected['source_guard_audit']['triggers'].values())
+                       else 'finite-guard-closure-only','no-general-reachability-proof',
                        'no-process-composition']),
             ('normalized_ir','cat-machine/v2' if expected['source_authority']
                                   in ('cat-markdown/v1','cat-markdown/v2') else None),
@@ -1046,7 +1121,7 @@ def validate(process, pi, tce, model, domain_rule=None,common_rules=(),domain_sp
         # and named type definitions contain typed literal values and must
         # retain scalar identity throughout their nested inventory.
         same=(semantic_types.same(actual.get(key),expected.get(key))
-              if key in ('domains','named_type_definitions','unbound_pi_constraints','projection_inventory')
+              if key in ('domains','named_type_definitions','unbound_pi_constraints','projection_inventory','typed_definition_ir')
               else actual.get(key)==expected.get(key))
         if not same:
             mismatches.append(key)
