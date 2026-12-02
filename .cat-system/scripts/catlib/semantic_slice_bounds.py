@@ -34,6 +34,11 @@ def slice_in_range(source,start,end,guard,minimum):
         op,args=premise.get('op'),premise.get('args',[])
         if op=='and':return any(implies(a,b,t) for t in args)
         if op=='or':return bool(args) and all(implies(a,b,t) for t in args)
+        if op=='not' and len(args)==1:
+            child=args[0]
+            reverse={'lt':'ge','le':'gt','gt':'le','ge':'lt'}
+            if child.get('op') in reverse and len(child.get('args',[]))==2:
+                return implies(a,b,{'op':reverse[child['op']],'args':child['args']})
         if len(args)!=2:return False
         # Only use a true comparison of the very same integer bases.
         # Strict integer x<y means x<=y-1, not a real-number rounding.
