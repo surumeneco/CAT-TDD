@@ -582,7 +582,7 @@ def _sum_domain(expr,fields,guard):
     pending=[body]
     while pending:
         node=pending.pop()
-        if node.get('op') in ('call','result-where','filter-map-indices'):return None
+        if node.get('op') in ('call','result-where'):return None
         pending.extend(node.get('args',[]))
     if set(identity)=={'literal'} and type(identity['literal']) is int and identity['literal']==0:kind='integer'
     elif (identity.get('op')=='rational' and identity.get('args')==[{'literal':0},{'literal':1}]
@@ -618,7 +618,7 @@ def _extreme_domain(expr,fields,guard):
     pending=[body]
     while pending:
         node=pending.pop()
-        if node.get('op') in ('call','result-where','filter-map-indices'):return None
+        if node.get('op') in ('call','result-where'):return None
         pending.extend(node.get('args',[]))
     size={'op':'length','args':[source]}
     scoped={**fields,local:{'id':local,'role':'state','presence':'required','domain':{'type':'integer','min':0}}}
@@ -647,7 +647,7 @@ def _quantified_domain(expr,fields,guard):
     pending=[body]
     while pending:
         node=pending.pop()
-        if node.get('op') in ('call','result-where','filter-map-indices'):return None
+        if node.get('op') in ('call','result-where'):return None
         pending.extend(node.get('args',[]))
     scoped={**fields,local:{'id':local,'role':'state','presence':'required','domain':{'type':'integer','min':0}}}
     premise={'op':'and','args':[guard or {'literal':True},nonempty,{'op':'gt','args':[size,{'ref':local}]}]}
