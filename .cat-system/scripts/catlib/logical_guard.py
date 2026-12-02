@@ -23,6 +23,13 @@ def candidates(domain, clauses):
     """Finite search palette only: every value is checked against its Domain."""
     constants = [n['literal'] for c in clauses for n in nodes(c)
                  if 'literal' in n and type(n['literal']) is int]
+    from catlib import semantic_radix as radix
+    lexical=[]
+    for clause in clauses:
+        for n in nodes(clause):
+            if n.get('op')=='radix-match':
+                p=radix.profile('radix-match',n.get('args',[]))
+                if p is not None:lexical.extend((radix.encode(p,0),radix.encode(p,radix.maximum(p))))
     def palette(d, depth=0):
         if depth > 8:
             return []
@@ -66,12 +73,20 @@ def candidates(domain, clauses):
                             row = list(base); row[i] = part[j]
                             raw.append(dict(zip(keys, row)))
                 raw.extend(dict(zip(keys, row)) for row in itertools.islice(itertools.product(*parts), 64))
+            # Optional member absence and actual legal present witnesses are
+            # distinct. Only used for existential search, not truth coverage.
+            base_rows=list(raw)
+            for f in d['fields']:
+                if f['presence']=='optional':
+                    for row in base_rows[:16]:
+                        for value in palette(f['domain'],depth+1)[:4]:
+                            raw.append({**row,f['id']:value})
         elif t == 'union':
             raw = [v for child in d['variants'] for v in palette(child, depth+1)]
         elif t == 'nullable':
             raw = [None, *palette(d['of'], depth+1)]
         elif t == 'string':
-            raw = ['', '0', 'a']
+            raw = ['', *lexical, '0', 'a']
         elif t == 'bytes':
             raw = [[], [0], [1]]
         else:
@@ -141,7 +156,7 @@ def prove(fields, constraints, rules, definitions, total, evaluate, blocked):
     own typed totality checker. No Compiler receipt is an input to this proof.
     """
     clauses = [*constraints, *(r['when'] for r in rules)]
-    if not any(n.get('op') in ('all-indices', 'any-indices', 'sum-indices', 'min-indices', 'max-indices', 'bytes-equal')
+    if not any(n.get('op') in ('all-indices', 'any-indices', 'sum-indices', 'min-indices', 'max-indices', 'bytes-equal', 'radix-match')
                for c in clauses for n in nodes(c)):
         return None
     if any(f.get('presence', 'required') != 'required' or f.get('role') not in ('input', 'state', 'observation')

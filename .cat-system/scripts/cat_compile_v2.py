@@ -45,6 +45,7 @@ CODE = re.compile(r'(?ms)^```cat-machine\s*\n(.*?)\n```\s*$')
 INT = re.compile(r'^[+-]?(?:0|[1-9][0-9]*)$')
 SAFE_INT = 9007199254740991
 OPS = {'eq','ne','lt','le','gt','ge','and','or','not','add','sub','mul',
+       'radix-match','radix-decode','radix-encode',
        'bytes-equal','bytes-octets','octets-bytes','sequence-slice','sequence-concat',
        'div','mod','rational','floor','abs','length','utf16-length','concat','to-int','set-add','set-remove','sequence-at','sequence-append','sequence-swap','sequence-replace-member','record-value','call',
        'is-missing','is-undefined','is-present','member','record-get','filter-by','stable-sort-by','sum-indices','all-indices','any-indices','min-indices','max-indices','filter-map-indices'}
@@ -252,7 +253,7 @@ def parse_domain_text(text):
 def _normalize_expr_language(text):
     """Translate language aliases token-wise without modifying quoted strings."""
     aliases={'真':'True','偽':'False','なし':'None','かつ':'and','または':'or',
-             '列区間':'sequence_slice','列連結':'sequence_concat','バイト列等値':'bytes_equal','オクテット列':'bytes_octets','バイト列化':'octets_bytes','有理数':'rational','長さ':'length','UTF16長':'utf16_length','整数化':'to_int','連結':'concat','集合追加':'set_add','集合削除':'set_remove','列参照':'sequence_at','項目参照':'record_get','添字総和':'sum_indices','添字内包':'filter_map_indices','添字最小':'min_indices','添字最大':'max_indices','添字全称':'all_indices','添字存在':'any_indices','結果関係':'result_where','列追加':'sequence_append','列交換':'sequence_swap','列項目更新':'sequence_replace_member','否定':'not_fn'}
+             '基数一致':'radix_match','基数復号':'radix_decode','基数符号化':'radix_encode','列区間':'sequence_slice','列連結':'sequence_concat','バイト列等値':'bytes_equal','オクテット列':'bytes_octets','バイト列化':'octets_bytes','有理数':'rational','長さ':'length','UTF16長':'utf16_length','整数化':'to_int','連結':'concat','集合追加':'set_add','集合削除':'set_remove','列参照':'sequence_at','項目参照':'record_get','添字総和':'sum_indices','添字内包':'filter_map_indices','添字最小':'min_indices','添字最大':'max_indices','添字全称':'all_indices','添字存在':'any_indices','結果関係':'result_where','列追加':'sequence_append','列交換':'sequence_swap','列項目更新':'sequence_replace_member','否定':'not_fn'}
     try:
         tokens=[]
         for tok in tokenize.generate_tokens(io.StringIO(text).readline):
@@ -277,7 +278,7 @@ def parse_expr_text(text, params=()):
     text=_normalize_expr_language(_unquote_code(text))
     try:root=ast.parse(text,mode='eval').body
     except SyntaxError as exc:raise Blocked('invalid CAT expression '+repr(text)) from exc
-    builtin={'sequence_slice':'sequence-slice','sequence_concat':'sequence-concat','bytes_equal':'bytes-equal','bytes_octets':'bytes-octets','octets_bytes':'octets-bytes','rational':'rational','length':'length','len':'length','utf16_length':'utf16-length','abs':'abs','floor':'floor','to_int':'to-int',
+    builtin={'radix_match':'radix-match','radix_decode':'radix-decode','radix_encode':'radix-encode','sequence_slice':'sequence-slice','sequence_concat':'sequence-concat','bytes_equal':'bytes-equal','bytes_octets':'bytes-octets','octets_bytes':'octets-bytes','rational':'rational','length':'length','len':'length','utf16_length':'utf16-length','abs':'abs','floor':'floor','to_int':'to-int',
              'concat':'concat','set_add':'set-add','set_remove':'set-remove','sequence_at':'sequence-at','record_get':'record-get','sequence_append':'sequence-append','sequence_swap':'sequence-swap','sequence_replace_member':'sequence-replace-member','not_fn':'not',
              'is_missing':'is-missing','is_undefined':'is-undefined','is_present':'is-present',
              'filter_by':'filter-by','stable_sort_by':'stable-sort-by','sum_indices':'sum-indices','filter_map_indices':'filter-map-indices','min_indices':'min-indices','max_indices':'max-indices','all_indices':'all-indices','any_indices':'any-indices','result_where':'result-where'}
@@ -1016,6 +1017,10 @@ def inspect_expr(expr, fields, definitions, params=(), stack=()):
         domain=_record_get_domain(expr,fields)
         require(domain is not None,'record_get requires a resolved record and a declared required member')
         return domain['type']
+    if op in ('radix-match','radix-decode','radix-encode'):
+        d=_radix_domain(expr,fields)
+        require(d is not None,'invalid explicit radix grammar or operand type')
+        return d['type']
     if op in ('bytes-equal','bytes-octets','octets-bytes','sequence-slice','sequence-concat'):
         domain=_bytes_expression_domain(expr,fields)
         require(domain is not None,'explicit bytes operator requires declared typed operands')
@@ -1328,6 +1333,16 @@ def eval_expr(expr, env, definitions, params=None):
         return {'lt':lambda:left<right,'le':lambda:left<=right,
                 'gt':lambda:left>right,'ge':lambda:left>=right}[op]()
     xs=[eval_expr(x,env,definitions,params) for x in expr['args']]
+    if op in ('radix-match','radix-decode','radix-encode'):
+        from catlib import semantic_radix as radix
+        p=radix.profile(op,expr['args'])
+        require(p is not None,'invalid explicit radix grammar')
+        if op=='radix-match':return radix.matches(p,xs[0])
+        if op=='radix-decode':
+            require(radix.matches(p,xs[0]),'radix code does not match declared grammar')
+            return radix.decode(p,xs[0])
+        require(type(xs[0]) is int and 0<=xs[0]<=radix.maximum(p),'radix integer outside declared width')
+        return radix.encode(p,xs[0])
     if op=='sequence-slice':
         require(len(xs)==3 and type(xs[0]) is list and type(xs[1]) is int and type(xs[2]) is int
                 and 0<=xs[1]<=xs[2]<=len(xs[0]),'sequence_slice requires 0 <= start <= end <= length')
@@ -1702,6 +1717,9 @@ def _bounded_numeric_domain(expr,fields,guard,target=None):
         if op=='record-get':
             d=_record_get_domain(node,fields,guard,prove=True)
             return remember(node,d) if d else None
+        if op=='radix-decode':
+            d=_radix_domain(node,fields,guard,prove=True)
+            return remember(node,d) if d else None
         if op=='sub':
             ordered=ordered_difference(args)
             if ordered is not None:return ordered
@@ -1799,6 +1817,10 @@ def _integer_term_total(term,fields,guard):
     if op=='sequence-at':
         d=_sequence_at_proved_domain(term,fields,guard)
         return d is not None and d.get('type')=='integer'
+    if op=='radix-decode':return _radix_domain(term,fields,guard,prove=True) is not None
+    if op=='floor':
+        d=_bounded_numeric_domain(term,fields,guard)
+        return d is not None and d.get('type')=='integer'
     if op=='mod':return _modulo_proved_domain(term,fields,guard) is not None
     if op=='sum-indices':return _sum_indices_domain(term,fields,guard)=={'type':'integer'}
     if op in ('min-indices','max-indices'):return _extreme_indices_domain(term,fields,guard)=={'type':'integer'}
@@ -1860,6 +1882,29 @@ def _guard_member_present(term,guard):
     if op=='and':return any(_guard_member_present(term,x) for x in args)
     if op=='or':return bool(args) and all(_guard_member_present(term,x) for x in args)
     return False
+
+
+def _radix_domain(expr,fields,guard=None,*,prove=False):
+    from catlib import semantic_radix as radix
+    if set(expr)!={'op','args'}:return None
+    op,args=expr['op'],expr['args']
+    p=radix.profile(op,args)
+    if p is None:return None
+    term=args[0];maximum=radix.maximum(p)
+    result={'type':'boolean'} if op=='radix-match' else {'type':'integer','min':0,'max':maximum} if op=='radix-decode' else {'type':'string'}
+    if not prove:
+        return result if inspect_expr(term,fields,{})==('integer' if op=='radix-encode' else 'string') else None
+    if op=='radix-encode':
+        d=_radix_domain(term,fields,guard,prove=True) if term.get('op')=='radix-decode' else _bounded_numeric_domain(term,fields,guard)
+        return result if d is not None and semantic_subtyping.subset(d,{'type':'integer','min':0,'max':maximum}) is True else None
+    if set(term)=={'literal'}:
+        if type(term['literal']) is not str:return None
+    else:
+        d=_bytes_expression_domain(term,fields,guard,prove=True)
+        if d is None or d.get('type')!='string':return None
+    if op=='radix-match':return result
+    if set(term)=={'literal'} and radix.matches(p,term['literal']):return result
+    return result if radix.guard_matches(expr,guard) else None
 
 
 def _bytes_expression_domain(expr,fields,guard=None,*,prove=False):
@@ -1962,6 +2007,7 @@ def _total_index_predicate(expr,fields,guard):
     op,args=expr.get('op'),expr.get('args',[])
     if op in ('is-missing','is-undefined','is-present') and len(args)==1 and args[0].get('op')=='record-get':
         return _direct_presence_member(args[0],fields) is not None
+    if op=='radix-match':return _radix_domain(expr,fields,guard,prove=True)=={'type':'boolean'}
     if op=='bytes-equal':return _bytes_expression_domain(expr,fields,guard,prove=True)=={'type':'boolean'}
     if op=='member':
         try:return _member_domain(expr,fields).get('type')=='boolean'
@@ -2017,6 +2063,9 @@ def _symbolic_effect_containment(expr, target_domain, fields, guard=None):
     if numeric_domain is not None and semantic_subtyping.subset(numeric_domain,target_domain) is True:return True
     op=expr.get('op')
     args=expr.get('args',[])
+    if op in ('radix-match','radix-decode','radix-encode'):
+        d=_radix_domain(expr,fields,guard,prove=True)
+        return d is not None and semantic_subtyping.subset(d,target_domain) is True
     if op in ('bytes-equal','bytes-octets','octets-bytes','sequence-slice','sequence-concat'):
         d=_bytes_expression_domain(expr,fields,guard,prove=True)
         return d is not None and semantic_subtyping.subset(d,target_domain) is True
@@ -2081,6 +2130,9 @@ def _symbolic_effect_containment(expr, target_domain, fields, guard=None):
         if rational_domain is not None:return semantic_subtyping.subset(rational_domain,domain) is True
         numeric_domain=_bounded_numeric_domain(node,fields,guard,domain)
         if numeric_domain is not None and semantic_subtyping.subset(numeric_domain,domain) is True:return True
+        if node.get('op') in ('radix-match','radix-decode','radix-encode'):
+            d=_radix_domain(node,fields,guard,prove=True)
+            return d is not None and semantic_subtyping.subset(d,domain) is True
         if node.get('op') in ('bytes-equal','bytes-octets','octets-bytes','sequence-slice','sequence-concat'):
             d=_bytes_expression_domain(node,fields,guard,prove=True)
             return d is not None and semantic_subtyping.subset(d,domain) is True
@@ -4592,8 +4644,8 @@ def format_expr(expr, params=(), language='en'):
     if op=='not':return ('否定('+args[0]+')') if language=='ja' else '(not '+args[0]+')'
     if op in ('is-missing','is-undefined','is-present'):
         return op.replace('-','_')+'('+args[0]+')'
-    funcs_en={'sequence-slice':'sequence_slice','sequence-concat':'sequence_concat','bytes-equal':'bytes_equal','bytes-octets':'bytes_octets','octets-bytes':'octets_bytes','result-where':'result_where','all-indices':'all_indices','any-indices':'any_indices','sum-indices':'sum_indices','filter-map-indices':'filter_map_indices','min-indices':'min_indices','max-indices':'max_indices','rational':'rational','floor':'floor','abs':'abs','length':'length','utf16-length':'utf16_length','concat':'concat','to-int':'to_int','set-add':'set_add','set-remove':'set_remove','sequence-at':'sequence_at','record-get':'record_get','sequence-append':'sequence_append','sequence-swap':'sequence_swap','sequence-replace-member':'sequence_replace_member'}
-    funcs_ja={'sequence-slice':'列区間','sequence-concat':'列連結','bytes-equal':'バイト列等値','bytes-octets':'オクテット列','octets-bytes':'バイト列化','result-where':'結果関係','all-indices':'添字全称','any-indices':'添字存在','sum-indices':'添字総和','filter-map-indices':'添字内包','min-indices':'添字最小','max-indices':'添字最大','rational':'有理数','floor':'floor','abs':'abs','length':'長さ','utf16-length':'UTF16長','concat':'連結','to-int':'整数化','set-add':'集合追加','set-remove':'集合削除','sequence-at':'列参照','record-get':'項目参照','sequence-append':'列追加','sequence-swap':'列交換','sequence-replace-member':'列項目更新'}
+    funcs_en={'radix-match':'radix_match','radix-decode':'radix_decode','radix-encode':'radix_encode','sequence-slice':'sequence_slice','sequence-concat':'sequence_concat','bytes-equal':'bytes_equal','bytes-octets':'bytes_octets','octets-bytes':'octets_bytes','result-where':'result_where','all-indices':'all_indices','any-indices':'any_indices','sum-indices':'sum_indices','filter-map-indices':'filter_map_indices','min-indices':'min_indices','max-indices':'max_indices','rational':'rational','floor':'floor','abs':'abs','length':'length','utf16-length':'utf16_length','concat':'concat','to-int':'to_int','set-add':'set_add','set-remove':'set_remove','sequence-at':'sequence_at','record-get':'record_get','sequence-append':'sequence_append','sequence-swap':'sequence_swap','sequence-replace-member':'sequence_replace_member'}
+    funcs_ja={'radix-match':'基数一致','radix-decode':'基数復号','radix-encode':'基数符号化','sequence-slice':'列区間','sequence-concat':'列連結','bytes-equal':'バイト列等値','bytes-octets':'オクテット列','octets-bytes':'バイト列化','result-where':'結果関係','all-indices':'添字全称','any-indices':'添字存在','sum-indices':'添字総和','filter-map-indices':'添字内包','min-indices':'添字最小','max-indices':'添字最大','rational':'有理数','floor':'floor','abs':'abs','length':'長さ','utf16-length':'UTF16長','concat':'連結','to-int':'整数化','set-add':'集合追加','set-remove':'集合削除','sequence-at':'列参照','record-get':'項目参照','sequence-append':'列追加','sequence-swap':'列交換','sequence-replace-member':'列項目更新'}
     if op=='call':return expr['name']+'('+', '.join(args)+')'
     if op in collection_relation.OPERATORS:return op.replace('-','_')+'('+', '.join(args)+')'
     funcs=funcs_ja if language=='ja' else funcs_en
