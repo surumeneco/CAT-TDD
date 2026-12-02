@@ -39,6 +39,14 @@ def candidates(domain, clauses):
         elif t == 'sequence':
             elements = palette(d['element'], depth+1)[:12]
             raw = [[]]
+            # Keep different lengths and structurally diverse witnesses near
+            # the front: a parent record deliberately limits each child palette.
+            # Search limits do not restrict the declared sequence Domain.
+            if elements:
+                for length in range(1, 5):
+                    raw.append([elements[0]]*length)
+                    if length>1 and len(elements)>=length:
+                        raw.append(elements[:length])
             for length in range(1, 5):
                 raw.extend([v]*length for v in elements)
                 # Diverse tuples, including permutations of a shared palette.
@@ -77,6 +85,53 @@ def candidates(domain, clauses):
         return palette(domain)
     except (ValueError, TypeError, KeyError, RecursionError):
         return []
+
+
+def _finite_atom_profiles(atoms,fields):
+    """Exact profiles for independent finite scalar coordinates.
+
+    Restrict only atoms which read one resolved, required direct scalar or
+    required member and compare it to a literal. Correlations with other
+    coordinates/opaque atoms remain overapproximated.
+    """
+    def resolve(d):
+        while d.get('type')=='reference' and d.get('resolved'):d=d['of']
+        return d
+    def domain(term):
+        if set(term)=={'ref'}:
+            f=fields.get(term['ref'],{})
+            if f.get('presence','required')!='required':return None
+            return resolve(f.get('domain',{}))
+        if term.get('op')!='member':return None
+        args=term.get('args',[])
+        if len(args)!=2 or set(args[0])!={'ref'} or set(args[1])!={'literal'}:return None
+        parent=fields.get(args[0]['ref'],{})
+        if parent.get('role')!='input' or parent.get('presence','required')!='required':return None
+        shape=resolve(parent.get('domain',{}))
+        if shape.get('type')!='record' or not shape.get('resolved'):return None
+        matches=[m for m in shape['fields'] if m['id']==args[1]['literal'] and m['presence']=='required']
+        return resolve(matches[0]['domain']) if len(matches)==1 else None
+    groups={}
+    for key,index in atoms.items():
+        node=json.loads(key);op,args=node.get('op'),node.get('args',[])
+        if op not in ('eq','ne') or len(args)!=2:continue
+        for term,constant in (args,args[::-1]):
+            if set(constant)!={'literal'} or type(constant['literal']) not in (str,int,float,bool,type(None)):continue
+            d=domain(term)
+            if not d or d.get('type') not in ('enum','boolean','integer'):continue
+            vals=types.finite_values(d,max_values=128)
+            if not vals or any(type(v) not in (str,int,float,bool,type(None)) for v in vals):continue
+            coordinate=json.dumps(term,sort_keys=True,separators=(',',':'),ensure_ascii=False)
+            group=groups.setdefault(coordinate,(vals,[]))
+            group[1].append((index,op,constant['literal']))
+            break
+    profiles=[]
+    for values,comparisons in groups.values():
+        indices=[i for i,_,_ in comparisons]
+        possible={tuple((type(v) is type(c) and types.same(v,c))==(op=='eq')
+                        for _,op,c in comparisons) for v in values}
+        profiles.append((indices,possible))
+    return profiles
 
 
 def prove(fields, constraints, rules, definitions, total, evaluate, blocked):
@@ -118,7 +173,10 @@ def prove(fields, constraints, rules, definitions, total, evaluate, blocked):
         if len(atoms) > 16:
             return None
         closed = True
+        finite_profiles=_finite_atom_profiles(atoms,fields)
         for row in itertools.product((False, True), repeat=len(atoms)):
+            if any(tuple(row[i] for i in indices) not in possible for indices,possible in finite_profiles):
+                continue
             if all(truth(f, row) for f in forms[:len(constraints)]):
                 if sum(truth(f, row) for f in forms[len(constraints):]) != 1:
                     closed = False

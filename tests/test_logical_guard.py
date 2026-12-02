@@ -71,4 +71,36 @@ class LogicalGuard(unittest.TestCase):
                 except c.Blocked:continue
                 self.assertNotEqual(m['coverage_checks']['submit']['result'],'proved')
 
+    def test_finite_enum_with_unbounded_record_sequence(self):
+        # Separate length strata and enum truth profiles must not be lost
+        # when a required record contains an arbitrary-length sequence.
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td);p,pi,tce,_=fixture(root)
+            pi.write_text(pi.read_text(encoding='utf-8').replace('input.enabled | receive | boolean','input.request | receive | record<vertices:sequence<record<x:integer[-9007199254740991..9007199254740991],z:integer[-9007199254740991..9007199254740991]>>,phase:enum{preview,submit}>'),encoding='utf-8')
+            s='input.request.vertices'
+            def point(i,m):return f'record_get(sequence_at({s},{i}),"{m}")'
+            i='local.i';j=f'((local.i + 1) % length({s}))'
+            cross=f'({point(i,"x")} * {point(j,"z")} - {point(j,"x")} * {point(i,"z")})'
+            area=f'sum_indices({s},"i",0,{cross}) != 0'
+            short=f'length({s}) < 3';long=f'not ({short})'
+            guards=[f'{short} and input.request.phase == "preview"',
+                    f'{short} and input.request.phase == "submit"',
+                    f'{long} and ({area})',f'{long} and not ({area})']
+            prefix=tce.read_text(encoding='utf-8').split('| demo.accept |')[0]
+            tce.write_text(prefix+''.join(f'| demo.r{k} | submit | `{g}` | 1 | `output.accepted = {"true" if k==2 else "false"}` |\n'
+                                       for k,g in enumerate(guards)),encoding='utf-8')
+            m=c.load(p,pi,tce,allow_partial=True)
+            self.assertEqual(m['status'],'confirmed',m['coverage_checks'])
+            self.assertEqual(m['coverage_checks']['submit']['proof_method'],'total-predicate-logic/v1')
+            for name,body in [('Model.json',json.dumps(m)),('Model.md',c.render_model_markdown(m))]:
+                out=root/name;out.write_text(body,encoding='utf-8')
+                self.assertEqual(validate(p,pi,tce,out)['status'],'passed')
+            cases=c.expand_cases(m,c.selection_vectors(m))
+            self.assertEqual(len(cases),4)
+            self.assertTrue(any(case['allowed'][0]['output']['output.accepted'] for case in cases))
+            # A real enum gap must not be hidden by abstract filtering.
+            tce.write_text(tce.read_text(encoding='utf-8').replace('input.request.phase == "submit"','input.request.phase == "preview"'),encoding='utf-8')
+            bad=c.load(p,pi,tce,allow_partial=True,allow_draft=True)
+            self.assertNotEqual(bad['coverage_checks']['submit']['result'],'proved')
+
 if __name__=='__main__':unittest.main()

@@ -1839,8 +1839,22 @@ def _total_index_predicate(expr,fields,guard):
         def exact_numeric(term):
             return (_integer_term_total(term,fields,guard) or
                     _rational_expression_domain(term,fields,guard) in ({'type':'integer'},{'type':'rational'}))
-        return (all(exact_numeric(a) for a in args) or
-                op in ('eq','ne') and all(_total_index_predicate(a,fields,guard) for a in args))
+        def scalar_equality(a,b):
+            if set(b)!={'literal'} or type(b['literal']) not in (str,int,float,bool,type(None)):return False
+            if set(a)=={'ref'}:
+                f=fields.get(a['ref'],{})
+                if f.get('role') not in ('input','state','observation') or f.get('presence','required')!='required':return False
+                d=f.get('domain',{})
+            elif a.get('op')=='member':
+                try:d=_member_domain(a,fields)
+                except Blocked:return False
+            else:return False
+            while d.get('type')=='reference' and d.get('resolved'):d=d['of']
+            return d.get('type')=='string' or (d.get('type')=='enum' and
+                    all(type(v) in (str,int,float,bool,type(None)) for v in d['values']))
+        return (all(exact_numeric(a) for a in args) or op in ('eq','ne') and
+                (all(_total_index_predicate(a,fields,guard) for a in args)
+                 or any(scalar_equality(a,b) for a,b in (args,args[::-1]))))
     return False
 
 
