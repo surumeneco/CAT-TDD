@@ -284,6 +284,13 @@ class TypedDomainRule(unittest.TestCase):
         for expr in ('At([],0)','At([1],-1)','Recip(0)'):
             with self.assertRaises(compiler.Blocked):
                 compiler.eval_expr(compiler.parse_expr_text(expr),{},defs)
+        # A Model must not hide a new condition in a legacy untyped
+        # definition and have the independent display/IR comparison drop it.
+        forged={'id':'Legacy','params':['x'],'body':{'ref':'param.x'},
+                'precondition':{'literal':True}}
+        self.proof({'Legacy':forged},False)
+        with self.assertRaises(compiler.Blocked):
+            conformance._definition_display(forged,'en')
 
     def test_conditional_effect_source_model_and_precondition_tamper(self):
         with tempfile.TemporaryDirectory() as td:

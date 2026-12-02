@@ -27,7 +27,7 @@ def require(test, message):
 
 
 def is_typed(definition):
-    return 'param_domains' in definition or 'result_domain' in definition
+    return any(key in definition for key in ('param_domains', 'result_domain', 'precondition'))
 
 
 def has_call(expr, definitions):
