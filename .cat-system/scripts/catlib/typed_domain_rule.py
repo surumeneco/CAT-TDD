@@ -12,7 +12,7 @@ SCALARS = frozenset(('integer', 'rational', 'boolean'))
 OPS = frozenset(('add', 'sub', 'mul', 'rational', 'div', 'abs', 'floor', 'mod',
                  'eq', 'ne', 'lt', 'le', 'gt', 'ge', 'and', 'or', 'not',
                  'record-get', 'record-value', 'sequence-at', 'length',
-                 'sequence-slice', 'sequence-concat', 'sequence-flatten'))
+                 'sequence-slice', 'sequence-concat', 'partition-offsets','sequence-flatten'))
 BINDERS = frozenset(('sum-indices', 'all-indices', 'any-indices', 'min-indices',
                      'max-indices', 'filter-map-indices'))
 

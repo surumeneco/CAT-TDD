@@ -47,7 +47,7 @@ INT = re.compile(r'^[+-]?(?:0|[1-9][0-9]*)$')
 SAFE_INT = 9007199254740991
 OPS = {'eq','ne','lt','le','gt','ge','and','or','not','add','sub','mul',
        'radix-match','radix-decode','radix-encode',
-       'bytes-equal','bytes-octets','octets-bytes','sequence-slice','sequence-concat','sequence-flatten',
+       'bytes-equal','bytes-octets','octets-bytes','sequence-slice','sequence-concat','partition-offsets','sequence-flatten',
        'div','mod','rational','floor','abs','length','utf16-length','concat','to-int','set-add','set-remove','sequence-at','sequence-append','sequence-swap','sequence-replace-member','record-value','call',
        'is-missing','is-undefined','is-present','member','record-get','filter-by','stable-sort-by','sum-indices','all-indices','any-indices','min-indices','max-indices','filter-map-indices'}
 
@@ -254,7 +254,7 @@ def parse_domain_text(text):
 def _normalize_expr_language(text):
     """Translate language aliases token-wise without modifying quoted strings."""
     aliases={'真':'True','偽':'False','なし':'None','かつ':'and','または':'or',
-             '列平坦化':'sequence_flatten','基数一致':'radix_match','基数復号':'radix_decode','基数符号化':'radix_encode','列区間':'sequence_slice','列連結':'sequence_concat','バイト列等値':'bytes_equal','オクテット列':'bytes_octets','バイト列化':'octets_bytes','有理数':'rational','長さ':'length','UTF16長':'utf16_length','整数化':'to_int','連結':'concat','集合追加':'set_add','集合削除':'set_remove','列参照':'sequence_at','項目参照':'record_get','添字総和':'sum_indices','添字内包':'filter_map_indices','添字最小':'min_indices','添字最大':'max_indices','添字全称':'all_indices','添字存在':'any_indices','結果関係':'result_where','列追加':'sequence_append','列交換':'sequence_swap','列項目更新':'sequence_replace_member','否定':'not_fn'}
+             '区画境界':'partition_offsets','列平坦化':'sequence_flatten','基数一致':'radix_match','基数復号':'radix_decode','基数符号化':'radix_encode','列区間':'sequence_slice','列連結':'sequence_concat','バイト列等値':'bytes_equal','オクテット列':'bytes_octets','バイト列化':'octets_bytes','有理数':'rational','長さ':'length','UTF16長':'utf16_length','整数化':'to_int','連結':'concat','集合追加':'set_add','集合削除':'set_remove','列参照':'sequence_at','項目参照':'record_get','添字総和':'sum_indices','添字内包':'filter_map_indices','添字最小':'min_indices','添字最大':'max_indices','添字全称':'all_indices','添字存在':'any_indices','結果関係':'result_where','列追加':'sequence_append','列交換':'sequence_swap','列項目更新':'sequence_replace_member','否定':'not_fn'}
     try:
         tokens=[]
         for tok in tokenize.generate_tokens(io.StringIO(text).readline):
@@ -279,7 +279,7 @@ def parse_expr_text(text, params=()):
     text=_normalize_expr_language(_unquote_code(text))
     try:root=ast.parse(text,mode='eval').body
     except SyntaxError as exc:raise Blocked('invalid CAT expression '+repr(text)) from exc
-    builtin={'sequence_flatten':'sequence-flatten','radix_match':'radix-match','radix_decode':'radix-decode','radix_encode':'radix-encode','sequence_slice':'sequence-slice','sequence_concat':'sequence-concat','bytes_equal':'bytes-equal','bytes_octets':'bytes-octets','octets_bytes':'octets-bytes','rational':'rational','length':'length','len':'length','utf16_length':'utf16-length','abs':'abs','floor':'floor','to_int':'to-int',
+    builtin={'partition_offsets':'partition-offsets','sequence_flatten':'sequence-flatten','radix_match':'radix-match','radix_decode':'radix-decode','radix_encode':'radix-encode','sequence_slice':'sequence-slice','sequence_concat':'sequence-concat','bytes_equal':'bytes-equal','bytes_octets':'bytes-octets','octets_bytes':'octets-bytes','rational':'rational','length':'length','len':'length','utf16_length':'utf16-length','abs':'abs','floor':'floor','to_int':'to-int',
              'concat':'concat','set_add':'set-add','set_remove':'set-remove','sequence_at':'sequence-at','record_get':'record-get','sequence_append':'sequence-append','sequence_swap':'sequence-swap','sequence_replace_member':'sequence-replace-member','not_fn':'not',
              'is_missing':'is-missing','is_undefined':'is-undefined','is_present':'is-present',
              'filter_by':'filter-by','stable_sort_by':'stable-sort-by','sum_indices':'sum-indices','filter_map_indices':'filter-map-indices','min_indices':'min-indices','max_indices':'max-indices','all_indices':'all-indices','any_indices':'any-indices','result_where':'result-where'}
@@ -760,7 +760,7 @@ def _index_scope(expr,fields):
                 'index binder requires a readable required sequence')
         domain=field['domain']
     else:
-        require(source.get('op') in ('member','record-get','bytes-octets','sequence-slice','sequence-concat','sequence-flatten','filter-map-indices'),'index binder requires a declared or explicitly derived sequence')
+        require(source.get('op') in ('member','record-get','bytes-octets','sequence-slice','sequence-concat','partition-offsets','sequence-flatten','filter-map-indices'),'index binder requires a declared or explicitly derived sequence')
         domain=_bytes_expression_domain(source,fields)
         require(domain is not None,'index binder source Domain unresolved')
     require(domain.get('type')=='sequence' and not _unresolved_domain(domain),'index binder requires a resolved sequence')
@@ -800,7 +800,7 @@ def _index_scope(expr,fields):
 def _index_source_total(source,fields,guard):
     # Prove eager evaluation of a derived source before adding any local
     # index/length premise. Empty results cannot hide a partial source.
-    if source.get('op') in ('record-get','bytes-octets','sequence-slice','sequence-concat','sequence-flatten','filter-map-indices'):
+    if source.get('op') in ('record-get','bytes-octets','sequence-slice','sequence-concat','partition-offsets','sequence-flatten','filter-map-indices'):
         d=_bytes_expression_domain(source,fields,guard,prove=True)
         return d is not None and d.get('type')=='sequence'
     return True  # Existing direct required source checks in _index_scope.
@@ -1105,7 +1105,7 @@ def inspect_expr(expr, fields, definitions, params=(), stack=()):
         d=_radix_domain(expr,fields)
         require(d is not None,'invalid explicit radix grammar or operand type')
         return d['type']
-    if op in ('bytes-equal','bytes-octets','octets-bytes','sequence-slice','sequence-concat','sequence-flatten'):
+    if op in ('bytes-equal','bytes-octets','octets-bytes','sequence-slice','sequence-concat','partition-offsets','sequence-flatten'):
         domain=_bytes_expression_domain(expr,fields)
         require(domain is not None,'explicit bytes operator requires declared typed operands')
         return domain['type']
@@ -1433,6 +1433,18 @@ def eval_expr(expr, env, definitions, params=None):
         require(len(xs)==3 and type(xs[0]) is list and type(xs[1]) is int and type(xs[2]) is int
                 and 0<=xs[1]<=xs[2]<=len(xs[0]),'sequence_slice requires 0 <= start <= end <= length')
         return xs[0][xs[1]:xs[2]]
+    if op=='partition-offsets':
+        require(len(xs)==1 and type(xs[0]) is list and all(type(n) is int for n in xs[0]),
+                'partition_offsets requires an integer sequence')
+        sizes=xs[0]
+        offsets=[0]
+        while offsets[-1]<len(sizes):
+            start=offsets[-1]
+            size=sizes[start]
+            if size<=0 or size>len(sizes)-start:
+                return []
+            offsets.append(start+size)
+        return offsets
     if op=='sequence-flatten':
         require(len(xs)==1 and type(xs[0]) is list and all(type(x) is list for x in xs[0]),'sequence_flatten requires a sequence of sequences')
         return [item for part in xs[0] for item in part]
@@ -1846,7 +1858,7 @@ def _sequence_at_element_domain(expr,fields):
     elif args[0].get('op')=='member':
         try:domain=_member_domain(args[0],fields)
         except Blocked:return None
-    elif args[0].get('op') in ('record-get','bytes-octets','sequence-slice','sequence-concat','sequence-flatten','filter-map-indices'):
+    elif args[0].get('op') in ('record-get','bytes-octets','sequence-slice','sequence-concat','partition-offsets','sequence-flatten','filter-map-indices'):
         domain=_bytes_expression_domain(args[0],fields)
         if domain is None:return None
     else:return None
@@ -1931,7 +1943,7 @@ def _integer_term_total(term,fields,guard):
     if op=='sum-indices':return _sum_indices_domain(term,fields,guard)=={'type':'integer'}
     if op in ('min-indices','max-indices'):return _extreme_indices_domain(term,fields,guard)=={'type':'integer'}
     if op=='length' and len(args)==1:
-        if args[0].get('op') in ('bytes-octets','sequence-slice','sequence-concat','record-get','sequence-flatten','filter-map-indices'):
+        if args[0].get('op') in ('bytes-octets','sequence-slice','sequence-concat','record-get','partition-offsets','sequence-flatten','filter-map-indices'):
             d=_bytes_expression_domain(args[0],fields,guard,prove=True)
             return d is not None and d.get('type')=='sequence'
         if set(args[0])=={'ref'}:
@@ -2026,7 +2038,7 @@ def _derived_map_domain(expr,fields,guard=None,*,prove=False):
             d=scoped[body['ref']]['domain']
         elif body.get('op')=='sequence-at':
             d=_sequence_at_element_domain(body,scoped)
-        elif body.get('op') in ('member','record-get','filter-map-indices','sequence-flatten',
+        elif body.get('op') in ('member','record-get','filter-map-indices','partition-offsets','sequence-flatten',
                                'sequence-slice','sequence-concat','bytes-octets'):
             d=_bytes_expression_domain(body,scoped)
         else:
@@ -2059,6 +2071,13 @@ def _bytes_expression_domain(expr,fields,guard=None,*,prove=False):
     op,args=expr['op'],expr['args']
     if op=='filter-map-indices':
         return _derived_map_domain(expr,fields,guard,prove=prove)
+    if op=='partition-offsets' and len(args)==1:
+        d=_bytes_expression_domain(args[0],fields,guard,prove=prove)
+        if d is None or d.get('type')!='sequence' or _unresolved_domain(d):return None
+        if semantic_subtyping.subset(d['element'],{'type':'integer'}) is not True:return None
+        # At most N strictly increasing steps on a sequence of length N.
+        # Invalid/overshooting steps yield []; empty input yields [0].
+        return {'type':'sequence','element':{'type':'integer','min':0}}
     if op=='sequence-flatten' and len(args)==1:
         d=_bytes_expression_domain(args[0],fields,guard,prove=prove)
         if d is None or d.get('type')!='sequence' or _unresolved_domain(d):return None
@@ -2214,7 +2233,7 @@ def _symbolic_effect_containment(expr, target_domain, fields, guard=None):
     if op in ('radix-match','radix-decode','radix-encode'):
         d=_radix_domain(expr,fields,guard,prove=True)
         return d is not None and semantic_subtyping.subset(d,target_domain) is True
-    if op in ('bytes-equal','bytes-octets','octets-bytes','sequence-slice','sequence-concat','sequence-flatten'):
+    if op in ('bytes-equal','bytes-octets','octets-bytes','sequence-slice','sequence-concat','partition-offsets','sequence-flatten'):
         d=_bytes_expression_domain(expr,fields,guard,prove=True)
         return d is not None and semantic_subtyping.subset(d,target_domain) is True
     if op=='filter-map-indices':return _filter_map_contains(expr,target_domain,fields,guard)
@@ -2281,7 +2300,7 @@ def _symbolic_effect_containment(expr, target_domain, fields, guard=None):
         if node.get('op') in ('radix-match','radix-decode','radix-encode'):
             d=_radix_domain(node,fields,guard,prove=True)
             return d is not None and semantic_subtyping.subset(d,domain) is True
-        if node.get('op') in ('bytes-equal','bytes-octets','octets-bytes','sequence-slice','sequence-concat','sequence-flatten'):
+        if node.get('op') in ('bytes-equal','bytes-octets','octets-bytes','sequence-slice','sequence-concat','partition-offsets','sequence-flatten'):
             d=_bytes_expression_domain(node,fields,guard,prove=True)
             return d is not None and semantic_subtyping.subset(d,domain) is True
         if node.get('op')=='filter-map-indices':return _filter_map_contains(node,domain,fields,guard)
@@ -4851,8 +4870,8 @@ def format_expr(expr, params=(), language='en'):
     if op=='not':return ('否定('+args[0]+')') if language=='ja' else '(not '+args[0]+')'
     if op in ('is-missing','is-undefined','is-present'):
         return op.replace('-','_')+'('+args[0]+')'
-    funcs_en={'sequence-flatten':'sequence_flatten','radix-match':'radix_match','radix-decode':'radix_decode','radix-encode':'radix_encode','sequence-slice':'sequence_slice','sequence-concat':'sequence_concat','bytes-equal':'bytes_equal','bytes-octets':'bytes_octets','octets-bytes':'octets_bytes','result-where':'result_where','all-indices':'all_indices','any-indices':'any_indices','sum-indices':'sum_indices','filter-map-indices':'filter_map_indices','min-indices':'min_indices','max-indices':'max_indices','rational':'rational','floor':'floor','abs':'abs','length':'length','utf16-length':'utf16_length','concat':'concat','to-int':'to_int','set-add':'set_add','set-remove':'set_remove','sequence-at':'sequence_at','record-get':'record_get','sequence-append':'sequence_append','sequence-swap':'sequence_swap','sequence-replace-member':'sequence_replace_member'}
-    funcs_ja={'sequence-flatten':'列平坦化','radix-match':'基数一致','radix-decode':'基数復号','radix-encode':'基数符号化','sequence-slice':'列区間','sequence-concat':'列連結','bytes-equal':'バイト列等値','bytes-octets':'オクテット列','octets-bytes':'バイト列化','result-where':'結果関係','all-indices':'添字全称','any-indices':'添字存在','sum-indices':'添字総和','filter-map-indices':'添字内包','min-indices':'添字最小','max-indices':'添字最大','rational':'有理数','floor':'floor','abs':'abs','length':'長さ','utf16-length':'UTF16長','concat':'連結','to-int':'整数化','set-add':'集合追加','set-remove':'集合削除','sequence-at':'列参照','record-get':'項目参照','sequence-append':'列追加','sequence-swap':'列交換','sequence-replace-member':'列項目更新'}
+    funcs_en={'partition-offsets':'partition_offsets','sequence-flatten':'sequence_flatten','radix-match':'radix_match','radix-decode':'radix_decode','radix-encode':'radix_encode','sequence-slice':'sequence_slice','sequence-concat':'sequence_concat','bytes-equal':'bytes_equal','bytes-octets':'bytes_octets','octets-bytes':'octets_bytes','result-where':'result_where','all-indices':'all_indices','any-indices':'any_indices','sum-indices':'sum_indices','filter-map-indices':'filter_map_indices','min-indices':'min_indices','max-indices':'max_indices','rational':'rational','floor':'floor','abs':'abs','length':'length','utf16-length':'utf16_length','concat':'concat','to-int':'to_int','set-add':'set_add','set-remove':'set_remove','sequence-at':'sequence_at','record-get':'record_get','sequence-append':'sequence_append','sequence-swap':'sequence_swap','sequence-replace-member':'sequence_replace_member'}
+    funcs_ja={'partition-offsets':'区画境界','sequence-flatten':'列平坦化','radix-match':'基数一致','radix-decode':'基数復号','radix-encode':'基数符号化','sequence-slice':'列区間','sequence-concat':'列連結','bytes-equal':'バイト列等値','bytes-octets':'オクテット列','octets-bytes':'バイト列化','result-where':'結果関係','all-indices':'添字全称','any-indices':'添字存在','sum-indices':'添字総和','filter-map-indices':'添字内包','min-indices':'添字最小','max-indices':'添字最大','rational':'有理数','floor':'floor','abs':'abs','length':'長さ','utf16-length':'UTF16長','concat':'連結','to-int':'整数化','set-add':'集合追加','set-remove':'集合削除','sequence-at':'列参照','record-get':'項目参照','sequence-append':'列追加','sequence-swap':'列交換','sequence-replace-member':'列項目更新'}
     if op=='call':return expr['name']+'('+', '.join(args)+')'
     if op in collection_relation.OPERATORS:return op.replace('-','_')+'('+', '.join(args)+')'
     funcs=funcs_ja if language=='ja' else funcs_en
