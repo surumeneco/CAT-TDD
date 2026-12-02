@@ -27,6 +27,33 @@ class NodeServiceTechnologyTest(unittest.TestCase):
         with patch.dict(os.environ,env,clear=True):checker.disposable_env('isolated_test')
         for k,v in [('NODE_ENV','production'),('HTTP_ACCEPTANCE_DISPOSABLE_DB','0'),('DATABASE_URL','postgres://other.invalid/isolated_test'),('DATABASE_URL','postgres://127.0.0.1/other'),('HTTP_BASE_URL','https://external.invalid')]:
             with patch.dict(os.environ,{**env,k:v},clear=True), self.assertRaises(Blocked):checker.disposable_env('isolated_test')
+    def test_postgres_only_probe_does_not_require_http_environment(self):
+        env={'HTTP_ACCEPTANCE_DISPOSABLE_DB':'1','NODE_ENV':'test',
+             'DATABASE_URL':'postgres://localhost/test_db'}
+        with patch.dict(os.environ,env,clear=True):
+            checker.disposable_env('test_db',require_http=False)
+            with self.assertRaises(Blocked):
+                checker.disposable_env('test_db',require_http=True)
+        for change in ({'HTTP_API_URL':'http://example.com:80'},
+                       {'DATABASE_URL':'postgres://external.test/test_db'}):
+            with patch.dict(os.environ,{**env,**change},clear=True):
+                with self.assertRaises(Blocked):
+                    checker.disposable_env('test_db',require_http=False)
+
+    def test_service_check_name_is_not_a_semantic_constraint(self):
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td);binding_path=root/'binding.json';binding_path.write_text('{}')
+            binding={'schema':checker.SCHEMA,'repository':'r','check':'actual-service-check',
+                     'package':'p','engine_package':'e','postgres':{}}
+            work={'technologies':['Node','PostgreSQL'],'repositories':[{'name':'r','test_paths':[]}],
+                  'checks':[{'id':'actual-service-check','stage':'implementation-conformance','argv':['unknown']}]}
+            with patch.object(checker,'read_json',return_value=binding), patch.object(checker.test_technology,'command_kind',return_value=('unknown','')):
+                result=checker.inspect(root/'Work.json',work,root,binding_path)
+                self.assertTrue(all('must execute scoped' in x['reason'] for x in result))
+                work['checks'][0]['stage']='green'
+                result=checker.inspect(root/'Work.json',work,root,binding_path)
+                self.assertTrue(all('runtime check missing' in x['reason'] for x in result))
+
     def test_missing_or_unscoped_runtime_binding_never_passes(self):
         with tempfile.TemporaryDirectory() as td:
             r=Path(td);p=r/'binding.json';p.write_bytes(json_bytes({'schema':checker.SCHEMA,'repository':'wrong','check':'runtime-check','package':'package.json','engine_package':'package.json','postgres':{}}))

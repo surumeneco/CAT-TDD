@@ -36,7 +36,7 @@ def node_engine(version, requirement):
     return tuple(map(int,actual.groups()))>=tuple(int(x or 0) for x in match.groups())
 
 
-def disposable_env(database):
+def disposable_env(database, *, require_http=True):
     require(os.environ.get('HTTP_ACCEPTANCE_DISPOSABLE_DB')=='1' and os.environ.get('NODE_ENV')=='test',
             'live service probe requires explicitly disposable test environment')
     url=urlsplit(os.environ.get('DATABASE_URL',''))
@@ -44,6 +44,8 @@ def disposable_env(database):
             and unquote(url.path.lstrip('/'))==database and not url.query and not url.fragment,
             'live service probe requires the explicitly bound loopback test database')
     for key in ('HTTP_API_URL','HTTP_BASE_URL'):
+        if not require_http and key not in os.environ:
+            continue
         address=urlsplit(os.environ.get(key,''))
         require(address.scheme=='http' and address.hostname=='127.0.0.1' and address.port is not None
                 and address.path in ('','/') and not address.username and not address.password,
@@ -114,7 +116,7 @@ def inspect(wpath, work, repo, binding_path):
         declared=work['repositories'][0]
         require(len(work['repositories'])==1 and b['repository']==declared['name'],'service technology repository mismatch')
         check=next((x for x in work['checks'] if x['id']==b['check']),None)
-        require(check and check['stage']=='implementation-conformance' and check['id'].startswith('runtime-'), 'runtime check missing')
+        require(check and check['stage']=='implementation-conformance', 'runtime check missing')
         kind,test=test_technology.command_kind(check['argv'])
         require(kind=='node-test' and test in declared.get('test_paths',[]),'runtime check must execute scoped Node test')
         paths={(repo/p).resolve() for p in check.get('input_paths',[])}
@@ -137,7 +139,7 @@ def inspect(wpath, work, repo, binding_path):
                     and isinstance(n['health_fields'],dict) and n['health_fields'] and all(isinstance(x,str) for x in n['health_fields'].values()),'invalid Nest route probe')
             required.add(file(repo,n['module']))
         require(required<=paths,'runtime check does not bind all production/configuration/migration inputs')
-        disposable_env(pg['database'])
+        disposable_env(pg['database'],require_http=probe_nest)
         receipt=wpath.parent/'.cat-flow'/'evidence'/(check['id']+'.json')
         observed=test_technology.checked_receipt(wpath,work,repo,check,receipt)
         manifest=read_json(file(repo,b['package']));lock=read_json(file(repo,'package-lock.json'))
