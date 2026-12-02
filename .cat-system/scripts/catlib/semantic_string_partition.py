@@ -108,9 +108,13 @@ def reference_palette(names,predicates,extra_literals=(),require_pair=True):
     return [*sorted(constants),*fresh]
 
 
-def nullable_string_null_partition(domain, field, predicates):
-    """Required nullable<string>: exact null/non-null Guard classes only."""
-    if domain!={'type':'nullable','of':{'type':'string'}}:return None
+def nullable_null_partition(domain, field, predicates):
+    """Exact null/non-null classes for a required nullable value.
+
+    A concrete, legal non-null representative is required; no content-sensitive
+    predicate or opaque call may observe the collapsed value class.
+    """
+    if domain.get('type')!='nullable':return None
     def check(node):
         if node.get('op')=='call':return False
         if not _reads(node,field):
@@ -121,7 +125,13 @@ def nullable_string_null_partition(domain, field, predicates):
         if node.get('op') in ('and','or','not'):return all(check(a) for a in args)
         return False
     if not any(_reads(p,field) for p in predicates) or not all(check(p) for p in predicates):return None
-    return [None,'']
+    from catlib import semantic_types as typed
+    from catlib.semantic_structural_copy import _example
+    try:
+        witness=_example(domain['of'],empty=True)
+        if witness is None or not typed.contains(domain['of'],witness):return None
+    except (ValueError,TypeError,KeyError,IndexError,RecursionError):return None
+    return [None,witness]
 
 
 def nullable_reference_cells(domains, predicates, presence):

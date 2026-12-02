@@ -3662,10 +3662,10 @@ def load(process_path,pi_path,tce_path,domain_path=None,allow_draft=False,common
                     partition_kinds.add('string')
             if values is None and (field_id not in input_presence
                                    or input_presence[field_id]=='required'):
-                values=semantic_string_partition.nullable_string_null_partition(field['domain'],field_id,predicates)
+                values=semantic_string_partition.nullable_null_partition(field['domain'],field_id,predicates)
                 if values is not None:
                     partition_fields.append(field_id)
-                    partition_kinds.add('nullable_string_null')
+                    partition_kinds.add('nullable_string_null' if field['domain']=={'type':'nullable','of':{'type':'string'}} else 'nullable_null')
             if values is None and (field_id not in input_presence
                                    or input_presence[field_id]=='required'):
                 values=semantic_interval_partition.real_partition_values(field['domain'],field_id,predicates)
@@ -3828,6 +3828,7 @@ def load(process_path,pi_path,tce_path,domain_path=None,allow_draft=False,common
                     else 'string-literal-equality-partition/v1' if partition_kinds=={'string'}
                     else 'string-reference-equality-partition/v1' if partition_kinds=={'string_ref'}
                     else 'nullable-string-null-partition/v1' if partition_kinds=={'nullable_string_null'}
+                    else 'nullable-null-partition/v1' if partition_kinds=={'nullable_null'}
                     else 'nullable-reference-equality-partition/v1' if partition_kinds=={'nullable_ref_equality'}
                     else 'sequence-length-literal-partition/v1' if partition_kinds=={'sequence_length'}
                     else 'sequence-length-finite-index-partition/v1' if partition_kinds=={'sequence_length_finite_index'}
@@ -4505,7 +4506,7 @@ def selection_vectors(model, strategy='rule-witness/v1'):
                 values=semantic_string_partition.string_partition_values(
                     field['domain'],field_id,predicates,allow_unused=True)
             if values is None and (field_id not in presence or presence[field_id]=='required'):
-                values=semantic_string_partition.nullable_string_null_partition(field['domain'],field_id,predicates)
+                values=semantic_string_partition.nullable_null_partition(field['domain'],field_id,predicates)
             if values is None and (field_id not in presence or presence[field_id]=='required'):
                 values=semantic_interval_partition.real_partition_values(field['domain'],field_id,predicates,allow_unused=True)
             if values is None and (field_id not in presence or presence[field_id]=='required'):
