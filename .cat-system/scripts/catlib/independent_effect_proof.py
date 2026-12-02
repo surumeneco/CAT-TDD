@@ -1080,7 +1080,7 @@ def _certifies(rule,write,fields,definitions,presence_map,limit=4096):
         if typed_domain_rule.has_call(expr,definitions):
             scoped={ref:{**field,'presence':presence_map.get(ref,field.get('presence','required'))}
                     if field.get('role')=='input' else field for ref,field in fields.items()}
-            return typed_domain_rule.prove_effect(expr,domain,scoped,definitions,_typed_rule_symbolic,inspect_expr)
+            return typed_domain_rule.prove_effect(expr,domain,scoped,definitions,_typed_rule_symbolic,inspect_expr,rule['when'])
         if expr.get('op')=='result-where':return _finite_result_relation_certifies(rule,write,fields,definitions,presence_map,limit)
         refs=sorted(used_refs(expr,definitions))
         for ref in refs:

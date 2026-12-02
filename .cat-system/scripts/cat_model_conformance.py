@@ -152,8 +152,9 @@ def _definition_display(item, language):
         return (params,body)
     try:typed_domain_rule.signature(item)
     except (ValueError,semantic_types.DomainError) as exc:raise Blocked(str(exc)) from exc
-    return (tuple(name+': '+format_domain(d,language) for name,d in zip(params,item['param_domains'])),
-            body,format_domain(item['result_domain'],language))
+    display=(tuple(name+': '+format_domain(d,language) for name,d in zip(params,item['param_domains'])),
+             body,format_domain(item['result_domain'],language))
+    return display+(format_expr(item['precondition'],item['params'],language),) if 'precondition' in item else display
 
 
 def source_semantics(process_path, pi_path, tce_path, domain_path=None, common_rules=(), domain_specs=(), allow_draft=False):
@@ -895,7 +896,11 @@ def markdown_model(path):
                     else tuple(x.strip() for x in param_text.split(',') if x.strip() and x.strip() != '—'))
         except (ValueError,semantic_types.DomainError) as exc:raise Blocked(str(exc)) from exc
         body=clean_expr(cell(row,'Expression','式'))
-        definitions[ident] = ((params,body,result) if result not in ('','-','—') else (params,body))
+        precondition=row.get('Precondition',row.get('前提条件','')).strip()
+        require(precondition in ('','-','—') or result not in ('','-','—'),
+                'Markdown DomainRule precondition requires typed signature')
+        display=((params,body,result) if result not in ('','-','—') else (params,body))
+        definitions[ident]=display+(clean_expr(precondition),) if precondition not in ('','-','—') else display
 
     rules = {}
     for row in table(text, 'Rules', '規則'):
