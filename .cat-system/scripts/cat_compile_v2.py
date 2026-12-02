@@ -1211,16 +1211,22 @@ def _linear_order_values(fields,names,predicates,presence,definitions):
     return {n:sorted(v) for n,v in values.items()} if all(values.values()) else {}
 
 
+def _copy_semantic_value(value):
+    # Python deepcopy otherwise creates a new object() for a nested
+    # Presence sentinel, losing its identity in record/sequence values.
+    return deepcopy(value,{id(typed.MISSING):typed.MISSING,id(typed.UNDEFINED):typed.UNDEFINED})
+
+
 def eval_expr(expr, env, definitions, params=None):
     if 'literal' in expr:
         _require_finite_literal(expr['literal'])
-        return deepcopy(expr['literal'])
+        return _copy_semantic_value(expr['literal'])
     if 'ref' in expr:
         v=expr['ref']
-        if v.startswith('param.'):return deepcopy((params or {})[v[6:]])
+        if v.startswith('param.'):return _copy_semantic_value((params or {})[v[6:]])
         require(v in env and env[v] is not typed.MISSING and env[v] is not typed.UNDEFINED,
                 'ordinary expression reads missing/undefined field '+v)
-        return deepcopy(env[v])
+        return _copy_semantic_value(env[v])
     op=expr['op']
     if op in ('all-indices','any-indices'):
         source,name,body=expr['args']
@@ -1322,8 +1328,8 @@ def eval_expr(expr, env, definitions, params=None):
         require(len(xs)==2 and isinstance(xs[0],dict) and isinstance(xs[1],str) and xs[1] in xs[0]
                 and xs[0][xs[1]] is not typed.MISSING and xs[0][xs[1]] is not typed.UNDEFINED,
                 'required record member absent')
-        return deepcopy(xs[0][xs[1]])
-    if op=='record-value':return {key:deepcopy(value) for key,value in zip(xs[::2],xs[1::2])}
+        return _copy_semantic_value(xs[0][xs[1]])
+    if op=='record-value':return {key:_copy_semantic_value(value) for key,value in zip(xs[::2],xs[1::2])}
     if op=='call':
         f=definitions[expr['name']];return eval_expr(f['body'],env,definitions,dict(zip(f['params'],xs)))
     try:
@@ -1374,21 +1380,21 @@ def eval_expr(expr, env, definitions, params=None):
         if op=='concat':return ''.join(xs)
         if op=='sequence-at':
             require(len(xs)==2 and isinstance(xs[0],list) and type(xs[1]) is int and 0<=xs[1]<len(xs[0]),'sequence-at requires an in-range integer index')
-            return deepcopy(xs[0][xs[1]])
+            return _copy_semantic_value(xs[0][xs[1]])
         if op=='sequence-append':
             require(isinstance(xs[0],list),'sequence-append expects list')
-            return deepcopy(xs[0]+[xs[1]])
+            return _copy_semantic_value(xs[0]+[xs[1]])
         if op=='sequence-swap':
             require(isinstance(xs[0],list) and all(type(x) is int for x in xs[1:]),'sequence-swap expects list and integer indices')
-            result=deepcopy(xs[0]);i,j=xs[1:]
+            result=_copy_semantic_value(xs[0]);i,j=xs[1:]
             if 0<=i<len(result) and 0<=j<len(result):result[i],result[j]=result[j],result[i]
             return result
         if op=='sequence-replace-member':
             require(isinstance(xs[0],list) and type(xs[1]) is int and type(xs[2]) is str,'sequence-replace-member expects list, integer and member key')
-            result=deepcopy(xs[0]);i,key,value=xs[1:]
+            result=_copy_semantic_value(xs[0]);i,key,value=xs[1:]
             if 0<=i<len(result):
                 require(type(result[i]) is dict and key in result[i],'sequence-replace-member requires existing record member')
-                result[i][key]=deepcopy(value)
+                result[i][key]=_copy_semantic_value(value)
             return result
         if op=='set-add':
             require(isinstance(xs[0],list),'set-add expects list')

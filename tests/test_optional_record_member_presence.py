@@ -27,6 +27,10 @@ class OptionalRecordPresence(unittest.TestCase):
         self.assertTrue(c.eval_expr(g,{'input.request':{'direction':'record','payload':{'x':0,'y':0,'z':0}}},{}))
         self.assertFalse(c.eval_expr(g,{'input.request':{'payload':typed.UNDEFINED}},{}))
         self.assertTrue(c.eval_expr(self.expression(f'is_undefined({P})',f),{'input.request':{'payload':typed.UNDEFINED}},{}))
+        # Ordinary value reads must also retain sentinel identity and reject
+        # undefined even if the parent record is copied by the evaluator.
+        with self.assertRaises(c.Blocked):
+            c.eval_expr(e,{'input.request':{'payload':typed.UNDEFINED}}, {})
         for guard,expected in [(HAS(P),True),(HAS(T),False),('true',False),(HAS(P)+' or true',False)]:
             g=self.expression(guard,f);w={'target':'output.value','expr':e}
             r={'id':'copy','source_artifact':'copy','trigger':'submit','when':g,'allowed':[{'write':[w]}]}
