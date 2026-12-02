@@ -12,7 +12,8 @@ import math
 from catlib import semantic_types as types
 from catlib import semantic_subtyping as subtyping
 from catlib.independent_coverage import _implies_value
-from cat_compile_v2 import Blocked, eval_expr, used_refs
+from cat_compile_v2 import Blocked, eval_expr, used_refs, inspect_expr
+from catlib import typed_domain_rule
 
 
 def _source_input_presence(rule, fields, operations, overrides):
@@ -1069,6 +1070,10 @@ def _certifies(rule,write,fields,definitions,presence_map,limit=4096):
     domain=target.get('domain')
     if not isinstance(domain,dict):return False
     try:
+        if typed_domain_rule.has_call(expr,definitions):
+            scoped={ref:{**field,'presence':presence_map.get(ref,field.get('presence','required'))}
+                    if field.get('role')=='input' else field for ref,field in fields.items()}
+            return typed_domain_rule.prove_effect(expr,domain,scoped,definitions,_symbolic,inspect_expr)
         if expr.get('op')=='result-where':return _finite_result_relation_certifies(rule,write,fields,definitions,presence_map,limit)
         refs=sorted(used_refs(expr,definitions))
         for ref in refs:
