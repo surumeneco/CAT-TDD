@@ -18,6 +18,7 @@ from cat_compile_v2 import Blocked, format_expr, format_domain, read_artifact, _
 from catlib import semantic_rules
 from catlib import decimal_integer
 from catlib import semantic_types
+from catlib import typed_domain_rule
 from catlib import independent_coverage
 from catlib import independent_effect_proof
 from catlib.markdown import parse_frontmatter
@@ -144,6 +145,17 @@ def _projection_inventory(rules,constraints,scopes=()):
     return result
 
 
+def _definition_display(item, language):
+    params=tuple(item['params'])
+    body=format_expr(item['body'],item['params'],language)
+    if not typed_domain_rule.is_typed(item):
+        return (params,body)
+    try:typed_domain_rule.signature(item)
+    except (ValueError,semantic_types.DomainError) as exc:raise Blocked(str(exc)) from exc
+    return (tuple(name+': '+format_domain(d,language) for name,d in zip(params,item['param_domains'])),
+            body,format_domain(item['result_domain'],language))
+
+
 def source_semantics(process_path, pi_path, tce_path, domain_path=None, common_rules=(), domain_specs=(), allow_draft=False):
     pf, p = read_artifact(process_path, 'process', allow_draft)
     pi_paths=list(pi_path) if isinstance(pi_path,(list,tuple)) else [pi_path]
@@ -209,7 +221,14 @@ def source_semantics(process_path, pi_path, tce_path, domain_path=None, common_r
         source_fields={name:{'id':name,'role':role,'domain':domains[name],
                              'presence':presence.get(name,'required')} for name,role in fields.items()}
         defs={d['id']:d for d in domain['definitions']} if domain else {}
+        require(not domain or len(defs)==len(domain['definitions']),'duplicate Source DomainRule')
+        try:typed_domain_rule.verify_definitions(defs,independent_effect_proof._symbolic,inspect_expr)
+        except (ValueError,semantic_types.DomainError) as exc:raise Blocked(str(exc)) from exc
         def bound(expr,target=None):
+            if typed_domain_rule.has_call(expr,defs):
+                require(target is not None and expr.get('op')=='call'
+                        and typed_domain_rule.is_typed(defs.get(expr.get('name'),{})),
+                        'typed DomainRule initially requires direct Effect invocation')
             parents=_source_bind_member_refs(expr,fields,domains,presence)
             def has_binder(node):return node.get('op') in ('sum-indices','all-indices','any-indices','min-indices','max-indices','filter-map-indices') or any(has_binder(a) for a in node.get('args',[]))
             def has_relation(node):return node.get('op')=='result-where' or any(has_relation(a) for a in node.get('args',[]))
@@ -310,10 +329,7 @@ def source_semantics(process_path, pi_path, tce_path, domain_path=None, common_r
     definitions = {}
     if domain:
         for item in domain['definitions']:
-            definitions[item['id']] = (
-                tuple(item['params']),
-                format_expr(item['body'], item['params'], tf.get('language', 'en')),
-            )
+            definitions[item['id']] = _definition_display(item,tf.get('language','en'))
 
     # Effect proof inventory is derived from independent normative TCE/PI/Process
     # reads rather than trusting the submitted JSON TestModel's claimed proofs.
@@ -480,6 +496,7 @@ def source_semantics(process_path, pi_path, tce_path, domain_path=None, common_r
             [{'expr':expr} for _,_,a in pi_docs for expr in a.get('constraints',[])]),
         'constraints': tuple(format_expr(expr, language=tf.get('language', 'en')) for _,_,a in pi_docs for expr in a.get('constraints', [])),
         'definitions': definitions,
+        'typed_definition_ir':[d for d in domain['definitions'] if typed_domain_rule.is_typed(d)] if domain else [],
         'rules': rules,
         'effects': effects,
         'frames': frames,
@@ -867,7 +884,9 @@ def markdown_model(path):
         params = tuple(x.strip() for x in cell(row, 'Parameters', '引数').split(',') if x.strip() and x.strip() != '—')
         ident=cell(row, 'ID')
         require(ident not in definitions, 'duplicate Markdown DomainRule definition')
-        definitions[ident] = (params, clean_expr(cell(row, 'Expression', '式')))
+        result=row.get('Result Domain',row.get('結果Domain','')).strip()
+        body=clean_expr(cell(row,'Expression','式'))
+        definitions[ident] = ((params,body,result) if result not in ('','-','—') else (params,body))
 
     rules = {}
     for row in table(text, 'Rules', '規則'):
@@ -994,9 +1013,9 @@ def json_model(path):
                 effects.add((rule['id'], number, None, None))
             frames.add((rule['id'], number, tuple(sorted(outcome.get('unchanged', []))),
                         tuple(sorted(outcome.get('absent_outputs', [])))))
-    definitions = {item['id']: (tuple(item['params']),
-                   format_expr(item['body'], item['params'], model.get('language', 'en')))
+    definitions = {item['id']: _definition_display(item,model.get('language','en'))
                    for item in model.get('definitions', [])}
+    require(len(definitions)==len(model.get('definitions',[])),'duplicate JSON DomainRule')
     operations = {item['id']: (item['direction'], item.get('trigger'), item.get('peer'))
                   for item in model.get('pi_operations', [])}
     return {
@@ -1044,6 +1063,7 @@ def json_model(path):
              for e in model.get('pi_constraint_scopes',[])),
         'unbound_pi_constraints':model.get('unbound_pi_constraints'),
         'definitions': definitions,
+        'typed_definition_ir':[d for d in model.get('definitions',[]) if typed_domain_rule.is_typed(d)],
         'rules': rules,
         'effects': effects,
         'frames': frames,
@@ -1066,7 +1086,7 @@ def validate(process, pi, tce, model, domain_rule=None,common_rules=(),domain_sp
                    'presence','field_owners','operation_owners','pi_boundaries')
     if Path(model).suffix.lower()=='.json':
         checks += ('process','pi_boundaries','operation_owners','field_owners','operation_presence','observation_availability','normative_rule_inputs','rule_obligations','domains','presence','named_type_definitions','intrinsic_rule_proofs','unverified_rule_ids','unverified_domain_rule_ids','effect_checks','unverified_effect_ids','constraint_scopes','unbound_pi_constraints')
-        checks += ('source_semantic_map','local_coverage_requirements','pi_artifacts','projection_inventory')
+        checks += ('source_semantic_map','local_coverage_requirements','pi_artifacts','projection_inventory','typed_definition_ir')
     if Path(model).suffix.lower()=='.json':
         # These are fixed Compiler proof-scope declarations, not product
         # assumptions a submitting Model can silently strengthen or remove.
@@ -1087,7 +1107,7 @@ def validate(process, pi, tce, model, domain_rule=None,common_rules=(),domain_sp
         # and named type definitions contain typed literal values and must
         # retain scalar identity throughout their nested inventory.
         same=(semantic_types.same(actual.get(key),expected.get(key))
-              if key in ('domains','named_type_definitions','unbound_pi_constraints','projection_inventory')
+              if key in ('domains','named_type_definitions','unbound_pi_constraints','projection_inventory','typed_definition_ir')
               else actual.get(key)==expected.get(key))
         if not same:
             mismatches.append(key)

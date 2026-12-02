@@ -32,6 +32,7 @@ from catlib import semantic_interval_partition
 from catlib import semantic_string_partition
 from catlib import decimal_integer
 from catlib import peer_binding
+from catlib import typed_domain_rule
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -525,9 +526,27 @@ def _readable_spec_v2(path, kind, fm):
         definitions=[]
         for row in _table_any(body,('Definitions','定義')):
             params_text=_cell(row,'Parameters','Params','parameters','params','引数')
-            params=[] if params_text in ('','-','—','none','なし') else [semantic_ident(x.strip(),'DomainRule parameter',False) for x in _split_items(params_text)]
-            definitions.append({'id':semantic_ident(_cell(row,'ID','Id','id'),'DomainRule ID',False),'params':params,
-                                'body':parse_expr_text(_cell(row,'Expression','Body','expression','body','式'),params)})
+            result_text=_cell(row,'Result Domain','結果Domain',required=False)
+            items=[] if params_text in ('','-','—','none','なし') else _split_items(params_text)
+            ident_text=semantic_ident(_cell(row,'ID','Id','id'),'DomainRule ID',False)
+            if result_text not in ('','-','—'):
+                names=[];domains=[]
+                for item in items:
+                    name,sep,declared=item.partition(':')
+                    require(bool(sep) and name.strip().isidentifier() and bool(declared.strip()),
+                            'typed DomainRule parameter requires name: Domain')
+                    names.append(name.strip());domains.append(parse_domain_text(declared.strip()))
+                definition={'id':ident_text,'params':names,'param_domains':domains,
+                            'result_domain':parse_domain_text(result_text),
+                            'body':parse_expr_text(_cell(row,'Expression','Body','expression','body','式'),names)}
+                try:typed_domain_rule.signature(definition)
+                except (ValueError,typed.DomainError) as exc:raise Blocked(str(exc)) from exc
+                require(parse_expr_text(ident_text+'()').get('op')=='call','typed DomainRule ID collides with builtin')
+            else:
+                names=[semantic_ident(x.strip(),'DomainRule parameter',False) for x in items]
+                definition={'id':ident_text,'params':names,
+                            'body':parse_expr_text(_cell(row,'Expression','Body','expression','body','式'),names)}
+            definitions.append(definition)
         return {'schema':S,'kind':kind,'process':process,'definitions':definitions}
     raise Blocked('markdown-v2 deterministic compiler unsupported for kind '+kind)
 
@@ -1117,6 +1136,8 @@ def inspect_expr(expr, fields, definitions, params=(), stack=()):
     if op=='call':
         check_keys(expr,['op','name','args'],where='domain-rule invocation')
         name=expr['name']; require(name in definitions,'unknown DomainRule '+str(name))
+        require(not typed_domain_rule.is_typed(definitions[name]),
+                'typed DomainRule initially requires direct Effect invocation')
         require(not any(ref in fields and typed.has_semantic_domain(fields[ref]['domain'])
                         for ref in used_refs(expr,definitions)),
                 'typed JSON/instant expression requires explicit domain binding')
@@ -1433,7 +1454,11 @@ def eval_expr(expr, env, definitions, params=None):
         return _copy_semantic_value(xs[0][xs[1]])
     if op=='record-value':return {key:_copy_semantic_value(value) for key,value in zip(xs[::2],xs[1::2])}
     if op=='call':
-        f=definitions[expr['name']];return eval_expr(f['body'],env,definitions,dict(zip(f['params'],xs)))
+        f=definitions[expr['name']]
+        if typed_domain_rule.is_typed(f):
+            try:return typed_domain_rule.evaluate(expr['name'],xs,definitions,eval_expr)
+            except (ValueError,typed.DomainError) as exc:raise Blocked(str(exc)) from exc
+        return eval_expr(f['body'],env,definitions,dict(zip(f['params'],xs)))
     try:
         if op=='rational':
             require(len(xs)==2 and all(type(x) is int for x in xs) and xs[1]!=0,'rational requires two integers and nonzero denominator')
@@ -1535,7 +1560,10 @@ def used_refs(expr, definitions, result=None, stack=()):
         for a in expr['args']:used_refs(a,definitions,result,stack)
         if expr['op']=='call':
             n=expr['name'];require(n not in stack,'recursive definition')
-            used_refs(definitions[n]['body'],definitions,result,stack+(n,))
+            # Typed definitions are closed over their explicitly bound arguments.
+            # Admission checks this before any Source-based proof or evaluation.
+            if not typed_domain_rule.is_typed(definitions[n]):
+                used_refs(definitions[n]['body'],definitions,result,stack+(n,))
     return result
 
 def _unresolved_domain(d):
@@ -2378,6 +2406,15 @@ def _effect_totality_checks(rules, fields, definitions, max_combinations=4096,
                 domain=fields[target]['domain']
                 if _unresolved_domain(domain):
                     checks[ident]={'result':'unproven','reason':'Effect target Domain unresolved'}
+                    continue
+                if typed_domain_rule.has_call(expr,definitions):
+                    try:
+                        proved=typed_domain_rule.prove_effect(expr,domain,fields,definitions,
+                                                             _symbolic_effect_containment,inspect_expr)
+                    except (Blocked,ValueError,typed.DomainError,KeyError,TypeError):
+                        proved=False
+                    checks[ident]=({'result':'proved','proof_method':'typed-domain-rule-scalar/v1'} if proved else
+                                   {'result':'unproven','reason':'typed DomainRule Effect totality or Domain inclusion unproved'})
                     continue
                 if expr.get('op')=='result-where':
                     checks[ident]=_finite_result_relation_check(rule,write,fields,definitions,max_combinations)
@@ -3235,7 +3272,7 @@ def load(process_path,pi_path,tce_path,domain_path=None,allow_draft=False,common
         check_keys(domain,['schema','kind','process','definitions'],where='DomainRule')
         require(isinstance(domain['definitions'],list),'DomainRule definitions required')
         for d in domain['definitions']:
-            check_keys(d,['id','params','body'],where='DomainRule definition')
+            check_keys(d,['id','params','body'],['param_domains','result_domain'] if contract=='markdown-v2' else [],where='DomainRule definition')
             if contract=='markdown-v2':semantic_ident(d['id'],'DomainRule id',False)
             else:ident(d['id'],'DomainRule id')
             require(d['id'] not in definitions,'duplicate DomainRule')
@@ -3243,7 +3280,10 @@ def load(process_path,pi_path,tce_path,domain_path=None,allow_draft=False,common
             for param in d['params']:
                 (semantic_ident(param,'DomainRule param',False) if contract=='markdown-v2' else ident(param,'DomainRule param'))
             unique(d['params'],'DomainRule params');definitions[d['id']]=d
+        try:typed_domain_rule.verify_definitions(definitions,_symbolic_effect_containment,inspect_expr)
+        except (ValueError,typed.DomainError) as exc:raise Blocked(str(exc)) from exc
         for d in definitions.values():
+            if typed_domain_rule.is_typed(d):continue
             require(not _member_parents(d['body']),'record member projections must be bound directly in PI/TCE, not hidden in DomainRule')
             inspect_expr(d['body'],fields,definitions,d['params'])
     for predicate in constraints:
@@ -3310,7 +3350,11 @@ def load(process_path,pi_path,tce_path,domain_path=None,allow_draft=False,common
                                 'only one result relation per Outcome is supported')
                         _result_relation_scope(e['expr'],fields,definitions)
                         targets.append(e['target']);continue
-                    produced=inspect_expr(e['expr'],fields,definitions)
+                    if typed_domain_rule.has_call(e['expr'],definitions):
+                        require(e['expr'].get('op')=='call' and typed_domain_rule.is_typed(definitions.get(e['expr'].get('name'),{})),
+                                'typed DomainRule initially requires direct Effect invocation')
+                        produced=definitions[e['expr']['name']]['result_domain']['type']
+                    else:produced=inspect_expr(e['expr'],fields,definitions)
                     expected=fields[e['target']]['domain']['type']
                     # Direct references preserve their full declared Domain, not only
                     # the top-level type. Python == would equate enum true with 1.
@@ -4918,8 +4962,18 @@ def render_model_markdown(model):
                          +_md(format_expr(binding['expr'],language=lang))+'` | '
                          +_md(reason)+' |')
     if model['definitions']:
-        lines += ['',('## DomainRule定義' if ja else '## DomainRule definitions'),'',('| ID | 引数 | 式 |' if ja else '| ID | Parameters | Expression |'),'| --- | --- | --- |']
-        for d in model['definitions']:lines.append(f"| {_md(d['id'])} | {_md(', '.join(d['params']) or '—')} | `{_md(format_expr(d['body'],d['params'],lang))}` |")
+        typed_rows=any(typed_domain_rule.is_typed(d) for d in model['definitions'])
+        header='| ID | 引数 | 式 |' if ja else '| ID | Parameters | Expression |'
+        if typed_rows:header+=(' 結果Domain |' if ja else ' Result Domain |')
+        lines += ['',('## DomainRule定義' if ja else '## DomainRule definitions'),'',header,
+                  '| --- | --- | --- |'+(' --- |' if typed_rows else '')]
+        for d in model['definitions']:
+            is_typed=typed_domain_rule.is_typed(d)
+            params=([p+': '+format_domain(domain,lang) for p,domain in zip(d['params'],d['param_domains'])]
+                    if is_typed else d['params'])
+            row=f"| {_md(d['id'])} | {_md(', '.join(params) or '—')} | `{_md(format_expr(d['body'],d['params'],lang))}` |"
+            if typed_rows:row+=' '+(_md(format_domain(d['result_domain'],lang)) if is_typed else '—')+' |'
+            lines.append(row)
     lines += ['',('## 網羅要求' if ja else '## Coverage requirement'),'','`'+model.get('coverage_requirement',model.get('coverage_claim','partial'))+'`']
     lines += ['',('## 規則' if ja else '## Rules'),'',('| ID | 出典TCE | 起点 | 条件 |' if ja else '| ID | Source TCE | Trigger | Condition |'),'| --- | --- | --- | --- |']
     for r in model['rules']:lines.append(f"| {_md(r['id'])} | {_md(r.get('source_artifact','—'))} | {_md(r['trigger'])} | `{_md(format_expr(r['when'],language=lang))}` |")
