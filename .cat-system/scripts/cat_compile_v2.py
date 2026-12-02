@@ -749,8 +749,10 @@ def _index_scope(expr,fields):
               and all(type(a['literal']) is int for a in zero['args'])):
             kind='rational'
         else:raise Blocked('sum_indices identity must be 0 or rational(0,1)')
-    forbidden={'call','sum-indices','min-indices','max-indices','result-where','filter-map-indices'}
-    if op in ('sum-indices','min-indices','max-indices'):forbidden.update(('all-indices','any-indices'))
+    # Each nested exact binder receives its own lexical scope and must
+    # prove totality under the enclosing index premises. No new recursion,
+    # computed collection source or arbitrary DomainRule body is admitted.
+    forbidden={'call','result-where','filter-map-indices'}
     def safe_scope(node):
         return (node.get('op') not in forbidden and
                 all(safe_scope(a) for a in node.get('args',[])))

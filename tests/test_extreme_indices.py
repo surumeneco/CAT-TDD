@@ -58,4 +58,45 @@ class ExtremeIndices(unittest.TestCase):
             self.assertEqual(len(expand_cases(m,selection_vectors(m))),2)
             m['rules'][0]['allowed'][0]['write'][0]['expr']['op']='max-indices'
             out=root/'tampered.json';out.write_text(json.dumps(m),encoding='utf-8');self.assertNotEqual(validate(p,pi,tce,out)['status'],'passed')
+    def test_nested_exact_extrema_distinct_sequences(self):
+        other='input.request.other'
+        y=f'record_get(sequence_at({other},local.j),"x")'
+        dx=f'({X} - {y})'
+        inner=f'min_indices({other},"j",{dx} * {dx})'
+        pair=f'min_indices({S},"i",{inner})'
+        both=f'{NONEMPTY} and length({other}) > 0'
+        expr=self.proof(pair,True,both)
+        env={'input.request':{'vertices':[{'x':Fraction(v)} for v in (0,4,9)],
+                              'other':[{'x':Fraction(v)} for v in (2,10)]}}
+        self.assertEqual(used_refs(expr,{}),{'input.request'})
+        self.assertEqual(eval_expr(expr,env,{}),Fraction(1))
+        for guard in (NONEMPTY, f'length({other}) > 0', f'{NONEMPTY} or length({other}) > 0'):
+            self.proof(pair,False,guard)
+        # Even an outer nonempty sequence cannot prove an unrelated inner source.
+        self.proof(pair.replace(f'sequence_at({other},local.j)',f'sequence_at({S},local.j)'),False,both)
+        for invalid in (pair.replace('"j"','"i"'),pair.replace('local.j','local.free')):
+            f=fixture_fields.ModuloSequenceIndex().fields()
+            e=parse_expr_text(invalid);_bind_member_refs(e,f)
+            with self.assertRaises(Blocked):inspect_expr(e,f,{})
+        # An empty outer sum is total, and a nested same-source extremum is
+        # nonempty precisely on the outer iterations that actually execute.
+        total=f'sum_indices({S},"i",rational(0,1),min_indices({S},"j",{X}+record_get(sequence_at({S},local.j),"x")))'
+        expr=self.proof(total,True,'true')
+        self.assertEqual(eval_expr(expr,{'input.request':{'vertices':[]}},{}),Fraction(0))
+        self.assertEqual(eval_expr(expr,env,{}),Fraction(13))
+
+    def test_nested_extrema_model_and_vectors(self):
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td);p,pi,tce=fixture_source.SequenceMemberProjection().source(root)
+            pi.write_text(pi.read_text(encoding='utf-8').replace('output.accepted | send | record<x:rational,z:rational>','output.accepted | send | rational'),encoding='utf-8')
+            dx=f'({X} - record_get(sequence_at({S},local.j),"x"))'
+            expr=f'max_indices({S},"i",max_indices({S},"j",{dx}*{dx}))'
+            tce.write_text(tce.read_text(encoding='utf-8').replace('sequence_at(input.request.vertices, 0)',expr).replace('{"x":rational(0,1),"z":rational(0,1)}','rational(0,1)'),encoding='utf-8')
+            m=load(p,pi,tce,allow_partial=True)
+            self.assertEqual(m['status'],'confirmed',m.get('unverified_effect_ids'))
+            for name,body in [('Model.json',json.dumps(m)),('Model.md',render_model_markdown(m))]:
+                out=root/name;out.write_text(body,encoding='utf-8')
+                self.assertEqual(validate(p,pi,tce,out)['status'],'passed')
+            self.assertEqual(len(expand_cases(m,selection_vectors(m))),2)
+
 if __name__=='__main__':unittest.main()
