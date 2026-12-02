@@ -3286,7 +3286,7 @@ def load(process_path,pi_path,tce_path,domain_path=None,allow_draft=False,common
         check_keys(domain,['schema','kind','process','definitions'],where='DomainRule')
         require(isinstance(domain['definitions'],list),'DomainRule definitions required')
         for d in domain['definitions']:
-            check_keys(d,['id','params','body'],['param_domains','result_domain'] if contract=='markdown-v2' else [],where='DomainRule definition')
+            check_keys(d,['id','params','body'],['param_domains','result_domain','precondition'] if contract=='markdown-v2' else [],where='DomainRule definition')
             if contract=='markdown-v2':semantic_ident(d['id'],'DomainRule id',False)
             else:ident(d['id'],'DomainRule id')
             require(d['id'] not in definitions,'duplicate DomainRule')
