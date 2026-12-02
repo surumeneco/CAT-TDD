@@ -270,7 +270,7 @@ def contains(d,value):
         return isinstance(value,(bytes,bytearray)) or (isinstance(value,list) and all(type(v) is int and 0<=v<=255 for v in value))
     if t in ('set','sequence'):
         if not isinstance(value,list):return False
-        if t=='set' and not (has_semantic_domain(d['element']) or has_set_domain(d['element'])) and len({_signature(v) for v in value})!=len(value):return False
+        if t=='set' and not (has_semantic_domain(d['element']) or has_set_domain(d['element']) or _has_domain(d['element'],{'bytes'})) and len({_signature(v) for v in value})!=len(value):return False
         unknown=None
         for element in value:
             try:
@@ -278,7 +278,7 @@ def contains(d,value):
             except DomainError as exc:
                 unknown=exc
         if unknown is not None:raise unknown
-        if t=='set' and (has_semantic_domain(d['element']) or has_set_domain(d['element'])):
+        if t=='set' and (has_semantic_domain(d['element']) or has_set_domain(d['element']) or _has_domain(d['element'],{'bytes'})):
             for i,item in enumerate(value):
                 if any(same_in_domain(d['element'],item,other) for other in value[:i]):return False
         return True
