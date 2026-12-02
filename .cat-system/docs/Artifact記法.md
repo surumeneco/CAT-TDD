@@ -367,6 +367,10 @@ Effectの `target = expression` は命令ではない。左辺が最終的に成
 | 集合追加 | `set_add(s, x)` | `集合追加(s, x)` |
 | 集合削除 | `set_remove(s, x)` | `集合削除(s, x)` |
 | レコード値 | `{"id": input.id, "name": ""}` | `{"id": 入力.ID, "name": ""}` |
+| bytes型等値 | `bytes_equal(a,b)` | `バイト列等値(a,b)` |
+| bytes・オクテット列の明示変換 | `bytes_octets(b)` / `octets_bytes(s)` | `オクテット列(b)` / `バイト列化(s)` |
+| 固定幅基数コード | `radix_match(text,alphabet,aliases,width,prefix)` / `radix_decode(text,alphabet,aliases,width,prefix)` / `radix_encode(n,alphabet,width,prefix)` | `基数一致` / `基数復号` / `基数符号化` |
+| 半開区間・列連結・一段平坦化 | `sequence_slice(s,start,end)` / `sequence_concat(a,b,...)` / `sequence_flatten(s)` | `列区間` / `列連結` / `列平坦化` |
 | 列要素参照 | `sequence_at(s, i)` | `列参照(s, i)` |
 | record項目参照 | `record_get(r, "key")` | `項目参照(r, "key")` |
 | 有限添字総和 | `sum_indices(s, "i", zero, expression)` | `添字総和(s, "i", zero, expression)` |
@@ -387,13 +391,13 @@ Effectの `target = expression` は命令ではない。左辺が最終的に成
 
 レコード値のkeyは重複のない文字列literalとし、宣言済み閉じたrecordの必須・任意・不在・undefinedを区別する。値にliteral、直接参照等の仕様式を置ける。
 
-列要素参照は宣言済みの列sの0始まり整数位置iの要素値を返す。`0 <= i` かつ `i < length(s)` が成立する場合に限り定義され、範囲外の値をnull・末尾・既定値等に読み替えない。Guard/Domainによる全域性と要素Domainの包含を別々に検査する。現行の型検査対象は直接列参照またはrequired recordの一段の列memberと、整数literal・直接整数参照・required recordの一段の整数memberであり、動的添字を含むGuardの一般閉包証明や任意の式に対する射影は別能力である。
+列要素参照は宣言済みの列sの0始まり整数位置iの要素値を返す。`0 <= i` かつ `i < length(s)` が成立する場合に限り定義され、範囲外の値をnull・末尾・既定値等に読み替えない。Guard/Domainによる全域性と要素Domainの包含を別々に検査する。現行fragmentは直接の必須列・必須recordの列memberと、`record_get`、`bytes_octets`、区間射影、連結、対応する内包、平坦化による型付き派生列を扱う。算出整数添字は添字式自体の全域性と同一sourceの範囲を別々に証明する。別の列から読んだ添字を使う場合も、その読取元の安全性を先に証明する。任意の式・Guardの一般閉包証明は含めない。
 
 整数剰余 `a % b` は整数a、正の整数bに対する数学的な非負剰余（`0 <= a % b < b`）を返す。負のaでも同じ範囲となる。bが0または負のときは未定義であり、Guard/Domainから正であることを証明する。`sequence_at(s, i % length(s))` はs自身が非空であることを証明した場合の明示的な巡回添字で、通常の列要素参照の範囲外動作を変更しない。
 
-`record_get(r, "key")` は解決済みrecord値の宣言済みrequired項目を参照する。rはrequired PI入力record、`sequence_at` のrecord結果、又は別の `record_get` のrecord結果とし、keyは文字列literalに限る。元の列参照の添字有効性を含む全域性を保持し、optional・absent・undefined・未宣言項目を補完しない。現行の対応結果Domainはinteger/real/rational/boolean/string/record/sequenceに限定する。既存の一段のドット記法とwire形式は変更しない。複合射影を含むGuardの一般的な閉包は別能力である。
+`record_get(r, "key")` は解決済みrecord値の宣言済み項目を参照する。rはrequired PI入力record、`sequence_at` のrecord結果、又は別の `record_get` のrecord結果とし、keyは文字列literalに限る。必須PI入力recordの直接optional項目は同じ式への真 `is_present(record_get(r,"key"))` の含意がある場合のみ全域な値読取として扱う。`is_missing`／`is_undefined`／`is_present` はこの直接項目のPresenceを値読取なしで判定できる。元の列参照の添字有効性を含む全域性を保持し、optional・absent・undefined・未宣言項目を補完しない。現行の対応結果Domainはinteger/real/rational/boolean/string/record/sequence/bytes等の実装済み射影fragmentに限定する。既存の一段のドット記法とwire形式は変更しない。複合射影を含むGuardの一般的な閉包は別能力である。
 
-`sum_indices(s, "i", zero, expression)` は列sの全添字 `0 <= local.i < length(s)` における式の値の数学的総和を表す。局所名は単純identifierの文字列literalで、`local.i` は本体の内部だけで束縛される。既存のFieldとの衝突、入れ子の束縛、DomainRule呼出は現行fragmentでは認めない。sは直接参照する解決済みrequired列又はrequired recordの一段の列memberとする。zeroは厳密整数 `0` または有理数 `rational(0,1)` で、本体は同じ厳密型を返す。空列の結果はその加法単位元。4引数では全反復で本体の全域性を要求する。5引数では同じ局所添字で全反復のboolean predicateを評価し、真の場合だけ本体を評価・加算する。predicateの全域性とその成立時の本体全域性を独立に要求し、対象が空（空列又は全件不成立）なら型付きzeroを返す。predicateには異名の有限量化を含められるが、本体の入れ子束縛は現行fragment外である。製品の反復順序・アルゴリズムや列長上限は指定しない。総和に対する一般の入れ子・Guard証明とは区別する。
+`sum_indices(s, "i", zero, expression)` は列sの全添字 `0 <= local.i < length(s)` における式の値の数学的総和を表す。局所名は単純identifierの文字列literalで、`local.i` は本体の内部だけで束縛される。既存のField・外側束縛との同名衝突、未束縛参照、任意DomainRule呼出は認めない。異なる名前の有限添字集約・量化・対応する派生列の合成は可とし、元Guardで全域なsource式から局所有効添字を導く。zeroは厳密整数 `0` または有理数 `rational(0,1)` で、本体は同じ厳密型を返す。空列の結果はその加法単位元。4引数では全反復で本体の全域性を要求する。5引数では同じ局所添字で全反復のboolean predicateを評価し、真の場合だけ本体を評価・加算する。predicateの全域性とその成立時の本体全域性を独立に要求し、対象が空（空列又は全件不成立）なら型付きzeroを返す。predicate・本体はそれぞれ既存の型・全域性fragment内で異名の入れ子の有限集約や量化を含められる。製品の反復順序・アルゴリズムや列長上限は指定しない。総和に対する一般の入れ子・Guard証明とは区別する。
 
 `min_indices(s, "i", expression)`／`max_indices(s, "i", expression)` は同じ局所有効添字範囲における厳密整数又は厳密有理数の最小値／最大値を表す。sが非空であることを元のGuard/Domainから証明し、全有効添字について本体の全域性と同一厳密型を確認する。空列での既定値は導入しない。現行fragmentでは総和と同じ列参照・局所名・本体の制限を適用する。製品の反復順序・探索アルゴリズムは指定しない。
 
@@ -401,9 +405,15 @@ Effectの `target = expression` は命令ではない。左辺が最終的に成
 
 4引数の構成的結果関係では `witness` は存在証明用の式であり、結果の固定値でも製品の計算方法でもない。現行の限定fragmentは非有限の非書式付き `string` 候補Domain、文字列literal又はrequiredな非書式付き文字列Fieldを項とする等値・不等値、boolean定数・論理結合を対象とし、局所結果変数は述語内に限る。全有効コンテキストについて witness を候補Domainに含むこと及び述語を満たすこと、候補Domain全体が出力先Domainに含まれることを保守的に証明する。未証明の存在や包含を許容しない。`result_where("string", "r", local.r != "forbidden", "ok")` では `"ok"` のみでなく `"forbidden"` 以外の全ての文字列を許容する。非有限結果を有限個の期待値に置換しない。
 
-`all_indices(s, "i", predicate)`／`any_indices(s, "i", predicate)` は同じ有効添字範囲における全称／存在量化である。本体は全有効添字で定義されたboolean式とし、空列の全称は真、存在は偽。異なる局所名での入れ子の量化は可とし、外側の局所名を参照できる。同名の束縛・宣言済みFieldとの衝突・未束縛参照を禁止する。対応する本体はboolean値・安全な射影・厳密整数/有理数の比較・boolean論理式・対応する入れ子の量化。現行fragmentではDomainRule呼出、総和との入れ子、非有限精度を伴う比較の一般証明を扱わない。全域性の証明と、量化結果に依存するGuardの網羅性・排他性・到達性の証明は別である。
+`all_indices(s, "i", predicate)`／`any_indices(s, "i", predicate)` は同じ有効添字範囲における全称／存在量化である。本体は全有効添字で定義されたboolean式とし、空列の全称は真、存在は偽。異なる局所名での入れ子の量化は可とし、外側の局所名を参照できる。同名の束縛・宣言済みFieldとの衝突・未束縛参照を禁止する。対応する本体はboolean値・安全な射影・厳密整数/有理数の比較・boolean論理式・対応する入れ子の量化。対応する厳密総和・最小最大・派生列との入れ子も可とする。現行fragmentでは任意DomainRule呼出、再帰、非有限精度を伴う比較の一般証明を扱わない。全域性の証明と、量化結果に依存するGuardの網羅性・排他性・到達性の証明は別である。
 
-`filter_map_indices(s, "i", predicate, expression)` は列sの有効添字を昇順に対応させ、predicateが真となる添字だけのexpression値を元の添字順で列にする。predicateは全有効添字で定義されたboolean式、expressionはpredicate成立時に全域であり代入先列の要素Domainに含まれる必要がある。空列・選択なしの結果は空列。局所束縛はpredicateとexpressionの内部に限り、predicate内の異名の入れ子量化を許す。製品の反復アルゴリズムを指定しない。
+`filter_map_indices(s, "i", predicate, expression)` は列sの有効添字を昇順に対応させ、predicateが真となる添字だけのexpression値を元の添字順で列にする。predicateは全有効添字で定義されたboolean式、expressionはpredicate成立時に全域であり代入先列の要素Domainに含まれる必要がある。空列・選択なしの結果は空列。局所束縛はpredicateとexpressionの内部に限り、predicate内の異名の量化、選択時bodyの対応する入れ子内包及び全域な派生列の合成を許す。内包を別の列sourceとする場合は要素Domainを導出し、全域性と包含を再確認する。製品の反復アルゴリズムを指定しない。
+
+`sequence_slice(s,start,end)` は0始まり半開区間[start,end)を順序どおり返し、`0 <= start <= end <= length(s)` を証明する。`sequence_concat` は二列以上の順序と多重度を保存し、共通上位要素Domainを必要とする。`sequence_flatten` は `sequence<sequence<T>>` の一段のみを順序・多重度を保って `sequence<T>` にする。空列・空区間は合法だが、未定義sourceや範囲外を暗黙に補正しない。
+
+`bytes_equal` はbytes Domainの値に対する順序付きオクテット同値で、型なし等値やsequenceとの区別は不変。`bytes_octets` は0..255整数列への明示射影、`octets_bytes` はその要素Domain包含が証明された列からの明示変換。実装carrierや画像形式を強制しない。
+
+固定幅基数コードのmatch/decodeはSourceに指定した接頭辞、桁数、canonical alphabet及び同位置のaliasesでのみ判定する。decodeには同一文法の真match又は合法literalを、encodeには0..base^width-1の整数包含を必要とする。先頭0を保持し、暗黙trim・大小変換・Unicode正規化を行わない。具体的な証明fragmentと容量は機械的変換の該当節を参照。
 
 列末尾追加は既存順序と全要素を保持し、要素xを末尾に1個追加する。列位置交換は0始まりの整数位置i,jが共に範囲内ならその2要素のみを交換し、どちらかが範囲外なら列全体を変更しない。同じ位置の交換も不変。列要素の項目更新は範囲内の位置iにあるrecordの宣言済み必須member一つのみを更新し、範囲外では不変。いずれも元の値を変更せず、新しい列値を表す。IDの一意性、採番、選択位置と業務IDの対応、追加上限等はこの演算の保証ではない。
 
