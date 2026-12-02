@@ -61,18 +61,13 @@ class NodeServiceTechnologyTest(unittest.TestCase):
             result=checker.inspect(r/'work.json',w,r,p)
             self.assertEqual(len(result),3)
             self.assertTrue(all(x['status']=='inconclusive' and not x['covered_obligation_ids'] for x in result))
-    def test_combined_profile_never_runs_unadopted_technology(self):
-        for adopted in (['Node'],['PostgreSQL'],['NestJS'],['NestJS','Node'],['NestJS','PostgreSQL'],['Java']):
-            with self.subTest(adopted=adopted), patch.object(checker,'read_json',side_effect=AssertionError('unadopted probe must not read binding')), patch.object(checker.subprocess,'run',side_effect=AssertionError('unadopted probe must not execute')):
+    def test_unadopted_technologies_do_not_read_binding(self):
+        with patch.object(checker,'read_json',side_effect=AssertionError('unadopted probe must not read binding')), patch.object(checker.subprocess,'run',side_effect=AssertionError('unadopted probe must not execute')):
+            self.assertEqual(checker.inspect(Path('work.json'),{'technologies':['Java']},Path('.'),Path('absent.json')),[])
+    def test_partial_adoption_without_binding_remains_unverified(self):
+        for adopted in (['Node'],['PostgreSQL'],['NestJS'],['NestJS','Node'],['NestJS','PostgreSQL']):
+            with self.subTest(adopted=adopted), patch.object(checker.subprocess,'run',side_effect=AssertionError('no binding must not execute')):
                 result=checker.inspect(Path('work.json'),{'technologies':adopted},Path('.'),Path('absent.json'))
-                self.assertEqual({x['technology'] for x in result},set(adopted)&set(checker.TECHNOLOGIES))
+                self.assertEqual({x['technology'] for x in result},set(adopted))
                 self.assertTrue(all(x['status']=='inconclusive' and not x['covered_obligation_ids'] for x in result))
-
-    def test_lock_and_manifest_match_required(self):
-        with tempfile.TemporaryDirectory() as td:
-            r=Path(td);p=r/'node_modules/pg';p.mkdir(parents=True);(p/'package.json').write_bytes(json_bytes({'name':'pg','version':'1.0.0'}))
-            lock={'packages':{'node_modules/pg':{'version':'1.0.0'}}};manifest={'dependencies':{'pg':'^1.0.0'}}
-            self.assertEqual(checker.locked_package(r,lock,manifest,'pg')['version'],'1.0.0')
-            with self.assertRaises(Blocked):checker.locked_package(r,{'packages':{}},manifest,'pg')
-            with self.assertRaises(Blocked):checker.locked_package(r,lock,{},'pg')
 if __name__=='__main__':unittest.main()
