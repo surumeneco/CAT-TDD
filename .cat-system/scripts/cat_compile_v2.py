@@ -739,8 +739,9 @@ def _index_scope(expr,fields):
                 'index binder requires a readable required sequence')
         domain=field['domain']
     else:
-        require(source.get('op')=='member','index binder requires a direct sequence or required record member')
-        domain=_member_domain(source,fields)
+        require(source.get('op') in ('member','record-get','bytes-octets','sequence-slice','sequence-concat'),'index binder requires a declared or explicitly derived sequence')
+        domain=_bytes_expression_domain(source,fields)
+        require(domain is not None,'index binder source Domain unresolved')
     require(domain.get('type')=='sequence' and not _unresolved_domain(domain),'index binder requires a resolved sequence')
     kind='boolean'
     if op=='sum-indices':
@@ -753,7 +754,8 @@ def _index_scope(expr,fields):
         else:raise Blocked('sum_indices identity must be 0 or rational(0,1)')
     # Each nested exact binder receives its own lexical scope and must
     # prove totality under the enclosing index premises. No new recursion,
-    # computed collection source or arbitrary DomainRule body is admitted.
+    # arbitrary DomainRule body is admitted. Computed sequence sources
+    # must prove totality before entering the binder.
     forbidden={'call','result-where','filter-map-indices'}
     def safe_scope(node):
         return (node.get('op') not in forbidden and
@@ -774,10 +776,20 @@ def _index_scope(expr,fields):
     return kind,body,scoped,local_guard
 
 
+def _index_source_total(source,fields,guard):
+    # Prove eager evaluation of a derived source before adding any local
+    # index/length premise. Empty results cannot hide a partial source.
+    if source.get('op') in ('record-get','bytes-octets','sequence-slice','sequence-concat'):
+        d=_bytes_expression_domain(source,fields,guard,prove=True)
+        return d is not None and d.get('type')=='sequence'
+    return True  # Existing direct required source checks in _index_scope.
+
+
 def _sum_indices_domain(expr,fields,guard):
     if expr.get('op')!='sum-indices':return None
     try:
         kind,body,scoped,local_guard=_index_scope(expr,fields)
+        if not _index_source_total(expr['args'][0],fields,guard):return None
         if inspect_expr(body,scoped,{})!=kind:return None
         active={'op':'and','args':[guard or {'literal':True},local_guard]}
         if len(expr['args'])==5:
@@ -796,6 +808,7 @@ def _extreme_indices_domain(expr,fields,guard):
     if expr.get('op') not in ('min-indices','max-indices'):return None
     try:
         kind,body,scoped,local_guard=_index_scope(expr,fields)
+        if not _index_source_total(expr['args'][0],fields,guard):return None
         # An extremum exists only for a nonempty finite sequence. Do not use
         # the local binder's nonempty premise to prove outer nonemptiness.
         if _sequence_at_proved_domain({'op':'sequence-at','args':[expr['args'][0],{'literal':0}]},fields,guard) is None:return None
@@ -823,6 +836,7 @@ def _filter_map_scope(expr,fields):
 def _filter_map_contains(expr,target,fields,guard):
     try:
         predicate,body,scoped,local_guard=_filter_map_scope(expr,fields)
+        if not _index_source_total(expr['args'][0],fields,guard):return False
         premise={'op':'and','args':[guard or {'literal':True},local_guard]}
         if not _total_index_predicate(predicate,scoped,premise):return False
         active={'op':'and','args':[premise,predicate]}
@@ -1750,6 +1764,9 @@ def _sequence_at_element_domain(expr,fields):
     elif args[0].get('op')=='member':
         try:domain=_member_domain(args[0],fields)
         except Blocked:return None
+    elif args[0].get('op') in ('record-get','bytes-octets','sequence-slice','sequence-concat'):
+        domain=_bytes_expression_domain(args[0],fields)
+        if domain is None:return None
     else:return None
     if domain.get('type')!='sequence' or _unresolved_domain(domain):return None
     idx=args[1]
@@ -1772,6 +1789,7 @@ def _sequence_at_proved_domain(expr,fields,guard):
     element=_sequence_at_element_domain(expr,fields)
     if element is None:return None
     owner,index=expr['args'];length={'op':'length','args':[owner]}
+    if not _index_source_total(owner,fields,guard):return None
     if index.get('op')=='mod':
         return element if _modulo_proved_domain(index,fields,guard) is not None else None
     if set(index)=={'literal'}:bounds={'min':index['literal'],'max':index['literal']}
@@ -1993,6 +2011,7 @@ def _quantifier_domain(expr,fields,guard):
     if expr.get('op') not in ('all-indices','any-indices'):return None
     try:
         kind,body,scoped,local_guard=_index_scope(expr,fields)
+        if not _index_source_total(expr['args'][0],fields,guard):return None
         if kind!='boolean' or inspect_expr(body,scoped,{})!='boolean':return None
         premise={'op':'and','args':[guard or {'literal':True},local_guard]}
         return {'type':'boolean'} if _total_index_predicate(body,scoped,premise) else None
