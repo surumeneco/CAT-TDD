@@ -1,5 +1,6 @@
 """J11 finite deterministic partition: exact semantics, not a format parser."""
 import itertools
+from copy import deepcopy
 import json
 import tempfile
 import unittest
@@ -83,7 +84,24 @@ class FinitePartitionOffsets(unittest.TestCase):
             tce.write_text(h+f'| demo.accept | submit | `true` | 1 | `output.accepted = {RAW_E}` |\n',encoding='utf-8')
             model=c.load(p,pi,tce,allow_partial=True)
             self.assertEqual(model['status'],'confirmed',model.get('unverified_effect_ids'))
-            self.assertEqual(len(c.expand_cases(model,c.selection_vectors(model))),1)
+            vectors=c.selection_vectors(model)
+            self.assertEqual(len(c.expand_cases(model,vectors)),1)
+            self.assertTrue(vectors['cases'][0]['input']['input.value'])
+            fields={f['id']:f for f in model['fields']}
+            observed={'input.value'}
+            def witness(m=model,guards=None,presence=None):
+                return c._ordered_effect_witness_values(m,'submit',fields,guards or set(),
+                    observed,presence or {'input.value':'required'}, {})
+            self.assertEqual(witness()['input.value'],[[0]])
+            self.assertEqual(witness(guards={'input.value'}),{})
+            self.assertEqual(witness(presence={'input.value':'optional'}),{})
+            bad=deepcopy(model)
+            for check in bad['effect_checks'].values():check['result']='unproven'
+            self.assertEqual(witness(bad),{})
+            bad=deepcopy(model)
+            bad['rules'][0]['allowed'][0]['write'][0]['expr']=c.parse_expr_text(
+                'partition_offsets(filter_map_indices(bytes_octets(input.value),"i",true,sequence_at(bytes_octets(input.value),local.i+1)))')
+            self.assertEqual(witness(bad),{})
             work={'id':'demo.work','scope':{'process_ids':['demo.process']},
                   'compilation':{'process':p.name,'pi':pi.name,'tce':tce.name,
                                  'allow_partial':True,'allow_draft':False}}
