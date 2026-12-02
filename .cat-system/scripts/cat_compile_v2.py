@@ -1534,6 +1534,25 @@ def _rational_expression_domain(expr, fields, guard):
             op=g.get('op');args=g.get('args',[])
             if op=='and':return any(implies(x) for x in args)
             if op=='or':return bool(args) and all(implies(x) for x in args)
+            if op=='all-indices' and len(args)==3:
+                # Universal elimination at a proved legal index. The
+                # quantified predicate is from a true Guard, not a witness.
+                source,name,body=args
+                if set(name)!={'literal'} or type(name['literal']) is not str:return False
+                bound='local.'+name['literal']
+                def instance(term,index):
+                    if term.get('op') in ('call','all-indices','any-indices','sum-indices','min-indices','max-indices','filter-map-indices','result-where'):
+                        raise ValueError('nested scope in universal instance')
+                    if term=={'ref':bound}:return index
+                    return dict(term,args=[instance(x,index) for x in term['args']]) if 'args' in term else term
+                for local in sorted(used_refs(node,{}) & set(fields)):
+                    if not local.startswith('local.'):continue
+                    index={'ref':local}
+                    try:
+                        if _sequence_at_proved_domain({'op':'sequence-at','args':[source,index]},fields,guard) is None:continue
+                        if implies(instance(body,index)):return True
+                    except (Blocked,KeyError,TypeError,ValueError):continue
+                return False
             if op=='not' and len(args)==1 and args[0].get('op')=='eq':
                 op='ne';args=args[0].get('args',[])
             if op not in ('ne','lt','gt') or len(args)!=2:return False

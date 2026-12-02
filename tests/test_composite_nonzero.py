@@ -39,4 +39,31 @@ class CompositeNonzero(unittest.TestCase):
         self.proof(f'rational(1,1) / {unsafe}',f'{unsafe} != 0',False)
         self.proof(f'rational(1,1) / {unsafe}',f'length({S}) > 0 and {unsafe} != 0',True)
 
+    def test_universal_edge_denominator_at_proved_local_index(self):
+        from catlib import semantic_types as typed
+        f=fixture_fields.ModuloSequenceIndex().fields()
+        f['input.request']['domain']=typed.parse('record<vertices:sequence<record<x:integer,z:integer>>,other:sequence<record<x:integer,z:integer>>>')
+        def norm(source,i):
+            parts=[]
+            for m in ('x','z'):
+                a=f'record_get(sequence_at({source},local.{i}),"{m}")'
+                b=f'record_get(sequence_at({source},(local.{i}+1)%length({source})),"{m}")'
+                d=f'({b}-{a})'
+                parts.append(f'{d}*{d}')
+            return '('+'+'.join(parts)+')'
+        term=norm(S,'i');predicate=norm(S,'e')
+        e=f'min_indices({S},"i",rational(1,{term}))'
+        valid=f'length({S})>0 and all_indices({S},"e",{predicate}>0)'
+        expr=self.proof(e,valid,True,f)
+        env={'input.request':{'vertices':[{'x':0,'z':0},{'x':3,'z':0},{'x':3,'z':4}]}}
+        self.assertEqual(eval_expr(expr,env,{}),Fraction(1,25))
+        for guard in (f'length({S})>0',valid.replace('all_indices','any_indices'),
+                      valid.replace(f'{predicate}>0',f'{predicate}>=0'),
+                      valid.replace(f'all_indices({S}', 'all_indices(input.request.other'),
+                      f'length({S})>0 and (all_indices({S},"e",{predicate}>0) or true)'):
+            self.proof(e,guard,False,f)
+        # Nonempty and true universal do not certify an unrelated local index.
+        self.proof(e.replace(f'min_indices({S}', 'min_indices(input.request.other'),
+                   valid+' and length(input.request.other)>0',False,f)
+
 if __name__=='__main__':unittest.main()
