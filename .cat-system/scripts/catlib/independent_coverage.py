@@ -954,6 +954,20 @@ def audit(process,pi_docs,tces,roles,domains,domain_rule=None,state_invariants=N
             names.update(used_refs(clause,definitions))
         dimensions=[];possible=True;partition_fields=[];partition_kinds=set()
         clauses=[*constraints,*(r['when'] for r in applicable)]
+        from catlib import typed_domain_rule
+        from catlib.independent_effect_proof import _index_predicate, _typed_rule_symbolic
+        from cat_compile_v2 import inspect_expr
+        def total_guard(expr,scope,guard):
+            if not typed_domain_rule.has_call(expr,definitions):return _index_predicate(expr,scope,guard)
+            try:return typed_domain_rule.prove_predicate(expr,scope,definitions,_typed_rule_symbolic,inspect_expr)
+            except (Blocked,ValueError,types.DomainError,KeyError,TypeError):return False
+        guard_fields={n:{'id':n,'role':roles.get(n),'domain':domains[n],
+                         'presence':current_presence(n) if n in inputs else 'required'}
+                      for n in names if n in domains}
+        if any(typed_domain_rule.has_call(expr,definitions) and not total_guard(expr,guard_fields,{'literal':True})
+               for expr in clauses):
+            result[ident]={'result':'unproven','unreachable_rules':sorted(r['id'] for r in applicable)}
+            continue
         projected=_independent_record_cells(names,domains,roles,inputs,current_presence,clauses,definitions)
         integer_pair=_independent_integer_pair_values(names,domains,inputs,current_presence,clauses,definitions)
         integer_range=({} if integer_pair else _independent_integer_range_values(
@@ -1088,11 +1102,10 @@ def audit(process,pi_docs,tces,roles,domains,domain_rule=None,state_invariants=N
         logic=None
         if not possible and all(n in domains for n in names):
             from catlib import logical_guard
-            from catlib.independent_effect_proof import _index_predicate
             logic=logical_guard.prove(
                 {n:{'id':n,'role':roles.get(n),'domain':domains[n],
                     'presence':current_presence(n) if n in inputs else 'required'} for n in names},
-                constraints,applicable,definitions,_index_predicate,eval_expr,Blocked)
+                constraints,applicable,definitions,total_guard,eval_expr,Blocked)
         if logic is not None:
             receipt=logic
             receipt['excluded_by_pi_constraints']=has_pi_constraints

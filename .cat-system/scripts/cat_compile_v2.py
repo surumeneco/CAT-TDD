@@ -3340,7 +3340,11 @@ def load(process_path,pi_path,tce_path,domain_path=None,allow_draft=False,common
             require(r['trigger'] in {t['id'] for t in p['triggers']},'undeclared trigger '+str(r['trigger']))
             if contract=='markdown-v2':_bind_member_refs(r['when'],fields)
             else:require(not _member_parents(r['when']),'record projection requires markdown-v2 Source')
-            require(inspect_expr(r['when'],fields,definitions)=='boolean','TCE condition must be boolean')
+            if typed_domain_rule.has_call(r['when'],definitions):
+                try:proved=typed_domain_rule.prove_predicate(r['when'],fields,definitions,_typed_rule_symbolic,inspect_expr)
+                except (ValueError,typed.DomainError,KeyError,TypeError):proved=False
+                require(proved,'typed DomainRule Guard totality or Boolean Domain unproved')
+            else:require(inspect_expr(r['when'],fields,definitions)=='boolean','TCE condition must be boolean')
             require(not any(fields[x]['role'] in ('output','action') for x in used_refs(r['when'],definitions)),'Condition reads non-observable output/action')
             require(isinstance(r['allowed'],list) and r['allowed'],'allowed results must be nonempty')
             outcomes=[]
@@ -3557,6 +3561,17 @@ def load(process_path,pi_path,tce_path,domain_path=None,allow_draft=False,common
         partition_fields=[]
         partition_kinds=set()
         predicates=[*scoped_constraints,*(r['when'] for r in rr)]
+        # Never let finite enumeration or abstract Boolean coverage replace
+        # the proof of each typed call on the effective accepted PI cut.
+        def total_guard(expr,scope,guard):
+            if not typed_domain_rule.has_call(expr,definitions):return _total_index_predicate(expr,scope,guard)
+            try:return typed_domain_rule.prove_predicate(expr,scope,definitions,_typed_rule_symbolic,inspect_expr)
+            except (Blocked,ValueError,typed.DomainError,KeyError,TypeError):return False
+        guard_fields={n:{**fields[n],'presence':input_presence.get(n,'required')} for n in ordered}
+        if any(typed_domain_rule.has_call(expr,definitions) and not total_guard(expr,guard_fields,{'literal':True})
+               for expr in predicates):
+            per_trigger[trigger]={'result':'unproven','reason':'typed DomainRule Guard call unproved on accepted Operation','guard_refs':ordered}
+            continue
         projected=_record_projection_values(fields,ordered,predicates,input_presence,definitions,guard_only=True)
         integer_pair=_integer_reference_equality_values(
             fields,ordered,predicates,input_presence,definitions)
@@ -3682,7 +3697,7 @@ def load(process_path,pi_path,tce_path,domain_path=None,allow_draft=False,common
             from catlib import logical_guard
             logic=logical_guard.prove(
                 {n:{**fields[n],'presence':input_presence.get(n,'required')} for n in ordered},
-                scoped_constraints,rr,definitions,_total_index_predicate,eval_expr,Blocked)
+                scoped_constraints,rr,definitions,total_guard,eval_expr,Blocked)
             if logic is not None:
                 logic['excluded_by_pi_constraints']=has_pi_constraints
                 if guard_invariants:logic['guard_invariant_rule_ids']=sorted(guard_invariants)

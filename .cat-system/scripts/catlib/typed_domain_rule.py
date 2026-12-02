@@ -237,6 +237,25 @@ def verify_definitions(definitions, symbolic, inspect):
     return verified
 
 
+def prove_predicate(expr, fields, definitions, symbolic, inspect):
+    """Total Boolean expression over required typed Source arguments.
+
+    This proves totality only, not a truth value, coverage, or reachability.
+    Guard calls currently require argument validity without any Guard
+    assumption. Coverage must evaluate the original AST, not this abstraction.
+    """
+    verified = verify_definitions(definitions, symbolic, inspect)
+    readable = {ref: field for ref, field in fields.items()
+                if field.get('role') in ('input', 'state', 'observation')
+                and field.get('presence', 'required') == 'required'
+                and supported(field.get('domain'))}
+    proof_fields = dict(readable)
+    body = _normalize(expr, proof_fields, {ref: ref for ref in readable}, definitions,
+                      lambda name: require(name in verified, 'unproved typed DomainRule'),
+                      symbolic, inspect, {})
+    return _contains(body, {'type': 'boolean'}, proof_fields, symbolic, inspect)
+
+
 def prove_effect(expr, target, fields, definitions, symbolic, inspect):
     """Direct typed Effect call; no assumptions from unproved Guards.
 
