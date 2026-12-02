@@ -74,7 +74,7 @@ def signature(definition):
     return admitted_domain(definition['result_domain'])
 
 
-def _contains(expr, target, fields, symbolic, inspect):
+def _contains(expr, target, fields, symbolic, inspect, guard=None):
     # Notation type checking is shared, but the actual inclusion/totality
     # proof of the normalized expression is supplied independently.
     if inspect(expr, fields, {}) != target['type']:
@@ -83,7 +83,7 @@ def _contains(expr, target, fields, symbolic, inspect):
         return types.contains(target, expr['literal'])
     if set(expr) == {'ref'}:
         return subtyping.subset(fields[expr['ref']]['domain'], target) is True
-    return symbolic(expr, target, fields, {'literal': True}) is True
+    return symbolic(expr, target, fields, guard or {'literal': True}) is True
 
 
 def _fresh(fields, domain):
@@ -108,15 +108,21 @@ def _exact_literal(value):
             or type(value) is list and all(_exact_literal(x) for x in value))
 
 
-def _normalize(expr, fields, refs, definitions, verify, symbolic, inspect, calls):
+def _normalize(expr, fields, refs, definitions, verify, symbolic, inspect, calls,
+               local_fields=None, premise=None, direct_body=False):
     """Normalize proof-only coordinates; preserve the original Source AST.
 
-    Identical pure invariant calls share a coordinate, including across a
-    binder's source and body. Calls with different arguments vary
-    independently. A local-dependent call is not hoisted out of its scope.
+    Invariant calls share a coordinate. A direct binder-body invocation is
+    instead proved pointwise under its own index premises; its result
+    coordinate is private to that body occurrence and is never shared with
+    a different expression or used as a witness of its value.
     """
-    def normalize(node, scope=refs):
-        return _normalize(node, fields, scope, definitions, verify, symbolic, inspect, calls)
+    local_fields = local_fields or {}
+    premise = premise or {'literal': True}
+
+    def normalize(node, scope=refs, locals_=local_fields, guard=premise, body=False):
+        return _normalize(node, fields, scope, definitions, verify, symbolic, inspect,
+                          calls, locals_, guard, body)
 
     if set(expr) == {'literal'}:
         require(_exact_literal(expr['literal']), 'typed DomainRule literal outside exact fragment')
@@ -137,6 +143,14 @@ def _normalize(expr, fields, refs, definitions, verify, symbolic, inspect, calls
         definition = definitions[name]
         require(len(args) == len(definition['params']), 'typed DomainRule arity mismatch: ' + name)
         values = [normalize(arg) for arg in args]
+        if direct_body:
+            # Only a whole binder body is abstracted here. The enclosing
+            # proof checks every selected element / summand / predicate
+            # against its Domain, never compares values across iterations.
+            for value, target in zip(values, definition['param_domains']):
+                require(_contains(value, target, {**fields, **local_fields}, symbolic, inspect, premise),
+                        'typed DomainRule scoped argument Domain inclusion unproved: ' + name)
+            return {'ref': _fresh(fields, definition['result_domain'])}
         for value, target in zip(values, definition['param_domains']):
             require(not _local_read(value), 'typed DomainRule local-dependent invocation unproved: ' + name)
             require(_contains(value, target, fields, symbolic, inspect),
@@ -156,11 +170,32 @@ def _normalize(expr, fields, refs, definitions, verify, symbolic, inspect, calls
         require(local not in refs and local not in fields, 'typed DomainRule binder collision: ' + local)
         scoped = {**refs, local: local}
         result = [normalize(source), name]
+        # This is a proof premise for an actual local iteration, not a
+        # promise that the sequence is nonempty at the outer evaluation.
+        # The original enclosing binder proof still establishes source
+        # totality and (for min/max) nonemptiness independently.
+        bound = {'id': local, 'role': 'state', 'presence': 'required',
+                 'domain': {'type': 'integer', 'min': 0}}
+        locals_ = {**local_fields, local: bound}
+        size = {'op': 'length', 'args': [result[0]]}
+        active = {'op': 'and', 'args': [premise,
+                  {'op': 'gt', 'args': [size, {'literal': 0}]},
+                  {'op': 'lt', 'args': [{'ref': local}, size]}]}
         tail = args[2:]
         if op == 'sum-indices':
             result.append(normalize(tail[0]))
             tail = tail[1:]
-        return {'op': op, 'args': result + [normalize(arg, scoped) for arg in tail]}
+        if len(tail) == 2:
+            predicate = normalize(tail[0], scoped, locals_, active)
+            result.append(predicate)
+            # Only a proven total selection predicate may narrow the
+            # premise of a call that occurs in the selected body.
+            require(_contains(predicate, {'type': 'boolean'}, {**fields, **locals_},
+                              symbolic, inspect, active),
+                    'typed DomainRule binder selection predicate totality unproved')
+            active = {'op': 'and', 'args': [active, predicate]}
+        result.append(normalize(tail[-1], scoped, locals_, active, body=True))
+        return {'op': op, 'args': result}
     require(op in OPS, 'typed DomainRule expression outside exact fragment: ' + str(op))
     if op == 'record-get':
         require(len(args) == 2 and set(args[1]) == {'literal'} and type(args[1]['literal']) is str,

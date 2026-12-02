@@ -132,6 +132,66 @@ class TypedDomainRule(unittest.TestCase):
         self.proof({**defs,'AddX':definition('AddX',['p','n'],[point,I],I,'record_get(p,"x")+n')},True)
         self.proof({**defs,'AddX':definition('AddX',['p','n'],[point,I],{'type':'integer','min':0},'record_get(p,"x")+n')},False)
 
+    def test_pointwise_binder_body_invocations(self):
+        seq=types.parse('sequence<integer>')
+        B={'type':'boolean'}
+        Q={'type':'rational'}
+        defs={'Twice':definition('Twice',['x'],[I],I,'x+x'),
+              'Positive':definition('Positive',['x'],[I],B,'x>0'),
+              'KeepQ':definition('KeepQ',['q'],[Q],Q,'q'),
+              'SumTwice':definition('SumTwice',['xs'],[seq],I,
+                                    'sum_indices(xs,"i",0,Twice(sequence_at(xs,local.i)))'),
+              'AllPositive':definition('AllPositive',['xs'],[seq],B,
+                                       'all_indices(xs,"i",Positive(sequence_at(xs,local.i)))'),
+              'Mapped':definition('Mapped',['xs'],[seq],seq,
+                                  'filter_map_indices(xs,"i",true,Twice(sequence_at(xs,local.i)))'),
+              'Reciprocal':definition('Reciprocal',['xs'],[seq],Q,
+                                      'sum_indices(xs,"i",rational(0,1),local.i!=0,KeepQ(rational(1,local.i)))')}
+        self.proof(defs,True)
+        for xs in ([],[1],[1,2,-4],[3,-1,3,0]):
+            env={'input.value':xs}
+            for name,expected in [('SumTwice',sum(x*2 for x in xs)),
+                                  ('AllPositive',all(x>0 for x in xs)),
+                                  ('Mapped',[x*2 for x in xs]),
+                                  ('Reciprocal',sum((Fraction(1,i) for i in range(1,len(xs))),Fraction(0)))]:
+                self.assertEqual(compiler.eval_expr(compiler.parse_expr_text(name+'(input.value)'),env,defs),expected)
+        for body,result in [('sum_indices(xs,"i",0,Twice(sequence_at(ys,local.i)))',I),
+                            ('sum_indices(xs,"i",0,Twice(sequence_at(xs,local.i+1)))',I),
+                            ('sum_indices(xs,"i",0,Twice(sequence_at(xs,local.j)))',I),
+                            ('sum_indices(xs,"i",rational(0,1),KeepQ(rational(1,local.i)))',Q),
+                            ('sum_indices(xs,"i",0,Twice(sequence_at(xs,local.i))+1)',I),
+                            ('sum_indices(xs,"i",0,Twice(true))',I)]:
+            with self.subTest(body=body):
+                self.proof({**defs,'Bad':definition('Bad',['xs','ys'],[seq,seq],result,body)},False)
+
+    def test_pointwise_source_model_vector(self):
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td)
+            p,pi,tce,rule=self.source(root,'SumTwice(input.value)','sequence<integer>','integer')
+            rule.write_text(front('domain-rule','demo.domain')+"""
+# Domain Rule: pointwise
+## Definitions
+| ID | Parameters | Expression | Result Domain |
+| --- | --- | --- | --- |
+| Twice | x: integer | x+x | integer |
+| SumTwice | xs: sequence<integer> | sum_indices(xs,"i",0,Twice(sequence_at(xs,local.i))) | integer |
+""",encoding='utf-8')
+            model=compiler.load(p,pi,tce,rule,allow_partial=True)
+            self.assertEqual(model['status'],'confirmed',model.get('unverified_effect_ids'))
+            self.assertEqual(len(compiler.expand_cases(model,compiler.selection_vectors(model))),1)
+            work={'id':'demo.work','scope':{'process_ids':['demo.process']},
+                  'compilation':{'process':p.name,'pi':pi.name,'tce':tce.name,
+                                 'domain_rule':rule.name,'allow_partial':True,'allow_draft':False}}
+            wp=root/'Work.json';wp.write_text(json.dumps(work),encoding='utf-8')
+            self.assertEqual(cat_flow.conformance_work(wp,work,'process-closure')['status'],'passed')
+            for name,body in [('Model.json',json.dumps(model)),('Model.md',compiler.render_model_markdown(model))]:
+                out=root/name;out.write_text(body,encoding='utf-8')
+                self.assertEqual(conformance.validate(p,pi,tce,out,rule)['status'],'passed')
+            # Compare a guaranteed semantic mutation in the JSON IR.
+            model['definitions'][1]['body']['args'][-1]['args'][0]['args'][1]={'literal':0}
+            out=root/'Model.json';out.write_text(json.dumps(model),encoding='utf-8')
+            self.assertEqual(conformance.validate(p,pi,tce,out,rule)['status'],'blocked')
+
     def test_structural_signature_source_model_and_tampering(self):
         with tempfile.TemporaryDirectory() as td:
             root=Path(td)
