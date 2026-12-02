@@ -109,21 +109,16 @@ def generate(process_path, pi_path, tce_paths, domain_path=None, technologies=()
         if rule.get('responsibility')=='domain-conformance':
             obligations[-1]['responsibility']='domain-conformance'
 
-    if model.get('definitions'):
-        for definition in model['definitions']:
-            obligations.append(item(
-                'domain.' + definition['id'],
-                'domain',
-                (model.get('source_semantic_map', {}).get('domain_rule', {}).get('artifact') or pf['id']) + '#' + definition['id'],
-                'deterministic-domain-verifier',
-            ))
-    else:
-        obligations.append(item(
-            'domain.semantic-map',
-            'domain',
-            pf['id'],
-            'model-conformance',
-        ))
+    # DomainRule definitions are expressions in the Source/Model relation,
+    # not required runtime functions. The existing semantic-map obligation
+    # covers their correspondence; TCE-derived tests own observed behavior.
+    # Independent normative CommonRule/DomainSpec obligations above remain.
+    obligations.append(item(
+        'domain.semantic-map',
+        'domain',
+        pf['id'],
+        'model-conformance',
+    ))
 
     techs = sorted(set(technologies))
     if techs:
@@ -297,9 +292,11 @@ def aggregate(document, queue=None, technology_results=(), model_conformance=Non
                 ob.pop('evidence',None)
                 limitation='semantic mapping cannot substitute for implementation evidence'
         elif method=='deterministic-domain-verifier':
-            ob.update(status='inconclusive',reason='domain definition requires separately bound runtime verifier')
+            # Historical skeletons are not upgraded to passed. The current
+            # Gate independently requires regeneration of the skeleton.
+            ob.update(status='inconclusive',reason='legacy per-definition obligation requires skeleton regeneration')
             ob.pop('evidence',None)
-            limitation='model correspondence is not runtime domain-function verification'
+            limitation='DomainRule expression correspondence belongs to Model Conformance; TCE owns observed behavior'
         elif method=='integration-contract':
             # Only cat_flow's fresh independent runtime evaluator supplies this
             # parameter. A submitted trace, Queue flag or inspector result is
