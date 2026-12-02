@@ -880,8 +880,8 @@ def _result_relation_scope(expr,fields,definitions):
     require(all(fields.get(r,{}).get('role') in ('input','state','observation')
                 for r in used_refs(predicate,definitions)-{key}), 'result_where reads unavailable field')
     if len(expr['args'])==4:
-        require(domain=={'type':'string'},'constructive result_where currently supports unformatted string carrier')
-        require(inspect_expr(expr['args'][3],fields,definitions)=='string', 'constructive witness must be a string')
+        require(domain in ({'type':'string'},{'type':'bytes'}),'constructive result_where requires an unformatted string or bytes carrier')
+        require(inspect_expr(expr['args'][3],fields,definitions)==domain['type'], 'constructive witness must have the declared carrier type')
     return domain,key,predicate
 
 
@@ -918,19 +918,66 @@ def _constructive_string_relation(expr,fields,definitions):
     return carrier,key,predicate,witness
 
 
+def _constructive_bytes_relation(expr,fields,definitions):
+    carrier,key,predicate=_result_relation_scope(expr,fields,definitions)
+    require(carrier=={'type':'bytes'},'constructive bytes carrier required')
+    witness=expr['args'][3]
+    def term(node,allow_local):
+        if node.get('op')=='octets-bytes':
+            args=node.get('args',[])
+            if len(args)==1 and set(args[0])=={'literal'} and type(args[0]['literal']) is list and typed.contains(carrier,args[0]['literal']):
+                return ('constant',typed.octet_values(args[0]['literal']))
+            raise Blocked('constructive bytes constant must be explicit octet literal')
+        if set(node)!={'ref'}:raise Blocked('constructive bytes operand must be required reference or explicit constant')
+        ref=node['ref']
+        if ref==key:
+            require(allow_local,'constructive witness cannot read result local')
+            return witness_term
+        f=fields.get(ref,{})
+        require(f.get('role') in ('input','state','observation') and f.get('presence','required')=='required'
+                and f.get('domain')==carrier,'constructive bytes reference unavailable')
+        return ('reference',ref)
+    witness_term=term(witness,False)
+    def truth(node):
+        if set(node)=={'literal'} and type(node['literal']) is bool:return {node['literal']}
+        require(set(node)=={'op','args'},'unsupported constructive bytes predicate')
+        op,args=node['op'],node['args']
+        if op=='bytes-equal' and len(args)==2:
+            a,b=(term(x,True) for x in args)
+            return {True} if a==b else ({False} if a[0]==b[0]=='constant' else {True,False})
+        if op=='not' and len(args)==1:return {not x for x in truth(args[0])}
+        if op in ('and','or') and len(args)>=2:
+            values={op=='and'}
+            for arg in args:
+                other=truth(arg)
+                values={(a and b) if op=='and' else (a or b) for a in values for b in other}
+            return values
+        raise Blocked('unsupported constructive bytes predicate')
+    require(truth(predicate)=={True},'constructive witness does not establish predicate for all contexts')
+    return carrier,key,predicate,witness
+
+
+def _constructive_relation(expr,fields,definitions):
+    carrier,_,_=_result_relation_scope(expr,fields,definitions)
+    return (_constructive_bytes_relation(expr,fields,definitions) if carrier['type']=='bytes'
+            else _constructive_string_relation(expr,fields,definitions))
+
+
 def _constructive_result_descriptor(write,fields,env,definitions):
     expr=write['expr']
     require(fields[write['target']]['role']=='output','constructive relation requires output target')
     # Here env contains actual selected input/state witnesses; the global proof
     # is separately checked on Source and the operation-scoped field inventory.
     concrete_fields={k:{**v,'presence':'required'} if k in env else v for k,v in fields.items()}
-    carrier,key,predicate,witness=_constructive_string_relation(expr,concrete_fields,definitions)
+    carrier,key,predicate,witness=_constructive_relation(expr,concrete_fields,definitions)
     require(semantic_subtyping.subset(carrier,fields[write['target']]['domain']) is True,'constructive result carrier is outside output Domain')
     value=eval_expr(witness,env,definitions)
     require(typed.contains(carrier,value) and eval_expr(predicate,{**env,key:value},definitions) is True,'constructive witness invalid for selected context')
     def bind(node):
-        if set(node)=={'ref'} and node['ref']!=key:
-            v=eval_expr(node,env,definitions);require(type(v) is str,'invalid constructive relation context');return {'literal':v}
+        if set(node)=={'ref'} and node['ref']!=key or carrier['type']=='bytes' and node.get('op')=='octets-bytes':
+            v=eval_expr(node,env,definitions)
+            require(typed.contains(carrier,v),'invalid constructive relation context')
+            return {'literal':list(typed.octet_values(v)) if carrier['type']=='bytes' else v}
         if 'args' in node:return {**node,'args':[bind(a) for a in node['args']]}
         return deepcopy(node)
     return {'carrier':carrier,'local':key,'predicate':bind(predicate)}
@@ -968,9 +1015,9 @@ def _finite_result_relation_check(rule,write,fields,definitions,limit):
     try:
         require(fields[write['target']]['role']=='output','result_where requires output target')
         if len(write['expr'].get('args',[]))==4:
-            carrier,_,_,_=_constructive_string_relation(write['expr'],fields,definitions)
+            carrier,_,_,_=_constructive_relation(write['expr'],fields,definitions)
             require(semantic_subtyping.subset(carrier,fields[write['target']]['domain']) is True,'constructive result carrier is outside output Domain')
-            return {'result':'proved','proof_method':'constructive-string-result-relation/v1'}
+            return {'result':'proved','proof_method':'constructive-'+carrier['type']+'-result-relation/v1'}
         carrier,_,_=_result_relation_scope(write['expr'],fields,definitions)
         candidates=typed.finite_values(carrier,limit)
         require(bool(candidates),'result_where carrier not finite within proof capacity')
@@ -4453,7 +4500,7 @@ def emit_vitest(model,vectors,binding_path):
     require(binding_path is not None,'Vitest renderer requires explicit JSON/instant binding and driver binding')
     binding=json.loads(Path(binding_path).read_text(encoding='utf-8'))
     check_keys(binding,['schema','process','driver'],
-               optional=('undefined_transport','output_operation_transport','observation_transport','semantic_value_transport'),
+               optional=('undefined_transport','output_operation_transport','observation_transport','semantic_value_transport','bytes_transport'),
                where='driver binding')
     require(binding['schema']==D and binding['process']==model['process'],'driver binding incompatible')
     require(not any(typed.has_rational_domain(f['domain']) for f in model.get('fields',[])),
@@ -4472,6 +4519,11 @@ def emit_vitest(model,vectors,binding_path):
     require(observed or not any(f['role'] in ('observation','action') for f in model['fields']),
             'test-code generation for explicit observation/action capabilities requires a technology binding extension; TestModel remains valid')
     cases=expand_cases(model,vectors)
+    byte_relations=any(r.get('carrier')=={'type':'bytes'} for case in cases
+                       for alternative in case['allowed'] for r in alternative.get('relations',{}).values())
+    require(binding.get('bytes_transport') in (None,'js-driver-octets/v1'),'unsupported bytes transport binding')
+    require(not byte_relations or binding.get('bytes_transport')=='js-driver-octets/v1',
+            'constructive bytes relation requires explicit js-driver-octets/v1 transport')
     uses_output_operation=any('output_operation' in x or 'output_operations' in x for x in cases)
     multiple=any('output_operations' in x for x in cases)
     transport=binding.get('output_operation_transport')

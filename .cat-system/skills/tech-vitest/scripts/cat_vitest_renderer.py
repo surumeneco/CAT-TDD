@@ -103,6 +103,8 @@ def render_vitest(model, cases, binding):
         "describe(" + _ts(model["process"] + " CAT symbolic contract") + ", () => {",
     ]
     if uses_relations:
+        if any(r.get('carrier')=={'type':'bytes'} for c in cases for a in c['allowed'] for r in a.get('relations',{}).values()) and binding.get('bytes_transport')!='js-driver-octets/v1':
+            raise ValueError('constructive bytes relation requires explicit js-driver-octets/v1 transport')
         # JS strings collapse some distinct Python surrogate representations.
         # Restrict concrete comparison operands to ASCII until an explicit
         # exact Unicode carrier exists; never silently narrow observed strings.
@@ -111,17 +113,34 @@ def render_vitest(model, cases, binding):
         if any(not ascii_predicate(r['predicate']) for c in cases for a in c['allowed'] for r in a.get('relations',{}).values()):
             raise ValueError('constructive relation renderer requires ASCII comparison literals or an exact Unicode transport')
         index=next(i for i,line in enumerate(lines) if line.startswith('function accept('))
-        lines[index:index+3]=[r'''type ResultPredicate = {literal:string|boolean}|{ref:string}|{op:'eq'|'ne'|'and'|'or'|'not',args:ResultPredicate[]};
-type CATResultRelation = {carrier:{type:'string'},local:string,predicate:ResultPredicate};
+        lines[index:index+3]=[r'''type ResultPredicate = {literal:string|boolean|number[]}|{ref:string}|{op:'eq'|'ne'|'bytes-equal'|'and'|'or'|'not',args:ResultPredicate[]};
+type CATResultRelation = {carrier:{type:'string'|'bytes'},local:string,predicate:ResultPredicate};
 type CATAlternative = {state:Record<string,unknown>,output:Record<string,unknown>,relations?:Record<string,CATResultRelation>};
 function relationAccept(value:unknown,relation:CATResultRelation): boolean {
-  if (typeof value !== 'string' || relation.carrier.type !== 'string') return false;
-  function evaluate(node:ResultPredicate): string|boolean {
+  function octets(v:unknown): number[]|undefined {
+    if(v instanceof Uint8Array)return Array.from(v);
+    if(!Array.isArray(v))return undefined;
+    const out:number[]=[];
+    for(let i=0;i<v.length;i++){
+      if(!Object.prototype.hasOwnProperty.call(v,i)||typeof v[i]!=='number'||!Number.isInteger(v[i])||v[i]<0||v[i]>255)return undefined;
+      out.push(v[i]);
+    }
+    return out;
+  }
+  const observed=relation.carrier.type==='bytes'?octets(value):value;
+  if(relation.carrier.type==='bytes' ? observed===undefined : typeof observed!=='string')return false;
+  function evaluate(node:ResultPredicate): string|boolean|number[] {
     if ('literal' in node) return node.literal;
-    if ('ref' in node) { if (node.ref !== relation.local) throw new Error('unbound result reference'); return value as string; }
+    if ('ref' in node) { if (node.ref !== relation.local) throw new Error('unbound result reference'); return observed as string|number[]; }
     const args=node.args.map(evaluate);
+    if(node.op==='bytes-equal'){
+      if(relation.carrier.type!=='bytes'||args.length!==2)throw new Error('invalid bytes comparison');
+      const a=octets(args[0]),b=octets(args[1]);
+      if(!a||!b)throw new Error('invalid octet operand');
+      return a.length===b.length&&a.every((v,i)=>v===b[i]);
+    }
     if (node.op==='eq'||node.op==='ne') {
-      if(args.length!==2||args.some(v=>typeof v!=='string'))throw new Error('invalid comparison');
+      if(relation.carrier.type!=='string'||args.length!==2||args.some(v=>typeof v!=='string'))throw new Error('invalid comparison');
       return node.op==='eq'?args[0]===args[1]:args[0]!==args[1];
     }
     if(args.some(v=>typeof v!=='boolean'))throw new Error('invalid predicate');

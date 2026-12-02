@@ -991,12 +991,49 @@ def _constructive_string_certifies(write,fields,definitions,presence_map):
     return truth(predicate)=={True}
 
 
+def _constructive_bytes_certifies(write,fields,definitions,presence_map):
+    from cat_compile_v2 import _result_relation_scope
+    e=write['expr'];d,key,predicate=_result_relation_scope(e,fields,definitions)
+    if d!={'type':'bytes'} or subtyping.subset(d,fields[write['target']]['domain']) is not True:return False
+    def atom(n,local=False):
+        if set(n)=={'op','args'} and n['op']=='octets-bytes':
+            parts=n['args']
+            if len(parts)==1 and set(parts[0])=={'literal'}:
+                v=parts[0]['literal']
+                if type(v) is list and types.contains(d,v):return ('value',tuple(v))
+            raise ValueError('invalid bytes literal')
+        if set(n)!={'ref'}:raise ValueError('not a typed bytes term')
+        ref=n['ref']
+        if ref==key and local:return chosen
+        f=fields.get(ref,{})
+        if ref==key or f.get('role') not in ('input','state','observation') or f.get('domain')!=d or presence_map.get(ref,f.get('presence','required'))!='required':
+            raise ValueError('unavailable bytes reference')
+        return ('ref',ref)
+    chosen=atom(e['args'][3])
+    def evaluate(n):
+        if set(n)=={'literal'} and type(n['literal']) is bool:return n['literal']
+        if set(n)!={'op','args'}:raise ValueError('unsupported predicate')
+        op,children=n['op'],n['args']
+        if op=='bytes-equal' and len(children)==2:
+            left,right=[atom(x,True) for x in children]
+            return True if left==right else False if left[0]==right[0]=='value' else None
+        values=[evaluate(x) for x in children]
+        if op=='not' and len(values)==1:return None if values[0] is None else not values[0]
+        if op=='and' and len(values)>=2:return False if False in values else True if all(v is True for v in values) else None
+        if op=='or' and len(values)>=2:return True if True in values else False if all(v is False for v in values) else None
+        raise ValueError('unsupported bytes predicate')
+    return evaluate(predicate) is True
+
+
 def _finite_result_relation_certifies(rule,write,fields,definitions,presence_map,limit):
     """Independently enumerate every Guard-active context and every candidate."""
     from cat_compile_v2 import _result_relation_scope
     expr=write['expr'];target=fields[write['target']]
     if target['role']!='output':return False
-    if len(expr.get('args',[]))==4:return _constructive_string_certifies(write,fields,definitions,presence_map)
+    if len(expr.get('args',[]))==4:
+        carrier,_,_=_result_relation_scope(expr,fields,definitions)
+        if carrier=={'type':'bytes'}:return _constructive_bytes_certifies(write,fields,definitions,presence_map)
+        return _constructive_string_certifies(write,fields,definitions,presence_map)
     carrier,key,predicate=_result_relation_scope(expr,fields,definitions)
     candidates=types.finite_values(carrier,limit)
     if not candidates:return False
