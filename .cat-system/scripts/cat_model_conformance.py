@@ -222,7 +222,7 @@ def source_semantics(process_path, pi_path, tce_path, domain_path=None, common_r
                              'presence':presence.get(name,'required')} for name,role in fields.items()}
         defs={d['id']:d for d in domain['definitions']} if domain else {}
         require(not domain or len(defs)==len(domain['definitions']),'duplicate Source DomainRule')
-        try:typed_domain_rule.verify_definitions(defs,independent_effect_proof._symbolic,inspect_expr)
+        try:typed_domain_rule.verify_definitions(defs,independent_effect_proof._typed_rule_symbolic,inspect_expr)
         except (ValueError,semantic_types.DomainError) as exc:raise Blocked(str(exc)) from exc
         def bound(expr,target=None):
             if typed_domain_rule.has_call(expr,defs):

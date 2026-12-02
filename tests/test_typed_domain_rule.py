@@ -22,7 +22,7 @@ def definition(name, params, domains, result, body):
 
 class TypedDomainRule(unittest.TestCase):
     def proof(self,definitions,expected):
-        for check in (compiler._symbolic_effect_containment,independent_effect_proof._symbolic):
+        for check in (compiler._typed_rule_symbolic,independent_effect_proof._typed_rule_symbolic):
             with self.subTest(check=check.__name__):
                 if expected:
                     self.assertEqual(typed_domain_rule.verify_definitions(definitions,check,compiler.inspect_expr),set(definitions))
@@ -129,6 +129,8 @@ class TypedDomainRule(unittest.TestCase):
             with self.subTest(body=body):
                 self.proof({**defs,'Bad':definition('Bad',['xs'],[seq],result,body)},False)
         self.proof({**defs,'Bad':definition('Bad',['xs'],[seq],seq,'sequence_concat(xs,Copy(xs))')},True)
+        self.proof({**defs,'AddX':definition('AddX',['p','n'],[point,I],I,'record_get(p,"x")+n')},True)
+        self.proof({**defs,'AddX':definition('AddX',['p','n'],[point,I],{'type':'integer','min':0},'record_get(p,"x")+n')},False)
 
     def test_structural_signature_source_model_and_tampering(self):
         with tempfile.TemporaryDirectory() as td:
