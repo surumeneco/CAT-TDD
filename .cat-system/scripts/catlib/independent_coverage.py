@@ -205,6 +205,37 @@ def _independent_rational_cells(domain,field,clauses):
     return sorted(witnesses)
 
 
+def _independent_scaled_cells(domain,field,clauses):
+    from catlib import scaled_real_partition as sr
+    factors=[];has_product=False
+    def mentions(n):
+        return n.get('ref')==field or any(mentions(c) for c in n.get('args',[]))
+    def visit(n):
+        nonlocal has_product
+        if n.get('op')=='call':return False
+        if not mentions(n):return True
+        op,children=n.get('op'),n.get('args',[])
+        if op in ('and','or','not'):return all(visit(c) for c in children)
+        if op not in ('lt','le','gt','ge') or len(children)!=2:return False
+        for index in (0,1):
+            side,threshold=children[index],children[1-index]
+            if set(threshold)!={'literal'} or not sr.number(threshold['literal']):continue
+            if set(side)=={'ref'} and side['ref']==field:
+                factors.append((1,threshold['literal']));return True
+            if side.get('op')!='mul':continue
+            terms=side.get('args',[])
+            if len(terms)!=2:continue
+            for j in (0,1):
+                ref,scale=terms[j],terms[1-j]
+                if ref=={'ref':field} and set(scale)=={'literal'}:
+                    k=scale['literal']
+                    if type(k) is int and 0<k<=2**53:
+                        factors.append((k,threshold['literal']));has_product=True;return True
+        return False
+    if not all(visit(c) for c in clauses) or not has_product:return None
+    return sr.cells(domain,factors)
+
+
 def _independent_real_cells(domain, field, clauses):
     """Reconstruct ordered real cells from Source, not compiler receipts."""
     from fractions import Fraction
@@ -223,7 +254,7 @@ def _independent_real_cells(domain, field, clauses):
             if a=={'ref':field} and set(b)=={'literal'} and numeric(b['literal']):
                 constants.add(Fraction(b['literal']));return True
         return False
-    if not all(legal(c) for c in clauses) or not constants:return None
+    if not all(legal(c) for c in clauses) or not constants:return _independent_scaled_cells(domain,field,clauses)
     if any(x is not None and not numeric(x) for x in (lo,hi)):return None
     lower=Fraction(lo) if lo is not None else None
     upper=Fraction(hi) if hi is not None else None

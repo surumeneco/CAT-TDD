@@ -1594,8 +1594,8 @@ def _bounded_numeric_domain(expr,fields,guard,target=None):
             op,args=part.get('op'),part.get('args',[])
             if op not in ('lt','le','gt','ge','eq') or len(args)!=2:continue
             a,b=args
-            if b==node:a,b=b,a;op={'lt':'gt','le':'ge','gt':'lt','ge':'le','eq':'eq'}[op]
-            if a!=node or set(b)!={'literal'} or not nr.numeric(b['literal']):continue
+            if key(b)==key(node):a,b=b,a;op={'lt':'gt','le':'ge','gt':'lt','ge':'le','eq':'eq'}[op]
+            if key(a)!=key(node) or set(b)!={'literal'} or not nr.numeric(b['literal']):continue
             value=b['literal']
             if kind=='integer' and type(value) is not int:continue
             # Closed bounds are a safe superset even for strict comparisons.
@@ -1622,7 +1622,12 @@ def _bounded_numeric_domain(expr,fields,guard,target=None):
             d=_record_get_domain(node,fields,guard,prove=True)
             return remember(node,d) if d else None
         if op=='div' and (len(args)!=2 or set(args[1])!={'literal'}):return None
-        return nr.combine(op,[derive(a) for a in args])
+        result=nr.combine(op,[derive(a) for a in args])
+        # Narrow only an already total native product with identical AST.
+        if op=='mul' and result is not None:
+            tightened=leaf(node,nr.as_domain(result))
+            if tightened is not None:return tightened
+        return result
     result=derive(expr)
     direct=nr.as_domain(result)
     if (direct is not None and target is not None and target.get('type')=='integer'
