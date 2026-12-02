@@ -355,6 +355,9 @@ def _integer_term(term,fields,guard):
     if op in ('min-indices','max-indices'):return _extreme_domain(term,fields,guard)=={'type':'integer'}
     if op=='length' and len(args)==1:
         child=args[0]
+        if child.get('op') in ('bytes-octets','sequence-slice','sequence-concat','record-get'):
+            d=_octet_expression(child,fields,guard)
+            return d is not None and d.get('type')=='sequence'
         if set(child)=={'ref'}:
             f=fields.get(child['ref'],{})
             return f.get('role') in ('input','state','observation') and f['domain'].get('type')=='sequence'
@@ -429,10 +432,31 @@ def _octet_expression(expr,fields,guard):
         while d.get('type')=='reference' and d.get('resolved'):d=d['of']
         return d
     if expr.get('op')=='record-get':return _record_projection(expr,fields,guard)
+    if expr.get('op')=='member':
+        args=expr.get('args',[])
+        if len(args)!=2:return None
+        return _record_projection({'op':'record-get','args':args},fields,guard)
     if set(expr)=={'literal'}:
         return octets if types.contains(octets,expr['literal']) else None
     if set(expr)!={'op','args'}:return None
     operator,children=expr['op'],expr['args']
+    if operator=='sequence-concat' and len(children)>=2:
+        ds=[_octet_expression(x,fields,guard) for x in children]
+        if any(d is None or d.get('type')!='sequence' for d in ds):return None
+        return next((target for target in ds if all(subtyping.subset(source,target) is True for source in ds)),None)
+    if operator=='sequence-slice' and len(children)==3:
+        collection,lower,upper=children
+        d=_octet_expression(collection,fields,guard)
+        if d is None or d.get('type')!='sequence':return None
+        if not _integer_term(lower,fields,guard) or not _integer_term(upper,fields,guard):return None
+        from catlib.semantic_slice_bounds import slice_in_range
+        def minimum(term):
+            if set(term)=={'literal'} and type(term['literal']) is int:return term['literal']
+            if term.get('op')=='length':return 0
+            dom=_octet_expression(term,fields,guard)
+            return dom.get('min') if dom and dom.get('type')=='integer' else None
+        if slice_in_range(collection,lower,upper,guard,minimum):return d
+        return None
     if operator=='bytes-equal' and len(children)==2:
         if all(_octet_expression(n,fields,guard)=={'type':'bytes'} for n in children):return {'type':'boolean'}
     elif operator=='bytes-octets' and len(children)==1:
@@ -663,7 +687,7 @@ def _symbolic(expr, target, fields, guard=None):
     if numeric_domain is not None and subtyping.subset(numeric_domain,target) is True:return True
     op=expr.get('op')
     args=expr.get('args',[])
-    if op in ('bytes-equal','bytes-octets','octets-bytes'):
+    if op in ('bytes-equal','bytes-octets','octets-bytes','sequence-slice','sequence-concat'):
         d=_octet_expression(expr,fields,guard)
         return d is not None and subtyping.subset(d,target) is True
     if op=='filter-map-indices':return _filter_map_proof(expr,target,fields,guard)
@@ -716,7 +740,7 @@ def _symbolic(expr, target, fields, guard=None):
         if exact is not None:return subtyping.subset(exact,domain) is True
         numeric_domain=_independent_numeric_domain(node,fields,guard,domain)
         if numeric_domain is not None and subtyping.subset(numeric_domain,domain) is True:return True
-        if node.get('op') in ('bytes-equal','bytes-octets','octets-bytes'):
+        if node.get('op') in ('bytes-equal','bytes-octets','octets-bytes','sequence-slice','sequence-concat'):
             d=_octet_expression(node,fields,guard)
             return d is not None and subtyping.subset(d,domain) is True
         if node.get('op')=='filter-map-indices':return _filter_map_proof(node,domain,fields,guard)
