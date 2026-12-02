@@ -51,7 +51,12 @@ class RecordGet(unittest.TestCase):
             out=root/'Model.json';out.write_text(json.dumps(m),encoding='utf-8');self.assertEqual(validate(p,pi,tce,out)['status'],'passed')
             self.assertEqual(len(c.expand_cases(m,c.selection_vectors(m))),2)
             pi.write_text(pi.read_text(encoding='utf-8').replace('point:record<x:rational>','point[optional]:record<x:rational>'),encoding='utf-8')
-            with self.assertRaises(c.Blocked):c.load(p,pi,tce,allow_partial=True)
+            # Optional projection now has a static type. Without the
+            # member's true Presence premise it still cannot close.
+            m=c.load(p,pi,tce,allow_partial=True)
+            self.assertNotEqual(m['status'],'confirmed')
+            self.assertTrue(m['unverified_effect_ids'])
+            self.assertTrue(any(v['result']!='proved' for v in m['effect_checks'].values()))
 
     def test_integer_projection_does_not_prove_narrower_target(self):
         fields=self.fields()

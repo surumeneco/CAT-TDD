@@ -669,13 +669,22 @@ def _independent_has_order_comparison(expr):
 
 def _independent_record_cells(names,domains,roles,inputs,current_presence,clauses,definitions):
     """Independent exact scalar relation projection from normative ASTs."""
-    pairs=set()
+    pairs=set();presence_pairs=set()
     def collect(node):
+        args=node.get('args',[])
         if node.get('op')=='member':
             pairs.add((node['args'][0]['ref'],node['args'][1]['literal']))
+        elif node.get('op') in ('is-missing','is-undefined','is-present') and len(args)==1 and args[0].get('op')=='record-get':
+            term=args[0].get('args',[])
+            if len(term)!=2 or set(term[0])!={'ref'} or set(term[1])!={'literal'} or type(term[1]['literal']) is not str:
+                raise ValueError('invalid direct member Presence')
+            key=(term[0]['ref'],term[1]['literal'])
+            pairs.add(key);presence_pairs.add(key)
         else:
-            for child in node.get('args',[]):collect(child)
-    for clause in clauses:collect(clause)
+            for child in args:collect(child)
+    try:
+        for clause in clauses:collect(clause)
+    except (ValueError,KeyError,TypeError):return {}
     if not pairs:return {}
     parents={p for p,_ in pairs}
     if not parents<=names:return {}
@@ -691,20 +700,26 @@ def _independent_record_cells(names,domains,roles,inputs,current_presence,clause
         record=[]
         for m in shape['fields']:
             member=m['id']
-            if m['presence'] in ('absent','optional'):
+            pr=m['presence']
+            if pr in ('absent','optional') and (p,member) not in presence_pairs:
                 if (p,member) in pairs:return {}
                 continue
-            if m['presence']!='required':return {}
+            if pr not in ('required','optional','absent'):return {}
             domain=m['domain']
             while domain.get('type')=='reference' and domain.get('resolved'):domain=domain['of']
-            if domain.get('type') not in ('boolean','integer','real','rational','string','enum','sequence') and not (domain.get('type') in ('json','instant','record') and (p,member) not in pairs):return {}
+            if domain.get('type') not in ('boolean','integer','real','rational','string','enum','sequence') and not (domain.get('type') in ('json','instant','record') and (p,member) not in pairs) and (p,member) not in presence_pairs:return {}
             ident='@member:'+p+':'+member
             if ident in domains or ident in scalar_domains:return {}
             mapping[p,member]=ident;record.append((member,ident));scalar_domains[ident]=domain
-            scalar_inputs[ident]={};statuses[ident]='required'
+            scalar_inputs[ident]={};statuses[ident]=pr
         records[p]=record
     if not pairs<=mapping.keys():return {}
     def normalize(node):
+        args=node.get('args',[])
+        if node.get('op') in ('is-missing','is-undefined','is-present') and len(args)==1 and args[0].get('op')=='record-get':
+            a,b=args[0]['args'];key=(a['ref'],b['literal'])
+            if key not in presence_pairs:raise ValueError('unresolved member Presence')
+            return {**node,'args':[{'ref':mapping[key]}]}
         if node.get('op')=='member':return {'ref':mapping[node['args'][0]['ref'],node['args'][1]['literal']]}
         if node.get('ref') in parents or node.get('op')=='call':raise ValueError('opaque record relation')
         if 'args' in node:return dict(node,args=[normalize(x) for x in node['args']])
@@ -740,6 +755,16 @@ def _independent_record_cells(names,domains,roles,inputs,current_presence,clause
     representatives={}
     for n,d in scalar_domains.items():
         pr=statuses.get(n,'required');v=ranges.get(n) or pair.get(n) or eq_values.get(n)
+        if n in {mapping[key] for key in presence_pairs} and not any(_reads_value(p,n) for p in predicates):
+            if pr=='absent':v=[types.MISSING]
+            else:
+                from catlib.semantic_structural_copy import _example
+                try:
+                    example=(d.get('min',d.get('max',0)) if d.get('type')=='real' else
+                             [] if d.get('type')=='bytes' else _example(d,empty=True))
+                    if not types.contains(d,example):return {}
+                    v=[types.MISSING,example] if pr=='optional' else [example]
+                except (ValueError,TypeError,KeyError,IndexError,RecursionError):return {}
         if v is None:
             if pr=='absent':v=[types.MISSING]
             elif pr=='undefined':v=[types.UNDEFINED]
@@ -780,7 +805,8 @@ def _independent_record_cells(names,domains,roles,inputs,current_presence,clause
     for parent,members in records.items():
         axes=[representatives[i] for _,i in members]
         if math.prod(map(len,axes))>LIMIT:return {}
-        concrete=[{m:v for (m,_),v in zip(members,combo)} for combo in itertools.product(*axes)]
+        concrete=[{m:v for (m,_),v in zip(members,combo) if v is not types.MISSING}
+                  for combo in itertools.product(*axes)]
         if not all(types.contains(domains[parent],x) for x in concrete):return {}
         result[parent]=concrete
     return result
