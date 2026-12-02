@@ -22,7 +22,7 @@ def definition(name, params, domains, result, body):
 
 class TypedDomainRule(unittest.TestCase):
     def proof(self,definitions,expected):
-        for check in (compiler._symbolic_effect_containment,independent_effect_proof._symbolic):
+        for check in (compiler._typed_rule_symbolic,independent_effect_proof._typed_rule_symbolic):
             with self.subTest(check=check.__name__):
                 if expected:
                     self.assertEqual(typed_domain_rule.verify_definitions(definitions,check,compiler.inspect_expr),set(definitions))
@@ -109,6 +109,48 @@ class TypedDomainRule(unittest.TestCase):
             out=root/'Model.json';out.write_text(json.dumps(model),encoding='utf-8')
             self.assertEqual(conformance.validate(p,pi,tce,out,rule)['status'],'blocked')
             out=root/'Model.md';out.write_text(out.read_text(encoding='utf-8').replace('x: integer','x: integer[0..]'),encoding='utf-8')
+            self.assertEqual(conformance.validate(p,pi,tce,out,rule)['status'],'blocked')
+
+    def test_structural_definitions_and_invariant_binder(self):
+        seq=types.parse('sequence<integer>')
+        point=types.parse('record<x:integer,y:integer>')
+        defs={'Copy':definition('Copy',['xs'],[seq],seq,'xs'),
+              'Join':definition('Join',['xs','ys'],[seq,seq],seq,'sequence_concat(xs,ys)'),
+              'Sum':definition('Sum',['xs'],[seq],I,
+                               'sum_indices(Copy(xs),"i",0,sequence_at(Copy(xs),local.i))'),
+              'GetX':definition('GetX',['p'],[point],I,'record_get(p,"x")')}
+        self.proof(defs,True)
+        self.assertEqual(compiler.eval_expr(compiler.parse_expr_text('Sum(input.value)'),{'input.value':[1,2,3]},defs),6)
+        self.assertEqual(compiler.eval_expr(compiler.parse_expr_text('Join(input.a,input.b)'),{'input.a':[1,2],'input.b':[3]},defs),[1,2,3])
+        self.assertEqual(compiler.eval_expr(compiler.parse_expr_text('GetX(input.value)'),{'input.value':{'x':4,'y':5}},defs),4)
+        for result,body in [(I,'sequence_at(xs,0)'),(I,'sum_indices(Copy(xs),"i",0,sequence_at(xs,local.i))'),
+                            (I,'sum_indices(xs,"i",0,GetX(local.i))'),
+                            (I,'sum_indices(xs,"i",0,local.j)')]:
+            with self.subTest(body=body):
+                self.proof({**defs,'Bad':definition('Bad',['xs'],[seq],result,body)},False)
+        self.proof({**defs,'Bad':definition('Bad',['xs'],[seq],seq,'sequence_concat(xs,Copy(xs))')},True)
+        self.proof({**defs,'AddX':definition('AddX',['p','n'],[point,I],I,'record_get(p,"x")+n')},True)
+        self.proof({**defs,'AddX':definition('AddX',['p','n'],[point,I],{'type':'integer','min':0},'record_get(p,"x")+n')},False)
+
+    def test_structural_signature_source_model_and_tampering(self):
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td)
+            p,pi,tce,rule=self.source(root,'GetX(input.value,1)','record<x:integer[0..2],y:integer[0..2]>','integer')
+            rule.write_text(front('domain-rule','demo.domain')+"""
+# Domain Rule: record
+## Definitions
+| ID | Parameters | Expression | Result Domain |
+| --- | --- | --- | --- |
+| GetX | p: record<x:integer,y:integer>, n: integer | record_get(p,"x")+n | integer |
+""",encoding='utf-8')
+            model=compiler.load(p,pi,tce,rule,allow_partial=True)
+            self.assertEqual(model['status'],'confirmed',model.get('unverified_effect_ids'))
+            self.assertEqual(len(model['definitions'][0]['param_domains']),2)
+            for name,body in [('Model.json',json.dumps(model)),('Model.md',compiler.render_model_markdown(model))]:
+                out=root/name;out.write_text(body,encoding='utf-8')
+                self.assertEqual(conformance.validate(p,pi,tce,out,rule)['status'],'passed')
+            out=root/'Model.md'
+            out.write_text(out.read_text(encoding='utf-8').replace('p: record<x:integer,y:integer>','p: record<x:integer,z:integer>'),encoding='utf-8')
             self.assertEqual(conformance.validate(p,pi,tce,out,rule)['status'],'blocked')
 
     def test_source_negative_no_finite_fallback(self):

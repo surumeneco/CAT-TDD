@@ -5,11 +5,16 @@ This module shares lexical scope, signature and invocation semantics, not a
 positive proof receipt. Definitions are not expanded into other proof bodies.
 """
 from contextvars import ContextVar
+from copy import deepcopy
 from catlib import semantic_types as types, semantic_subtyping as subtyping
 
 SCALARS = frozenset(('integer', 'rational', 'boolean'))
 OPS = frozenset(('add', 'sub', 'mul', 'rational', 'div', 'abs', 'floor', 'mod',
-                 'eq', 'ne', 'lt', 'le', 'gt', 'ge', 'and', 'or', 'not'))
+                 'eq', 'ne', 'lt', 'le', 'gt', 'ge', 'and', 'or', 'not',
+                 'record-get', 'record-value', 'sequence-at', 'length',
+                 'sequence-slice', 'sequence-concat', 'sequence-flatten'))
+BINDERS = frozenset(('sum-indices', 'all-indices', 'any-indices', 'min-indices',
+                     'max-indices', 'filter-map-indices'))
 
 
 class RuleError(ValueError):
@@ -30,10 +35,28 @@ def has_call(expr, definitions):
             or any(has_call(arg, definitions) for arg in expr.get('args', [])))
 
 
-def scalar(domain):
-    require(isinstance(domain, dict) and domain.get('type') in SCALARS,
-            'typed DomainRule scalar fragment requires exact integer, rational or boolean Domain')
+def parameter_items(text):
+    """Split signatures without splitting nested record/sequence Domains."""
+    return [] if text in ('', '-', '—', 'none', 'なし') else types._parts(text)
+
+
+def supported(domain):
+    kind = domain.get('type') if isinstance(domain, dict) else None
+    if kind in SCALARS:
+        return True
+    if kind == 'sequence':
+        return supported(domain.get('element'))
+    if kind == 'record':
+        return (domain.get('resolved') is True and 'name' not in domain
+                and isinstance(domain.get('fields'), list)
+                and all(member.get('presence') == 'required' and supported(member.get('domain'))
+                        for member in domain['fields']))
+    return False
+
+
+def admitted_domain(domain):
     types.validate(domain)
+    require(supported(domain), 'typed DomainRule requires exact scalar or required structural Domain')
     return domain
 
 
@@ -47,8 +70,8 @@ def signature(definition):
             and len(set(names)) == len(names) and type(domains) is list
             and len(names) == len(domains), 'invalid typed DomainRule parameters')
     for domain in domains:
-        scalar(domain)
-    return scalar(definition['result_domain'])
+        admitted_domain(domain)
+    return admitted_domain(definition['result_domain'])
 
 
 def _contains(expr, target, fields, symbolic, inspect):
@@ -65,22 +88,38 @@ def _contains(expr, target, fields, symbolic, inspect):
 
 def _fresh(fields, domain):
     i = len(fields)
-    ref = 'state.__cat_rule_proof_' + str(i)
+    ref = 'input.__cat_rule_proof_' + str(i)
     while ref in fields:
         i += 1
-        ref = 'state.__cat_rule_proof_' + str(i)
-    fields[ref] = {'id': ref, 'role': 'state', 'presence': 'required', 'domain': domain}
+        ref = 'input.__cat_rule_proof_' + str(i)
+    # Pure proof coordinate, never a Source or Model PI field. Required
+    # record projections use the established required-input proof fragment.
+    fields[ref] = {'id': ref, 'role': 'input', 'presence': 'required', 'domain': domain}
     return ref
 
 
-def _normalize(expr, fields, refs, definitions, verify, symbolic, inspect):
-    """Replace proved calls with fresh proof-only result coordinates.
+def _local_read(expr):
+    return (expr.get('ref', '').startswith('local.')
+            or any(_local_read(arg) for arg in expr.get('args', [])))
 
-    Each occurrence may independently vary over its declared result Domain.
-    This intentionally loses correlations rather than assuming a result.
+
+def _exact_literal(value):
+    return (type(value) in (bool, int)
+            or type(value) is list and all(_exact_literal(x) for x in value))
+
+
+def _normalize(expr, fields, refs, definitions, verify, symbolic, inspect, calls):
+    """Normalize proof-only coordinates; preserve the original Source AST.
+
+    Identical pure invariant calls share a coordinate, including across a
+    binder's source and body. Calls with different arguments vary
+    independently. A local-dependent call is not hoisted out of its scope.
     """
+    def normalize(node, scope=refs):
+        return _normalize(node, fields, scope, definitions, verify, symbolic, inspect, calls)
+
     if set(expr) == {'literal'}:
-        require(type(expr['literal']) in (bool, int), 'typed DomainRule literal outside exact scalar fragment')
+        require(_exact_literal(expr['literal']), 'typed DomainRule literal outside exact fragment')
         return expr
     if set(expr) == {'ref'}:
         ref = refs.get(expr['ref'])
@@ -97,15 +136,41 @@ def _normalize(expr, fields, refs, definitions, verify, symbolic, inspect):
         verify(name)
         definition = definitions[name]
         require(len(args) == len(definition['params']), 'typed DomainRule arity mismatch: ' + name)
-        for arg, target in zip(args, definition['param_domains']):
-            value = _normalize(arg, fields, refs, definitions, verify, symbolic, inspect)
+        values = [normalize(arg) for arg in args]
+        for value, target in zip(values, definition['param_domains']):
+            require(not _local_read(value), 'typed DomainRule local-dependent invocation unproved: ' + name)
             require(_contains(value, target, fields, symbolic, inspect),
                     'typed DomainRule argument Domain inclusion unproved: ' + name)
-        return {'ref': _fresh(fields, definition['result_domain'])}
-    require(set(expr) == {'op', 'args'} and op in OPS,
-            'typed DomainRule expression outside exact scalar fragment: ' + str(op))
-    return {'op': op, 'args': [_normalize(arg, fields, refs, definitions, verify, symbolic, inspect)
-                              for arg in args]}
+        key = (name, types._signature(values))
+        if key not in calls:
+            calls[key] = _fresh(fields, definition['result_domain'])
+        return {'ref': calls[key]}
+    require(set(expr) == {'op', 'args'}, 'invalid typed DomainRule expression')
+    if op in BINDERS:
+        arities = (4, 5) if op == 'sum-indices' else (4,) if op == 'filter-map-indices' else (3,)
+        require(len(args) in arities, 'invalid typed DomainRule binder arity')
+        source, name = args[:2]
+        require(set(name) == {'literal'} and type(name['literal']) is str and name['literal'].isidentifier(),
+                'invalid typed DomainRule binder name')
+        local = 'local.' + name['literal']
+        require(local not in refs and local not in fields, 'typed DomainRule binder collision: ' + local)
+        scoped = {**refs, local: local}
+        result = [normalize(source), name]
+        tail = args[2:]
+        if op == 'sum-indices':
+            result.append(normalize(tail[0]))
+            tail = tail[1:]
+        return {'op': op, 'args': result + [normalize(arg, scoped) for arg in tail]}
+    require(op in OPS, 'typed DomainRule expression outside exact fragment: ' + str(op))
+    if op == 'record-get':
+        require(len(args) == 2 and set(args[1]) == {'literal'} and type(args[1]['literal']) is str,
+                'typed DomainRule record_get requires a literal member name')
+        return {'op': op, 'args': [normalize(args[0]), args[1]]}
+    if op == 'record-value':
+        require(len(args) % 2 == 0 and all(set(key) == {'literal'} and type(key['literal']) is str
+                                          for key in args[::2]), 'typed DomainRule record keys must be literal names')
+        return {'op': op, 'args': [arg if i % 2 == 0 else normalize(arg) for i, arg in enumerate(args)]}
+    return {'op': op, 'args': [normalize(arg) for arg in args]}
 
 
 def verify_definitions(definitions, symbolic, inspect):
@@ -122,7 +187,7 @@ def verify_definitions(definitions, symbolic, inspect):
         fields = {}
         refs = {'param.' + p: _fresh(fields, d)
                 for p, d in zip(definition['params'], definition['param_domains'])}
-        body = _normalize(definition['body'], fields, refs, definitions, verify, symbolic, inspect)
+        body = _normalize(definition['body'], fields, refs, definitions, verify, symbolic, inspect, {})
         require(_contains(body, result, fields, symbolic, inspect),
                 'typed DomainRule body totality or result Domain inclusion unproved: ' + name)
         visiting.remove(name)
@@ -140,7 +205,7 @@ def verify_definitions(definitions, symbolic, inspect):
 def prove_effect(expr, target, fields, definitions, symbolic, inspect):
     """Direct typed Effect call; no assumptions from unproved Guards.
 
-    Only required scalar reads are currently admitted, including when a caller
+    Only required supported Domain reads are currently admitted, including when a caller
     would be able to prove a narrower domain by an unsupported Guard fragment.
     """
     verified = verify_definitions(definitions, symbolic, inspect)
@@ -149,17 +214,17 @@ def prove_effect(expr, target, fields, definitions, symbolic, inspect):
     readable = {ref: field for ref, field in fields.items()
                 if field.get('role') in ('input', 'state', 'observation')
                 and field.get('presence', 'required') == 'required'
-                and field.get('domain', {}).get('type') in SCALARS}
+                and supported(field.get('domain'))}
     refs = {ref: ref for ref in readable}
     proof_fields = dict(readable)
     body = _normalize(expr, proof_fields, refs, definitions,
                       lambda name: require(name in verified, 'unproved typed DomainRule'),
-                      symbolic, inspect)
-    return _contains(body, scalar(target), proof_fields, symbolic, inspect)
+                      symbolic, inspect, {})
+    return _contains(body, admitted_domain(target), proof_fields, symbolic, inspect)
 
 
-# Cache only one pure scalar evaluation, never across Source revisions or
-# evaluation frames. Include Python scalar kind (bool != int).
+# Cache only one pure evaluation, never across Source revisions or
+# evaluation frames. Preserve recursive type/value identity and copy results.
 _evaluation = ContextVar('cat_typed_rule_evaluation', default=None)
 
 
@@ -175,7 +240,7 @@ def evaluate(name, args, definitions, evaluator):
         state = ({}, set())
         token = _evaluation.set(state)
     cache, active = state
-    key = (id(definitions), name, tuple((type(value), value) for value in args))
+    key = (id(definitions), name, types._signature(args))
     marker = (id(definitions), name)
     try:
         require(marker not in active, 'recursive typed DomainRule evaluation: ' + name)
@@ -187,7 +252,7 @@ def evaluate(name, args, definitions, evaluator):
                 cache[key] = value
             finally:
                 active.remove(marker)
-        return cache[key]
+        return deepcopy(cache[key])
     finally:
         if token is not None:
             _evaluation.reset(token)

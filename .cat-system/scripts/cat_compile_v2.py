@@ -527,7 +527,9 @@ def _readable_spec_v2(path, kind, fm):
         for row in _table_any(body,('Definitions','定義')):
             params_text=_cell(row,'Parameters','Params','parameters','params','引数')
             result_text=_cell(row,'Result Domain','結果Domain',required=False)
-            items=[] if params_text in ('','-','—','none','なし') else _split_items(params_text)
+            try:items=(typed_domain_rule.parameter_items(params_text) if result_text not in ('','-','—')
+                       else [] if params_text in ('','-','—','none','なし') else _split_items(params_text))
+            except (ValueError,typed.DomainError) as exc:raise Blocked(str(exc)) from exc
             ident_text=semantic_ident(_cell(row,'ID','Id','id'),'DomainRule ID',False)
             if result_text not in ('','-','—'):
                 names=[];domains=[]
@@ -2188,6 +2190,13 @@ def _total_index_predicate(expr,fields,guard):
     return False
 
 
+def _typed_rule_symbolic(expr, target, fields, guard=None):
+    # Called only with required, lexically admitted proof coordinates.
+    # Exact unbounded integer expressions need totality, not finite endpoints.
+    return (_symbolic_effect_containment(expr,target,fields,guard) is True
+            or target=={'type':'integer'} and _integer_term_total(expr,fields,guard))
+
+
 def _symbolic_effect_containment(expr, target_domain, fields, guard=None):
     """Prove only exact, total integer addition and typed Set insertion/removal.
 
@@ -2410,10 +2419,10 @@ def _effect_totality_checks(rules, fields, definitions, max_combinations=4096,
                 if typed_domain_rule.has_call(expr,definitions):
                     try:
                         proved=typed_domain_rule.prove_effect(expr,domain,fields,definitions,
-                                                             _symbolic_effect_containment,inspect_expr)
+                                                             _typed_rule_symbolic,inspect_expr)
                     except (Blocked,ValueError,typed.DomainError,KeyError,TypeError):
                         proved=False
-                    checks[ident]=({'result':'proved','proof_method':'typed-domain-rule-scalar/v1'} if proved else
+                    checks[ident]=({'result':'proved','proof_method':'typed-domain-rule-structural/v1'} if proved else
                                    {'result':'unproven','reason':'typed DomainRule Effect totality or Domain inclusion unproved'})
                     continue
                 if expr.get('op')=='result-where':
@@ -3280,7 +3289,7 @@ def load(process_path,pi_path,tce_path,domain_path=None,allow_draft=False,common
             for param in d['params']:
                 (semantic_ident(param,'DomainRule param',False) if contract=='markdown-v2' else ident(param,'DomainRule param'))
             unique(d['params'],'DomainRule params');definitions[d['id']]=d
-        try:typed_domain_rule.verify_definitions(definitions,_symbolic_effect_containment,inspect_expr)
+        try:typed_domain_rule.verify_definitions(definitions,_typed_rule_symbolic,inspect_expr)
         except (ValueError,typed.DomainError) as exc:raise Blocked(str(exc)) from exc
         for d in definitions.values():
             if typed_domain_rule.is_typed(d):continue

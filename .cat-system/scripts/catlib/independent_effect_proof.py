@@ -767,6 +767,13 @@ def _filter_map_proof(expr,target,fields,guard):
     return fits(target)
 
 
+def _typed_rule_symbolic(expr,target,fields,guard=None):
+    # Independently establish total exact integer arithmetic when its
+    # result is unbounded; finite endpoint inference is not required.
+    return (_symbolic(expr,target,fields,guard) is True
+            or target=={'type':'integer'} and _integer_term(expr,fields,guard))
+
+
 def _symbolic(expr, target, fields, guard=None):
     """An independent sufficient condition for exact integer/Set closure."""
     if target.get('type')=='boolean' and _index_predicate(expr,fields,guard):return True
@@ -1073,7 +1080,7 @@ def _certifies(rule,write,fields,definitions,presence_map,limit=4096):
         if typed_domain_rule.has_call(expr,definitions):
             scoped={ref:{**field,'presence':presence_map.get(ref,field.get('presence','required'))}
                     if field.get('role')=='input' else field for ref,field in fields.items()}
-            return typed_domain_rule.prove_effect(expr,domain,scoped,definitions,_symbolic,inspect_expr)
+            return typed_domain_rule.prove_effect(expr,domain,scoped,definitions,_typed_rule_symbolic,inspect_expr)
         if expr.get('op')=='result-where':return _finite_result_relation_certifies(rule,write,fields,definitions,presence_map,limit)
         refs=sorted(used_refs(expr,definitions))
         for ref in refs:
