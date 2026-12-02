@@ -420,6 +420,17 @@ def _has_domain(domain,kinds):
     return False
 
 
+def octet_values(value):
+    """An immutable logical octet view of a declared bytes carrier.
+
+    This is not a conversion of arbitrary iterables or scalar values.
+    bool, floats, out-of-range integers and non-carriers are rejected.
+    """
+    if not contains({'type':'bytes'},value):
+        raise DomainError('bytes value required')
+    return tuple(value)
+
+
 def same_in_domain(domain,left,right):
     """Explicit typed equality; legacy same() keeps its existing contract."""
     if not contains(domain,left) or not contains(domain,right):
@@ -428,6 +439,7 @@ def same_in_domain(domain,left,right):
     if kind=='reference':return same_in_domain(domain['of'],left,right)
     if kind=='json':return json_time.json_equal(left,right)
     if kind=='instant':return left.seconds==right.seconds
+    if kind=='bytes':return octet_values(left)==octet_values(right)
     if kind=='nullable':
         return left is right if left is None or right is None else same_in_domain(domain['of'],left,right)
     if kind=='union':
