@@ -290,15 +290,20 @@ def _indexed_element(expr,fields,guard):
     if domain.get('type')!='sequence':return None
     from catlib.semantic_named_types import _resolved
     if not _resolved(domain):return None
-    if idx.get('op')=='mod':
-        if idx.get('args',[])[1:]!=[{'op':'length','args':[sequence]}]:return None
+    if idx.get('op')=='mod' and idx.get('args',[])[1:]==[{'op':'length','args':[sequence]}]:
         return domain['element'] if _positive_modulo(idx,fields,guard) is not None else None
+    if not _integer_term(idx,fields,guard):return None
     if set(idx)=={'literal'} and type(idx['literal']) is int:
         if idx['literal']<0:return None
         lo=hi=idx['literal']
     else:
-        d=readable_domain(idx)
-        if d is None or d.get('type')!='integer':return None
+        if idx.get('op')=='sequence-at':d=_indexed_element(idx,fields,guard)
+        elif idx.get('op')=='record-get':d=_record_projection(idx,fields,guard)
+        elif idx.get('op')=='mod':d=_positive_modulo(idx,fields,guard)
+        elif set(idx)=={'ref'} or idx.get('op')=='member':d=readable_domain(idx)
+        else:d=_independent_numeric_domain(idx,fields,guard)
+        if d is not None and d.get('type')!='integer':return None
+        d=d or {}
         lo,hi=d.get('min'),d.get('max')
     size={'op':'length','args':[sequence]}
     def constant(term):
