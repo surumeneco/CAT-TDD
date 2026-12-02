@@ -16,7 +16,6 @@ from test_effect_trace_correlation import data, DRIVER
 from test_effect_trace_work_gate import setup
 import cat_execution_trace_diagnostic as trace_runtime
 import cat_effect_trace_correlation as correlation
-import cat_flow
 
 
 def inspect(root, raw, trace, packet):
@@ -167,35 +166,33 @@ class ExplicitEffectReceiptCompletenessTests(unittest.TestCase):
             self.assertEqual(result['status'], 'inconclusive')
             self.assertEqual(result['normative_status'], 'inconclusive')
 
-    def test_official_work_effect_preflight_keeps_missing_receipt_unproved(self):
+    def test_diagnostic_files_keeps_missing_receipt_unproved(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            work, workpath = setup(root)
+            setup(root)
             packet = json.loads((root / 'Packet.json').read_text())
             packet['observations'] = []
             (root / 'Packet.json').write_text(json.dumps(packet))
-            verdict = cat_flow.implementation_effect_preflight(
-                workpath, work, work['compilation'])
+            verdict = correlation.correlate((root / 'Model.json').read_bytes(), json.loads((root / 'Trace.json').read_text()), json.loads((root / 'Packet.json').read_text()), DRIVER, root)
             self.assertEqual(verdict['status'], 'inconclusive')
             self.assertEqual(verdict['normative_status'], 'inconclusive')
-            details = json.loads(Path(verdict['path']).read_text())
+            details = verdict
             self.assertEqual(details['unresolved'][0]['reason'],
                              'trace-effect-without-receipt')
 
-    def test_formal_preflight_rejects_declared_target_outside_allowed_outcome(self):
+    def test_diagnostic_files_rejects_declared_target_outside_allowed_outcome(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            work, workpath = setup(root)
+            setup(root)
             trace = json.loads((root / 'Trace.json').read_text())
             packet = json.loads((root / 'Packet.json').read_text())
             trace['events'][4]['effect_target'] = 'action.undeclared'
             packet['observations'] = []
             (root / 'Trace.json').write_text(json.dumps(trace))
             (root / 'Packet.json').write_text(json.dumps(packet))
-            with self.assertRaisesRegex(cat_flow.Blocked,
+            with self.assertRaisesRegex(correlation.CorrelationError,
                                         'Effect target.*not declared'):
-                cat_flow.implementation_effect_preflight(
-                    workpath, work, work['compilation'])
+                correlation.correlate((root / 'Model.json').read_bytes(), json.loads((root / 'Trace.json').read_text()), json.loads((root / 'Packet.json').read_text()), DRIVER, root)
 
 
 if __name__ == '__main__':
