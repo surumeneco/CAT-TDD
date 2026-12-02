@@ -149,7 +149,25 @@ Closed world: true
    dr.write_text(dr.read_text().replace('process: demo.process','process: demo'))
    t.write_text(t.read_text().replace('"demo.process.second"]','"demo.process.second", "demo.shared"]'))
    doc=impl.generate(p,[a,b],[t],domain_path=dr,common_rules=[cr],domain_specs=[ds])
-   self.assertIn('domain.add_one',{x['id'] for x in doc['items']})
+   ids={x['id'] for x in doc['items']}
+   self.assertNotIn('domain.add_one',ids)
+   self.assertIn('domain.semantic-map',ids)
+   self.assertIn('normative-rule.demo.common.one',ids)
+   self.assertIn('normative-rule.demo.domain.two',ids)
+   self.assertIn('demo.shared',doc['source_sha256'])
+   model=load(p,[a,b],[t],dr,common_rules=[cr],domain_specs=[ds],allow_partial=True)
+   self.assertEqual([d['id'] for d in model['definitions']],['add_one'])
+   self.assertFalse(any(x['method']=='deterministic-domain-verifier' for x in doc['items']))
+   for evidence,expected in [(None,'inconclusive'),({'status':'passed','evidence':'source-model'},'passed')]:
+    result=impl.aggregate(doc,model_conformance=evidence)
+    by={x['id']:x for x in result['items']}
+    self.assertEqual(by['domain.semantic-map']['status'],expected)
+    self.assertEqual(by['normative-rule.demo.domain.two']['status'],'inconclusive')
+   legacy={'schema':doc['schema'],'source_sha256':doc['source_sha256'],
+           'items':[impl.item('domain.add_one','domain','demo.shared#add_one','deterministic-domain-verifier')]}
+   stale=impl.aggregate(legacy,model_conformance={'status':'passed','evidence':'source-model'})
+   self.assertEqual(stale['items'][0]['status'],'inconclusive')
+   self.assertIn('regeneration',stale['items'][0]['reason'])
    dr.write_text(dr.read_text().replace('["demo.process"]','[]'))
    with self.assertRaisesRegex(ValueError,'shared DomainRule must explicitly reference'):
     impl.generate(p,[a,b],[t],domain_path=dr,common_rules=[cr],domain_specs=[ds])
