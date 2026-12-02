@@ -403,7 +403,7 @@ Effectの `target = expression` は命令ではない。左辺が最終的に成
 
 `output.x = result_where("integer[0..3]", "r", local.r <= 2)` は単一の値を計算する式ではなく、候補Domain内でpredicateが真となる全結果を許容する出力Effectである。候補Domainは出力先Domainとは別に明示し、出力先の範囲外を暗黙に除外しない。局所変数は関係の本体内に限る。現行の有限fragmentでは、各有効入力に少なくとも一つの許容結果が存在し、すべての許容結果が出力先Domainに包含されることを全候補の列挙で証明する。1 Outcomeにつき1出力関係を許し、他のEffectと同一評価断面を維持する。通常の式・Guard・DomainRuleに関係自体を埋め込まず、未対応の入れ子束縛・外部呼出・非有限Domainは未証明又は記法検査で拒否する。検証器の列挙上限は製品の仕様上限ではない。
 
-4引数の構成的結果関係では `witness` は存在証明用の式であり、結果の固定値でも製品の計算方法でもない。現行の限定fragmentは非有限の非書式付き `string` 候補Domain、文字列literal又はrequiredな非書式付き文字列Fieldを項とする等値・不等値、boolean定数・論理結合を対象とし、局所結果変数は述語内に限る。全有効コンテキストについて witness を候補Domainに含むこと及び述語を満たすこと、候補Domain全体が出力先Domainに含まれることを保守的に証明する。未証明の存在や包含を許容しない。`result_where("string", "r", local.r != "forbidden", "ok")` では `"ok"` のみでなく `"forbidden"` 以外の全ての文字列を許容する。非有限結果を有限個の期待値に置換しない。
+4引数の構成的結果関係では `witness` は存在証明用の式であり、結果の固定値でも製品の計算方法でもない。現行の限定fragmentは非有限の非書式付き `string` 候補Domainと `bytes` 候補Domainを対象とする。stringでは文字列literal又はrequiredな非書式付き文字列Fieldを項とする等値・不等値、bytesではrequired bytes参照又は `octets_bytes` による合法なオクテット列literalを項とする `bytes_equal` を用い、それぞれboolean定数・論理結合を扱う。局所結果変数は述語内に限り、witnessには局所結果を参照しない。全有効コンテキストについて witness を候補Domainに含むこと及び述語を満たすこと、候補Domain全体が出力先Domainに含まれることを保守的に証明する。未証明の存在や包含を許容しない。`result_where("string", "r", local.r != "forbidden", "ok")` では `"ok"` のみでなく `"forbidden"` 以外の全ての文字列を許容する。非有限結果を有限個の期待値に置換しない。
 
 `all_indices(s, "i", predicate)`／`any_indices(s, "i", predicate)` は同じ有効添字範囲における全称／存在量化である。本体は全有効添字で定義されたboolean式とし、空列の全称は真、存在は偽。異なる局所名での入れ子の量化は可とし、外側の局所名を参照できる。同名の束縛・宣言済みFieldとの衝突・未束縛参照を禁止する。対応する本体はboolean値・安全な射影・厳密整数/有理数の比較・boolean論理式・対応する入れ子の量化。対応する厳密総和・最小最大・派生列との入れ子も可とする。現行fragmentでは任意DomainRule呼出、再帰、非有限精度を伴う比較の一般証明を扱わない。全域性の証明と、量化結果に依存するGuardの網羅性・排他性・到達性の証明は別である。
 
