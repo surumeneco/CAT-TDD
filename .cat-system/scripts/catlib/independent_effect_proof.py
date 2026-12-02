@@ -239,6 +239,9 @@ def _independent_numeric_domain(expr,fields,guard,target=None):
         if op=='record-get':
             domain=_record_projection(node,fields,guard)
             return remember(node,domain) if domain else None
+        if op=='radix-decode':
+            d=_independent_radix_domain(node,fields,guard)
+            return remember(node,d) if d else None
         if op=='sub':
             ordered=ordered_difference(args)
             if ordered is not None:return ordered
@@ -350,6 +353,10 @@ def _integer_term(term,fields,guard):
     if op=='sequence-at':
         d=_indexed_element(term,fields,guard)
         return d is not None and d.get('type')=='integer'
+    if op=='radix-decode':return _independent_radix_domain(term,fields,guard) is not None
+    if op=='floor':
+        d=_independent_numeric_domain(term,fields,guard)
+        return d is not None and d.get('type')=='integer'
     if op=='mod':return _positive_modulo(term,fields,guard) is not None
     if op=='sum-indices':return _sum_domain(term,fields,guard)=={'type':'integer'}
     if op in ('min-indices','max-indices'):return _extreme_domain(term,fields,guard)=={'type':'integer'}
@@ -419,6 +426,28 @@ def _member_value_on_true(term,condition):
     if operator=='and':return any(_member_value_on_true(term,c) for c in children)
     if operator=='or':return bool(children) and all(_member_value_on_true(term,c) for c in children)
     return False
+
+
+def _independent_radix_domain(expr,fields,guard):
+    from catlib import semantic_radix as radix
+    if set(expr)!={'op','args'}:return None
+    operator,operands=expr['op'],expr['args']
+    p=radix.profile(operator,operands)
+    if p is None:return None
+    term=operands[0]
+    numeric={'type':'integer','min':0,'max':radix.maximum(p)}
+    if operator=='radix-encode':
+        d=(_independent_radix_domain(term,fields,guard) if term.get('op')=='radix-decode'
+           else _independent_numeric_domain(term,fields,guard))
+        return {'type':'string'} if d is not None and subtyping.subset(d,numeric) is True else None
+    if set(term)=={'literal'}:
+        if type(term['literal']) is not str:return None
+    else:
+        source=_octet_expression(term,fields,guard)
+        if source is None or source.get('type')!='string':return None
+    if operator=='radix-match':return {'type':'boolean'}
+    if set(term)=={'literal'} and radix.matches(p,term['literal']):return numeric
+    return numeric if radix.guard_matches(expr,guard) else None
 
 
 def _octet_expression(expr,fields,guard):
@@ -588,6 +617,7 @@ def _index_predicate(expr,fields,guard):
     op,args=expr['op'],expr['args']
     if op in ('is-missing','is-undefined','is-present') and len(args)==1 and args[0].get('op')=='record-get':
         return _independent_presence_member(args[0],fields) is not None
+    if op=='radix-match':return _independent_radix_domain(expr,fields,guard)=={'type':'boolean'}
     if op=='bytes-equal':return _octet_expression(expr,fields,guard)=={'type':'boolean'}
     if op=='member':
         if len(args)!=2 or set(args[0])!={'ref'} or set(args[1])!={'literal'}:return False
@@ -687,6 +717,9 @@ def _symbolic(expr, target, fields, guard=None):
     if numeric_domain is not None and subtyping.subset(numeric_domain,target) is True:return True
     op=expr.get('op')
     args=expr.get('args',[])
+    if op in ('radix-match','radix-decode','radix-encode'):
+        d=_independent_radix_domain(expr,fields,guard)
+        return d is not None and subtyping.subset(d,target) is True
     if op in ('bytes-equal','bytes-octets','octets-bytes','sequence-slice','sequence-concat'):
         d=_octet_expression(expr,fields,guard)
         return d is not None and subtyping.subset(d,target) is True
@@ -740,6 +773,9 @@ def _symbolic(expr, target, fields, guard=None):
         if exact is not None:return subtyping.subset(exact,domain) is True
         numeric_domain=_independent_numeric_domain(node,fields,guard,domain)
         if numeric_domain is not None and subtyping.subset(numeric_domain,domain) is True:return True
+        if node.get('op') in ('radix-match','radix-decode','radix-encode'):
+            d=_independent_radix_domain(node,fields,guard)
+            return d is not None and subtyping.subset(d,domain) is True
         if node.get('op') in ('bytes-equal','bytes-octets','octets-bytes','sequence-slice','sequence-concat'):
             d=_octet_expression(node,fields,guard)
             return d is not None and subtyping.subset(d,domain) is True
