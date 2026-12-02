@@ -54,9 +54,9 @@ class QuantifiedIndices(unittest.TestCase):
 
     def test_unproved_body_and_wrong_sequence(self):
         self.proof(ALL.replace(f'sequence_at({S}, local.i)','sequence_at(input.request.other, local.i)'),False)
-        # Non-cyclic arbitrary arithmetic indices are not admitted by the current type fragment.
-        f=self.fields();e=parse_expr_text(ALL.replace('local.i)', 'local.i + 1)'));_bind_member_refs(e,f)
-        with self.assertRaises(Blocked):inspect_expr(e,f,{})
+        # Arithmetic indices are well typed, but the binder proves only i,
+        # not i+1; the last element is an actual out-of-range counterexample.
+        self.proof(ALL.replace('local.i)', 'local.i + 1)'),False)
         self.proof(ALL.replace(X('i'),f'({X("i")} / rational(local.i,1))'),False)
         self.proof(ALL.replace(X('i'),f'({X("i")} / rational(0,1))'),False)
 

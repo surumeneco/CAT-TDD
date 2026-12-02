@@ -35,9 +35,16 @@ class ModuloSequenceIndex(unittest.TestCase):
                 _,compiler,independent=self.proof(expr,guard,self.fields());self.assertFalse(compiler or independent)
 
     def test_wrong_divisor_and_noninteger(self):
-        for index in ('1 % length(input.request.other)','1.5 % length(input.request.vertices)'):
-            f=self.fields();e=c.parse_expr_text('sequence_at(input.request.vertices,'+index+')');c._bind_member_refs(e,f)
-            with self.assertRaises(c.Blocked):c.inspect_expr(e,f,{})
+        # A remainder relative to a different sequence has integer type,
+        # but its value is not proved to index the requested sequence.
+        expr='record_get(sequence_at(input.request.vertices,1 % length(input.request.other)),"x")'
+        _,compiler,independent=self.proof(expr,'length(input.request.other)>0',self.fields())
+        self.assertFalse(compiler or independent)
+        # The exact requested-source range can be established independently.
+        _,compiler,independent=self.proof(expr,'length(input.request.other)>0 and 1 % length(input.request.other)<length(input.request.vertices)',self.fields())
+        self.assertTrue(compiler and independent)
+        f=self.fields();e=c.parse_expr_text('sequence_at(input.request.vertices,1.5 % length(input.request.vertices))');c._bind_member_refs(e,f)
+        with self.assertRaises(c.Blocked):c.inspect_expr(e,f,{})
         for expr in ('2 % 0','2 % -2','true % 2'):
             with self.subTest(expr=expr),self.assertRaises(c.Blocked):c.inspect_expr(c.parse_expr_text(expr),{}, {})
 
