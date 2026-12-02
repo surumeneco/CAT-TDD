@@ -269,6 +269,48 @@ def _check_static_pi_group(group,models,links,limit=65536):
                 reason=row.get('definition_reason')
                 if not isinstance(reason,str) or not reason.strip():
                     return pending('unmapped provided field requires definition reason: '+f)
+        def nullness_classes(a,f,row):
+            """A required nonfinite coordinate read only by null equality.
+
+            Both endpoints must use only nullness of this coordinate; each
+            class retains its entire Domain for the receiving inclusion check.
+            A witness establishes a real counterexample or nonemptiness only.
+            """
+            from catlib.semantic_structural_copy import _example
+            coordinate=coordinates[a][f]
+            observed=False
+            for n,cs in coordinates.items():
+                matches=[name for name,key in cs.items() if key==coordinate]
+                for name in matches:
+                    exprs,defs=constraints[n]
+                    def allowed(expr):
+                        nonlocal observed
+                        if name not in used_refs(expr,defs):return True
+                        op,args=expr.get('op'),expr.get('args',[])
+                        if op in ('and','or','not'):return all(allowed(x) for x in args)
+                        if op in ('eq','ne') and (args==[{'ref':name},{'literal':None}]
+                                or args==[{'literal':None},{'ref':name}]):
+                            observed=True;return True
+                        return False
+                    if not all(allowed(e) for e in exprs):return None
+            if not observed:return None
+            domain=row['domain']
+            while domain.get('type')=='reference' and domain.get('resolved'):domain=domain['of']
+            if domain.get('type')=='nullable':
+                inner=domain['of']
+                if typed.contains(inner,None):return None
+                parts=[{'type':'null'},inner]
+            elif not typed.contains(domain,None):
+                parts=[domain]
+            else:return None
+            result=[]
+            for part in parts:
+                vals=typed.finite_values(part,max_values=1)
+                witness=vals[0] if vals else _example(part,empty=True)
+                if not typed.contains(part,witness) or not typed.contains(row['domain'],witness):return None
+                result.append((witness,part))
+            return result
+
         def structural_fallback(reason):
             # Project only coordinates used by a constraint anywhere in the
             # comparison group. All remaining dimensions are independent;
@@ -317,15 +359,14 @@ def _check_static_pi_group(group,models,links,limit=65536):
                     if not typed.check_presence(row['domain'],presence,value)[1]:
                         return pending('independent provider factor has no verified witness')
                     witnesses[a][f]=value
-            if not any(witnesses.values()):return pending(reason)
             return finite_check(witnesses)
 
         def finite_check(witnesses=None):
             factorized=witnesses is not None
-            comparisons=0;states=0;budget_used=0
+            comparisons=0;states=0;budget_used=0;used_nullness=False
             def fallback(reason):return pending(reason) if factorized else structural_fallback(reason)
             for a in providers:
-                model=models[a[0]];fs=endpoint_fields[a];names=sorted(fs);dims=[]
+                model=models[a[0]];fs=endpoint_fields[a];names=sorted(fs);dims=[];abstract_fields=set()
                 for f in names:
                     row=fs[f];presence=_effective_presence(model,a[2],row)
                     if presence not in ('required','optional','absent','undefined'):return pending('unsupported Presence')
@@ -334,7 +375,12 @@ def _check_static_pi_group(group,models,links,limit=65536):
                     elif presence=='undefined':values=[typed.UNDEFINED]
                     else:
                         values=typed.finite_values(row['domain'],max_values=limit)
-                        if values is None:return fallback('nonfinite provider Domain')
+                        if values is None:
+                            if not factorized:return fallback('nonfinite provider Domain')
+                            if presence!='required':return pending('nonfinite constrained Presence')
+                            values=nullness_classes(a,f,row)
+                            if values is None:return pending('nonfinite provider Domain')
+                            abstract_fields.add(f);used_nullness=True
                         if not values:return pending('empty provider Domain')
                         if presence=='optional':values=[typed.MISSING,*values]
                     dims.append(values)
@@ -343,7 +389,8 @@ def _check_static_pi_group(group,models,links,limit=65536):
                     return fallback('static state-space comparison capacity exceeded')
                 exprs,defs=constraints[a];valid=0
                 for values in product(*dims):
-                    env={f:v for f,v in zip(names,values) if v is not typed.MISSING}
+                    env={f:(v[0] if f in abstract_fields else v) for f,v in zip(names,values) if v is not typed.MISSING}
+                    class_domains={coordinates[a][f]:v[1] for f,v in zip(names,values) if f in abstract_fields}
                     results=[eval_expr(e,env,defs) for e in exprs]
                     if any(type(v) is not bool for v in results):return pending('nonboolean provider constraint')
                     if not all(results):continue
@@ -368,12 +415,21 @@ def _check_static_pi_group(group,models,links,limit=65536):
                                 try:json.dumps(result,allow_nan=False)
                                 except (TypeError,ValueError):return pending('factorized counterexample transport unsupported')
                             return result
+                        # Checking only the witness is insufficient: every
+                        # value in each retained nonfinite class must fit.
+                        if class_domains:
+                            from catlib.semantic_subtyping import subset
+                            for f,row in endpoint_fields[b].items():
+                                coord=coordinates[b][f]
+                                if coord in class_domains and subset(class_domains[coord],row['domain']) is not True:
+                                    return pending('nonfinite nullness class Domain inclusion unproved')
                         comparisons+=1
                 if not valid:return pending('no valid declared provider state; cannot certify inconsistent/empty PI')
             return {'model_inclusion_status':'proved',
                     ('provider_projected_states_checked' if factorized else 'provider_states_checked'):states,
                     'receiver_comparisons':comparisons,
-                    'scope':('declared-factorized-state-space-union-to-intersection' if factorized else
+                    'scope':('declared-nullness-factorized-state-space-union-to-intersection' if used_nullness else
+                             'declared-factorized-state-space-union-to-intersection' if factorized else
                              'declared-finite-state-space-union-to-intersection')}
         return finite_check()
     except (Blocked,typed.DomainError,ValueError,KeyError,TypeError,ArithmeticError,RecursionError):

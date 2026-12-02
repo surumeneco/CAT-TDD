@@ -282,6 +282,40 @@ class StaticPIStateSpace(unittest.TestCase):
         self.constraint(m,'a','a.pi','false')
         self.assertEqual(self.proof(m,links)['model_inclusion_status'],'inconclusive')
 
+    def test_nullable_nonfinite_constraint_classes(self):
+        from catlib.semantic_types import parse
+        m,links=self.setup_pair()
+        for pid in ('a','b'):
+            m[pid]['fields'][0]['domain']=parse('nullable<string>')
+            m[pid]['fields'][1]['domain']=parse('enum{notice,spot,territory,company}')
+        for pid,role in [('a','output'),('b','input')]:
+            self.constraint(m,pid,pid+'.pi',f'{role}.y == "company" or {role}.y == "territory" or {role}.x != null')
+        proof=self.proof(m,links)
+        self.assertEqual(proof['model_inclusion_status'],'proved',proof)
+        self.assertEqual(proof['scope'],'declared-nullness-factorized-state-space-union-to-intersection')
+        self.assertEqual(proof['provider_projected_states_checked'],6)
+        m['a']['pi_constraint_scopes']=[]
+        proof=self.proof(m,links)
+        self.assertEqual(proof['model_inclusion_status'],'refuted',proof)
+        self.assertIsNone(proof['provider_state']['output.x'])
+        self.assertIn(proof['provider_state']['output.y'],('notice','spot'))
+
+    def test_nullness_classes_keep_full_domain_inclusion(self):
+        from catlib.semantic_types import parse
+        m,links=self.setup_pair()
+        m['a']['fields'][0]['domain']=parse('nullable<string>')
+        m['b']['fields'][0]['domain']=parse('string')
+        self.constraint(m,'a','a.pi','output.x != null')
+        self.assertEqual(self.proof(m,links)['model_inclusion_status'],'proved')
+        m['b']['fields'][0]['domain']=parse('string<safe-signed-integer>')
+        self.assertNotEqual(self.proof(m,links)['model_inclusion_status'],'proved')
+        m['b']['fields'][0]['domain']=parse('string')
+        self.constraint(m,'b','b.pi','input.x == "x"')
+        self.assertEqual(self.proof(m,links)['model_inclusion_status'],'inconclusive')
+        m['b']['pi_constraint_scopes']=[]
+        self.constraint(m,'a','a.pi','output.x == null')
+        self.assertEqual(self.proof(m,links)['model_inclusion_status'],'inconclusive')
+
     def test_unbounded_structural_proof_does_not_ignore_constraints_or_presence(self):
         m,links=self.setup_pair()
         m['a']['fields'][0]['domain']=m['b']['fields'][0]['domain']={'type':'integer'}
