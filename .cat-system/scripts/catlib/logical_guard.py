@@ -54,6 +54,13 @@ def candidates(domain, clauses):
                     raw.append([elements[0]]*length)
                     if length>1 and len(elements)>=length:
                         raw.append(elements[:length])
+            element_domain=d['element']
+            while element_domain.get('type')=='reference' and element_domain.get('resolved'):
+                element_domain=element_domain['of']
+            if elements and element_domain.get('type')=='integer':
+                # Both orientations expose nontrivial ordered scalar pairs.
+                for v in elements[1:5]:
+                    raw.extend(([elements[0],v],[v,elements[0]]))
             # Windows of distinct values expose alternative content at the
             # same length, including disjoint witnesses for two collections.
             # This is only a finite existential search palette.
@@ -86,7 +93,16 @@ def candidates(domain, clauses):
                 # exhaust its budget before both collections vary.
                 for j in range(1,max(map(len,parts),default=0)):
                     raw.append(dict(zip(keys,[part[min(j,len(part)-1)] for part in parts])))
-                raw.extend(dict(zip(keys, row)) for row in itertools.islice(itertools.product(*parts), 256))
+                import math
+                # Fully explore small record combinations (not the input
+                # Domain); preserve the bounded prefix for larger palettes.
+                count=math.prod(map(len,parts))
+                if count<=4096:
+                    indices=itertools.product(*(range(len(part)) for part in parts))
+                    for row in sorted(indices,key=lambda v:(sum(v),max(v,default=0),v)):
+                        raw.append(dict(zip(keys,[part[j] for part,j in zip(parts,row)])))
+                else:
+                    raw.extend(dict(zip(keys,row)) for row in itertools.islice(itertools.product(*parts),256))
             # Optional member absence and actual legal present witnesses are
             # distinct. Only used for existential search, not truth coverage.
             base_rows=list(raw)
@@ -105,10 +121,14 @@ def candidates(domain, clauses):
             raw = [[], [0], [1]]
         else:
             raw = types.finite_values(d, max_values=128) or []
-        out = []
+        out=[];seen=set()
         for value in raw:
-            if types.contains(d, value) and not any(types.same(value, old) for old in out):
-                out.append(value)
+            if not types.contains(d,value):continue
+            # Same signature contract as types.same; avoid quadratic
+            # duplicate work on bounded multi-coordinate candidate palettes.
+            signature=types._signature(value)
+            if signature not in seen:
+                seen.add(signature);out.append(value)
         return out
     try:
         return palette(domain)
