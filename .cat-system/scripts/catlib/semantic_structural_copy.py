@@ -271,7 +271,7 @@ def witness_values(model,trigger,fields,guard_names,observed,presence):
             if (f['role'] not in ('input','state','observation') or k in guard_names or
                     presence.get(k,'required')!='required' or not _structural(f['domain']) or
                     not _supported_value(f['domain']) or (f['role']=='observation' and (k not in observed or k not in copied))):continue
-            sample=(collection_relation.example(f['domain'],operations[k]) if k in operations else
+            sample=(collection_relation.example(f['domain'],operations[k],fields) if k in operations else
                     _example(f['domain'],0,empty=k not in copied))
             if typed.contains(f['domain'],sample):values[k]=[sample]
         return values
