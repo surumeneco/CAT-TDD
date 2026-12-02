@@ -73,14 +73,16 @@ class ImplementationTestCompletion(unittest.TestCase):
             self.assertEqual(result['status'],'blocked',result)
             self.assertEqual(result['tce_test_evidence']['status'],'blocked')
 
-    def test_effect_trace_reason_is_not_hidden_by_missing_queue(self):
+    def test_retired_trace_does_not_replace_missing_queue(self):
         with tempfile.TemporaryDirectory() as td:
             wp,w,m,v=self.prepare(Path(td));w['compilation'].pop('queue')
             w['compilation']['effect_trace']='trace.json'
-            with patch.object(cat_flow,'implementation_effect_preflight',return_value={'path':'trace.json'}):
-                result=self.gate(wp,w)
+            result=self.gate(wp,w)
+            self.assertEqual(result['status'],'blocked',result)
+            self.assertIn('retired Effect diagnostic fields',result['reason'])
+            del w['compilation']['effect_trace']
+            result=self.gate(wp,w)
             self.assertEqual(result['status'],'inconclusive',result)
-            self.assertIn('Effect/trace receipt identities',result['reason'])
             self.assertEqual(result['tce_test_evidence']['status'],'not-run')
 
     def test_complete_canonical_selection_has_its_own_verdict(self):

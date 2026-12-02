@@ -315,6 +315,9 @@ def work_file(path):
     return p, w
 
 
+RETIRED_EFFECT_FIELDS=frozenset(('effect_trace','effect_packet','effect_driver','effect_repo','effect_repo_path'))
+
+
 def validate(w):
     errs = []
     if not isinstance(w, dict):
@@ -471,18 +474,8 @@ def validate(w):
                     errs.append('compilation.'+extra_key+' invalid')
             if compilation.get('conformance_binding') is not None and (not isinstance(compilation.get('conformance_binding'), str) or not compilation['conformance_binding']):
                 errs.append('compilation.conformance_binding invalid')
-            evidence_keys=('effect_trace','effect_packet','effect_driver')
-            used=[key for key in evidence_keys if compilation.get(key)]
-            if used and len(used)!=len(evidence_keys):
-                errs.append('effect evidence requires trace, packet and driver together')
-            for key in evidence_keys+('effect_repo','effect_repo_path'):
-                value=compilation.get(key)
-                if value is not None and (not isinstance(value,str) or not value):
-                    errs.append('compilation.'+key+' invalid')
-            if bool(compilation.get('effect_repo'))!=bool(compilation.get('effect_repo_path')):
-                errs.append('effect repository verification requires repository name and driver relative path')
-            if compilation.get('effect_repo') and not used:
-                errs.append('effect repository cannot be specified without an effect evidence packet')
+            for key in sorted(RETIRED_EFFECT_FIELDS.intersection(compilation)):
+                errs.append('compilation.'+key+' is retired; remove from Work and run diagnostic separately')
             if not isinstance(compilation.get('allow_draft'), bool):
                 errs.append('compilation.allow_draft must be boolean')
     return errs
