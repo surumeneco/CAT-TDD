@@ -270,7 +270,7 @@ def contains(d,value):
         return isinstance(value,(bytes,bytearray)) or (isinstance(value,list) and all(type(v) is int and 0<=v<=255 for v in value))
     if t in ('set','sequence'):
         if not isinstance(value,list):return False
-        if t=='set' and not (has_semantic_domain(d['element']) or has_set_domain(d['element'])) and len({_signature(v) for v in value})!=len(value):return False
+        if t=='set' and not (has_semantic_domain(d['element']) or has_set_domain(d['element']) or _has_domain(d['element'],{'bytes'})) and len({_signature(v) for v in value})!=len(value):return False
         unknown=None
         for element in value:
             try:
@@ -278,7 +278,7 @@ def contains(d,value):
             except DomainError as exc:
                 unknown=exc
         if unknown is not None:raise unknown
-        if t=='set' and (has_semantic_domain(d['element']) or has_set_domain(d['element'])):
+        if t=='set' and (has_semantic_domain(d['element']) or has_set_domain(d['element']) or _has_domain(d['element'],{'bytes'})):
             for i,item in enumerate(value):
                 if any(same_in_domain(d['element'],item,other) for other in value[:i]):return False
         return True
@@ -420,6 +420,17 @@ def _has_domain(domain,kinds):
     return False
 
 
+def octet_values(value):
+    """An immutable logical octet view of a declared bytes carrier.
+
+    This is not a conversion of arbitrary iterables or scalar values.
+    bool, floats, out-of-range integers and non-carriers are rejected.
+    """
+    if not contains({'type':'bytes'},value):
+        raise DomainError('bytes value required')
+    return tuple(value)
+
+
 def same_in_domain(domain,left,right):
     """Explicit typed equality; legacy same() keeps its existing contract."""
     if not contains(domain,left) or not contains(domain,right):
@@ -428,6 +439,7 @@ def same_in_domain(domain,left,right):
     if kind=='reference':return same_in_domain(domain['of'],left,right)
     if kind=='json':return json_time.json_equal(left,right)
     if kind=='instant':return left.seconds==right.seconds
+    if kind=='bytes':return octet_values(left)==octet_values(right)
     if kind=='nullable':
         return left is right if left is None or right is None else same_in_domain(domain['of'],left,right)
     if kind=='union':
