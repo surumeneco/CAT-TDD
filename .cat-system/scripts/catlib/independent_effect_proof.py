@@ -240,6 +240,9 @@ def _independent_numeric_domain(expr,fields,guard,target=None):
         if op=='record-get':
             domain=_record_projection(node,fields,guard)
             return remember(node,domain) if domain else None
+        if op=='sequence-at':
+            domain=_indexed_element(node,fields,guard)
+            return remember(node,domain) if domain else None
         if op=='radix-decode':
             d=_independent_radix_domain(node,fields,guard)
             return remember(node,d) if d else None

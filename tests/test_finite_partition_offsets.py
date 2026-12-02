@@ -51,6 +51,10 @@ class FinitePartitionOffsets(unittest.TestCase):
         self.proof(E,'sequence<integer>','sequence<boolean>',False)
         self.proof(E,'sequence<integer>','sequence<integer[0..1]>',False)
         self.proof(RAW_E,'bytes','sequence<integer>',True)
+        self.proof(LENGTHS,'bytes','sequence<integer[1..256]>',True)
+        self.proof(LENGTHS,'bytes','sequence<integer[1..255]>',False)
+        self.proof(LENGTHS.replace('local.i)+1','local.i+1)+1'),
+                   'bytes','sequence<integer>',False)
         self.proof('all_indices('+E+',"i",sequence_at('+E+',local.i)>=0)',
                    'sequence<integer>','boolean',True)
         self.proof('all_indices('+E+',"i",sequence_at('+E+',local.i+1)>=0)',

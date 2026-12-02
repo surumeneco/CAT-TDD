@@ -1830,6 +1830,9 @@ def _bounded_numeric_domain(expr,fields,guard,target=None):
         if op=='record-get':
             d=_record_get_domain(node,fields,guard,prove=True)
             return remember(node,d) if d else None
+        if op=='sequence-at':
+            d=_sequence_at_proved_domain(node,fields,guard)
+            return remember(node,d) if d else None
         if op=='radix-decode':
             d=_radix_domain(node,fields,guard,prove=True)
             return remember(node,d) if d else None
