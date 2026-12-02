@@ -61,7 +61,8 @@ def admitted_domain(domain):
 
 
 def signature(definition):
-    require(set(definition) == {'id', 'params', 'body', 'param_domains', 'result_domain'},
+    keys = {'id', 'params', 'body', 'param_domains', 'result_domain'}
+    require(set(definition) in (keys, keys | {'precondition'}),
             'invalid typed DomainRule signature')
     names = definition['params']
     domains = definition['param_domains']
@@ -71,7 +72,127 @@ def signature(definition):
             and len(names) == len(domains), 'invalid typed DomainRule parameters')
     for domain in domains:
         admitted_domain(domain)
+    if 'precondition' in definition:
+        scope = {'param.' + p: d for p, d in zip(names, domains)}
+        require(_condition_shape(definition['precondition'], scope),
+                'typed DomainRule precondition outside exact comparison fragment')
     return admitted_domain(definition['result_domain'])
+
+
+# Preconditions are explicit restrictions on the Cartesian argument Domain,
+# not assumptions about the implementation. Start with total integer
+# comparisons (including length of a declared sequence) and conjunctions.
+_ORDERS = {'lt': frozenset((-1,)), 'le': frozenset((-1, 0)),
+           'eq': frozenset((0,)), 'ne': frozenset((-1, 1)),
+           'gt': frozenset((1,)), 'ge': frozenset((0, 1))}
+
+
+def _condition_term(node, domains):
+    if not isinstance(node, dict):
+        return False
+    if set(node) == {'literal'}:
+        return type(node['literal']) is int
+    if set(node) == {'ref'}:
+        return domains.get(node['ref'], {}).get('type') == 'integer'
+    if set(node) == {'op', 'args'} and node['op'] == 'length':
+        args = node['args']
+        return (isinstance(args, list) and len(args) == 1
+                and set(args[0]) == {'ref'}
+                and domains.get(args[0]['ref'], {}).get('type') == 'sequence')
+    return False
+
+
+def _condition_shape(node, domains):
+    if not isinstance(node, dict):
+        return False
+    if set(node) == {'literal'}:
+        return node['literal'] is True
+    if set(node) != {'op', 'args'} or not isinstance(node['args'], list):
+        return False
+    args = node['args']
+    if node['op'] == 'and':
+        return len(args) >= 2 and all(_condition_shape(a, domains) for a in args)
+    return (node['op'] in _ORDERS and len(args) == 2
+            and all(_condition_term(a, domains) for a in args))
+
+
+def _conjuncts(node):
+    if node.get('op') == 'and':
+        for arg in node.get('args', []):
+            yield from _conjuncts(arg)
+    else:
+        yield node
+
+
+def _effect_premise(guard, readable):
+    # Only use proven readable, direct comparison facts from the actual
+    # TCE Guard. No opaque predicate or fabricated proof coordinate is
+    # interpreted as a fact. No Guard assumptions are used to prove itself.
+    domains = {ref: field['domain'] for ref, field in readable.items()}
+    facts = [atom for atom in _conjuncts(guard or {'literal': True})
+             if _condition_shape(atom, domains)]
+    return {'op': 'and', 'args': facts} if len(facts) > 1 else facts[0] if facts else {'literal': True}
+
+
+def _instantiate(condition, names, values):
+    bindings = dict(zip(('param.' + p for p in names), values))
+    def visit(node):
+        if set(node) == {'ref'}:
+            return bindings[node['ref']]
+        if set(node) == {'literal'}:
+            return node
+        return {'op': node['op'], 'args': [visit(a) for a in node['args']]}
+    return visit(condition)
+
+
+def _entails(condition, fields, premise):
+    """Sufficient exact comparison implication; never infer from samples.
+
+    Atom identity is type-sensitive. A true comparison on the same ordered
+    operands permits only a subset of their three order cases. Declared
+    integer bounds and nonnegative sequence lengths also supply facts.
+    No transitive, cross-sequence, or disjunctive inference is assumed.
+    """
+    if condition == {'literal': True}:
+        return True
+    if condition.get('op') == 'and':
+        return all(_entails(a, fields, premise) for a in condition['args'])
+    op = condition.get('op')
+    if op not in _ORDERS:
+        return False
+    left, right = condition['args']
+    ident = types._signature
+    for atom in _conjuncts(premise):
+        if atom.get('op') not in _ORDERS or len(atom.get('args', [])) != 2:
+            continue
+        a, b = atom['args']
+        allowed = _ORDERS[atom['op']]
+        if ident(a) == ident(left) and ident(b) == ident(right):
+            if allowed <= _ORDERS[op]:
+                return True
+        elif ident(b) == ident(left) and ident(a) == ident(right):
+            if frozenset(-v for v in allowed) <= _ORDERS[op]:
+                return True
+    def bounds(node):
+        if set(node) == {'literal'} and type(node['literal']) is int:
+            return node['literal'], node['literal']
+        if set(node) == {'ref'}:
+            d = fields.get(node['ref'], {}).get('domain', {})
+            if d.get('type') == 'integer':
+                return d.get('min'), d.get('max')
+        if node.get('op') == 'length':
+            return 0, None
+        return None, None
+    lo, hi = bounds(left)
+    rlo, rhi = bounds(right)
+    possible = {-1, 0, 1}
+    if lo is not None and rhi is not None:
+        if lo >= rhi:possible.discard(-1)
+        if lo > rhi:possible.discard(0)
+    if hi is not None and rlo is not None:
+        if hi <= rlo:possible.discard(1)
+        if hi < rlo:possible.discard(0)
+    return bool(possible) and possible <= _ORDERS[op]
 
 
 def _contains(expr, target, fields, symbolic, inspect, guard=None):
@@ -150,11 +271,22 @@ def _normalize(expr, fields, refs, definitions, verify, symbolic, inspect, calls
             for value, target in zip(values, definition['param_domains']):
                 require(_contains(value, target, {**fields, **local_fields}, symbolic, inspect, premise),
                         'typed DomainRule scoped argument Domain inclusion unproved: ' + name)
+            if 'precondition' in definition:
+                required = _instantiate(definition['precondition'], definition['params'], values)
+                require(_entails(required, {**fields, **local_fields}, premise),
+                        'typed DomainRule scoped precondition unproved: ' + name)
             return {'ref': _fresh(fields, definition['result_domain'])}
+        # Invariant calls below a binder must not use its pointwise facts
+        # when represented by a shared invariant proof coordinate.
+        call_premise = {'literal': True} if local_fields else premise
         for value, target in zip(values, definition['param_domains']):
             require(not _local_read(value), 'typed DomainRule local-dependent invocation unproved: ' + name)
-            require(_contains(value, target, fields, symbolic, inspect),
+            require(_contains(value, target, fields, symbolic, inspect, call_premise),
                     'typed DomainRule argument Domain inclusion unproved: ' + name)
+        if 'precondition' in definition:
+            required = _instantiate(definition['precondition'], definition['params'], values)
+            require(_entails(required, fields, call_premise),
+                    'typed DomainRule precondition unproved: ' + name)
         key = (name, types._signature(values))
         if key not in calls:
             calls[key] = _fresh(fields, definition['result_domain'])
@@ -222,8 +354,15 @@ def verify_definitions(definitions, symbolic, inspect):
         fields = {}
         refs = {'param.' + p: _fresh(fields, d)
                 for p, d in zip(definition['params'], definition['param_domains'])}
-        body = _normalize(definition['body'], fields, refs, definitions, verify, symbolic, inspect, {})
-        require(_contains(body, result, fields, symbolic, inspect),
+        premise = {'literal': True}
+        if 'precondition' in definition:
+            premise = _normalize(definition['precondition'], fields, refs, definitions,
+                                 verify, symbolic, inspect, {})
+            require(_contains(premise, {'type': 'boolean'}, fields, symbolic, inspect),
+                    'typed DomainRule precondition totality unproved: ' + name)
+        body = _normalize(definition['body'], fields, refs, definitions, verify,
+                          symbolic, inspect, {}, premise=premise)
+        require(_contains(body, result, fields, symbolic, inspect, premise),
                 'typed DomainRule body totality or result Domain inclusion unproved: ' + name)
         visiting.remove(name)
         verified.add(name)
@@ -256,11 +395,11 @@ def prove_predicate(expr, fields, definitions, symbolic, inspect):
     return _contains(body, {'type': 'boolean'}, proof_fields, symbolic, inspect)
 
 
-def prove_effect(expr, target, fields, definitions, symbolic, inspect):
-    """Direct typed Effect call; no assumptions from unproved Guards.
+def prove_effect(expr, target, fields, definitions, symbolic, inspect, guard=None):
+    """Direct typed Effect call under its true, source-bound Guard.
 
-    Only required supported Domain reads are currently admitted, including when a caller
-    would be able to prove a narrower domain by an unsupported Guard fragment.
+    Required readable arguments only; the restricted comparison premise
+    never replaces the independent Guard totality/coverage check.
     """
     verified = verify_definitions(definitions, symbolic, inspect)
     require(expr.get('op') == 'call' and expr.get('name') in verified,
@@ -271,10 +410,11 @@ def prove_effect(expr, target, fields, definitions, symbolic, inspect):
                 and supported(field.get('domain'))}
     refs = {ref: ref for ref in readable}
     proof_fields = dict(readable)
+    premise = _effect_premise(guard, readable)
     body = _normalize(expr, proof_fields, refs, definitions,
                       lambda name: require(name in verified, 'unproved typed DomainRule'),
-                      symbolic, inspect, {})
-    return _contains(body, admitted_domain(target), proof_fields, symbolic, inspect)
+                      symbolic, inspect, {}, premise=premise)
+    return _contains(body, admitted_domain(target), proof_fields, symbolic, inspect, premise)
 
 
 # Cache only one pure evaluation, never across Source revisions or
@@ -301,7 +441,11 @@ def evaluate(name, args, definitions, evaluator):
         if key not in cache:
             active.add(marker)
             try:
-                value = evaluator(definition['body'], {}, definitions, dict(zip(definition['params'], args)))
+                params = dict(zip(definition['params'], args))
+                if 'precondition' in definition:
+                    require(evaluator(definition['precondition'], {}, definitions, params) is True,
+                            'typed DomainRule concrete precondition false: ' + name)
+                value = evaluator(definition['body'], {}, definitions, params)
                 require(types.contains(result_domain, value), 'typed DomainRule concrete result Domain mismatch: ' + name)
                 cache[key] = value
             finally:
