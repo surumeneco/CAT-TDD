@@ -268,6 +268,7 @@ def _indexed_element(expr,fields,guard):
             owner=fields.get(term['ref'],{})
             if owner.get('role') not in ('input','state','observation'):return None
             return owner['domain']
+        if term.get('op') in ('record-get','bytes-octets','sequence-slice','sequence-concat'):return _octet_expression(term,fields,guard)
         if term.get('op')!='member':return None
         operands=term.get('args',[])
         if len(operands)!=2 or set(operands[0])!={'ref'} or set(operands[1])!={'literal'}:return None
@@ -504,12 +505,15 @@ def _sum_domain(expr,fields,guard):
     if set(source)=={'ref'}:
         field=fields.get(source['ref'],{})
         if field.get('role') not in ('input','state','observation') or field.get('presence','required')!='required':return None
+    elif source.get('op') in ('record-get','bytes-octets','sequence-slice','sequence-concat'):
+        d=_octet_expression(source,fields,guard)
+        if d is None or d.get('type')!='sequence':return None
     elif source.get('op')!='member':return None
     # Prove that the declared sequence is a readable resolved sequence by
     # independently checking a synthetic valid index under the nonempty premise.
     size={'op':'length','args':[source]}
     nonempty={'op':'gt','args':[size,{'literal':0}]}
-    if _indexed_element({'op':'sequence-at','args':[source,{'literal':0}]},fields,nonempty) is None:return None
+    if _indexed_element({'op':'sequence-at','args':[source,{'literal':0}]},fields,{'op':'and','args':[guard or {'literal':True},nonempty]}) is None:return None
     pending=[body]
     while pending:
         node=pending.pop()
@@ -540,6 +544,9 @@ def _extreme_domain(expr,fields,guard):
     if set(source)=={'ref'}:
         f=fields.get(source['ref'],{})
         if f.get('role') not in ('input','state','observation') or f.get('presence','required')!='required':return None
+    elif source.get('op') in ('record-get','bytes-octets','sequence-slice','sequence-concat'):
+        d=_octet_expression(source,fields,guard)
+        if d is None or d.get('type')!='sequence':return None
     elif source.get('op')!='member':return None
     # Independently prove index zero valid under the original Guard.
     if _indexed_element({'op':'sequence-at','args':[source,{'literal':0}]},fields,guard) is None:return None
@@ -565,10 +572,13 @@ def _quantified_domain(expr,fields,guard):
     if set(source)=={'ref'}:
         f=fields.get(source['ref'],{})
         if f.get('role') not in ('input','state','observation') or f.get('presence','required')!='required':return None
+    elif source.get('op') in ('record-get','bytes-octets','sequence-slice','sequence-concat'):
+        d=_octet_expression(source,fields,guard)
+        if d is None or d.get('type')!='sequence':return None
     elif source.get('op')!='member':return None
     size={'op':'length','args':[source]}
     nonempty={'op':'gt','args':[size,{'literal':0}]}
-    if _indexed_element({'op':'sequence-at','args':[source,{'literal':0}]},fields,nonempty) is None:return None
+    if _indexed_element({'op':'sequence-at','args':[source,{'literal':0}]},fields,{'op':'and','args':[guard or {'literal':True},nonempty]}) is None:return None
     pending=[body]
     while pending:
         node=pending.pop()
@@ -653,9 +663,12 @@ def _filter_map_proof(expr,target,fields,guard):
     if set(source)=={'ref'}:
         f=fields.get(source['ref'],{})
         if f.get('role') not in ('input','state','observation') or f.get('presence','required')!='required':return False
+    elif source.get('op') in ('record-get','bytes-octets','sequence-slice','sequence-concat'):
+        d=_octet_expression(source,fields,guard)
+        if d is None or d.get('type')!='sequence':return False
     elif source.get('op')!='member':return False
     size={'op':'length','args':[source]};nonempty={'op':'gt','args':[size,{'literal':0}]}
-    if _indexed_element({'op':'sequence-at','args':[source,{'literal':0}]},fields,nonempty) is None:return False
+    if _indexed_element({'op':'sequence-at','args':[source,{'literal':0}]},fields,{'op':'and','args':[guard or {'literal':True},nonempty]}) is None:return False
     scoped={**fields,local:{'id':local,'role':'state','presence':'required','domain':{'type':'integer','min':0}}}
     premise={'op':'and','args':[guard or {'literal':True},nonempty,{'op':'gt','args':[size,{'ref':local}]}]}
     if not _index_predicate(predicate,scoped,premise):return False
