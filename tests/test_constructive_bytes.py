@@ -21,7 +21,7 @@ class ConstructiveBytes(unittest.TestCase):
         self.proof('result_where("bytes","r",not bytes_equal(local.r,octets_bytes([])),octets_bytes([0]))',True)
         self.proof('result_where("bytes","r",bytes_equal(local.r,input.x),input.x)',True)
         self.proof('result_where("bytes","r",bytes_equal(local.r,input.x),input.x)',False,presence='optional')
-        self.proof(R.replace('octets_bytes([1,2]))','octets_bytes([0]))'),False)
+        self.proof('result_where("bytes","r",bytes_equal(local.r,octets_bytes([1,2])),octets_bytes([0]))',False)
         self.proof(R,False,target='sequence<integer[0..255]>')
         self.proof('result_where("bytes","r",not bytes_equal(local.r,octets_bytes([])),octets_bytes([]))',False)
         self.proof('result_where("bytes","r",local.r == local.r,octets_bytes([]))',False)
