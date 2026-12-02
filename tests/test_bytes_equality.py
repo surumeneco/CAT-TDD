@@ -37,5 +37,8 @@ class BytesEquality(unittest.TestCase):
         s=t.parse('set<bytes>')
         self.assertFalse(t.contains(s,[[1],b'\x01']))
         self.assertTrue(t.contains(s,[[1],b'\x02']))
+        self.assertEqual(t.set_add_in_domain(t.parse('bytes'),[[1]],b'\x01'),[[1]])
+        self.assertEqual(t.set_remove_in_domain(t.parse('bytes'),[[1],b'\x02'],bytearray([1])),[b'\x02'])
+        self.assertFalse(t.contains(t.parse('set<record<b:bytes>>'),[{'b':[1]},{'b':bytes([1])}]))
         self.assertTrue(t.same_in_domain(s,[[1],b'\x02'],[bytearray([2]),bytes([1])]))
 if __name__=='__main__':unittest.main()
