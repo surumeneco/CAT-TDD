@@ -1,0 +1,36 @@
+name: M1 fixed source snapshot
+on:
+  push:
+    branches:
+      - diagnostics/m1-runtime-snapshot-07f92490
+permissions:
+  contents: read
+jobs:
+  snapshot:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Verify and archive fixed source
+        shell: bash
+        env:
+          PIN: 07f92490b7f40bc767f7640684aeb7cc2677471b
+          TREE: 56be0c0447b435c0aa042fce950b5220b1165778
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^)" = "$PIN"
+          test "$(git rev-parse "$PIN^{tree}")" = "$TREE"
+          mkdir -p "$RUNNER_TEMP/cat-snapshot"
+          git archive --format=tar "$PIN" > "$RUNNER_TEMP/cat-snapshot/source.tar"
+          git ls-tree -r "$PIN" > "$RUNNER_TEMP/cat-snapshot/git-tree.txt"
+          printf '%s\n%s\n' "$PIN" "$TREE" > "$RUNNER_TEMP/cat-snapshot/revision.txt"
+          cd "$RUNNER_TEMP/cat-snapshot"
+          sha256sum source.tar git-tree.txt revision.txt > SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cat-source-07f92490
+          path: ${{ runner.temp }}/cat-snapshot/
+          retention-days: 1
+          if-no-files-found: error
