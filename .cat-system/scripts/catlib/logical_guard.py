@@ -141,7 +141,7 @@ def prove(fields, constraints, rules, definitions, total, evaluate, blocked):
     own typed totality checker. No Compiler receipt is an input to this proof.
     """
     clauses = [*constraints, *(r['when'] for r in rules)]
-    if not any(n.get('op') in ('all-indices', 'any-indices', 'sum-indices', 'min-indices', 'max-indices')
+    if not any(n.get('op') in ('all-indices', 'any-indices', 'sum-indices', 'min-indices', 'max-indices', 'bytes-equal')
                for c in clauses for n in nodes(c)):
         return None
     if any(f.get('presence', 'required') != 'required' or f.get('role') not in ('input', 'state', 'observation')
