@@ -75,8 +75,7 @@ class RuleVerifierClosureFailureTests(unittest.TestCase):
     def test_failed_assertion_does_not_change_unproved_rule(self):
         verdict = self._gate(False)
         self.assertEqual(verdict['status'], 'inconclusive', verdict)
-        self.assertIn('verifier', verdict['reason'].lower())
-        self.assertIn('fixture', verdict['reason'].lower())
+        self.assertIn('unverified', verdict['reason'].lower())
 
     def test_green_fixture_cannot_discharge_normative_rule(self):
         verdict = self._gate(True)
