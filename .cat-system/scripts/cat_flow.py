@@ -393,9 +393,12 @@ def technology_conformance(wpath, w, conf):
             if not isinstance(payload, dict):
                 payload = {'status': 'inconclusive', 'error': 'technology inspector produced no structured result'}
             results.append({'technology': 'TypeScript', **payload})
-    if conf.get('runtime_constraints') and len(w['repositories'])==1:
+    if conf.get('runtime_constraints') and technologies.intersection(node_service_technology.TECHNOLOGIES):
         runtime_binding=Path(compilation_path(wpath,w,conf,'runtime_constraints',True)).resolve()
-        results.extend(node_service_technology.inspect(wpath,w,resolve_dir(wpath,w,'@repo:'+w['repositories'][0]['name']),runtime_binding))
+        binding=read_json(runtime_binding)
+        repo_name=binding.get('repository')
+        require(any(r['name']==repo_name for r in w['repositories']), 'service technology binding repository not declared')
+        results.extend(node_service_technology.inspect(wpath,w,resolve_dir(wpath,w,'@repo:'+repo_name),runtime_binding))
     # A passing Inspector for one technology does not cover other declared
     # technologies. In particular, JUnit runs tests but is not itself an
     # implementation Inspector; a successful TypeScript check cannot cover it.
@@ -438,7 +441,7 @@ def conformance_input_hashes(wpath, w, kind):
             keys.append('conformance_binding')
         if conf.get('technology_constraints'):
             keys.append('technology_constraints')
-        if conf.get('runtime_constraints'):
+        if conf.get('runtime_constraints') and set(w.get('technologies',[])).intersection(node_service_technology.TECHNOLOGIES):
             keys.append('runtime_constraints')
     if kind=='process-closure' and conf.get('composition_binding'):
         keys.append('composition_binding')
@@ -455,6 +458,15 @@ def conformance_input_hashes(wpath, w, kind):
     for index, raw in enumerate(compilation_tce_paths(wpath, w, conf, True), 1):
         path = Path(raw)
         result['tce:' + str(index)] = {'path': str(path), 'sha256': sha(path.read_bytes())}
+    if kind=='implementation-conformance' and conf.get('runtime_constraints') and set(w.get('technologies',[])).intersection(node_service_technology.TECHNOLOGIES):
+        binding=read_json(Path(compilation_path(wpath,w,conf,'runtime_constraints',True)))
+        check=next((c for c in w.get('checks',[]) if c['id']==binding.get('check') and c['stage']=='implementation-conformance'),None)
+        if check:
+            for role,relative in (('receipt','evidence/'+check['id']+'.json'),('report','reports/'+check['id']+'.xml')):
+                path=wpath.parent/'.cat-flow'/relative
+                if path.is_file():
+                    require(not path.is_symlink() and path.resolve().is_relative_to((wpath.parent/'.cat-flow').resolve()),'runtime check evidence must be regular and in the script-owned root')
+                    result['runtime-check:'+role]={'path':str(path.resolve()),'sha256':sha(path.read_bytes())}
     if kind=='implementation-conformance' and conf.get('queue'):
         queue_file=Path(compilation_path(wpath,w,conf,'queue',True))
         queue_data=read_json(queue_file)

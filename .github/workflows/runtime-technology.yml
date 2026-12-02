@@ -1,0 +1,53 @@
+name: Independent bounded service technology acceptance
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/runtime-technology.yml'
+      - '.cat-system/scripts/cat_node_service_technology.py'
+      - '.cat-system/scripts/cat_test_technology.py'
+      - '.cat-system/scripts/cat_flow.py'
+      - 'tests/test_service_technology_independent.py'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  live-service-technology:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_DB: cat_runtime_test
+          POSTGRES_USER: cat_test
+          POSTGRES_PASSWORD: disposable-ci-only
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U cat_test -d cat_runtime_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+    env:
+      NODE_ENV: test
+      HTTP_ACCEPTANCE_DISPOSABLE_DB: '1'
+      DATABASE_URL: postgresql://cat_test:disposable-ci-only@127.0.0.1:5432/cat_runtime_test
+      CAT_LIVE_SERVICE_SMOKE_DIR: ${{ github.workspace }}/.cat-live-service-smoke
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Install isolated checker and alternate fixture client
+        run: |
+          mkdir -p "$CAT_LIVE_SERVICE_SMOKE_DIR"
+          cd "$CAT_LIVE_SERVICE_SMOKE_DIR"
+          printf '%s\n' '{"private":true,"dependencies":{"pg":"8.13.1","postgres":"3.4.7","@nestjs/core":"10.4.15","@nestjs/common":"10.4.15","@nestjs/platform-express":"10.4.15","reflect-metadata":"0.2.2","rxjs":"7.8.1"}}' > package.json
+          npm install --no-audit --no-fund
+      - name: Execute actual PostgreSQL and Nest runtime regression
+        run: python -m unittest discover -s tests -p test_service_technology_independent.py -k LiveRuntimeEvidence -v
