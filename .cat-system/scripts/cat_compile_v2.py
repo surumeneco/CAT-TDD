@@ -1778,7 +1778,7 @@ def _sequence_at_element_domain(expr,fields):
         try:
             if _member_domain(idx,fields).get('type')=='integer':return domain['element']
         except Blocked:return None
-    if idx.get('op')=='mod' and idx.get('args',[])[1:]==[{'op':'length','args':[args[0]]}]:
+    if idx.get('op') in ('sequence-at','record-get','add','sub','mul','length','radix-decode','floor','mod'):
         try:
             if inspect_expr(idx,fields,{})=='integer':return domain['element']
         except Blocked:return None
@@ -1790,11 +1790,17 @@ def _sequence_at_proved_domain(expr,fields,guard):
     if element is None:return None
     owner,index=expr['args'];length={'op':'length','args':[owner]}
     if not _index_source_total(owner,fields,guard):return None
-    if index.get('op')=='mod':
+    if index.get('op')=='mod' and index.get('args',[])[1:]==[length]:
         return element if _modulo_proved_domain(index,fields,guard) is not None else None
+    if not _integer_term_total(index,fields,guard):return None
     if set(index)=={'literal'}:bounds={'min':index['literal'],'max':index['literal']}
+    elif set(index)=={'ref'}:bounds=fields[index['ref']]['domain']
     elif index.get('op')=='member':bounds=_member_domain(index,fields)
-    else:bounds=fields[index['ref']]['domain']
+    elif index.get('op')=='sequence-at':bounds=_sequence_at_proved_domain(index,fields,guard)
+    elif index.get('op')=='record-get':bounds=_record_get_domain(index,fields,guard,prove=True)
+    elif index.get('op')=='mod':bounds=_modulo_proved_domain(index,fields,guard)
+    else:bounds=_bounded_numeric_domain(index,fields,guard)
+    bounds=bounds or {}
     # Each atom supplies a sufficient bound; all OR branches must imply it.
     def implies(node,predicate):
         op=node.get('op');args=node.get('args',[])
