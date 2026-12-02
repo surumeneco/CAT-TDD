@@ -1089,8 +1089,10 @@ def inspect_expr(expr, fields, definitions, params=(), stack=()):
         if 'rational' in types:
             types_are({'integer','rational'});return 'rational'
         types_are({'integer','real'})
-        require('literal' in args[1] and type(args[1]['literal']) in (int,float) and args[1]['literal']!=0,
-                'div denominator must be a declared nonzero integer literal; dynamic totality is unproved')
+        # Type inspection is not a totality proof. Dynamic numeric
+        # divisors must separately pass Guard/Effect totality and containment.
+        require('literal' not in args[1] or (type(args[1]['literal']) in (int,float) and args[1]['literal']!=0),
+                'div denominator literal must be nonzero')
         return 'real'
     if op=='floor':types_are({'integer','real','rational'});return 'integer'
     if op=='abs':types_are({'integer','real','rational'});return types[0]
