@@ -4288,6 +4288,9 @@ def _ordered_effect_witness_values(model, trigger, fields, guard_names, observed
         return {}
     checks = model.get('effect_checks', {})
     refs = set()
+    typed_refs = set()
+    scoped={n:{**f,'presence':presence.get(n,f.get('presence','required'))}
+            if f['role']=='input' else f for n,f in fields.items()}
     for rule in model['rules']:
         if rule['trigger'] != trigger:
             continue
@@ -4302,6 +4305,17 @@ def _ordered_effect_witness_values(model, trigger, fields, guard_names, observed
                             or _symbolic_effect_containment(expr, fields[target]['domain'], fields) is not True):
                         return {}
                     refs.update(used_refs(expr, definitions))
+                elif typed_domain_rule.has_call(expr,definitions):
+                    if check.get('proof_method')!='typed-domain-rule-structural/v1':
+                        return {}
+                    try:
+                        if not typed_domain_rule.prove_effect(expr,fields[target]['domain'],scoped,
+                                                              definitions,_typed_rule_symbolic,inspect_expr):
+                            return {}
+                    except (Blocked,ValueError,typed.DomainError,KeyError,TypeError):
+                        return {}
+                    names=used_refs(expr,definitions)
+                    refs.update(names);typed_refs.update(names)
     if not refs:
         return {}
     values = {}
@@ -4313,10 +4327,19 @@ def _ordered_effect_witness_values(model, trigger, fields, guard_names, observed
         if (field['role'] not in ('input', 'state') or name in guard_names
                 or presence.get(name, 'required') != 'required'
                 or shape.get('type') not in ('record', 'sequence')
-                or not _supported(domain) or (name in observed and name not in refs)):
+                or not (_supported(domain) or name in typed_refs and typed_domain_rule.supported(domain))
+                or (name in observed and name not in refs)):
             continue
         try:
-            sample = _example(domain, empty=name not in refs)
+            if _supported(domain):
+                sample = _example(domain, empty=name not in refs)
+            else:
+                # Pure typed structure: choose a legal concrete witness,
+                # never use it to establish a universal Effect/Guard proof.
+                from catlib import logical_guard
+                palette=logical_guard.candidates(domain,[])
+                if not palette:continue
+                sample=next((v for v in palette if v),palette[0])
             if typed.contains(domain, sample):
                 values[name] = [sample]
         except (ValueError, TypeError, KeyError, IndexError, RecursionError):
