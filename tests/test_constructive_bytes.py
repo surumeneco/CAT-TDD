@@ -1,6 +1,7 @@
 """Constructive bytes membership is a relation, not a selected witness."""
-import json,os,tempfile,unittest
+import json,os,sys,tempfile,unittest
 from pathlib import Path
+sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'.cat-system'/'scripts'))
 from cat_compile_v2 import (Blocked,load,render_model_markdown,parse_expr_text,
     _effect_totality_checks,selection_vectors,expand_cases,emit_vitest)
 from cat_model_conformance import validate
