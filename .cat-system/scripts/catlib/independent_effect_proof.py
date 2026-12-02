@@ -162,7 +162,7 @@ def _independent_numeric_domain(expr,fields,guard,target=None):
                 for child in parts:visit(child)
             elif op in ('eq','lt','le','gt','ge') and len(parts)==2:
                 for index in (0,1):
-                    if parts[index]!=node:continue
+                    if key(parts[index])!=key(node):continue
                     other=parts[1-index]
                     if set(other)!={'literal'} or not nr.numeric(other['literal']):continue
                     v=other['literal']
@@ -200,7 +200,12 @@ def _independent_numeric_domain(expr,fields,guard,target=None):
             domain=_record_projection(node,fields,guard)
             return remember(node,domain) if domain else None
         if op=='div' and (len(args)!=2 or set(args[1])!={'literal'}):return None
-        return nr.combine(op,[derive(a) for a in args])
+        result=nr.combine(op,[derive(a) for a in args])
+        # Narrow only an already total native product with identical AST.
+        if op=='mul' and result is not None:
+            tightened=bounds(node,nr.as_domain(result))
+            if tightened is not None:return tightened
+        return result
     result=derive(expr)
     direct=nr.as_domain(result)
     if (direct is not None and target is not None and target.get('type')=='integer'

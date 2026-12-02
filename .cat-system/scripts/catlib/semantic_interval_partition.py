@@ -84,6 +84,29 @@ def integer_partition_values(domain,field,predicates,allow_unused=False,allow_pr
     return values if values and len(values)<=MAX_PARTITION_VALUES else None
 
 
+def _scaled_real_values(domain,field,predicates):
+    from catlib import scaled_real_partition as sr
+    atoms=[];scaled=False
+    def walk(node):
+        nonlocal scaled
+        if node.get('op')=='call':return False
+        if not _reads(node,field):return True
+        op,args=node.get('op'),node.get('args',[])
+        if op in BOOLEANS:return all(walk(a) for a in args)
+        if op not in ('lt','le','gt','ge') or len(args)!=2:return False
+        for term,constant in (args,args[::-1]):
+            if set(constant)!={'literal'} or not sr.number(constant['literal']):continue
+            if term=={'ref':field}:
+                atoms.append((1,constant['literal']));return True
+            if term.get('op')!='mul' or len(term.get('args',[]))!=2:continue
+            a,b=term['args']
+            if b=={'ref':field}:a,b=b,a
+            if a=={'ref':field} and set(b)=={'literal'} and type(b['literal']) is int and 1<=b['literal']<=2**53:
+                atoms.append((b['literal'],constant['literal']));scaled=True;return True
+        return False
+    return sr.cells(domain,atoms) if all(walk(c) for c in predicates) and scaled else None
+
+
 def real_partition_values(domain,field,predicates,allow_unused=False):
     """Exact order cells for direct real-vs-numeric-literal comparisons.
 
@@ -116,7 +139,7 @@ def real_partition_values(domain,field,predicates,allow_unused=False):
     cuts=[]
     for clause in predicates:
         part=cuts_of(clause)
-        if part is None:return None
+        if part is None:return _scaled_real_values(domain,field,predicates)
         cuts.extend(part)
     if not cuts:
         if not allow_unused:return None
