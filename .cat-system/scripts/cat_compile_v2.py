@@ -1030,8 +1030,13 @@ def inspect_expr(expr, fields, definitions, params=(), stack=()):
         for a in args[1::2]:inspect_expr(a,fields,definitions,params,stack)
         return 'record'
     if op in ('is-missing','is-undefined','is-present'):
-        require(len(args)==1 and isinstance(args[0],dict) and set(args[0])=={'ref'},
-                op+' requires exactly one direct PI field reference')
+        require(len(args)==1 and isinstance(args[0],dict),
+                op+' requires one declared PI field or direct record member')
+        if args[0].get('op')=='record-get':
+            require(_direct_presence_member(args[0],fields) is not None,
+                    op+' requires a declared member of a required PI input record')
+            return 'boolean'
+        require(set(args[0])=={'ref'},op+' requires a direct PI field reference')
         ref=args[0]['ref']
         require(ref in fields and fields[ref]['role']=='input',
                 op+' is only defined for declared PI input fields')
@@ -1273,10 +1278,18 @@ def eval_expr(expr, env, definitions, params=None):
             total+=term
         return total
     if op in ('is-missing','is-undefined','is-present'):
-        require(len(expr['args'])==1 and set(expr['args'][0])=={'ref'},
-                'invalid Presence predicate shape')
-        ref=expr['args'][0]['ref']
-        value=env.get(ref,typed.MISSING)
+        require(len(expr['args'])==1,'invalid Presence predicate shape')
+        arg=expr['args'][0]
+        if arg.get('op')=='record-get':
+            operands=arg.get('args',[])
+            require(len(operands)==2 and set(operands[0])=={'ref'} and set(operands[1])=={'literal'}
+                    and type(operands[1]['literal']) is str,'invalid record member Presence predicate')
+            record=eval_expr(operands[0],env,definitions,params)
+            require(type(record) is dict,'record member Presence requires a record')
+            value=record.get(operands[1]['literal'],typed.MISSING)
+        else:
+            require(set(arg)=={'ref'},'invalid Presence predicate shape')
+            value=env.get(arg['ref'],typed.MISSING)
         if op=='is-missing':return value is typed.MISSING
         if op=='is-undefined':return value is typed.UNDEFINED
         return value is not typed.MISSING and value is not typed.UNDEFINED
@@ -1799,6 +1812,26 @@ def _modulo_proved_domain(expr,fields,guard):
     return result
 
 
+def _direct_presence_member(expr,fields):
+    if set(expr)!={'op','args'} or expr.get('op')!='record-get':return None
+    args=expr['args']
+    if len(args)!=2 or set(args[0])!={'ref'} or set(args[1])!={'literal'} or type(args[1]['literal']) is not str:return None
+    parent=fields.get(args[0]['ref'],{})
+    if parent.get('role')!='input' or parent.get('presence','required')!='required':return None
+    shape=_record_shape(parent['domain'])
+    if shape is None:return None
+    member=next((m for m in shape['fields'] if m['id']==args[1]['literal']),None)
+    return member if member is not None and not _unresolved_domain(member['domain']) else None
+
+
+def _guard_member_present(term,guard):
+    op,args=guard.get('op'),guard.get('args',[])
+    if op=='is-present':return args==[term]
+    if op=='and':return any(_guard_member_present(term,x) for x in args)
+    if op=='or':return bool(args) and all(_guard_member_present(term,x) for x in args)
+    return False
+
+
 def _record_get_domain(expr,fields,guard=None,*,prove=False):
     """Type projection, or proof of total projection on the current Guard."""
     args=expr.get('args',[])
@@ -1815,8 +1848,14 @@ def _record_get_domain(expr,fields,guard=None,*,prove=False):
     else:return None
     shape=_record_shape(domain) if domain is not None else None
     if shape is None:return None
-    member=next((m for m in shape['fields'] if m['id']==key['literal'] and m['presence']=='required'),None)
+    member=next((m for m in shape['fields'] if m['id']==key['literal']),None)
     if member is None:return None
+    if member['presence']!='required':
+        # Only a declared optional member of a required direct PI record.
+        # Nested optional/sequence-index presence is deliberately outside
+        # this fragment. Type inspection does not certify the value read.
+        if member['presence']!='optional' or _direct_presence_member(expr,fields) is None:return None
+        if prove and not _guard_member_present(expr,guard or {}):return None
     domain=member['domain']
     while domain.get('type')=='reference' and domain.get('resolved'):domain=domain['of']
     if domain.get('type') not in ('integer','real','rational','boolean','string','record','sequence') or _unresolved_domain(domain):return None
@@ -1839,6 +1878,8 @@ def _total_index_predicate(expr,fields,guard):
         f=fields.get(expr['ref'],{})
         return f.get('role') in ('input','state','observation') and f['domain'].get('type')=='boolean'
     op,args=expr.get('op'),expr.get('args',[])
+    if op in ('is-missing','is-undefined','is-present') and len(args)==1 and args[0].get('op')=='record-get':
+        return _direct_presence_member(args[0],fields) is not None
     if op=='member':
         try:return _member_domain(expr,fields).get('type')=='boolean'
         except Blocked:return False
@@ -2359,7 +2400,17 @@ def _record_projection_values(fields,names,predicates,presence,definitions,membe
     if not parents<=set(names):return {}
     flat={name:fields[name] for name in names if name not in parents}
     flat_presence={n:presence[n] for n in flat if n in presence}
-    groups={};keys={}
+    groups={};keys={};presence_pairs=set()
+    def collect_presence(node):
+        args=node.get('args',[])
+        if node.get('op') in ('is-missing','is-undefined','is-present') and len(args)==1 and args[0].get('op')=='record-get':
+            if _direct_presence_member(args[0],fields) is None:raise Blocked('unresolved direct member Presence')
+            a,b=args[0]['args'];presence_pairs.add((a['ref'],b['literal']))
+        else:
+            for child in args:collect_presence(child)
+    try:
+        for predicate in predicates:collect_presence(predicate)
+    except Blocked:return {}
     for parent in sorted(parents):
         if presence.get(parent)!='required':return {}
         shape=_record_shape(fields[parent]['domain'])
@@ -2368,16 +2419,22 @@ def _record_projection_values(fields,names,predicates,presence,definitions,membe
         for member in shape['fields']:
             mid=member['id'];key='@member:'+parent+':'+mid
             if key in flat or key in fields:return {}
-            if member['presence'] in ('optional','absent'):
+            pr=member['presence']
+            if pr in ('optional','absent') and (parent,mid) not in presence_pairs:
                 continue
-            if member['presence']!='required':return {}
+            if pr not in ('required','optional','absent'):return {}
             d=member['domain']
             while d.get('type')=='reference' and d.get('resolved'):d=d['of']
-            if d.get('type') not in ('boolean','integer','real','rational','string','enum','sequence','record') and not (guard_only and d.get('type') in ('json','instant')):return {}
+            if d.get('type') not in ('boolean','integer','real','rational','string','enum','sequence','record') and not (guard_only and d.get('type') in ('json','instant')) and (parent,mid) not in presence_pairs:return {}
             keys[parent,mid]=key;groups[parent].append((mid,key))
-            flat[key]={'id':key,'domain':d,'role':'input','presence':'required'}
-            flat_presence[key]='required'
+            flat[key]={'id':key,'domain':d,'role':'input','presence':pr}
+            flat_presence[key]=pr
     def rewrite(node):
+        args=node.get('args',[])
+        if node.get('op') in ('is-missing','is-undefined','is-present') and len(args)==1 and args[0].get('op')=='record-get':
+            a,b=args[0]['args']
+            if (a['ref'],b['literal']) not in presence_pairs:raise Blocked('unresolved member Presence')
+            return {**node,'args':[{'ref':keys[a['ref'],b['literal']]}]}
         if node.get('op')=='member':
             parent,mid=node['args'][0]['ref'],node['args'][1]['literal']
             if (parent,mid) not in keys:raise Blocked('projection not in required member scope')
@@ -2415,6 +2472,21 @@ def _record_projection_values(fields,names,predicates,presence,definitions,membe
     for name,field in flat.items():
         domain=field['domain'];pr=flat_presence.get(name,'required')
         candidates=integer_range.get(name) or integer_pair.get(name) or string_values.get(name)
+        # Presence-only coordinates have one concrete witness per Presence
+        # state; no claim is made about their present value equivalence.
+        presence_only=(name in {keys[p] for p in presence_pairs} and
+                       not any(_guard_reads_value_before_presence(p,name) for p in clauses))
+        if presence_only:
+            if pr=='absent':candidates=[typed.MISSING]
+            else:
+                from catlib.semantic_structural_copy import _example
+                try:
+                    d=domain
+                    witness=(d.get('min',d.get('max',0)) if d.get('type')=='real' else
+                             [] if d.get('type')=='bytes' else _example(d,empty=True))
+                    if not typed.contains(d,witness):return {}
+                    candidates=[typed.MISSING,witness] if pr=='optional' else [witness]
+                except (ValueError,TypeError,KeyError,IndexError,RecursionError):return {}
         if candidates is None:
             candidates=_presence_cases(domain,pr) if name in flat_presence else typed.finite_values(domain)
         if candidates is None and name not in used and pr=='optional':candidates=[typed.MISSING]
@@ -2449,7 +2521,8 @@ def _record_projection_values(fields,names,predicates,presence,definitions,membe
     for parent,members in groups.items():
         dims=[values[key] for _,key in members]
         if __import__('math').prod(map(len,dims))>65536:return {}
-        result[parent]=[dict(zip((mid for mid,_ in members),cell)) for cell in itertools.product(*dims)]
+        result[parent]=[{mid:v for (mid,_),v in zip(members,cell) if v is not typed.MISSING}
+                        for cell in itertools.product(*dims)]
         if not all(typed.contains(fields[parent]['domain'],value) for value in result[parent]):return {}
     return result
 

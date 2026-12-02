@@ -396,6 +396,28 @@ def _positive_modulo(expr,fields,guard):
     return result
 
 
+def _independent_presence_member(term,fields):
+    if term.get('op')!='record-get' or set(term)!={'op','args'}:return None
+    args=term['args']
+    if len(args)!=2 or set(args[0])!={'ref'} or set(args[1])!={'literal'} or type(args[1]['literal']) is not str:return None
+    owner=fields.get(args[0]['ref'],{})
+    if owner.get('role')!='input' or owner.get('presence','required')!='required':return None
+    shape=owner['domain']
+    while shape.get('type')=='reference' and shape.get('resolved'):shape=shape['of']
+    if shape.get('type')!='record' or not shape.get('resolved'):return None
+    matches=[m for m in shape['fields'] if m['id']==args[1]['literal']]
+    from catlib.semantic_named_types import _resolved
+    return matches[0] if len(matches)==1 and _resolved(matches[0]['domain']) else None
+
+
+def _member_value_on_true(term,condition):
+    operator,children=condition.get('op'),condition.get('args',[])
+    if operator=='is-present' and len(children)==1:return children[0]==term
+    if operator=='and':return any(_member_value_on_true(term,c) for c in children)
+    if operator=='or':return bool(children) and all(_member_value_on_true(term,c) for c in children)
+    return False
+
+
 def _record_projection(expr,fields,guard):
     """Reconstruct each required member and its base totality from Source."""
     if set(expr)!={'op','args'} or expr.get('op')!='record-get':return None
@@ -412,8 +434,11 @@ def _record_projection(expr,fields,guard):
     if shape is None:return None
     while shape.get('type')=='reference' and shape.get('resolved'):shape=shape['of']
     if shape.get('type')!='record' or not shape.get('resolved'):return None
-    selected=[f for f in shape['fields'] if f['id']==args[1]['literal'] and f['presence']=='required']
+    selected=[f for f in shape['fields'] if f['id']==args[1]['literal']]
     if len(selected)!=1:return None
+    if selected[0]['presence']!='required':
+        if selected[0]['presence']!='optional' or _independent_presence_member(expr,fields) is None:return None
+        if not _member_value_on_true(expr,guard or {}):return None
     result=selected[0]['domain']
     while result.get('type')=='reference' and result.get('resolved'):result=result['of']
     from catlib.semantic_named_types import _resolved
@@ -512,6 +537,8 @@ def _index_predicate(expr,fields,guard):
         return f.get('role') in ('input','state','observation') and f['domain'].get('type')=='boolean'
     if set(expr)!={'op','args'}:return False
     op,args=expr['op'],expr['args']
+    if op in ('is-missing','is-undefined','is-present') and len(args)==1 and args[0].get('op')=='record-get':
+        return _independent_presence_member(args[0],fields) is not None
     if op=='member':
         if len(args)!=2 or set(args[0])!={'ref'} or set(args[1])!={'literal'}:return False
         f=fields.get(args[0]['ref'],{})
