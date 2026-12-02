@@ -168,14 +168,34 @@ def _independent_numeric_domain(expr,fields,guard,target=None):
                     v=other['literal']
                     if kind=='integer' and type(v) is not int:continue
                     if op=='eq':lower.append(v);upper.append(v)
-                    elif (op in ('gt','ge')) != bool(index):lower.append(v)
-                    else:upper.append(v)
+                    elif (op in ('gt','ge')) != bool(index):
+                        lower.append(v+1 if kind=='integer' and op in ('lt','gt') else v)
+                    else:upper.append(v-1 if kind=='integer' and op in ('lt','gt') else v)
         visit(guard or {})
         return nr.interval(kind,max(lower),min(upper)) if lower and upper else None
     def remember(node,domain):
         result=bounds(node,domain)
         if result is not None:leaves[key(node)]=result
         return result
+    def ordered_difference(args):
+        if len(args)!=2:return None
+        x,y=args
+        scale=None
+        if x.get('op')==y.get('op')=='div':
+            if len(x.get('args',[]))!=2 or len(y.get('args',[]))!=2:return None
+            x,s=x['args'];y,t=y['args']
+            if set(s)!={'literal'} or key(s)!=key(t) or type(s['literal']) is not int:return None
+            scale=s['literal']
+        if any(set(n)!={'ref'} and n.get('op') not in ('member','record-get') for n in (x,y)):
+            return None
+        def proves(clause):
+            op=clause.get('op');p=clause.get('args',[])
+            if op=='and':return any(proves(c) for c in p)
+            if op not in ('gt','lt') or len(p)!=2:return False
+            a,b=p if op=='gt' else p[::-1]
+            return key(a)==key(x) and key(b)==key(y)
+        if not proves(guard or {}):return None
+        return nr.ordered_integer_difference(derive(x),derive(y),scale)
     def derive(node):
         if set(node)=={'literal'}:
             v=node['literal'];return nr.interval('integer' if type(v) is int else 'real',v,v)
@@ -199,7 +219,9 @@ def _independent_numeric_domain(expr,fields,guard,target=None):
         if op=='record-get':
             domain=_record_projection(node,fields,guard)
             return remember(node,domain) if domain else None
-        if op=='div' and (len(args)!=2 or set(args[1])!={'literal'}):return None
+        if op=='sub':
+            ordered=ordered_difference(args)
+            if ordered is not None:return ordered
         result=nr.combine(op,[derive(a) for a in args])
         # Narrow only an already total native product with identical AST.
         if op=='mul' and result is not None:

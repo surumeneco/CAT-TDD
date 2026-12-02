@@ -129,3 +129,30 @@ def subdivide_integer(expr, leaves, target, budget=16384):
                         ({**region,split:(kind,mid,y)},depth+1)])
     if pending or minimum is None:return None
     return 'integer',minimum,maximum
+
+
+def ordered_integer_difference(left,right,divisor=None):
+    """Range of a-b, or a/d-b/d, when two bounded integers satisfy a>b.
+
+    The caller proves the strict comparison and identical operand identity.
+    For native division preserve both rounded quotients and subtraction, not
+    the algebraically reassociated (a-b)/d. For each feasible b, monotonicity
+    makes max(a_min,b+1) and a_max the extrema in a. The global upper
+    extremum occurs at a_max,b_min; scan only the bounded b lattice for the
+    lower extremum. This is a complete one-dimensional extremum argument.
+    """
+    if left is None or right is None or left[0]!='integer' or right[0]!='integer':
+        return None
+    _,al,ah=left;_,bl,bh=right
+    if any(v.denominator!=1 for v in (al,ah,bl,bh)):return None
+    al,ah,bl,bh=map(int,(al,ah,bl,bh))
+    bh=min(bh,ah-1)
+    if bl>bh:return None
+    if divisor is None:
+        return interval('integer',max(1,al-bh),ah-bl)
+    if (type(divisor) is not int or not 1<=divisor<=SAFE
+            or max(map(abs,(al,ah,bl,bh)))>SAFE or bh-bl+1>4096):
+        return None
+    lower=min(max(al,b+1)/divisor-b/divisor for b in range(bl,bh+1))
+    upper=ah/divisor-bl/divisor
+    return interval('real',lower,upper)

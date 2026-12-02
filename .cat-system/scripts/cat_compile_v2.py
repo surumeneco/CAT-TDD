@@ -1089,8 +1089,10 @@ def inspect_expr(expr, fields, definitions, params=(), stack=()):
         if 'rational' in types:
             types_are({'integer','rational'});return 'rational'
         types_are({'integer','real'})
-        require('literal' in args[1] and type(args[1]['literal']) in (int,float) and args[1]['literal']!=0,
-                'div denominator must be a declared nonzero integer literal; dynamic totality is unproved')
+        # Type inspection is not a totality proof. Dynamic numeric
+        # divisors must separately pass Guard/Effect totality and containment.
+        require('literal' not in args[1] or (type(args[1]['literal']) in (int,float) and args[1]['literal']!=0),
+                'div denominator literal must be nonzero')
         return 'real'
     if op=='floor':types_are({'integer','real','rational'});return 'integer'
     if op=='abs':types_are({'integer','real','rational'});return types[0]
@@ -1598,14 +1600,32 @@ def _bounded_numeric_domain(expr,fields,guard,target=None):
             if key(a)!=key(node) or set(b)!={'literal'} or not nr.numeric(b['literal']):continue
             value=b['literal']
             if kind=='integer' and type(value) is not int:continue
-            # Closed bounds are a safe superset even for strict comparisons.
-            if op in ('eq','gt','ge'):low=value if low is None else max(low,value)
-            if op in ('eq','lt','le'):high=value if high is None else min(high,value)
+            # Integer strict comparisons have exact adjacent bounds.
+            # Real strict comparisons keep the conservative closed endpoint.
+            if op in ('eq','gt','ge'):
+                v=value+1 if kind=='integer' and op=='gt' else value
+                low=v if low is None else max(low,v)
+            if op in ('eq','lt','le'):
+                v=value-1 if kind=='integer' and op=='lt' else value
+                high=v if high is None else min(high,v)
         return nr.interval(kind,low,high)
     def remember(node,domain):
         result=leaf(node,domain)
         if result is not None:leaves[key(node)]=result
         return result
+    def ordered_difference(args):
+        if len(args)!=2:return None
+        a,b=args;divisor=None
+        if all(n.get('op')=='div' and len(n.get('args',[]))==2 for n in args):
+            a,k=a['args'];b,m=b['args']
+            if set(k)!={'literal'} or key(k)!=key(m) or type(k['literal']) is not int:return None
+            divisor=k['literal']
+        if not all(set(n)=={'ref'} or n.get('op') in ('member','record-get') for n in (a,b)):
+            return None
+        if not any((p.get('op')=='gt' and key(p.get('args'))==key([a,b]))
+                   or (p.get('op')=='lt' and key(p.get('args'))==key([b,a]))
+                   for p in conjuncts):return None
+        return nr.ordered_integer_difference(derive(a),derive(b),divisor)
     def derive(node):
         if set(node)=={'literal'}:
             x=node['literal']
@@ -1621,7 +1641,10 @@ def _bounded_numeric_domain(expr,fields,guard,target=None):
         if op=='record-get':
             d=_record_get_domain(node,fields,guard,prove=True)
             return remember(node,d) if d else None
-        if op=='div' and (len(args)!=2 or set(args[1])!={'literal'}):return None
+        if op=='sub':
+            ordered=ordered_difference(args)
+            if ordered is not None:return ordered
+        # combine checks a bounded nonzero divisor and finite result.
         result=nr.combine(op,[derive(a) for a in args])
         # Narrow only an already total native product with identical AST.
         if op=='mul' and result is not None:

@@ -48,6 +48,38 @@ class BoundedNumericEffect(unittest.TestCase):
         fields['input.w']={**fields['input.v'],'id':'input.w'}
         self.assertEqual(self.proof('floor(255 * (input.v-input.w*input.s)+0.5)','true','integer[0..255]',fields),(False,False))
 
+    def test_dynamic_divisor_and_ordered_normalized_difference(self):
+        fields={name:{'id':name,'role':'input','presence':'required','domain':typed.parse('integer[0..255]')}
+                for name in ('input.a','input.b','input.c')}
+        e='(input.c / 255) / (input.a / 255 - input.b / 255)'
+        self.assertEqual(self.proof(e,'input.a > input.b','real',fields),(True,True))
+        self.assertEqual(self.proof(e,'input.b < input.a','real',fields),(True,True))
+        for g in ('input.a >= input.b','input.a > input.c','input.a > input.b or input.a > input.c'):
+            self.assertEqual(self.proof(e,g,'real',fields),(False,False))
+        self.assertEqual(self.proof(e.replace('input.b / 255','input.b / 254'),'input.a > input.b','real',fields),(False,False))
+        self.assertEqual(self.proof('input.a / input.b','input.b > 0','real',fields),(True,True))
+        self.assertEqual(self.proof('input.a / input.b','input.b >= 0','real',fields),(False,False))
+        # The rounded quotient difference can be zero even for strict
+        # integer order outside the admissible proof fragment.
+        fields['input.a']['domain']=typed.parse('real[0..255]')
+        fields['input.b']['domain']=typed.parse('real[0..255]')
+        self.assertEqual(self.proof(e,'input.a > input.b','real',fields),(False,False))
+
+    def test_ordered_member_divisor_source_model_vectors(self):
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td);p,pi,tce,_=fixture(root)
+            pi.write_text(pi.read_text(encoding='utf-8').replace('input.enabled | receive | boolean','input.request | receive | record<a:integer[0..255],b:integer[0..255]>').replace('output.accepted | send | boolean','output.accepted | send | real'),encoding='utf-8')
+            header=tce.read_text(encoding='utf-8').split('| demo.accept |')[0]
+            g='input.request.a > input.request.b'
+            e='(input.request.a / 255) / (input.request.a / 255 - input.request.b / 255)'
+            tce.write_text(header+f'| demo.accept | submit | `{g}` | 1 | `output.accepted = {e}` |\n| demo.reject | submit | `not ({g})` | 1 | `output.accepted = 0.0` |\n',encoding='utf-8')
+            m=c.load(p,pi,tce,allow_partial=True)
+            self.assertEqual(m['status'],'confirmed',m.get('effect_checks'))
+            for name,body in [('Model.json',json.dumps(m)),('Model.md',c.render_model_markdown(m))]:
+                out=root/name;out.write_text(body,encoding='utf-8')
+                self.assertEqual(validate(p,pi,tce,out)['status'],'passed')
+            self.assertEqual(len(c.expand_cases(m,c.selection_vectors(m))),2)
+
     def test_numeric_operations_and_nonfinite_are_conservative(self):
         fields={'input.position':{'id':'input.position','role':'input','presence':'required','domain':typed.parse('real[-4..4]')}}
         for e,d,expected in [('floor(abs(input.position))','integer[0..4]',True),('floor(input.position / 2)','integer[-2..2]',True),('floor(input.position * input.position)','integer[0..16]',True),('floor(input.position * 1e308)','integer',False),('floor(input.position / 0.0)','integer',False),('floor(input.position * 2.0 + 0.5)','integer[-8..8]',True)]:
