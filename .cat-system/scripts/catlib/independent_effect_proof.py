@@ -497,7 +497,31 @@ def _index_predicate(expr,fields,guard):
         return True
     if op in ('eq','ne','lt','le','gt','ge') and len(args)==2:
         def numeric(term):return _integer_term(term,fields,guard) or _exact_arithmetic(term,fields,guard) in ({'type':'integer'},{'type':'rational'})
-        return all(numeric(a) for a in args) or op in ('eq','ne') and all(_index_predicate(a,fields,guard) for a in args)
+        def scalar_literal(a,b):
+            if set(b)!={'literal'} or type(b['literal']) not in (str,int,float,bool,type(None)):return False
+            def resolved(d):
+                while d.get('type')=='reference' and d.get('resolved'):d=d['of']
+                return d
+            if set(a)=={'ref'}:
+                f=fields.get(a['ref'],{})
+                if f.get('role') not in ('input','state','observation') or f.get('presence','required')!='required':return False
+                d=resolved(f.get('domain',{}))
+            elif a.get('op')=='member':
+                parts=a.get('args',[])
+                if len(parts)!=2 or set(parts[0])!={'ref'} or set(parts[1])!={'literal'}:return False
+                f=fields.get(parts[0]['ref'],{})
+                if f.get('role')!='input' or f.get('presence','required')!='required':return False
+                shape=resolved(f['domain'])
+                if shape.get('type')!='record' or not shape.get('resolved'):return False
+                ms=[m for m in shape['fields'] if m['id']==parts[1]['literal'] and m['presence']=='required']
+                if len(ms)!=1:return False
+                d=resolved(ms[0]['domain'])
+            else:return False
+            return d.get('type')=='string' or (d.get('type')=='enum' and
+                   all(type(v) in (str,int,float,bool,type(None)) for v in d['values']))
+        return all(numeric(a) for a in args) or op in ('eq','ne') and (
+            all(_index_predicate(a,fields,guard) for a in args)
+            or any(scalar_literal(a,b) for a,b in (args,args[::-1])))
     return False
 
 
