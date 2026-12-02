@@ -1,0 +1,134 @@
+"""J12: exact scalar DomainRule signatures, independent proof and model preservation."""
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from fractions import Fraction
+
+import cat_compile_v2 as compiler
+import cat_model_conformance as conformance
+import cat_flow
+from catlib import typed_domain_rule, independent_effect_proof, semantic_types as types
+from test_domain_rule_responsibility import fixture, front
+
+
+I={'type':'integer'}
+
+
+def definition(name, params, domains, result, body):
+    return {'id':name,'params':params,'param_domains':domains,'result_domain':result,
+            'body':compiler.parse_expr_text(body,params)}
+
+
+class TypedDomainRule(unittest.TestCase):
+    def proof(self,definitions,expected):
+        for check in (compiler._symbolic_effect_containment,independent_effect_proof._symbolic):
+            with self.subTest(check=check.__name__):
+                if expected:
+                    self.assertEqual(typed_domain_rule.verify_definitions(definitions,check,compiler.inspect_expr),set(definitions))
+                else:
+                    with self.assertRaises((typed_domain_rule.RuleError,compiler.Blocked,types.DomainError)):
+                        typed_domain_rule.verify_definitions(definitions,check,compiler.inspect_expr)
+
+    def test_definitions_and_fail_closed(self):
+        twice=definition('Twice',['x'],[I],I,'x+x')
+        self.proof({'Twice':twice,'Four':definition('Four',['x'],[I],I,'Twice(x)+Twice(x)')},True)
+        for body,domain,result in [('x+1',{'type':'boolean'},I),
+                ('x+1',{'type':'integer','min':0,'max':9},{'type':'integer','min':0,'max':9}),
+                ('input.secret+x',I,I),('Missing(x)',I,I),('Bad(x)',I,I),
+                ('Twice(x,x)',I,I),('Twice(true)',I,I),('x/0',I,I)]:
+            with self.subTest(body=body,domain=domain):
+                self.proof({'Twice':twice,'Bad':definition('Bad',['x'],[domain],result,body)},False)
+        self.proof({'A':definition('A',['x'],[I],I,'B(x)'),
+                    'B':definition('B',['x'],[I],I,'A(x)')},False)
+
+    def test_scalar_result_and_evaluation(self):
+        defs={'Half':definition('Half',['x'],[I],{'type':'rational'},'rational(x,2)'),
+              'Positive':definition('Positive',['x'],[I],{'type':'boolean'},'x>0')}
+        self.proof(defs,True)
+        self.assertEqual(compiler.eval_expr(compiler.parse_expr_text('Half(3)'),{},defs),Fraction(3,2))
+        self.assertIs(compiler.eval_expr(compiler.parse_expr_text('Positive(-3)'),{},defs),False)
+        with self.assertRaises(compiler.Blocked):
+            compiler.eval_expr(compiler.parse_expr_text('Half(true)'),{},defs)
+
+    def test_shared_dag_and_evaluation(self):
+        defs={'F0':definition('F0',['x'],[I],I,'x+1')}
+        for n in range(1,21):
+            defs[f'F{n}']=definition(f'F{n}',['x'],[I],I,f'F{n-1}(x)+F{n-1}(x)')
+        self.proof(defs,True)
+        calls=[]
+        def counted(body,env,definitions,params):
+            calls.append(body)
+            return compiler.eval_expr(body,env,definitions,params)
+        original=typed_domain_rule.evaluate
+        def trace(name,args,definitions,evaluator):
+            return original(name,args,definitions,counted)
+        try:
+            typed_domain_rule.evaluate=trace
+            self.assertEqual(compiler.eval_expr(compiler.parse_expr_text('F20(3)'),{},defs),2**20*4)
+            self.assertEqual(len(calls),21)
+            self.assertEqual(compiler.eval_expr(compiler.parse_expr_text('F20(4)'),{},defs),2**20*5)
+            self.assertEqual(len(calls),42)
+        finally:
+            typed_domain_rule.evaluate=original
+
+    def source(self,root,body='Four(input.value)',input_domain='integer',target='integer'):
+        p,pi,tce,rule=fixture(root)
+        pi.write_text(pi.read_text(encoding='utf-8').replace('input.enabled | receive | boolean',f'input.value | receive | {input_domain}')
+            .replace('| input.extra | receive | boolean | optional |\n','').replace('output.accepted | send | boolean',f'output.accepted | send | {target}'),encoding='utf-8')
+        h=tce.read_text(encoding='utf-8').split('| demo.accept |')[0].replace('  - demo.process.pi\n','  - demo.process.pi\n  - demo.domain\n')
+        tce.write_text(h+f'| demo.accept | submit | `true` | 1 | `output.accepted = {body}` |\n',encoding='utf-8')
+        rule.write_text(front('domain-rule','demo.domain')+"""
+# Domain Rule: scalar
+## Definitions
+| ID | Parameters | Expression | Result Domain |
+| --- | --- | --- | --- |
+| Twice | x: integer | x+x | integer |
+| Four | x: integer | Twice(x)+Twice(x) | integer |
+""",encoding='utf-8')
+        return p,pi,tce,rule
+
+    def test_source_model_vector_and_tampering(self):
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td);p,pi,tce,rule=self.source(root)
+            model=compiler.load(p,pi,tce,rule,allow_partial=True)
+            self.assertEqual(model['status'],'confirmed',model.get('unverified_effect_ids'))
+            self.assertEqual(model['definitions'][1]['result_domain'],I)
+            self.assertEqual(model['rules'][0]['allowed'][0]['write'][0]['expr']['op'],'call')
+            self.assertEqual(len(compiler.expand_cases(model,compiler.selection_vectors(model))),1)
+            work={'id':'demo.work','scope':{'process_ids':['demo.process']},
+                  'compilation':{'process':p.name,'pi':pi.name,'tce':tce.name,
+                                 'domain_rule':rule.name,'allow_partial':True,'allow_draft':False}}
+            wp=root/'Work.json';wp.write_text(json.dumps(work),encoding='utf-8')
+            gate=cat_flow.conformance_work(wp,work,'process-closure')
+            self.assertEqual(gate['status'],'passed',gate)
+            for name,body in [('Model.json',json.dumps(model)),('Model.md',compiler.render_model_markdown(model))]:
+                out=root/name;out.write_text(body,encoding='utf-8')
+                self.assertEqual(conformance.validate(p,pi,tce,out,rule)['status'],'passed')
+            model['definitions'][1]['param_domains']=[{'type':'integer','min':0}]
+            out=root/'Model.json';out.write_text(json.dumps(model),encoding='utf-8')
+            self.assertEqual(conformance.validate(p,pi,tce,out,rule)['status'],'blocked')
+            out=root/'Model.md';out.write_text(out.read_text(encoding='utf-8').replace('x: integer','x: integer[0..]'),encoding='utf-8')
+            self.assertEqual(conformance.validate(p,pi,tce,out,rule)['status'],'blocked')
+
+    def test_source_negative_no_finite_fallback(self):
+        for body,domain,target in [('Four(input.value)','boolean','integer'),
+                                   ('Four(true)','integer','integer'),
+                                   ('Four(input.value)','integer','integer[0..9]')]:
+            with self.subTest(body=body,domain=domain,target=target),tempfile.TemporaryDirectory() as td:
+                p,pi,tce,rule=self.source(Path(td),body,domain,target)
+                try:model=compiler.load(p,pi,tce,rule,allow_partial=True)
+                except compiler.Blocked:continue
+                self.assertNotEqual(model['status'],'confirmed')
+                self.assertTrue(model['unverified_effect_ids'])
+
+    def test_typed_call_not_admitted_in_guard(self):
+        with tempfile.TemporaryDirectory() as td:
+            p,pi,tce,rule=self.source(Path(td))
+            tce.write_text(tce.read_text(encoding='utf-8').replace('`true`','`Four(input.value)>0`'),encoding='utf-8')
+            with self.assertRaises(compiler.Blocked):
+                compiler.load(p,pi,tce,rule,allow_partial=True)
+
+
+if __name__=='__main__':
+    unittest.main()
