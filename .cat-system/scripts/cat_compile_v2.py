@@ -527,6 +527,9 @@ def _readable_spec_v2(path, kind, fm):
         for row in _table_any(body,('Definitions','定義')):
             params_text=_cell(row,'Parameters','Params','parameters','params','引数')
             result_text=_cell(row,'Result Domain','結果Domain',required=False)
+            precondition_text=_cell(row,'Precondition','前提条件',required=False)
+            require(precondition_text in ('','-','—') or result_text not in ('','-','—'),
+                    'DomainRule precondition requires typed signature')
             try:items=(typed_domain_rule.parameter_items(params_text) if result_text not in ('','-','—')
                        else [] if params_text in ('','-','—','none','なし') else _split_items(params_text))
             except (ValueError,typed.DomainError) as exc:raise Blocked(str(exc)) from exc
@@ -541,6 +544,8 @@ def _readable_spec_v2(path, kind, fm):
                 definition={'id':ident_text,'params':names,'param_domains':domains,
                             'result_domain':parse_domain_text(result_text),
                             'body':parse_expr_text(_cell(row,'Expression','Body','expression','body','式'),names)}
+                if precondition_text not in ('','-','—'):
+                    definition['precondition']=parse_expr_text(precondition_text,names)
                 try:typed_domain_rule.signature(definition)
                 except (ValueError,typed.DomainError) as exc:raise Blocked(str(exc)) from exc
                 require(parse_expr_text(ident_text+'()').get('op')=='call','typed DomainRule ID collides with builtin')
@@ -2438,7 +2443,7 @@ def _effect_totality_checks(rules, fields, definitions, max_combinations=4096,
                 if typed_domain_rule.has_call(expr,definitions):
                     try:
                         proved=typed_domain_rule.prove_effect(expr,domain,fields,definitions,
-                                                             _typed_rule_symbolic,inspect_expr)
+                                                             _typed_rule_symbolic,inspect_expr,rule['when'])
                     except (Blocked,ValueError,typed.DomainError,KeyError,TypeError):
                         proved=False
                     checks[ident]=({'result':'proved','proof_method':'typed-domain-rule-structural/v1'} if proved else
@@ -3300,7 +3305,7 @@ def load(process_path,pi_path,tce_path,domain_path=None,allow_draft=False,common
         check_keys(domain,['schema','kind','process','definitions'],where='DomainRule')
         require(isinstance(domain['definitions'],list),'DomainRule definitions required')
         for d in domain['definitions']:
-            check_keys(d,['id','params','body'],['param_domains','result_domain'] if contract=='markdown-v2' else [],where='DomainRule definition')
+            check_keys(d,['id','params','body'],['param_domains','result_domain','precondition'] if contract=='markdown-v2' else [],where='DomainRule definition')
             if contract=='markdown-v2':semantic_ident(d['id'],'DomainRule id',False)
             else:ident(d['id'],'DomainRule id')
             require(d['id'] not in definitions,'duplicate DomainRule')
@@ -4329,7 +4334,7 @@ def _ordered_effect_witness_values(model, trigger, fields, guard_names, observed
                         return {}
                     try:
                         if not typed_domain_rule.prove_effect(expr,fields[target]['domain'],scoped,
-                                                              definitions,_typed_rule_symbolic,inspect_expr):
+                                                              definitions,_typed_rule_symbolic,inspect_expr,rule['when']):
                             return {}
                     except (Blocked,ValueError,typed.DomainError,KeyError,TypeError):
                         return {}
@@ -5031,14 +5036,17 @@ def render_model_markdown(model):
         typed_rows=any(typed_domain_rule.is_typed(d) for d in model['definitions'])
         header='| ID | 引数 | 式 |' if ja else '| ID | Parameters | Expression |'
         if typed_rows:header+=(' 結果Domain |' if ja else ' Result Domain |')
+        conditional_rows=any('precondition' in d for d in model['definitions'])
+        if conditional_rows:header+=(' 前提条件 |' if ja else ' Precondition |')
         lines += ['',('## DomainRule定義' if ja else '## DomainRule definitions'),'',header,
-                  '| --- | --- | --- |'+(' --- |' if typed_rows else '')]
+                  '| --- | --- | --- |'+(' --- |' if typed_rows else '')+(' --- |' if conditional_rows else '')]
         for d in model['definitions']:
             is_typed=typed_domain_rule.is_typed(d)
             params=([p+': '+format_domain(domain,lang) for p,domain in zip(d['params'],d['param_domains'])]
                     if is_typed else d['params'])
             row=f"| {_md(d['id'])} | {_md(', '.join(params) or '—')} | `{_md(format_expr(d['body'],d['params'],lang))}` |"
             if typed_rows:row+=' '+(_md(format_domain(d['result_domain'],lang)) if is_typed else '—')+' |'
+            if conditional_rows:row+=' '+('`'+_md(format_expr(d['precondition'],d['params'],lang))+'`' if 'precondition' in d else '—')+' |'
             lines.append(row)
     lines += ['',('## 網羅要求' if ja else '## Coverage requirement'),'','`'+model.get('coverage_requirement',model.get('coverage_claim','partial'))+'`']
     lines += ['',('## 規則' if ja else '## Rules'),'',('| ID | 出典TCE | 起点 | 条件 |' if ja else '| ID | Source TCE | Trigger | Condition |'),'| --- | --- | --- | --- |']
