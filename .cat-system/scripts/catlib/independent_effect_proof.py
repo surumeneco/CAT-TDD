@@ -271,7 +271,7 @@ def _indexed_element(expr,fields,guard):
             owner=fields.get(term['ref'],{})
             if owner.get('role') not in ('input','state','observation'):return None
             return owner['domain']
-        if term.get('op') in ('record-get','bytes-octets','sequence-slice','sequence-concat'):return _octet_expression(term,fields,guard)
+        if term.get('op') in ('record-get','bytes-octets','sequence-slice','sequence-concat','sequence-flatten','filter-map-indices'):return _octet_expression(term,fields,guard)
         if term.get('op')!='member':return None
         operands=term.get('args',[])
         if len(operands)!=2 or set(operands[0])!={'ref'} or set(operands[1])!={'literal'}:return None
@@ -368,7 +368,7 @@ def _integer_term(term,fields,guard):
     if op in ('min-indices','max-indices'):return _extreme_domain(term,fields,guard)=={'type':'integer'}
     if op=='length' and len(args)==1:
         child=args[0]
-        if child.get('op') in ('bytes-octets','sequence-slice','sequence-concat','record-get'):
+        if child.get('op') in ('bytes-octets','sequence-slice','sequence-concat','record-get','sequence-flatten','filter-map-indices'):
             d=_octet_expression(child,fields,guard)
             return d is not None and d.get('type')=='sequence'
         if set(child)=={'ref'}:
@@ -456,6 +456,29 @@ def _independent_radix_domain(expr,fields,guard):
     return numeric if radix.guard_matches(expr,guard) else None
 
 
+def _independent_map_domain(expr,fields,guard):
+    scope=_map_scope(expr,fields,guard)
+    if scope is None:return None
+    body,scoped,active=scope
+    if set(body)=={'ref'} or body.get('op') in ('member','record-get','filter-map-indices','sequence-flatten',
+                                                'sequence-slice','sequence-concat','bytes-octets'):
+        d=_octet_expression(body,scoped,active)
+    elif body.get('op')=='sequence-at':
+        d=_indexed_element(body,scoped,active)
+    elif set(body)=={'literal'}:
+        kind={int:'integer',str:'string',bool:'boolean',type(None):'null'}.get(type(body['literal']))
+        d={'type':kind} if kind else None
+    else:
+        d=_exact_arithmetic(body,scoped,active)
+        if d is None and _integer_term(body,scoped,active):d={'type':'integer'}
+        if d is None and _index_predicate(body,scoped,active):d={'type':'boolean'}
+        if d is None and body.get('op') in ('radix-match','radix-decode','radix-encode'):
+            d=_independent_radix_domain(body,scoped,active)
+    if d is None:return None
+    from catlib.semantic_named_types import _resolved
+    return {'type':'sequence','element':d} if _resolved(d) else None
+
+
 def _octet_expression(expr,fields,guard):
     """Independently reconstruct declared byte and octet sequence Domains."""
     octets={'type':'sequence','element':{'type':'integer','min':0,'max':255}}
@@ -475,6 +498,14 @@ def _octet_expression(expr,fields,guard):
         return octets if types.contains(octets,expr['literal']) else None
     if set(expr)!={'op','args'}:return None
     operator,children=expr['op'],expr['args']
+    if operator=='filter-map-indices':
+        return _independent_map_domain(expr,fields,guard)
+    if operator=='sequence-flatten' and len(children)==1:
+        d=_octet_expression(children[0],fields,guard)
+        if d is None or d.get('type')!='sequence':return None
+        element=d['element']
+        while element.get('type')=='reference' and element.get('resolved'):element=element['of']
+        return element if element.get('type')=='sequence' else None
     if operator=='sequence-concat' and len(children)>=2:
         ds=[_octet_expression(x,fields,guard) for x in children]
         if any(d is None or d.get('type')!='sequence' for d in ds):return None
@@ -539,7 +570,7 @@ def _sum_domain(expr,fields,guard):
     if set(source)=={'ref'}:
         field=fields.get(source['ref'],{})
         if field.get('role') not in ('input','state','observation') or field.get('presence','required')!='required':return None
-    elif source.get('op') in ('record-get','bytes-octets','sequence-slice','sequence-concat'):
+    elif source.get('op') in ('record-get','bytes-octets','sequence-slice','sequence-concat','sequence-flatten','filter-map-indices'):
         d=_octet_expression(source,fields,guard)
         if d is None or d.get('type')!='sequence':return None
     elif source.get('op')!='member':return None
@@ -551,7 +582,7 @@ def _sum_domain(expr,fields,guard):
     pending=[body]
     while pending:
         node=pending.pop()
-        if node.get('op') in ('call','result-where','filter-map-indices'):return None
+        if node.get('op') in ('call','result-where'):return None
         pending.extend(node.get('args',[]))
     if set(identity)=={'literal'} and type(identity['literal']) is int and identity['literal']==0:kind='integer'
     elif (identity.get('op')=='rational' and identity.get('args')==[{'literal':0},{'literal':1}]
@@ -578,7 +609,7 @@ def _extreme_domain(expr,fields,guard):
     if set(source)=={'ref'}:
         f=fields.get(source['ref'],{})
         if f.get('role') not in ('input','state','observation') or f.get('presence','required')!='required':return None
-    elif source.get('op') in ('record-get','bytes-octets','sequence-slice','sequence-concat'):
+    elif source.get('op') in ('record-get','bytes-octets','sequence-slice','sequence-concat','sequence-flatten','filter-map-indices'):
         d=_octet_expression(source,fields,guard)
         if d is None or d.get('type')!='sequence':return None
     elif source.get('op')!='member':return None
@@ -587,7 +618,7 @@ def _extreme_domain(expr,fields,guard):
     pending=[body]
     while pending:
         node=pending.pop()
-        if node.get('op') in ('call','result-where','filter-map-indices'):return None
+        if node.get('op') in ('call','result-where'):return None
         pending.extend(node.get('args',[]))
     size={'op':'length','args':[source]}
     scoped={**fields,local:{'id':local,'role':'state','presence':'required','domain':{'type':'integer','min':0}}}
@@ -606,7 +637,7 @@ def _quantified_domain(expr,fields,guard):
     if set(source)=={'ref'}:
         f=fields.get(source['ref'],{})
         if f.get('role') not in ('input','state','observation') or f.get('presence','required')!='required':return None
-    elif source.get('op') in ('record-get','bytes-octets','sequence-slice','sequence-concat'):
+    elif source.get('op') in ('record-get','bytes-octets','sequence-slice','sequence-concat','sequence-flatten','filter-map-indices'):
         d=_octet_expression(source,fields,guard)
         if d is None or d.get('type')!='sequence':return None
     elif source.get('op')!='member':return None
@@ -616,7 +647,7 @@ def _quantified_domain(expr,fields,guard):
     pending=[body]
     while pending:
         node=pending.pop()
-        if node.get('op') in ('call','result-where','filter-map-indices'):return None
+        if node.get('op') in ('call','result-where'):return None
         pending.extend(node.get('args',[]))
     scoped={**fields,local:{'id':local,'role':'state','presence':'required','domain':{'type':'integer','min':0}}}
     premise={'op':'and','args':[guard or {'literal':True},nonempty,{'op':'gt','args':[size,{'ref':local}]}]}
@@ -689,30 +720,37 @@ def _index_predicate(expr,fields,guard):
     return False
 
 
-def _filter_map_proof(expr,target,fields,guard):
-    if set(expr)!={'op','args'} or expr.get('op')!='filter-map-indices' or len(expr.get('args',[]))!=4:return False
+def _map_scope(expr,fields,guard):
+    if set(expr)!={'op','args'} or expr.get('op')!='filter-map-indices' or len(expr.get('args',[]))!=4:return None
     source,name,predicate,body=expr['args']
-    if set(name)!={'literal'} or type(name['literal']) is not str or not name['literal'].isidentifier():return False
+    if set(name)!={'literal'} or type(name['literal']) is not str or not name['literal'].isidentifier():return None
     local='local.'+name['literal']
-    if local in fields:return False
+    if local in fields:return None
     if set(source)=={'ref'}:
         f=fields.get(source['ref'],{})
-        if f.get('role') not in ('input','state','observation') or f.get('presence','required')!='required':return False
-    elif source.get('op') in ('record-get','bytes-octets','sequence-slice','sequence-concat'):
+        if f.get('role') not in ('input','state','observation') or f.get('presence','required')!='required':return None
+    elif source.get('op') in ('record-get','bytes-octets','sequence-slice','sequence-concat','sequence-flatten','filter-map-indices'):
         d=_octet_expression(source,fields,guard)
-        if d is None or d.get('type')!='sequence':return False
-    elif source.get('op')!='member':return False
+        if d is None or d.get('type')!='sequence':return None
+    elif source.get('op')!='member':return None
     size={'op':'length','args':[source]};nonempty={'op':'gt','args':[size,{'literal':0}]}
-    if _indexed_element({'op':'sequence-at','args':[source,{'literal':0}]},fields,{'op':'and','args':[guard or {'literal':True},nonempty]}) is None:return False
+    if _indexed_element({'op':'sequence-at','args':[source,{'literal':0}]},fields,{'op':'and','args':[guard or {'literal':True},nonempty]}) is None:return None
     scoped={**fields,local:{'id':local,'role':'state','presence':'required','domain':{'type':'integer','min':0}}}
     premise={'op':'and','args':[guard or {'literal':True},nonempty,{'op':'gt','args':[size,{'ref':local}]}]}
-    if not _index_predicate(predicate,scoped,premise):return False
+    if not _index_predicate(predicate,scoped,premise):return None
     pending=[body]
     while pending:
         n=pending.pop()
-        if n.get('op') in ('call','result-where','filter-map-indices','sum-indices','min-indices','max-indices','all-indices','any-indices'):return False
+        if n.get('op') in ('call','result-where','sum-indices','min-indices','max-indices','all-indices','any-indices'):return None
         pending.extend(n.get('args',[]))
     active={'op':'and','args':[premise,predicate]}
+    return body,scoped,active
+
+
+def _filter_map_proof(expr,target,fields,guard):
+    scope=_map_scope(expr,fields,guard)
+    if scope is None:return False
+    body,scoped,active=scope
     def fits(domain):
         while domain.get('type')=='reference' and domain.get('resolved'):domain=domain['of']
         if domain.get('type')=='union':return any(fits(v) for v in domain['variants'])
@@ -721,7 +759,9 @@ def _filter_map_proof(expr,target,fields,guard):
         if set(body)=={'literal'}:return types.contains(element,body['literal'])
         if set(body)=={'ref'}:
             f=scoped.get(body['ref'],{})
-            return f.get('role') in ('input','state','observation') and subtyping.subset(f['domain'],element) is True
+            return (f.get('role') in ('input','state','observation') and
+                    (f.get('presence','required')=='required' or _implies_value(active,body['ref'])) and
+                    subtyping.subset(f['domain'],element) is True)
         return _symbolic(body,element,scoped,active) is True
     return fits(target)
 
@@ -738,7 +778,7 @@ def _symbolic(expr, target, fields, guard=None):
     if op in ('radix-match','radix-decode','radix-encode'):
         d=_independent_radix_domain(expr,fields,guard)
         return d is not None and subtyping.subset(d,target) is True
-    if op in ('bytes-equal','bytes-octets','octets-bytes','sequence-slice','sequence-concat'):
+    if op in ('bytes-equal','bytes-octets','octets-bytes','sequence-slice','sequence-concat','sequence-flatten'):
         d=_octet_expression(expr,fields,guard)
         return d is not None and subtyping.subset(d,target) is True
     if op=='filter-map-indices':return _filter_map_proof(expr,target,fields,guard)
@@ -794,7 +834,7 @@ def _symbolic(expr, target, fields, guard=None):
         if node.get('op') in ('radix-match','radix-decode','radix-encode'):
             d=_independent_radix_domain(node,fields,guard)
             return d is not None and subtyping.subset(d,domain) is True
-        if node.get('op') in ('bytes-equal','bytes-octets','octets-bytes','sequence-slice','sequence-concat'):
+        if node.get('op') in ('bytes-equal','bytes-octets','octets-bytes','sequence-slice','sequence-concat','sequence-flatten'):
             d=_octet_expression(node,fields,guard)
             return d is not None and subtyping.subset(d,domain) is True
         if node.get('op')=='filter-map-indices':return _filter_map_proof(node,domain,fields,guard)
