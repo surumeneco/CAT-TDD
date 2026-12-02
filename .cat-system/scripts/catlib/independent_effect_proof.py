@@ -418,6 +418,31 @@ def _member_value_on_true(term,condition):
     return False
 
 
+def _octet_expression(expr,fields,guard):
+    """Independently reconstruct declared byte and octet sequence Domains."""
+    octets={'type':'sequence','element':{'type':'integer','min':0,'max':255}}
+    if set(expr)=={'ref'}:
+        field=fields.get(expr['ref'],{})
+        if field.get('role') not in ('input','state','observation'):return None
+        if field.get('presence','required')!='required' and not _implies_value(guard or {},expr['ref']):return None
+        d=field['domain']
+        while d.get('type')=='reference' and d.get('resolved'):d=d['of']
+        return d
+    if expr.get('op')=='record-get':return _record_projection(expr,fields,guard)
+    if set(expr)=={'literal'}:
+        return octets if types.contains(octets,expr['literal']) else None
+    if set(expr)!={'op','args'}:return None
+    operator,children=expr['op'],expr['args']
+    if operator=='bytes-equal' and len(children)==2:
+        if all(_octet_expression(n,fields,guard)=={'type':'bytes'} for n in children):return {'type':'boolean'}
+    elif operator=='bytes-octets' and len(children)==1:
+        if _octet_expression(children[0],fields,guard)=={'type':'bytes'}:return octets
+    elif operator=='octets-bytes' and len(children)==1:
+        d=_octet_expression(children[0],fields,guard)
+        if d is not None and subtyping.subset(d,octets) is True:return {'type':'bytes'}
+    return None
+
+
 def _record_projection(expr,fields,guard):
     """Reconstruct each required member and its base totality from Source."""
     if set(expr)!={'op','args'} or expr.get('op')!='record-get':return None
@@ -442,7 +467,7 @@ def _record_projection(expr,fields,guard):
     result=selected[0]['domain']
     while result.get('type')=='reference' and result.get('resolved'):result=result['of']
     from catlib.semantic_named_types import _resolved
-    if result.get('type') not in ('integer','real','rational','boolean','string','record','sequence') or not _resolved(result):return None
+    if result.get('type') not in ('integer','real','rational','boolean','string','record','sequence','bytes') or not _resolved(result):return None
     return result
 
 
@@ -539,6 +564,7 @@ def _index_predicate(expr,fields,guard):
     op,args=expr['op'],expr['args']
     if op in ('is-missing','is-undefined','is-present') and len(args)==1 and args[0].get('op')=='record-get':
         return _independent_presence_member(args[0],fields) is not None
+    if op=='bytes-equal':return _octet_expression(expr,fields,guard)=={'type':'boolean'}
     if op=='member':
         if len(args)!=2 or set(args[0])!={'ref'} or set(args[1])!={'literal'}:return False
         f=fields.get(args[0]['ref'],{})
@@ -637,6 +663,9 @@ def _symbolic(expr, target, fields, guard=None):
     if numeric_domain is not None and subtyping.subset(numeric_domain,target) is True:return True
     op=expr.get('op')
     args=expr.get('args',[])
+    if op in ('bytes-equal','bytes-octets','octets-bytes'):
+        d=_octet_expression(expr,fields,guard)
+        return d is not None and subtyping.subset(d,target) is True
     if op=='filter-map-indices':return _filter_map_proof(expr,target,fields,guard)
     if op in ('all-indices','any-indices'):
         d=_quantified_domain(expr,fields,guard)
@@ -687,6 +716,9 @@ def _symbolic(expr, target, fields, guard=None):
         if exact is not None:return subtyping.subset(exact,domain) is True
         numeric_domain=_independent_numeric_domain(node,fields,guard,domain)
         if numeric_domain is not None and subtyping.subset(numeric_domain,domain) is True:return True
+        if node.get('op') in ('bytes-equal','bytes-octets','octets-bytes'):
+            d=_octet_expression(node,fields,guard)
+            return d is not None and subtyping.subset(d,domain) is True
         if node.get('op')=='filter-map-indices':return _filter_map_proof(node,domain,fields,guard)
         if node.get('op') in ('all-indices','any-indices'):
             d=_quantified_domain(node,fields,guard)
