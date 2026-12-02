@@ -672,7 +672,7 @@ Gate statusの日本語aliasは `成功 / 対象外 / 未実行 / 停止 / 不�
 
 ### Compilation
 
-決定論的コンパイルを使用するWorkだけ `Compilation / 変換` を追加する。TCEセルは`;`区切りで同一Processの複数confirmed TCEを列挙でき、closure/model生成ではassembled specificationとして扱う。`Conformance binding / 適合接続`は技術固有Inspectorが実装境界を仕様IDへ結び付ける機械設定であり、仕様そのものではない。 `Technology constraints / 技術制約接続` は採用済みのコンパイラ等の実装制約の検査設定への参照であり、PI適合証明とは独立する。 `Runtime constraints / 実行基盤制約接続` は採用済みNode/NestJS/PostgreSQLの限定された実runtime検査Bindingを参照する。 `Runtime boundary binding / 実境界接続` は、実装の両端を起動して実データを観測する限定profileのBindingを参照する。`cat-runtime-boundary-binding/v1` の適用条件・実行証拠・非保証範囲は機械的変換の「実境界の独立観測」を参照する。仕様上の通信方式を追加するものではない。
+決定論的コンパイルを使用するWorkだけ `Compilation / 変換` を追加する。TCEセルは`;`区切りで同一Processの複数confirmed TCEを列挙でき、closure/model生成ではassembled specificationとして扱う。`Conformance binding / 適合接続`は技術固有Inspectorが実装境界を仕様IDへ結び付ける機械設定であり、仕様そのものではない。 `Technology constraints / 技術制約接続` は採用済みのコンパイラ等の実装制約の検査設定への参照であり、PI適合証明とは独立する。 `Runtime constraints / 実行基盤制約接続` は採用済みNode/NestJS/PostgreSQLの限定された実runtime検査Bindingを参照する。
 
 ~~~md
 ## 変換
@@ -730,7 +730,7 @@ Queue itemにScenario、Expected Result、Oracle、Condition、Effect、input/ou
 
 ### Implementation obligations
 
-`cat-implementation-obligations/v1`は実装適合性GateのLifecycle/Evidence Artifactである。categoryは `interface / capability / cross-process / domain / implementation-constraint` を使用する。TCE由来の振る舞い・許容Outcome集合への所属は `tce_test_evidence` の責務であり、旧 `behavior / invariant.allowed-set` を現在の実装適合義務として再生成しない。各obligationは少なくとも `category / source_ref / method / status / limitation` を持ち、`passed / failed` は具体的な `evidence`、`inconclusive / not-run` は `reason` を持つ。normative Gateでは骨格をconfirmed sourceから再生成して完全一致を確認してから、Script/Provider evidenceで評価する。Green/CIの結果だけを全categoryへ複製しない。
+`cat-implementation-obligations/v1`は実装適合性GateのLifecycle/Evidence Artifactである。categoryは `interface / capability / domain / implementation-constraint` を使用する。TCE由来の振る舞い・許容Outcome集合への所属は `tce_test_evidence` の責務であり、旧 `behavior / invariant.allowed-set` を現在の実装適合義務として再生成しない。各obligationは少なくとも `category / source_ref / method / status / limitation` を持ち、`passed / failed` は具体的な `evidence`、`inconclusive / not-run` は `reason` を持つ。normative Gateでは骨格をconfirmed sourceから再生成して完全一致を確認してから、Script/Provider evidenceで評価する。Green/CIの結果だけを全categoryへ複製しない。
 
 ## 14. Candidate・Gate
 

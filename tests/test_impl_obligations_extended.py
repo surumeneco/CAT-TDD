@@ -96,13 +96,13 @@ Closed world: true
    self.assertIn('interface.op.second',ids)
    self.assertIn('normative-rule.demo.common.one',ids)
    self.assertIn('normative-rule.demo.domain.two',ids)
-   self.assertEqual(len([x for x in ids if x.startswith('cross-process.boundary')]),2)
+   self.assertFalse(any(x.startswith('cross-process.boundary') for x in ids))
    self.assertEqual(result['model_status'],'draft')
    self.assertEqual(len(result['unresolved_rule_ids']),2)
    pending=impl.aggregate(result,technology_results=[{'status':'passed'}],model_conformance={'status':'passed'})
    by={x['id']:x for x in pending['items']}
    self.assertEqual(by['normative-rule.demo.common.one']['status'],'inconclusive')
-   self.assertEqual(by['cross-process.boundary.demo.process.first.peer.first']['status'],'inconclusive')
+   self.assertNotIn('cross-process.boundary.demo.process.first.peer.first',by)
    self.assertEqual(by['normative-rule.demo.domain.two']['status'],'inconclusive')
  def test_non_deterministic_allowed_set_is_test_responsibility_not_runtime_obligation(self):
   with tempfile.TemporaryDirectory() as tmp:
@@ -181,7 +181,7 @@ Closed world: true
    by={x['id']:x for x in generic['items']}
    self.assertEqual(by['interface.op.first']['status'],'inconclusive')
    self.assertEqual(by['capability.closed-set']['status'],'inconclusive')
-   self.assertEqual(by['cross-process.boundary.demo.process.first.peer.first']['status'],'inconclusive')
+   self.assertNotIn('cross-process.boundary.demo.process.first.peer.first',by)
    focused=impl.aggregate(doc,technology_results=[{'technology':'TypeScript','status':'passed',
                                'covered_obligation_ids':['interface.op.first']}])
    lookup={x['id']:x for x in focused['items']}
@@ -294,7 +294,7 @@ Closed world: true
                   'source_ref':'demo.spec#demo.rule','method':'normative-rule-verifier',
                   'status':'not-run','reason':'pending','limitation':'pending'}]}
    for category in ('interface','capability',
-                    'cross-process','implementation-constraint'):
+                    'implementation-constraint'):
     doc['items'].append({'id':'other.'+category,'category':category,
                          'source_ref':'demo.spec','method':'model-conformance',
                          'status':'not-run','reason':'pending','limitation':'pending'})

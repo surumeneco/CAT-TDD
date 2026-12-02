@@ -265,7 +265,7 @@ class ConformanceRuntimeTest(unittest.TestCase):
                 'items': [
                     {'category': category, 'status': 'passed', 'evidence': 'e:' + category}
                     for category in ('interface', 'capability',
-                                     'cross-process', 'domain', 'implementation-constraint')
+                                     'domain', 'implementation-constraint')
                 ],
             }), encoding='utf-8')
             work['compilation'] = {

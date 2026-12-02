@@ -48,7 +48,7 @@ class EffectGateIntegration(unittest.TestCase):
             passed_items=[{'category':c,'status':'passed','source_ref':'src',
                            'method':'observed','limitation':'bounded','evidence':'fixture'}
                           for c in ('interface','capability',
-                                    'cross-process','domain','implementation-constraint')]
+                                    'domain','implementation-constraint')]
             with patch.object(flow,'technology_conformance',return_value={'status':'passed','results':[]}),\
                  patch.object(flow,'obligations_work',return_value={'status':'passed'}),\
                  patch.object(flow.obligation_runtime,'aggregate',return_value={'items':passed_items}),\
@@ -99,7 +99,7 @@ class EffectGateIntegration(unittest.TestCase):
             passed_items=[{'category':c,'status':'passed','source_ref':'src',
                            'method':'observed','limitation':'bounded','evidence':'fixture'}
                           for c in ('interface','capability',
-                                    'cross-process','domain','implementation-constraint')]
+                                    'domain','implementation-constraint')]
             with patch.object(flow,'technology_conformance',return_value={'status':'passed','results':[]}),\
                  patch.object(flow,'obligations_work',return_value={'status':'passed'}),\
                  patch.object(flow.obligation_runtime,'aggregate',return_value={'items':passed_items}),\

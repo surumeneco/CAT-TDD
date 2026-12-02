@@ -17,7 +17,7 @@ import cat_typescript_conformance as inspector
 
 
 CATEGORIES = ('interface','capability',
-              'cross-process','domain','implementation-constraint')
+              'domain','implementation-constraint')
 
 
 class TypeScriptImplementationConformanceTest(unittest.TestCase):
@@ -149,7 +149,7 @@ export function provideResult() { return false; }
             self.assertTrue(all(x['status']=='passed' for x in interfaces),interfaces)
             self.assertTrue(all(x['status']=='inconclusive'
                                 for x in evaluated['items'] if x['category'] in
-                                ('cross-process','implementation-constraint')))
+                                ('implementation-constraint')))
 
     def test_technology_conformance_does_not_skip_other_declared_skills(self):
         with tempfile.TemporaryDirectory() as td:
@@ -251,7 +251,7 @@ export function provideResult() { return false; }
             self.assertEqual(evaluated,obligations.aggregate(
                 skeleton,queue,tech,{'status':'passed','evidence':'evidence:model-conformance'}))
             self.assertEqual(status_by_category['implementation-constraint'],{'inconclusive'})
-            for category in ('interface','capability','cross-process'):
+            for category in ('interface','capability'):
                 self.assertEqual(status_by_category[category],{'inconclusive'})
             self.assertTrue(all(x['limitation'] for x in evaluated['items']))
             self.assertTrue(all(x.get('evidence') for x in evaluated['items'] if x['status']=='passed'))
