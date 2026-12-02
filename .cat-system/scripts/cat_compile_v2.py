@@ -4316,6 +4316,7 @@ def _ordered_effect_witness_values(model, trigger, fields, guard_names, observed
     checks = model.get('effect_checks', {})
     refs = set()
     typed_refs = set()
+    partition_refs = set()
     scoped={n:{**f,'presence':presence.get(n,f.get('presence','required'))}
             if f['role']=='input' else f for n,f in fields.items()}
     for rule in model['rules']:
@@ -4332,6 +4333,21 @@ def _ordered_effect_witness_values(model, trigger, fields, guard_names, observed
                             or _symbolic_effect_containment(expr, fields[target]['domain'], fields) is not True):
                         return {}
                     refs.update(used_refs(expr, definitions))
+                elif expr.get('op') == 'partition-offsets':
+                    # A representative for a guard-independent bytes
+                    # coordinate is an existential vector, not a universal
+                    # proof. Re-establish the exact Effect proof and require
+                    # readable inputs before selecting any witness.
+                    if check.get('proof_method')!='typed-domain-closure/v1':
+                        return {}
+                    names=used_refs(expr,definitions)
+                    if any(name not in scoped or scoped[name]['role'] not in ('input','state','observation')
+                           or scoped[name].get('presence','required')!='required' for name in names):
+                        return {}
+                    if _symbolic_effect_containment(expr,fields[target]['domain'],
+                                                    _guarded_effect_fields(scoped,rule['when']),rule['when']) is not True:
+                        return {}
+                    refs.update(names);partition_refs.update(names)
                 elif typed_domain_rule.has_call(expr,definitions):
                     if check.get('proof_method')!='typed-domain-rule-structural/v1':
                         return {}
@@ -4353,9 +4369,17 @@ def _ordered_effect_witness_values(model, trigger, fields, guard_names, observed
             shape = shape['of']
         if (field['role'] not in ('input', 'state') or name in guard_names
                 or presence.get(name, 'required') != 'required'
-                or shape.get('type') not in ('record', 'sequence')
-                or not (_supported(domain) or name in typed_refs and typed_domain_rule.supported(domain))
                 or (name in observed and name not in refs)):
+            continue
+        if shape.get('type')=='bytes':
+            if name not in partition_refs:continue
+            from catlib import logical_guard
+            palette=logical_guard.candidates(domain,[])
+            sample=next((v for v in palette if v),None)
+            if sample is not None and typed.contains(domain,sample):values[name]=[sample]
+            continue
+        if (shape.get('type') not in ('record', 'sequence')
+                or not (_supported(domain) or name in typed_refs and typed_domain_rule.supported(domain))):
             continue
         try:
             if _supported(domain):
