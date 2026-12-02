@@ -270,17 +270,15 @@ Closed world: true
         'source_sha256':{'demo.spec':'a'*64},
         'intrinsic_rule_proofs':[],
         'items':[{'id':'normative-rule.demo.rule','category':'domain',
-                  'source_ref':'demo.spec#demo.rule','method':'normative-rule-verifier',
+                  'source_ref':'demo.spec#demo.rule','method':'source-bound-rule',
                   'status':'not-run','reason':'pending','limitation':'pending'}]}
    evaluated=impl.aggregate(doc,model_conformance={'status':'passed'},
                             rule_verification=observed)
    self.assertEqual(evaluated['items'][0]['status'],'inconclusive')
-   self.assertIn('observation',evaluated['items'][0]['reason'])
+   self.assertIn('source-bound model proof',evaluated['items'][0]['reason'])
 
- def test_failed_registered_rule_assertion_blocks_implementation_gate(self):
-  # This fixture checks an executable verifier's *failure*, not the truth
-  # of a free-text normative Rule. Its failed evidence must not be softened
-  # to the same inconclusive status as a passing but non-normative fixture.
+ def test_fixture_assertion_outcome_does_not_determine_implementation_gate(self):
+  # Diagnostic success/failure is independent of normative Rule proof.
   from unittest.mock import patch
   from test_rule_verifier import RuleVerifierTests
   import cat_verifier_contracts as verifier
@@ -291,7 +289,7 @@ Closed world: true
         'source_sha256':{'demo.spec':'a'*64},
         'intrinsic_rule_proofs':[],
         'items':[{'id':'normative-rule.demo.rule','category':'domain',
-                  'source_ref':'demo.spec#demo.rule','method':'normative-rule-verifier',
+                  'source_ref':'demo.spec#demo.rule','method':'source-bound-rule',
                   'status':'not-run','reason':'pending','limitation':'pending'}]}
    for category in ('interface','capability',
                     'implementation-constraint'):
@@ -303,7 +301,7 @@ Closed world: true
     (root/name).write_text('fixture',encoding='utf-8')
    conf={'process':'process.md','pi':'pi.md','tce':'tce.md',
          'model':'model.json','obligations':'obligations.json',
-         'verifier_registry':'registry.json','allow_draft':False}
+         'allow_draft':False}
    work={'id':'demo.work','scope':{'process_ids':['demo.process']},
          'compilation':conf,'technologies':[], 'repositories':[]}
    workpath=root/'work.json';workpath.write_text(json.dumps(work),encoding='utf-8')
@@ -313,6 +311,7 @@ Closed world: true
     content['entries'][0]['assertions'][0]['expected']=expected
     registry.write_text(json.dumps(content),encoding='utf-8')
     observed=verifier.evaluate(model,registry)
+    self.assertEqual(observed['status'],'passed' if expected else 'failed')
     evaluated=impl.aggregate(doc,model_conformance={'status':'passed','evidence':'fixture'},
                              rule_verification=observed)
     rule=next(item for item in evaluated['items']
@@ -325,12 +324,10 @@ Closed world: true
     self.assertEqual(verdict['status'],result_status,verdict)
     return rule,verdict
 
-   failed,blocked=inspect(False,'blocked','failed')
-   self.assertIn('registered verifier',failed['reason'])
-   self.assertIn('fixture',failed['limitation'])
-   self.assertIn('implementation obligations failed',blocked['reason'])
-   successful,inconclusive=inspect(True,'inconclusive','inconclusive')
-   self.assertIn('equivalence is unproved',successful['reason'])
+   failed,unproved=inspect(False,'inconclusive','inconclusive')
+   successful,unproved=inspect(True,'inconclusive','inconclusive')
+   self.assertIn('source-bound model proof',failed['reason'])
+   self.assertEqual(failed['status'],successful['status'])
 
  def test_flow_does_not_drop_declared_sources(self):
   with tempfile.TemporaryDirectory() as tmp:

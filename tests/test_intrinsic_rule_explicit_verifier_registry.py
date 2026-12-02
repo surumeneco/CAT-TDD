@@ -11,6 +11,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / '.cat-system' / 'scripts'))
 import cat_flow
+import cat_verifier_contracts as verifier
 from test_intrinsic_rule_proofs import build
 
 
@@ -67,32 +68,40 @@ class IntrinsicRuleExplicitVerifierRegistryTests(unittest.TestCase):
             (root / 'registry.json').write_text(json.dumps(registry), encoding='utf-8')
             work['compilation']['verifier_registry'] = 'registry.json'
             workpath.write_text(json.dumps(work), encoding='utf-8')
+            retired = cat_flow.conformance_work(workpath, work, 'process-closure')
+            self.assertEqual(retired['status'], 'blocked', retired)
+            self.assertIn('retired verifier_registry', retired['reason'])
+            del work['compilation']['verifier_registry']
+            workpath.write_text(json.dumps(work), encoding='utf-8')
             verdict = cat_flow.conformance_work(workpath, work, 'process-closure')
-            receipt_file = root / '.cat-flow/cache/process-closure-verifiers.json'
-            return verdict, json.loads(receipt_file.read_bytes()) if receipt_file.exists() else None
+            try:
+                receipt = verifier.evaluate(model_path, root / 'registry.json', phase='model')
+            except verifier.VerifierError as exc:
+                receipt = {'status': 'blocked', 'reason': str(exc)}
+            return verdict, receipt
 
-    def test_submitted_failure_blocks_even_when_intrinsic_rule_is_proved(self):
+    def test_fixture_failure_does_not_invalidate_intrinsic_rule(self):
         verdict, receipt = self._exercise(assertion_expected=False)
-        self.assertEqual(verdict['status'], 'blocked', verdict)
+        self.assertEqual(verdict['status'], 'passed', verdict)
         self.assertEqual(receipt['status'], 'failed')
         self.assertEqual(receipt['normative_status'], 'inconclusive')
 
-    def test_submitted_stale_registry_is_rejected_even_when_all_rules_intrinsic(self):
-        verdict, _ = self._exercise(invalid_hash=True)
-        self.assertEqual(verdict['status'], 'blocked', verdict)
-        self.assertIn('hash mismatch', verdict['reason'])
+    def test_stale_registry_is_rejected_by_diagnostic_only(self):
+        verdict, receipt = self._exercise(invalid_hash=True)
+        self.assertEqual(verdict['status'], 'passed', verdict)
+        self.assertIn('hash mismatch', receipt['reason'])
 
-    def test_submitted_unknown_rule_is_rejected_even_when_all_rules_intrinsic(self):
-        verdict, _ = self._exercise(unknown_rule=True)
-        self.assertEqual(verdict['status'], 'blocked', verdict)
-        self.assertIn('unknown rule', verdict['reason'])
+    def test_unknown_rule_is_rejected_by_diagnostic_only(self):
+        verdict, receipt = self._exercise(unknown_rule=True)
+        self.assertEqual(verdict['status'], 'passed', verdict)
+        self.assertIn('unknown rule', receipt['reason'])
 
     def test_valid_optional_fixture_does_not_replace_intrinsic_proof(self):
         verdict, receipt = self._exercise(assertion_expected=True)
         self.assertEqual(verdict['status'], 'passed', verdict)
         self.assertEqual(receipt['status'], 'passed')
         self.assertEqual(receipt['normative_status'], 'inconclusive')
-        self.assertIsNotNone(verdict.get('verifier_evidence'))
+        self.assertIsNone(verdict.get('verifier_evidence'))
 
     def test_unrun_optional_fixture_does_not_erase_intrinsic_proof(self):
         verdict, receipt = self._exercise(no_runner=True)
