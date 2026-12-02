@@ -103,6 +103,10 @@ const req=createRequire(path.resolve(spec.package));
 def inspect(wpath, work, repo, binding_path):
     selected=[x for x in TECHNOLOGIES if x in work.get('technologies',[])]
     if not selected:return []
+    # This legacy combined profile needs Node and PostgreSQL by construction.
+    # It must not execute or require technology outside the adopted Work.
+    if not {'Node','PostgreSQL'}<=set(selected):
+        return [{'technology':t,'status':'inconclusive','reason':'combined service profile not applicable to adopted technologies','covered_obligation_ids':[]} for t in selected]
     try:
         b=read_json(binding_path)
         require(b.get('schema')==SCHEMA and set(b)<= {'schema','repository','check','package','engine_package','postgres','nest'}
@@ -125,19 +129,20 @@ def inspect(wpath, work, repo, binding_path):
         migrations=sorted(p for p in directory.glob('*.sql') if p.is_file())
         require(migrations,'migration inventory missing')
         required.update(migrations)
-        if 'NestJS' in selected:
+        probe_nest='nest' in b
+        if probe_nest:
+            require('NestJS' in selected,'Nest probe not declared in Work')
             n=b.get('nest');require(isinstance(n,dict) and set(n)=={'module','export','health_path','health_fields'},'invalid Nest runtime binding')
             require(re.fullmatch(r'[A-Za-z_$][\w$]*',n['export']) and re.fullmatch(r'/[A-Za-z0-9_/-]+',n['health_path'])
                     and isinstance(n['health_fields'],dict) and n['health_fields'] and all(isinstance(x,str) for x in n['health_fields'].values()),'invalid Nest route probe')
             required.add(file(repo,n['module']))
-        else:require('nest' not in b,'Nest probe not declared in Work')
         require(required<=paths,'runtime check does not bind all production/configuration/migration inputs')
         disposable_env(pg['database'])
         receipt=wpath.parent/'.cat-flow'/'evidence'/(check['id']+'.json')
         observed=test_technology.checked_receipt(wpath,work,repo,check,receipt)
         manifest=read_json(file(repo,b['package']));lock=read_json(file(repo,'package-lock.json'))
         packages=[locked_package(repo,lock,manifest,'pg')]
-        if 'NestJS' in selected:
+        if probe_nest:
             packages.extend(locked_package(repo,lock,manifest,name) for name in ('@nestjs/core','@nestjs/common','@nestjs/platform-express'))
         run=subprocess.run(['node','-e',PROBE,json.dumps(b,ensure_ascii=True)],cwd=repo,capture_output=True,text=True,timeout=60,check=False)
         require(run.returncode==0,'live Node/Nest/PostgreSQL probe failed')
@@ -147,10 +152,12 @@ def inspect(wpath, work, repo, binding_path):
         actual=value.get('postgres',{})
         require(actual.get('name')==pg['database'] and type(actual.get('version')) is int and actual['version']>0
                 and actual.get('migrations')==[p.name for p in migrations], 'live PostgreSQL migration inventory differs')
-        if 'NestJS' in selected:
+        if probe_nest:
             require(value.get('nest')=={'status':200,'module':b['nest']['export'],'loopback':True},'live Nest route not observed')
         return [{'technology':t,'status':'passed','covered_obligation_ids':['implementation-constraint.'+t.lower()],
                  'reason':'adopted live runtime and scoped named service test observed',
-                 'runtime':value,'packages':packages,'test':observed,'binding_sha256':sha(binding_path.read_bytes())} for t in selected]
+                 'runtime':value,'packages':packages,'test':observed,'binding_sha256':sha(binding_path.read_bytes())}
+                if t!='NestJS' or probe_nest else
+                {'technology':t,'status':'inconclusive','reason':'no applicable NestJS HTTP probe declared; other NestJS configurations are not covered by this profile','covered_obligation_ids':[]} for t in selected]
     except (Blocked,ValueError,TypeError,KeyError,AttributeError,OSError,ET.ParseError,subprocess.SubprocessError) as exc:
         return [{'technology':t,'status':'inconclusive','reason':str(exc),'covered_obligation_ids':[]} for t in selected]
