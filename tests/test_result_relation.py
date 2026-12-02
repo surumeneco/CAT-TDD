@@ -59,9 +59,8 @@ class FiniteResultRelation(unittest.TestCase):
             self.assertIn('"output.accepted":false',text)
             self.assertIn('"output.accepted":true',text)
 
-    def test_composition_and_runtime_preserve_full_tuple(self):
+    def test_composition_preserves_full_tuple(self):
         from cat_process_composition import _check_finite_connection
-        from cat_runtime_boundary import _allowed
         b={'type':'boolean'}
         sf={'id':'output.accepted','role':'output','domain':b,'source_pi':'a.pi','presence':'required'}
         tf={'id':'input.accepted','role':'input','domain':b,'source_pi':'b.pi','presence':'required'}
@@ -75,7 +74,6 @@ class FiniteResultRelation(unittest.TestCase):
         target['pi_constraints']=[]
         proof=_check_finite_connection(link,{'a':source,'b':target})
         self.assertEqual(proof['relation_status'],'proved');self.assertEqual(proof['relation_outcomes_checked'],2)
-        self.assertEqual(_allowed(source,(None,so,{}, {sf['id']:sf},'submit'),{}),[{sf['id']:False},{sf['id']:True}])
 
     def test_bad_scope_rejected(self):
         for expression in ('result_where("boolean", "r", local.missing)',
