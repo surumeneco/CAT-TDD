@@ -176,18 +176,40 @@ def prove(fields, constraints, rules, definitions, total, evaluate, blocked):
     if any(f.get('presence', 'required') != 'required' or f.get('role') not in ('input', 'state', 'observation')
            for f in fields.values()):
         return None
-    atoms = {}
-    def formula(node):
-        if set(node) == {'literal'} and type(node['literal']) is bool:
-            return ('constant', node['literal'])
-        op, args = node.get('op'), node.get('args', [])
-        # Do not expose a short-circuited partial operand as a total atom.
-        if op in ('not', 'and', 'or') and all(total(a, fields, {'literal': True}) for a in args):
-            return (op, tuple(formula(a) for a in args))
-        key = json.dumps(node, sort_keys=True, separators=(',', ':'), ensure_ascii=False)
-        if key not in atoms:
-            atoms[key] = len(atoms)
-        return ('atom', atoms[key])
+    def identity(node):
+        return json.dumps(node, sort_keys=True, separators=(',', ':'), ensure_ascii=False)
+    def boolean_children(node):
+        return node.get('args',[]) if node.get('op') in ('not','and','or') else []
+    counts={}
+    def count(node):
+        key=identity(node)
+        counts[key]=counts.get(key,0)+1
+        for child in boolean_children(node):count(child)
+    for clause in clauses:count(clause)
+    def abstraction(mode):
+        atoms={}
+        def formula(node):
+            if set(node)=={'literal'} and type(node['literal']) is bool:
+                return ('constant',node['literal'])
+            op,args=node.get('op'),node.get('args',[])
+            key=identity(node)
+            if op in ('not','and','or'):
+                if mode=='legacy':
+                    expand=all(total(a,fields,{'literal':True}) for a in args)
+                else:
+                    # Every complete clause has already been proved total.
+                    # For a concrete legal environment, give every evaluated
+                    # atom its actual Boolean value and every unevaluated,
+                    # potentially undefined atom an arbitrary Boolean value.
+                    # Short circuit makes the latter irrelevant to the
+                    # complete clause. Identical ASTs share the same value.
+                    # Coarse mode additionally forgets correlations inside
+                    # repeated compound predicates to limit the atom budget.
+                    expand=not (mode=='shared' and op!='not' and counts[key]>1)
+                if expand:return (op,tuple(formula(a) for a in args))
+            if key not in atoms:atoms[key]=len(atoms)
+            return ('atom',atoms[key])
+        return atoms,[formula(c) for c in clauses]
     def truth(f, values):
         op, arg = f
         if op == 'constant': return arg
@@ -198,18 +220,22 @@ def prove(fields, constraints, rules, definitions, total, evaluate, blocked):
     try:
         if not rules or not all(total(c, fields, {'literal': True}) for c in clauses):
             return None
-        forms = [formula(c) for c in clauses]
-        if len(atoms) > 16:
-            return None
-        closed = True
-        finite_profiles=_finite_atom_profiles(atoms,fields)
-        for row in itertools.product((False, True), repeat=len(atoms)):
-            if any(tuple(row[i] for i in indices) not in possible for indices,possible in finite_profiles):
-                continue
-            if all(truth(f, row) for f in forms[:len(constraints)]):
-                if sum(truth(f, row) for f in forms[len(constraints):]) != 1:
-                    closed = False
-                    break
+        selected=None
+        closed=False
+        for mode in ('legacy','shared','expanded'):
+            atoms,forms=abstraction(mode)
+            if len(atoms)>16:continue
+            if selected is None:selected=atoms
+            finite_profiles=_finite_atom_profiles(atoms,fields)
+            exact=True
+            for row in itertools.product((False,True),repeat=len(atoms)):
+                if any(tuple(row[i] for i in indices) not in possible for indices,possible in finite_profiles):continue
+                if all(truth(f,row) for f in forms[:len(constraints)]) and sum(truth(f,row) for f in forms[len(constraints):])!=1:
+                    exact=False;break
+            if exact:
+                selected=atoms;closed=True;break
+        if selected is None:return None
+        atoms=selected
         names = sorted(fields)
         dimensions = [candidates(fields[n]['domain'], clauses) for n in names]
         if not all(dimensions): return None

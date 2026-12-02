@@ -62,6 +62,27 @@ class LogicalGuard(unittest.TestCase):
                 if expected=='conflict':
                     self.assertEqual(len(check['overlaps'][0]['rules']),2)
 
+    def test_short_circuit_common_partial_atom(self):
+        active='(length(input.s)>0 and all_indices(input.s,"i",sequence_at(input.s,local.i)>=0))'
+        partial='sequence_at(input.s,0)>0'
+        guards=(f'not {active}',f'{active} and {partial}',f'{active} and not ({partial})')
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td);p,pi,tce=self.prepare(root,guards)
+            m=c.load(p,pi,tce,allow_partial=True)
+            self.assertEqual(m['coverage_checks']['submit']['result'],'proved')
+            self.assertEqual(m['status'],'confirmed')
+            for name,body in [('Model.json',json.dumps(m)),('Model.md',c.render_model_markdown(m))]:
+                out=root/name;out.write_text(body,encoding='utf-8')
+                self.assertEqual(validate(p,pi,tce,out)['status'],'passed')
+            self.assertEqual(len(c.expand_cases(m,c.selection_vectors(m))),3)
+        for bad in [(f'not {active}',f'{partial} and {active}',f'{active} and not ({partial})'),
+                    (f'not {active}',f'{active} and {partial}',f'{active} and {partial}')]:
+            with tempfile.TemporaryDirectory() as td:
+                p,pi,tce=self.prepare(Path(td),bad)
+                try:m=c.load(p,pi,tce,allow_partial=True,allow_draft=True)
+                except c.Blocked:continue
+                self.assertNotEqual(m['coverage_checks']['submit']['result'],'proved')
+
     def test_partial_and_unreachable_are_not_proved(self):
         unsafe='all_indices(input.s,"i",rational(1,sequence_at(input.s,local.i))>rational(0,1))'
         for guards,constraints in [((unsafe,f'not ({unsafe})'),()),((P,f'not ({P})'),(P,))]:
