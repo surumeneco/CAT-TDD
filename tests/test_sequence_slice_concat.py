@@ -35,6 +35,20 @@ class SequenceSliceConcat(unittest.TestCase):
         for start,end in ((-1,2),(2,1),(0,5)):
             env['input.request'].update(start=start,end=end)
             with self.assertRaises(c.Blocked):c.eval_expr(e,env,{})
+    def test_exact_integer_offset_bounds(self):
+        expr=f'sequence_slice({S},{I},{I}+1)'
+        good=f'0<={I} and {I}<length({S})'
+        e=self.proof(expr,good,True)
+        env={'input.request':{'items':[4,5,6],'other':[9,9,9,9],'start':2,'end':0}}
+        self.assertEqual(c.eval_expr(e,env,{}),[6])
+        for bad in (f'0<={I} and {I}<=length({S})',
+                    f'0<={I} and {I}<length({O})',
+                    f'{I}<length({S})',f'({good}) or true'):
+            self.proof(expr,bad,False)
+        # Equivalent literal translations are exact, not clamped.
+        self.proof(f'sequence_slice({S},{I}-1,{I})',f'1<={I} and {I}<=length({S})',True)
+        self.proof(f'sequence_slice({S},{I}-1,{I})',f'0<={I} and {I}<=length({S})',False)
+
     def test_bytes_remove_interval(self):
         f=self.fields('bytes')
         f['input.request']['domain']=t.parse('record<raw:bytes,start:integer,end:integer>')
