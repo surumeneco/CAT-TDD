@@ -54,6 +54,11 @@ def candidates(domain, clauses):
                     raw.append([elements[0]]*length)
                     if length>1 and len(elements)>=length:
                         raw.append(elements[:length])
+            # Windows of distinct values expose alternative content at the
+            # same length, including disjoint witnesses for two collections.
+            # This is only a finite existential search palette.
+            for offset in range(1, min(8,len(elements)-2)):
+                raw.append(elements[offset:offset+3])
             for length in range(1, 5):
                 raw.extend([v]*length for v in elements)
                 # Diverse tuples, including permutations of a shared palette.
@@ -62,7 +67,11 @@ def candidates(domain, clauses):
             keys = [f['id'] for f in d['fields'] if f['presence'] == 'required']
             if any(f['presence'] == 'undefined' for f in d['fields']):
                 return []
-            parts = [palette(f['domain'], depth+1)[:8] for f in d['fields'] if f['presence'] == 'required']
+            required=[f for f in d['fields'] if f['presence']=='required']
+            def child_limit(domain):
+                while domain.get('type')=='reference' and domain.get('resolved'):domain=domain['of']
+                return 16 if domain.get('type')=='sequence' else 8
+            parts = [palette(f['domain'], depth+1)[:child_limit(f['domain'])] for f in required]
             raw = []
             if all(parts):
                 base = [part[0] for part in parts]
@@ -72,7 +81,12 @@ def candidates(domain, clauses):
                         if j < len(part):
                             row = list(base); row[i] = part[j]
                             raw.append(dict(zip(keys, row)))
-                raw.extend(dict(zip(keys, row)) for row in itertools.islice(itertools.product(*parts), 64))
+                # Correlated choices across required members are needed for
+                # concrete reachability; a fixed lexicographic prefix can
+                # exhaust its budget before both collections vary.
+                for j in range(1,max(map(len,parts),default=0)):
+                    raw.append(dict(zip(keys,[part[min(j,len(part)-1)] for part in parts])))
+                raw.extend(dict(zip(keys, row)) for row in itertools.islice(itertools.product(*parts), 256))
             # Optional member absence and actual legal present witnesses are
             # distinct. Only used for existential search, not truth coverage.
             base_rows=list(raw)
