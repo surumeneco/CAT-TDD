@@ -45,7 +45,7 @@ CODE = re.compile(r'(?ms)^```cat-machine\s*\n(.*?)\n```\s*$')
 INT = re.compile(r'^[+-]?(?:0|[1-9][0-9]*)$')
 SAFE_INT = 9007199254740991
 OPS = {'eq','ne','lt','le','gt','ge','and','or','not','add','sub','mul',
-       'bytes-equal','bytes-octets','octets-bytes',
+       'bytes-equal','bytes-octets','octets-bytes','sequence-slice','sequence-concat',
        'div','mod','rational','floor','abs','length','utf16-length','concat','to-int','set-add','set-remove','sequence-at','sequence-append','sequence-swap','sequence-replace-member','record-value','call',
        'is-missing','is-undefined','is-present','member','record-get','filter-by','stable-sort-by','sum-indices','all-indices','any-indices','min-indices','max-indices','filter-map-indices'}
 
@@ -252,7 +252,7 @@ def parse_domain_text(text):
 def _normalize_expr_language(text):
     """Translate language aliases token-wise without modifying quoted strings."""
     aliases={'真':'True','偽':'False','なし':'None','かつ':'and','または':'or',
-             'バイト列等値':'bytes_equal','オクテット列':'bytes_octets','バイト列化':'octets_bytes','有理数':'rational','長さ':'length','UTF16長':'utf16_length','整数化':'to_int','連結':'concat','集合追加':'set_add','集合削除':'set_remove','列参照':'sequence_at','項目参照':'record_get','添字総和':'sum_indices','添字内包':'filter_map_indices','添字最小':'min_indices','添字最大':'max_indices','添字全称':'all_indices','添字存在':'any_indices','結果関係':'result_where','列追加':'sequence_append','列交換':'sequence_swap','列項目更新':'sequence_replace_member','否定':'not_fn'}
+             '列区間':'sequence_slice','列連結':'sequence_concat','バイト列等値':'bytes_equal','オクテット列':'bytes_octets','バイト列化':'octets_bytes','有理数':'rational','長さ':'length','UTF16長':'utf16_length','整数化':'to_int','連結':'concat','集合追加':'set_add','集合削除':'set_remove','列参照':'sequence_at','項目参照':'record_get','添字総和':'sum_indices','添字内包':'filter_map_indices','添字最小':'min_indices','添字最大':'max_indices','添字全称':'all_indices','添字存在':'any_indices','結果関係':'result_where','列追加':'sequence_append','列交換':'sequence_swap','列項目更新':'sequence_replace_member','否定':'not_fn'}
     try:
         tokens=[]
         for tok in tokenize.generate_tokens(io.StringIO(text).readline):
@@ -277,7 +277,7 @@ def parse_expr_text(text, params=()):
     text=_normalize_expr_language(_unquote_code(text))
     try:root=ast.parse(text,mode='eval').body
     except SyntaxError as exc:raise Blocked('invalid CAT expression '+repr(text)) from exc
-    builtin={'bytes_equal':'bytes-equal','bytes_octets':'bytes-octets','octets_bytes':'octets-bytes','rational':'rational','length':'length','len':'length','utf16_length':'utf16-length','abs':'abs','floor':'floor','to_int':'to-int',
+    builtin={'sequence_slice':'sequence-slice','sequence_concat':'sequence-concat','bytes_equal':'bytes-equal','bytes_octets':'bytes-octets','octets_bytes':'octets-bytes','rational':'rational','length':'length','len':'length','utf16_length':'utf16-length','abs':'abs','floor':'floor','to_int':'to-int',
              'concat':'concat','set_add':'set-add','set_remove':'set-remove','sequence_at':'sequence-at','record_get':'record-get','sequence_append':'sequence-append','sequence_swap':'sequence-swap','sequence_replace_member':'sequence-replace-member','not_fn':'not',
              'is_missing':'is-missing','is_undefined':'is-undefined','is_present':'is-present',
              'filter_by':'filter-by','stable_sort_by':'stable-sort-by','sum_indices':'sum-indices','filter_map_indices':'filter-map-indices','min_indices':'min-indices','max_indices':'max-indices','all_indices':'all-indices','any_indices':'any-indices','result_where':'result-where'}
@@ -1016,7 +1016,7 @@ def inspect_expr(expr, fields, definitions, params=(), stack=()):
         domain=_record_get_domain(expr,fields)
         require(domain is not None,'record_get requires a resolved record and a declared required member')
         return domain['type']
-    if op in ('bytes-equal','bytes-octets','octets-bytes'):
+    if op in ('bytes-equal','bytes-octets','octets-bytes','sequence-slice','sequence-concat'):
         domain=_bytes_expression_domain(expr,fields)
         require(domain is not None,'explicit bytes operator requires declared typed operands')
         return domain['type']
@@ -1328,6 +1328,13 @@ def eval_expr(expr, env, definitions, params=None):
         return {'lt':lambda:left<right,'le':lambda:left<=right,
                 'gt':lambda:left>right,'ge':lambda:left>=right}[op]()
     xs=[eval_expr(x,env,definitions,params) for x in expr['args']]
+    if op=='sequence-slice':
+        require(len(xs)==3 and type(xs[0]) is list and type(xs[1]) is int and type(xs[2]) is int
+                and 0<=xs[1]<=xs[2]<=len(xs[0]),'sequence_slice requires 0 <= start <= end <= length')
+        return xs[0][xs[1]:xs[2]]
+    if op=='sequence-concat':
+        require(len(xs)>=2 and all(type(x) is list for x in xs),'sequence_concat requires sequences')
+        return [item for part in xs for item in part]
     if op=='bytes-equal':
         require(len(xs)==2,'bytes_equal arity')
         return typed.same_in_domain({'type':'bytes'},xs[0],xs[1])
@@ -1796,6 +1803,9 @@ def _integer_term_total(term,fields,guard):
     if op=='sum-indices':return _sum_indices_domain(term,fields,guard)=={'type':'integer'}
     if op in ('min-indices','max-indices'):return _extreme_indices_domain(term,fields,guard)=={'type':'integer'}
     if op=='length' and len(args)==1:
+        if args[0].get('op') in ('bytes-octets','sequence-slice','sequence-concat','record-get'):
+            d=_bytes_expression_domain(args[0],fields,guard,prove=True)
+            return d is not None and d.get('type')=='sequence'
         if set(args[0])=={'ref'}:
             f=fields.get(args[0]['ref'],{})
             return f.get('role') in ('input','state','observation') and f['domain'].get('type')=='sequence'
@@ -1863,10 +1873,36 @@ def _bytes_expression_domain(expr,fields,guard=None,*,prove=False):
         while d.get('type')=='reference' and d.get('resolved'):d=d['of']
         return d
     if expr.get('op')=='record-get':return _record_get_domain(expr,fields,guard,prove=prove)
+    if expr.get('op')=='member':
+        try:return _member_domain(expr,fields)
+        except Blocked:return None
     if set(expr)=={'literal'}:
         return octets if typed.contains(octets,expr['literal']) else None
     if set(expr)!={'op','args'}:return None
     op,args=expr['op'],expr['args']
+    if op=='sequence-concat' and len(args)>=2:
+        domains=[_bytes_expression_domain(a,fields,guard,prove=prove) for a in args]
+        if any(d is None or d.get('type')!='sequence' or _unresolved_domain(d) for d in domains):return None
+        # An existing common supertype is sufficient; do not coerce values.
+        return next((d for d in domains if all(semantic_subtyping.subset(x,d) is True for x in domains)),None)
+    if op=='sequence-slice' and len(args)==3:
+        source,start,end=args
+        d=_bytes_expression_domain(source,fields,guard,prove=prove)
+        if d is None or d.get('type')!='sequence' or _unresolved_domain(d):return None
+        if not prove:
+            if any(inspect_expr(a,fields,{})!='integer' for a in (start,end)):return None
+        else:
+            if not all(_integer_term_total(a,fields,guard) for a in (start,end)):return None
+            from catlib.semantic_slice_bounds import slice_in_range
+            def integer_min(a):
+                if set(a)=={'literal'} and type(a['literal']) is int:return a['literal']
+                if a.get('op')=='length':
+                    # Only called after integer-term totality established.
+                    return 0
+                t=_bytes_expression_domain(a,fields,guard,prove=True)
+                return t.get('min') if t and t.get('type')=='integer' else None
+            if not slice_in_range(source,start,end,guard,integer_min):return None
+        return d
     if op=='bytes-equal':
         if len(args)==2 and all(_bytes_expression_domain(a,fields,guard,prove=prove)=={'type':'bytes'} for a in args):
             return {'type':'boolean'}
@@ -1981,7 +2017,7 @@ def _symbolic_effect_containment(expr, target_domain, fields, guard=None):
     if numeric_domain is not None and semantic_subtyping.subset(numeric_domain,target_domain) is True:return True
     op=expr.get('op')
     args=expr.get('args',[])
-    if op in ('bytes-equal','bytes-octets','octets-bytes'):
+    if op in ('bytes-equal','bytes-octets','octets-bytes','sequence-slice','sequence-concat'):
         d=_bytes_expression_domain(expr,fields,guard,prove=True)
         return d is not None and semantic_subtyping.subset(d,target_domain) is True
     if op=='filter-map-indices':return _filter_map_contains(expr,target_domain,fields,guard)
@@ -2045,7 +2081,7 @@ def _symbolic_effect_containment(expr, target_domain, fields, guard=None):
         if rational_domain is not None:return semantic_subtyping.subset(rational_domain,domain) is True
         numeric_domain=_bounded_numeric_domain(node,fields,guard,domain)
         if numeric_domain is not None and semantic_subtyping.subset(numeric_domain,domain) is True:return True
-        if node.get('op') in ('bytes-equal','bytes-octets','octets-bytes'):
+        if node.get('op') in ('bytes-equal','bytes-octets','octets-bytes','sequence-slice','sequence-concat'):
             d=_bytes_expression_domain(node,fields,guard,prove=True)
             return d is not None and semantic_subtyping.subset(d,domain) is True
         if node.get('op')=='filter-map-indices':return _filter_map_contains(node,domain,fields,guard)
@@ -4556,8 +4592,8 @@ def format_expr(expr, params=(), language='en'):
     if op=='not':return ('否定('+args[0]+')') if language=='ja' else '(not '+args[0]+')'
     if op in ('is-missing','is-undefined','is-present'):
         return op.replace('-','_')+'('+args[0]+')'
-    funcs_en={'bytes-equal':'bytes_equal','bytes-octets':'bytes_octets','octets-bytes':'octets_bytes','result-where':'result_where','all-indices':'all_indices','any-indices':'any_indices','sum-indices':'sum_indices','filter-map-indices':'filter_map_indices','min-indices':'min_indices','max-indices':'max_indices','rational':'rational','floor':'floor','abs':'abs','length':'length','utf16-length':'utf16_length','concat':'concat','to-int':'to_int','set-add':'set_add','set-remove':'set_remove','sequence-at':'sequence_at','record-get':'record_get','sequence-append':'sequence_append','sequence-swap':'sequence_swap','sequence-replace-member':'sequence_replace_member'}
-    funcs_ja={'bytes-equal':'バイト列等値','bytes-octets':'オクテット列','octets-bytes':'バイト列化','result-where':'結果関係','all-indices':'添字全称','any-indices':'添字存在','sum-indices':'添字総和','filter-map-indices':'添字内包','min-indices':'添字最小','max-indices':'添字最大','rational':'有理数','floor':'floor','abs':'abs','length':'長さ','utf16-length':'UTF16長','concat':'連結','to-int':'整数化','set-add':'集合追加','set-remove':'集合削除','sequence-at':'列参照','record-get':'項目参照','sequence-append':'列追加','sequence-swap':'列交換','sequence-replace-member':'列項目更新'}
+    funcs_en={'sequence-slice':'sequence_slice','sequence-concat':'sequence_concat','bytes-equal':'bytes_equal','bytes-octets':'bytes_octets','octets-bytes':'octets_bytes','result-where':'result_where','all-indices':'all_indices','any-indices':'any_indices','sum-indices':'sum_indices','filter-map-indices':'filter_map_indices','min-indices':'min_indices','max-indices':'max_indices','rational':'rational','floor':'floor','abs':'abs','length':'length','utf16-length':'utf16_length','concat':'concat','to-int':'to_int','set-add':'set_add','set-remove':'set_remove','sequence-at':'sequence_at','record-get':'record_get','sequence-append':'sequence_append','sequence-swap':'sequence_swap','sequence-replace-member':'sequence_replace_member'}
+    funcs_ja={'sequence-slice':'列区間','sequence-concat':'列連結','bytes-equal':'バイト列等値','bytes-octets':'オクテット列','octets-bytes':'バイト列化','result-where':'結果関係','all-indices':'添字全称','any-indices':'添字存在','sum-indices':'添字総和','filter-map-indices':'添字内包','min-indices':'添字最小','max-indices':'添字最大','rational':'有理数','floor':'floor','abs':'abs','length':'長さ','utf16-length':'UTF16長','concat':'連結','to-int':'整数化','set-add':'集合追加','set-remove':'集合削除','sequence-at':'列参照','record-get':'項目参照','sequence-append':'列追加','sequence-swap':'列交換','sequence-replace-member':'列項目更新'}
     if op=='call':return expr['name']+'('+', '.join(args)+')'
     if op in collection_relation.OPERATORS:return op.replace('-','_')+'('+', '.join(args)+')'
     funcs=funcs_ja if language=='ja' else funcs_en
