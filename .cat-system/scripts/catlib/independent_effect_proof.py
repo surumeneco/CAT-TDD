@@ -89,6 +89,26 @@ def _exact_arithmetic(expr, fields, guard):
         if op in ('and','or'):
             proofs=[excludes_zero(term,x) for x in children]
             return any(proofs) if op=='and' else bool(proofs) and all(proofs)
+        if op=='all-indices' and len(children)==3:
+            source,name,predicate=children
+            if set(name)!={'literal'} or type(name['literal']) is not str:return False
+            formal='local.'+name['literal']
+            forbidden={'call','all-indices','any-indices','sum-indices','min-indices','max-indices','filter-map-indices','result-where'}
+            def refs(n):
+                return ({n['ref']} if set(n)=={'ref'} else set().union(*(refs(x) for x in n.get('args',[]))))
+            def substitute(n,actual):
+                if n.get('op') in forbidden:raise ValueError('unsupported universal scope')
+                if set(n)=={'ref'} and n['ref']==formal:return actual
+                if 'args' not in n:return n
+                return {**n,'args':[substitute(x,actual) for x in n['args']]}
+            for ident in sorted(refs(term)&fields.keys()):
+                if not ident.startswith('local.'):continue
+                actual={'ref':ident}
+                if _indexed_element({'op':'sequence-at','args':[source,actual]},fields,guard) is None:continue
+                try:
+                    if excludes_zero(term,substitute(predicate,actual)):return True
+                except (ValueError,KeyError,TypeError):continue
+            return False
         if op=='not' and len(children)==1 and children[0].get('op')=='eq':
             op='ne';children=children[0].get('args',[])
         if len(children)!=2 or op not in ('lt','gt','ne'):return False
