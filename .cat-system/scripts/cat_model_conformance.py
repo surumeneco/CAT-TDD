@@ -224,12 +224,18 @@ def source_semantics(process_path, pi_path, tce_path, domain_path=None, common_r
         require(not domain or len(defs)==len(domain['definitions']),'duplicate Source DomainRule')
         try:typed_domain_rule.verify_definitions(defs,independent_effect_proof._typed_rule_symbolic,inspect_expr)
         except (ValueError,semantic_types.DomainError) as exc:raise Blocked(str(exc)) from exc
-        def bound(expr,target=None):
-            if typed_domain_rule.has_call(expr,defs):
-                require(target is not None and expr.get('op')=='call'
-                        and typed_domain_rule.is_typed(defs.get(expr.get('name'),{})),
-                        'typed DomainRule initially requires direct Effect invocation')
+        def bound(expr,target=None,guard=False):
+            typed_call=typed_domain_rule.has_call(expr,defs)
+            if typed_call:
+                require(guard or (target is not None and expr.get('op')=='call'
+                        and typed_domain_rule.is_typed(defs.get(expr.get('name'),{}))),
+                        'typed DomainRule requires TCE Guard or direct Effect invocation')
             parents=_source_bind_member_refs(expr,fields,domains,presence)
+            if typed_call and guard:
+                try:proved=typed_domain_rule.prove_predicate(expr,source_fields,defs,independent_effect_proof._typed_rule_symbolic,inspect_expr)
+                except (ValueError,semantic_types.DomainError,KeyError,TypeError):proved=False
+                require(proved,'Source typed DomainRule Guard totality or Boolean Domain unproved')
+                return parents
             def has_binder(node):return node.get('op') in ('sum-indices','all-indices','any-indices','min-indices','max-indices','filter-map-indices') or any(has_binder(a) for a in node.get('args',[]))
             def has_relation(node):return node.get('op')=='result-where' or any(has_relation(a) for a in node.get('args',[]))
             if has_relation(expr):
@@ -258,7 +264,7 @@ def source_semantics(process_path, pi_path, tce_path, domain_path=None, common_r
                     if op['direction']=='accept':require_active(parents,op['trigger'])
         for _,_,tce in tces:
             for rule in tce['rules']:
-                parents=bound(rule['when'])
+                parents=bound(rule['when'],guard=True)
                 for outcome in rule['allowed']:
                     require(sum(e['expr'].get('op')=='result-where' for e in outcome['write'])<=1,'only one result relation per Outcome is supported')
                     for effect in outcome['write']:parents.update(bound(effect['expr'],effect['target']))

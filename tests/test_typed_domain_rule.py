@@ -224,10 +224,44 @@ class TypedDomainRule(unittest.TestCase):
                 self.assertNotEqual(model['status'],'confirmed')
                 self.assertTrue(model['unverified_effect_ids'])
 
-    def test_typed_call_not_admitted_in_guard(self):
+    def test_typed_guard_coverage_and_real_reachability(self):
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td)
+            p,pi,tce,rule=self.source(root,'true','sequence<integer>','boolean')
+            rule.write_text(front('domain-rule','demo.domain')+"""
+# Domain Rule: predicates
+## Definitions
+| ID | Parameters | Expression | Result Domain |
+| --- | --- | --- | --- |
+| Positive | x: integer | x>0 | boolean |
+| AllPositive | xs: sequence<integer> | all_indices(xs,"i",Positive(sequence_at(xs,local.i))) | boolean |
+""",encoding='utf-8')
+            h=tce.read_text(encoding='utf-8').split('| demo.accept |')[0]
+            rows='| demo.accept | submit | `AllPositive(input.value)` | 1 | `output.accepted = true` |\n| demo.reject | submit | `not AllPositive(input.value)` | 1 | `output.accepted = false` |\n'
+            tce.write_text(h+rows,encoding='utf-8')
+            model=compiler.load(p,pi,tce,rule,allow_partial=True)
+            self.assertEqual(model['status'],'confirmed',model.get('coverage_checks'))
+            self.assertEqual(model['coverage_checks']['submit']['result'],'proved')
+            self.assertEqual(len(compiler.expand_cases(model,compiler.selection_vectors(model))),2)
+            for name,body in [('Model.json',json.dumps(model)),('Model.md',compiler.render_model_markdown(model))]:
+                out=root/name;out.write_text(body,encoding='utf-8')
+                self.assertEqual(conformance.validate(p,pi,tce,out,rule)['status'],'passed')
+            # No complement: an abstract Boolean assignment alone cannot
+            # prove coverage, and a legal false predicate gives a real gap.
+            tce.write_text(h+rows.splitlines()[0]+'\n',encoding='utf-8')
+            try:bad=compiler.load(p,pi,tce,rule,allow_partial=True)
+            except compiler.Blocked:pass
+            else:self.assertNotEqual(bad['coverage_checks']['submit']['result'],'proved')
+            # An invalid typed argument must not be licensed by finite
+            # witnesses, even if another rule would mask its result.
+            tce.write_text(h+rows.replace('AllPositive(input.value)','AllPositive(true)'),encoding='utf-8')
+            with self.assertRaises(compiler.Blocked):
+                compiler.load(p,pi,tce,rule,allow_partial=True)
+
+    def test_numeric_call_not_boolean_guard(self):
         with tempfile.TemporaryDirectory() as td:
             p,pi,tce,rule=self.source(Path(td))
-            tce.write_text(tce.read_text(encoding='utf-8').replace('`true`','`Four(input.value)>0`'),encoding='utf-8')
+            tce.write_text(tce.read_text(encoding='utf-8').replace('`true`','`Four(input.value)`'),encoding='utf-8')
             with self.assertRaises(compiler.Blocked):
                 compiler.load(p,pi,tce,rule,allow_partial=True)
 
