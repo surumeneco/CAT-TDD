@@ -34,6 +34,13 @@ class NodeServiceTechnologyTest(unittest.TestCase):
             result=checker.inspect(r/'work.json',w,r,p)
             self.assertEqual(len(result),3)
             self.assertTrue(all(x['status']=='inconclusive' and not x['covered_obligation_ids'] for x in result))
+    def test_combined_profile_never_runs_unadopted_technology(self):
+        for adopted in (['Node'],['PostgreSQL'],['NestJS'],['NestJS','Node'],['NestJS','PostgreSQL'],['Java']):
+            with self.subTest(adopted=adopted), patch.object(checker,'read_json',side_effect=AssertionError('unadopted probe must not read binding')), patch.object(checker.subprocess,'run',side_effect=AssertionError('unadopted probe must not execute')):
+                result=checker.inspect(Path('work.json'),{'technologies':adopted},Path('.'),Path('absent.json'))
+                self.assertEqual({x['technology'] for x in result},set(adopted)&set(checker.TECHNOLOGIES))
+                self.assertTrue(all(x['status']=='inconclusive' and not x['covered_obligation_ids'] for x in result))
+
     def test_lock_and_manifest_match_required(self):
         with tempfile.TemporaryDirectory() as td:
             r=Path(td);p=r/'node_modules/pg';p.mkdir(parents=True);(p/'package.json').write_bytes(json_bytes({'name':'pg','version':'1.0.0'}))
