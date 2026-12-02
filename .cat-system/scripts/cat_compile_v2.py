@@ -527,7 +527,9 @@ def _readable_spec_v2(path, kind, fm):
         for row in _table_any(body,('Definitions','定義')):
             params_text=_cell(row,'Parameters','Params','parameters','params','引数')
             result_text=_cell(row,'Result Domain','結果Domain',required=False)
-            items=[] if params_text in ('','-','—','none','なし') else _split_items(params_text)
+            try:items=(typed_domain_rule.parameter_items(params_text) if result_text not in ('','-','—')
+                       else [] if params_text in ('','-','—','none','なし') else _split_items(params_text))
+            except (ValueError,typed.DomainError) as exc:raise Blocked(str(exc)) from exc
             ident_text=semantic_ident(_cell(row,'ID','Id','id'),'DomainRule ID',False)
             if result_text not in ('','-','—'):
                 names=[];domains=[]
@@ -2413,7 +2415,7 @@ def _effect_totality_checks(rules, fields, definitions, max_combinations=4096,
                                                              _symbolic_effect_containment,inspect_expr)
                     except (Blocked,ValueError,typed.DomainError,KeyError,TypeError):
                         proved=False
-                    checks[ident]=({'result':'proved','proof_method':'typed-domain-rule-scalar/v1'} if proved else
+                    checks[ident]=({'result':'proved','proof_method':'typed-domain-rule-structural/v1'} if proved else
                                    {'result':'unproven','reason':'typed DomainRule Effect totality or Domain inclusion unproved'})
                     continue
                 if expr.get('op')=='result-where':
