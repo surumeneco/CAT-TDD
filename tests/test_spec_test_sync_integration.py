@@ -431,7 +431,7 @@ public class SyncDriver {
             scoped=cat_flow.status_work(workpath, work)
             self.assertEqual(scoped['checks']['suite']['status'],'passed')
             self.assertEqual(scoped['applicable_gates'],['process-closure','model-conformance'])
-            self.assertEqual(scoped['overall'],'endpoint-required')
+            self.assertEqual(scoped['overall'],'endpoint-required',scoped)
             self.assertEqual(scoped['endpoint'],'suite-result')
             self.assertFalse(scoped['independent_unverified_gates'])
             self.assertEqual(execution['vector_report_ids'],report_ids)

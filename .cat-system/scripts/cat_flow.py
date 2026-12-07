@@ -1890,6 +1890,9 @@ def status_work(wpath, w):
         next_actions.append('Define executable checks for the scoped implementation Work')
     git = git_snapshot(wpath, w)
     git_ok = all(x['status'] == 'passed' for x in git)
+    for item in git:
+        if item['status']!='passed':
+            next_actions.append('Git scope '+item['name']+': '+item['status']+'; '+str(item.get('reason') or item.get('disallowed_changes',[])))
     gates_ok = (all(gate_map[g]['status']=='passed' for g in required_machine) and
                 all(gate_map[g]['status'] in ('passed','not-applicable') for g in required_external))
     scoped_ready = (w['mode']=='implementation' and (not requires_spec or spec['status']=='confirmed')
