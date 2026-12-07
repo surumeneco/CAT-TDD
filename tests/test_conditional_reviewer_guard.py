@@ -24,8 +24,13 @@ def work():
 
 class ConditionalReviewerGuardTest(unittest.TestCase):
     def inconclusive(self,root,wp,w):
-        flow.record_conformance_evidence(wp,w,'model-conformance',
-                                         {'status':'inconclusive','reason':'fixture ambiguity'})
+        target=root/'.cat-flow'/'conformance';target.mkdir(parents=True,exist_ok=True)
+        (target/'model-conformance.json').write_bytes(flow.json_bytes({
+            'schema':'cat-conformance-evidence/v1','work_id':w['id'],'gate':'model-conformance',
+            'context_sha256':flow.conformance_context_sha(w,'model-conformance'),'input_sha256':{},
+            'runtime_sha256':flow.conformance_runtime_fingerprint(),
+            'verdict':'inconclusive','reason':'fixture ambiguity','supporting_evidence':None,
+        }))
 
     def test_reviewer_cannot_start_without_inconclusive_evidence(self):
         with tempfile.TemporaryDirectory() as td:
