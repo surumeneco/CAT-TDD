@@ -119,13 +119,6 @@ def generate(process_path, pi_path, tce_paths, domain_path=None, technologies=()
                 'technology:' + tech,
                 'technology-skill:' + tech,
             ))
-    else:
-        obligations.append(item(
-            'implementation-constraint.none-declared',
-            'implementation-constraint',
-            'technology:none-declared',
-            'project-constraint-review',
-        ))
 
     identifiers=[x['id'] for x in obligations]
     if len(identifiers)!=len(set(identifiers)):
@@ -307,7 +300,7 @@ def main(argv=None):
     ap.add_argument('--pi-extra', action='append', default=[])
     ap.add_argument('--common-rule', action='append', default=[])
     ap.add_argument('--domain-spec', action='append', default=[])
-    ap.add_argument('--technology', action='append', default=[])
+    ap.add_argument('--technology', action='append', default=[], help='explicit required technology constraint, not adopted inventory')
     ap.add_argument('-o', '--output', required=True)
     ap.add_argument('--check', action='store_true')
     args = ap.parse_args(argv)

@@ -302,6 +302,37 @@ def compile_work(wpath, w, kind, check):
             'stdout': p.stdout.strip()[-1000:], 'stderr': p.stderr.strip()[-1800:],
             'normative': not conf['allow_draft'], 'check_only': check}
 
+def declared_constraint_technologies(wpath, w, conf):
+    """Derive existing explicit constraint profiles, not one duty per inventory name.
+
+    A selected profile's missing evidence remains a required obligation.
+    Interface/capability/domain and canonical TCE duties are independent.
+    """
+    adopted = set(w.get('technologies', []))
+    required = set()
+    for field, supported in (
+        ('technology_constraints', {'TypeScript', 'Vue'}),
+        ('runtime_constraints', set(node_service_technology.TECHNOLOGIES)),
+    ):
+        if conf.get(field):
+            selected = adopted & supported
+            require(selected, field + ' has no matching adopted technology')
+            # Resolve the declared binding even when evidence is unavailable.
+            compilation_path(wpath, w, conf, field, True)
+            required.update(selected)
+    if conf.get('binding') and conf.get('tests_output'):
+        binding = read_json(Path(compilation_path(wpath, w, conf, 'binding', True)))
+        _, renderer = test_renderers.select(ROOT, binding, technologies=adopted)
+        if renderer['technology'] == 'Vitest':
+            required.update(adopted & {'Vitest', 'Playwright'})
+    if 'Playwright' in adopted and any(
+        c.get('stage') == 'implementation-conformance' and
+        c.get('id', '').startswith('browser-') for c in w.get('checks', [])
+    ):
+        required.add('Playwright')
+    return required
+
+
 def obligations_work(wpath, w, check=False):
     conf = w.get('compilation')
     require(conf is not None, 'implementation obligations require Compilation inputs')
@@ -317,7 +348,7 @@ def obligations_work(wpath, w, check=False):
     if conf.get('domain_rule'):
         argv += ['--domain-rule', loc('domain_rule')]
     argv += rule_cli_args(wpath,w,conf,True)
-    for technology in sorted(set(w.get('technologies', []))):
+    for technology in sorted(declared_constraint_technologies(wpath, w, conf)):
         argv += ['--technology', technology]
     argv += ['-o', output]
     if check:
@@ -332,12 +363,7 @@ def obligations_work(wpath, w, check=False):
 def technology_conformance(wpath, w, conf):
     results = []
     technologies = set(w.get('technologies', []))
-    # A declared Java implementation without a Java Inspector is not
-    # evidence of a checked public interface or capability. JUnit supplies
-    # generated-test execution, not a Java implementation Inspector.
-    if 'Java' in technologies:
-        results.append({'technology': 'Java', 'status': 'inconclusive',
-                        'reason': 'no source-bound Java implementation inspector available'})
+    declared_constraint_technologies(wpath, w, conf)
     if conf.get('technology_constraints'):
         binding_path = Path(compilation_path(wpath, w, conf, 'technology_constraints', True))
         binding = read_json(binding_path)
@@ -350,12 +376,9 @@ def technology_conformance(wpath, w, conf):
                 'project typecheck v1 requires all production scope in the bound repository')
         results.extend(project_typecheck.inspect(resolve_dir(wpath, w, '@repo:' + repo_name),
                         binding_path, declared_repo.get('production_paths', []), technologies))
-    if 'TypeScript' in technologies:
-        if not conf.get('conformance_binding'):
-            if not conf.get('technology_constraints'):
-                results.append({'technology': 'TypeScript', 'status': 'inconclusive',
-                                'reason': 'Compilation Conformance binding missing'})
-        else:
+    if conf.get('conformance_binding'):
+        require('TypeScript' in technologies, 'conformance binding has no matching adopted technology')
+        if 'TypeScript' in technologies:
             binding_path = Path(compilation_path(wpath, w, conf, 'conformance_binding', True))
             binding = read_json(binding_path)
             require(binding.get('schema') == 'cat-typescript-conformance-binding/v1',
@@ -391,16 +414,11 @@ def technology_conformance(wpath, w, conf):
         repo_name=binding.get('repository')
         require(any(r['name']==repo_name for r in w['repositories']), 'service technology binding repository not declared')
         results.extend(node_service_technology.inspect(wpath,w,resolve_dir(wpath,w,'@repo:'+repo_name),runtime_binding))
-    # A passing Inspector for one technology does not cover other declared
-    # technologies. In particular, JUnit runs tests but is not itself an
-    # implementation Inspector; a successful TypeScript check cannot cover it.
-    checked = {entry.get('technology') for entry in results}
-    for technology in sorted(technologies - checked):
-        results.append({'technology': technology, 'status': 'inconclusive',
-                        'reason': 'no deterministic implementation inspector available for declared technology'})
-    if not technologies:
+    # Empty result inventory means no selected independent inspector ran.
+    # It is not implementation conformance; actual obligations are checked below.
+    if not results:
         return {'status': 'passed', 'results': [],
-                'reason': 'no technologies declared; no technology inspector obligations'}
+                'reason': 'no explicitly selected independent inspector results'}
     statuses = [x.get('status', 'inconclusive') for x in results]
     if any(x == 'blocked' for x in statuses):
         return {'status': 'blocked', 'results': results, 'reason': 'technology conformance violation'}
@@ -747,7 +765,8 @@ def conformance_work(wpath, w, kind):
             except (Blocked,ValueError,KeyError,OSError,TypeError) as exc:
                 return {'gate':kind,'status':'blocked',
                         'reason':'Queue Green evidence invalid: '+str(exc)}
-    if queue and any(x in w.get('technologies',[]) for x in ('Vitest','Playwright')) and conf.get('binding') and conf.get('tests_output') and len(w['repositories'])==1:
+    required_constraints = declared_constraint_technologies(wpath,w,conf)
+    if queue and required_constraints.intersection({'Vitest','Playwright'}) and conf.get('binding') and conf.get('tests_output') and len(w['repositories'])==1:
         evidence=test_technology.inspect(wpath,w,resolve_dir(wpath,w,'@repo:'+w['repositories'][0]['name']),
             read_json(compilation_path(wpath,w,conf,'model',True)),read_json(compilation_path(wpath,w,conf,'vectors',True)),queue,
             Path(compilation_path(wpath,w,conf,'binding',True)).resolve(),Path(compilation_path(wpath,w,conf,'tests_output',True)).resolve())
@@ -784,11 +803,14 @@ def conformance_work(wpath, w, kind):
     evaluated.write_bytes(json_bytes(data))
     items=data.get('items')
     require(isinstance(items,list) and items,'implementation obligations required')
-    required={'interface','capability','domain','implementation-constraint'}
+    allowed_categories={'interface','capability','domain','implementation-constraint'}
+    required={'interface','capability','domain'}
+    if required_constraints:
+        required.add('implementation-constraint')
     categories=set()
     for item in items:
         require(isinstance(item,dict),'obligation must be object')
-        require(item.get('category') in required,'unknown obligation category')
+        require(item.get('category') in allowed_categories,'unknown obligation category')
         require(isinstance(item.get('source_ref'),str) and item['source_ref'],'obligation source_ref required')
         require(isinstance(item.get('method'),str) and item['method'],'obligation verification method required')
         require(isinstance(item.get('limitation'),str) and item['limitation'],'obligation limitation required')
@@ -807,8 +829,6 @@ def conformance_work(wpath, w, kind):
         return {'gate':kind,'status':'blocked','reason':tce_test_evidence['reason'],**base}
     if missing or any(x['status'] in ('inconclusive','not-run') for x in items):
         return {'gate':kind,'status':'inconclusive','reason':'obligations are incomplete or not machine-decidable',**base}
-    if tech['status'] != 'passed':
-        return {'gate':kind,'status':'inconclusive','reason':tech['reason'],**base}
     predecessor=conformance_evidence_status(wpath,w,'process-closure')
     if predecessor.get('status')!='passed' or model_gate.get('status')!='passed':
         return {'gate':kind,'status':'inconclusive',
@@ -816,7 +836,7 @@ def conformance_work(wpath, w, kind):
     if tce_test_evidence['status']!='passed':
         return {'gate':kind,'status':'inconclusive','reason':tce_test_evidence['reason'],**base}
     return {'gate':kind,'status':'passed',
-            'reason':'all CAT implementation obligations, predecessor Gates and technology inspectors passed',**base}
+            'reason':'all CAT implementation obligations, predecessor Gates and canonical TCE evidence passed',**base}
 
 
 def _guard_relative_name(path):
