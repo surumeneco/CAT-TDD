@@ -19,7 +19,7 @@ from pathlib import Path, PurePath
 
 from catlib.common import Blocked, json_bytes, read_json, require, sha
 from catlib.markdown import parse_frontmatter
-from catlib import test_renderers
+from catlib import test_renderers, junit_evidence
 from catlib.work import RETIRED_EFFECT_FIELDS, ALL_GATES, CONFORMANCE_GATES, EXTERNAL_GATES, ID, STAGES, read_work_markdown, render_work_markdown, validate, work_file
 import cat_queue
 import cat_project_typecheck as project_typecheck
@@ -1170,29 +1170,8 @@ def handoff_work(wpath,w,stage,conditional=None):
             'evidence_refs':[x['uri'] for x in w['evidence']],
             'stale_inputs':stale,'next_permitted_action':r['executor'],
             'route_status':r['status'],'conditional_key':conditional,'guard':guard}
-def junit_report(path, expected_ids):
-    root = ET.parse(path).getroot()
-    cases = root.findall('.//testcase')
-    require(cases, 'JUnit report contains no testcase')
-    by_name = {}
-    for x in cases:
-        key = x.get('name', '')
-        # no ambiguous test name matching; required IDs must match uniquely
-        by_name.setdefault(key, []).append(x)
-    require(len(set(expected_ids)) == len(expected_ids), 'duplicate target IDs in Work')
-    require(all(len(by_name.get(t, [])) == 1 for t in expected_ids),
-            'each required JUnit test name must occur exactly once')
-    def outcome(x):
-        if x.find('error') is not None:
-            return 'error'
-        if x.find('failure') is not None:
-            return 'failed'
-        if x.find('skipped') is not None:
-            return 'skipped'
-        return 'passed'
-    all_outcomes = {x.get('name', ''): outcome(x) for x in cases}
-    target = {t: outcome(by_name[t][0]) for t in expected_ids}
-    return all_outcomes, target
+# Compatibility name for the shared JUnit XML evidence reader.
+junit_report = junit_evidence.report
 
 
 def _git_context_fingerprint(cwd, evidence_root):
