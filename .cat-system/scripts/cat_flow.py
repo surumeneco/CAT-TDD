@@ -1586,6 +1586,15 @@ def command_work(wpath, w, key, execute=False):
     cwd = resolve_dir(wpath, w, check['cwd'])
     require(cwd.is_dir(), f'command cwd unavailable: {cwd}')
     runtime = wpath.parent / '.cat-flow'
+    evidence_path=runtime/'evidence'/(key+'.json')
+    # A Check ID may be redeclared for the next current item, but its old
+    # receipt and XML are still owned by the completed Queue history.
+    conf=w.get('compilation') or {}
+    if conf.get('queue'):
+        qpath=compilation_location(wpath,w,conf,'queue')
+        if qpath.is_file():
+            _,queue=cat_queue.load(qpath)
+            cat_queue.require_unused_evidence(queue,evidence_path,key,runtime/'evidence')
     reports = runtime / 'reports'
     reports.mkdir(parents=True, exist_ok=True)
     report = reports / (key + '.xml')
