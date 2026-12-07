@@ -6,6 +6,9 @@ Owned by the tech-vitest Skill. It does not parse CAT specifications or decide t
 from __future__ import annotations
 
 import json
+import hashlib
+import re
+from pathlib import Path
 
 
 def _ts(value):
@@ -361,3 +364,71 @@ function accept(after: Record<string,unknown>, output: Record<string,unknown>, a
         ])
     lines.append("})")
     return "\n".join(lines) + "\n"
+
+
+# Binding-specific validation formerly performed by the common compiler.
+def emit(model, vectors, binding, compiler):
+    check_keys=compiler.check_keys
+    require=compiler.require
+    typed=compiler.typed
+    _check_observation_transport=compiler._check_observation_transport
+    _exact_value_kind=compiler._exact_value_kind
+    expand_cases=compiler.expand_cases
+    Blocked=compiler.Blocked
+    check_keys(binding,['schema','process','driver'],
+               optional=('undefined_transport','output_operation_transport','observation_transport','semantic_value_transport','bytes_transport'),
+               where='driver binding')
+    require(binding['schema']=='cat-test-driver/v2' and binding['process']==model['process'],'driver binding incompatible')
+    require(not any(typed.has_rational_domain(f['domain']) for f in model.get('fields',[])),
+            'Vitest renderer requires an explicit rational technology transport; unsupported')
+    semantic=[f for f in model.get('fields',[]) if typed.has_semantic_domain(f['domain'])]
+    require(binding.get('semantic_value_transport') in (None,'cat-exact-values/v1'), 'unsupported semantic value transport')
+    require(not semantic or (binding.get('semantic_value_transport')=='cat-exact-values/v1' and all(
+            f['role'] in ('input','state','output','observation') and _exact_value_kind(f['domain']) for f in semantic)),
+            'Vitest renderer requires explicit JSON/instant binding for supported recursive fields')
+    require(semantic or binding.get('semantic_value_transport') is None, 'semantic transport requires semantic fields')
+    require(not semantic or vectors.get('semantic_value_transport')=='cat-exact-values/v1',
+            'exact semantic driver requires explicitly tagged vectors; regenerate or convert vectors explicitly')
+    require(isinstance(binding['driver'],str) and binding['driver'].startswith('./') and not '..' in Path(binding['driver']).parts,
+            'driver must be an explicit local relative module')
+    observed=_check_observation_transport(model,binding,'js-driver-observed/v1')
+    require(observed or not any(f['role'] in ('observation','action') for f in model['fields']),
+            'test-code generation for explicit observation/action capabilities requires a technology binding extension; TestModel remains valid')
+    cases=expand_cases(model,vectors)
+    byte_relations=any(r.get('carrier')=={'type':'bytes'} for case in cases
+                       for alternative in case['allowed'] for r in alternative.get('relations',{}).values())
+    require(binding.get('bytes_transport') in (None,'js-driver-octets/v1'),'unsupported bytes transport binding')
+    require(not byte_relations or binding.get('bytes_transport')=='js-driver-octets/v1',
+            'constructive bytes relation requires explicit js-driver-octets/v1 transport')
+    uses_output_operation=any('output_operation' in x or 'output_operations' in x for x in cases)
+    multiple=any('output_operations' in x for x in cases)
+    transport=binding.get('output_operation_transport')
+    if transport not in (None,'js-driver-provide/v1','js-driver-provides/v1'):
+        raise Blocked('unsupported output-operation transport binding')
+    if multiple and transport!='js-driver-provides/v1':
+        raise Blocked('Vitest renderer requires multi-output-operation identity transport')
+    if observed and any('observations' in c and ('output_operation' in c or 'output_operations' in c) for c in cases):
+        require(transport=='js-driver-provides/v1','observed operation frames require js-driver-provides/v1')
+    if uses_output_operation and transport not in ('js-driver-provide/v1','js-driver-provides/v1'):
+        raise Blocked('Vitest renderer lacks output-operation identity transport; cannot assert provider operation')
+    uses_undefined=any(any(v=={'$cat_presence':'undefined'} for v in c['input'].values()) for c in cases)
+    if binding.get('undefined_transport') not in (None,'js-undefined/v1'):
+        raise Blocked('unsupported undefined transport binding')
+    if uses_undefined and binding.get('undefined_transport')!='js-undefined/v1':
+        raise Blocked('Vitest renderer has no source-backed undefined transport binding; cannot generate a false oracle')
+    # The bundled Vitest renderer emits ordinary JavaScript number literals.
+    # Integers beyond Number.MAX_SAFE_INTEGER would silently lose precision;
+    # require a separately specified BigInt/transport contract instead.
+    stack=[cases]
+    while stack:
+        item=stack.pop()
+        if type(item) is int and abs(item)>9007199254740991:
+            raise Blocked('Vitest renderer cannot safely encode integer outside JS safe range; explicit transport required')
+        if isinstance(item,dict):stack.extend(item.values())
+        elif isinstance(item,(list,tuple)):stack.extend(item)
+    return render_vitest(model,cases,binding)
+
+
+def suite_filename(binding, identity):
+    safe = re.sub(r'[^a-z0-9]+', '_', identity.lower()).strip('_')[:40] or 'vector'
+    return 'cat_' + safe + '_' + hashlib.sha256(identity.encode()).hexdigest()[:12] + '.test.ts'

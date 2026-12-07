@@ -7,6 +7,9 @@ on:
       - '.cat-system/scripts/cat_compile_v2.py'
       - '.cat-system/scripts/cat_flow.py'
       - 'tests/test_compile_cli_replay.py'
+      - '.cat-system/config/routing.json'
+      - '.cat-system/scripts/cat_spec_test_sync.py'
+      - 'tests/test_spec_test_sync_integration.py'
       - '.cat-system/scripts/catlib/**'
       - '.cat-system/skills/tech-junit/**'
       - 'tests/test_observed_transport.py'
@@ -116,4 +119,29 @@ jobs:
                   assert len(failures)==count and run.returncode==(1 if count else 0), (fixture,mode,failures)
                   assert all('CAT unknown provider operation' in (f.get('message','')+(f.text or '')) or 'Observed state/output not in CAT allowed outcome set' in (f.get('message','')+(f.text or '')) for f in failures)
                   print('explicit frame JUnit:', fixture,mode,'validated')
+          PY
+
+      - name: Generate synchronized JUnit suite from the same confirmed source as Vitest
+        env:
+          CAT_SYNC_JUNIT_SMOKE_DIR: ${{ runner.temp }}/cat-junit-smoke/sync
+        run: python -m unittest discover -s tests -p test_spec_test_sync_integration.py -v
+      - name: Execute synchronized JUnit positive and negative cases
+        run: |
+          python - <<'PY'
+          import os, subprocess
+          from pathlib import Path
+          import xml.etree.ElementTree as ET
+          root=Path(os.environ['RUNNER_TEMP'])/'cat-junit-smoke'
+          directory=root/'sync'
+          classes=directory/'classes'
+          classes.mkdir()
+          subprocess.run(['javac','-encoding','UTF-8','-cp',str(root/'junit.jar'),'-d',str(classes),*map(str,sorted(directory.glob('*.java')))],check=True)
+          for mode in ('direct','wrong'):
+              report=directory/mode
+              run=subprocess.run(['java','-jar',str(root/'junit.jar'),'execute','--class-path',str(classes),'--scan-class-path','--reports-dir',str(report),'--fail-if-no-tests'],env={**os.environ,'CAT_SYNC_MODE':mode})
+              cases=ET.parse(report/'TEST-junit-jupiter.xml').getroot().findall('.//testcase')
+              failures=[c for c in cases if c.find('failure') is not None]
+              assert len(cases)==2 and not any(c.find('skipped') is not None or c.find('error') is not None for c in cases)
+              assert len(failures)==(0 if mode=='direct' else 2) and run.returncode==(0 if mode=='direct' else 1)
+              print('actual synchronized JUnit:',mode,'validated')
           PY

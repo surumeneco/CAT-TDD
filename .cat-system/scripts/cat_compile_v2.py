@@ -33,6 +33,7 @@ from catlib import semantic_string_partition
 from catlib import decimal_integer
 from catlib import peer_binding
 from catlib import typed_domain_rule
+from catlib import test_renderers
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -4637,17 +4638,6 @@ def selection_vectors(model, strategy='rule-witness/v1'):
                 allocated.add(identifier);vectors['cases'].append(candidate)
     return vectors
 
-def _vitest_renderer():
-    import importlib.util
-    path = ROOT / 'skills' / 'tech-vitest' / 'scripts' / 'cat_vitest_renderer.py'
-    require(path.is_file(), 'Vitest generation requires installed tech-vitest Skill renderer')
-    spec = importlib.util.spec_from_file_location('_cat_vitest_renderer', path)
-    require(spec is not None and spec.loader is not None, 'cannot load tech-vitest renderer')
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module.render_vitest
-
-
 def _check_observation_transport(model, binding, expected):
     """Admit only proved finite trigger-entry observations to a test adapter.
 
@@ -4671,134 +4661,41 @@ def _check_observation_transport(model, binding, expected):
     return True
 
 
-def emit_vitest(model,vectors,binding_path):
-    require(binding_path is not None,'Vitest renderer requires explicit JSON/instant binding and driver binding')
+def resolve_test_renderer(binding_path, framework=None, technologies=()):
+    require(binding_path is not None, 'test renderer requires explicit driver binding')
     binding=json.loads(Path(binding_path).read_text(encoding='utf-8'))
-    check_keys(binding,['schema','process','driver'],
-               optional=('undefined_transport','output_operation_transport','observation_transport','semantic_value_transport','bytes_transport'),
-               where='driver binding')
-    require(binding['schema']==D and binding['process']==model['process'],'driver binding incompatible')
-    require(not any(typed.has_rational_domain(f['domain']) for f in model.get('fields',[])),
-            'Vitest renderer requires an explicit rational technology transport; unsupported')
-    semantic=[f for f in model.get('fields',[]) if typed.has_semantic_domain(f['domain'])]
-    require(binding.get('semantic_value_transport') in (None,'cat-exact-values/v1'), 'unsupported semantic value transport')
-    require(not semantic or (binding.get('semantic_value_transport')=='cat-exact-values/v1' and all(
-            f['role'] in ('input','state','output','observation') and _exact_value_kind(f['domain']) for f in semantic)),
-            'Vitest renderer requires explicit JSON/instant binding for supported recursive fields')
-    require(semantic or binding.get('semantic_value_transport') is None, 'semantic transport requires semantic fields')
-    require(not semantic or vectors.get('semantic_value_transport')=='cat-exact-values/v1',
-            'exact semantic driver requires explicitly tagged vectors; regenerate or convert vectors explicitly')
-    require(isinstance(binding['driver'],str) and binding['driver'].startswith('./') and not '..' in Path(binding['driver']).parts,
-            'driver must be an explicit local relative module')
-    observed=_check_observation_transport(model,binding,'js-driver-observed/v1')
-    require(observed or not any(f['role'] in ('observation','action') for f in model['fields']),
-            'test-code generation for explicit observation/action capabilities requires a technology binding extension; TestModel remains valid')
-    cases=expand_cases(model,vectors)
-    byte_relations=any(r.get('carrier')=={'type':'bytes'} for case in cases
-                       for alternative in case['allowed'] for r in alternative.get('relations',{}).values())
-    require(binding.get('bytes_transport') in (None,'js-driver-octets/v1'),'unsupported bytes transport binding')
-    require(not byte_relations or binding.get('bytes_transport')=='js-driver-octets/v1',
-            'constructive bytes relation requires explicit js-driver-octets/v1 transport')
-    uses_output_operation=any('output_operation' in x or 'output_operations' in x for x in cases)
-    multiple=any('output_operations' in x for x in cases)
-    transport=binding.get('output_operation_transport')
-    if transport not in (None,'js-driver-provide/v1','js-driver-provides/v1'):
-        raise Blocked('unsupported output-operation transport binding')
-    if multiple and transport!='js-driver-provides/v1':
-        raise Blocked('Vitest renderer requires multi-output-operation identity transport')
-    if observed and any('observations' in c and ('output_operation' in c or 'output_operations' in c) for c in cases):
-        require(transport=='js-driver-provides/v1','observed operation frames require js-driver-provides/v1')
-    if uses_output_operation and transport not in ('js-driver-provide/v1','js-driver-provides/v1'):
-        raise Blocked('Vitest renderer lacks output-operation identity transport; cannot assert provider operation')
-    uses_undefined=any(any(v=={'$cat_presence':'undefined'} for v in c['input'].values()) for c in cases)
-    if binding.get('undefined_transport') not in (None,'js-undefined/v1'):
-        raise Blocked('unsupported undefined transport binding')
-    if uses_undefined and binding.get('undefined_transport')!='js-undefined/v1':
-        raise Blocked('Vitest renderer has no source-backed undefined transport binding; cannot generate a false oracle')
-    # The bundled Vitest renderer emits ordinary JavaScript number literals.
-    # Integers beyond Number.MAX_SAFE_INTEGER would silently lose precision;
-    # require a separately specified BigInt/transport contract instead.
-    stack=[cases]
-    while stack:
-        item=stack.pop()
-        if type(item) is int and abs(item)>SAFE_INT:
-            raise Blocked('Vitest renderer cannot safely encode integer outside JS safe range; explicit transport required')
-        if isinstance(item,dict):stack.extend(item.values())
-        elif isinstance(item,(list,tuple)):stack.extend(item)
-    try:return _vitest_renderer()(model,cases,binding)
-    except ValueError as exc:raise Blocked(str(exc)) from exc
+    try:
+        name, row = test_renderers.select(ROOT, binding, framework=framework, technologies=technologies)
+        module, path = test_renderers.load(ROOT, name, row)
+    except ValueError as exc:
+        raise Blocked(str(exc)) from exc
+    return binding, module, path
 
 
+def render_selected_tests(model, vectors, binding, renderer):
+    try:
+        return renderer.emit(model, vectors, binding, sys.modules[__name__])
+    except ValueError as exc:
+        raise Blocked(str(exc)) from exc
+
+
+def emit_tests(model, vectors, binding_path, framework=None, technologies=()):
+    binding, renderer, _ = resolve_test_renderer(binding_path, framework, technologies)
+    return render_selected_tests(model, vectors, binding, renderer)
+
+
+# Compatibility entrypoints for existing callers; dispatch is catalogue-driven.
+def emit_vitest(model, vectors, binding_path):
+    return emit_tests(model, vectors, binding_path, 'vitest')
 
 
 def emit_junit(model, vectors, binding_path):
-    """Render current queued CAT cases using the explicitly selected JUnit adapter."""
-    import importlib.util
-    binding=json.loads(Path(binding_path).read_text(encoding='utf-8'))
-    check_keys(binding,['schema','process','test_package','test_class','driver_class'],
-               optional=('capability_scope','output_operation_transport','observation_transport'), where='JUnit driver binding')
-    require(binding['schema']=='cat-junit-driver-binding/v1'
-            and binding['process']==model['process'], 'JUnit driver binding incompatible')
-    observations=[f['id'] for f in model['fields'] if f['role']=='observation']
-    actions=[f['id'] for f in model['fields'] if f['role']=='action']
-    capability_scope=binding.get('capability_scope')
-    observed=_check_observation_transport(model,binding,'java-driver-observed/v1')
-    transport=binding.get('output_operation_transport')
-    require(transport in (None,'java-driver-provides/v1'),'unsupported JUnit output-operation transport binding')
-    framed=transport=='java-driver-provides/v1'
-    if not observed and (observations or actions):
-        # The scalar driver tests only the declared PI inputs/outputs.
-        # Process observation/action capabilities must be explicitly listed
-        # as NOT TESTED, never silently dropped or claimed as verified.
-        require(isinstance(capability_scope,dict),
-                'JUnit renderer requires explicit capability scope for observation/action')
-        check_keys(capability_scope,['kind','observations','actions'],
-                   where='JUnit capability scope')
-        require(capability_scope['kind']=='pi-only-unverified',
-                'JUnit capability scope must be pi-only-unverified')
-        for role,actual in [('observations',observations),('actions',actions)]:
-            declared=capability_scope[role]
-            require(isinstance(declared,list) and all(isinstance(x,str) for x in declared)
-                    and len(declared)==len(set(declared))
-                    and set(declared)==set(actual),
-                    'JUnit PI-only scope must exactly enumerate unverified '+role)
-    elif not observed:
-        require(capability_scope is None,
-                'JUnit capability exclusions require declared Process capabilities')
-    # Eligibility is a property of the tested PI/state/output contract.
-    # An explicitly excluded Process observation/action is NOT transported
-    # by the scalar PI-only test; its Domain must not reject generation.
-    tested_fields=[f for f in model['fields']
-                   if f['role'] in ('input','state','output')]
-    require(not any(typed.has_rational_domain(f['domain']) for f in tested_fields),
-            'JUnit renderer requires an explicit rational technology transport; unsupported')
-    require(not any(typed.has_semantic_domain(f['domain']) for f in tested_fields),
-            'JUnit renderer requires explicit structured/instant transport binding')
-    require(all(f['domain']['type'] in ('boolean','enum','integer')
-                and (f.get('presence','required')=='required' or
-                     (framed and f['role']=='output' and f.get('presence') in ('optional','absent')))
-                for f in tested_fields),
-            'JUnit scalar renderer supports only required boolean/enum/integer fields')
-    field_roles={f['id']:f['role'] for f in model['fields']}
-    require(not model.get('operation_presence') or (framed and all(
-            field_roles[item['field']]=='output' and item['presence'] in ('required','optional','absent')
-            for item in model['operation_presence'])),
-            'JUnit scalar renderer does not carry unsupported operation-scoped Presence')
-    cases=expand_cases(model,vectors)
-    require(observed or not any('observations' in c for c in cases),
-            'JUnit renderer cannot transport observed test environment witnesses')
-    require(framed or not any('output_operation' in c or 'output_operations' in c for c in cases),
-            'JUnit scalar renderer cannot carry output-operation identity')
-    path=ROOT / 'skills' / 'tech-junit' / 'scripts' / 'cat_junit_renderer.py'
-    require(path.is_file(), 'JUnit generation requires installed tech-junit Skill renderer')
-    spec=importlib.util.spec_from_file_location('_cat_junit_renderer',path)
-    require(spec is not None and spec.loader is not None, 'cannot load tech-junit renderer')
-    module=importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    try:
-        return module.render_junit(model,cases,binding)
-    except ValueError as e:
-        raise Blocked(str(e)) from e
+    return emit_tests(model, vectors, binding_path, 'junit')
+
+
+def _vitest_renderer():
+    rows = test_renderers.catalogue(ROOT)
+    return test_renderers.load(ROOT, 'vitest', rows['vitest'])[0].render_vitest
 
 
 def make_queue(model, vectors, model_bytes, vector_bytes):
@@ -5147,7 +5044,7 @@ def main(argv=None):
     m=sub.add_parser('model');m.add_argument('process');m.add_argument('pi');m.add_argument('--pi-extra',action='append',default=[]);m.add_argument('--common-rule',action='append',default=[]);m.add_argument('--domain-spec',action='append',default=[]);m.add_argument('--allow-partial',action='store_true');m.add_argument('tce',nargs='+');m.add_argument('--domain-rule');m.add_argument('--allow-draft',action='store_true');m.add_argument('--check',action='store_true');m.add_argument('-o','--output',required=True)
     v=sub.add_parser('vectors');v.add_argument('model');v.add_argument('--selection-rule',default='rule-witness/v1');v.add_argument('--process',required=True);v.add_argument('--pi',required=True);v.add_argument('--pi-extra',action='append',default=[]);v.add_argument('--common-rule',action='append',default=[]);v.add_argument('--domain-spec',action='append',default=[]);v.add_argument('--allow-partial',action='store_true');v.add_argument('--tce',action='append',required=True);v.add_argument('--domain-rule');v.add_argument('--allow-draft',action='store_true');v.add_argument('--check',action='store_true');v.add_argument('-o','--output',required=True)
     q=sub.add_parser('queue');q.add_argument('model');q.add_argument('vectors');q.add_argument('--process',required=True);q.add_argument('--pi',required=True);q.add_argument('--pi-extra',action='append',default=[]);q.add_argument('--common-rule',action='append',default=[]);q.add_argument('--domain-spec',action='append',default=[]);q.add_argument('--allow-partial',action='store_true');q.add_argument('--tce',action='append',required=True);q.add_argument('--domain-rule');q.add_argument('--allow-draft',action='store_true');q.add_argument('--check',action='store_true');q.add_argument('-o','--output',required=True)
-    t=sub.add_parser('tests');t.add_argument('model');t.add_argument('vectors');t.add_argument('binding');t.add_argument('--queue');t.add_argument('--framework',choices=('vitest','junit'),default='vitest');t.add_argument('--process',required=True);t.add_argument('--pi',required=True);t.add_argument('--pi-extra',action='append',default=[]);t.add_argument('--common-rule',action='append',default=[]);t.add_argument('--domain-spec',action='append',default=[]);t.add_argument('--allow-partial',action='store_true');t.add_argument('--tce',action='append',required=True);t.add_argument('--domain-rule');t.add_argument('--allow-draft',action='store_true');t.add_argument('--check',action='store_true');t.add_argument('-o','--output',required=True)
+    t=sub.add_parser('tests');t.add_argument('model');t.add_argument('vectors');t.add_argument('binding');t.add_argument('--queue');t.add_argument('--framework',help='explicit registered renderer; default selects from the binding schema');t.add_argument('--process',required=True);t.add_argument('--pi',required=True);t.add_argument('--pi-extra',action='append',default=[]);t.add_argument('--common-rule',action='append',default=[]);t.add_argument('--domain-spec',action='append',default=[]);t.add_argument('--allow-partial',action='store_true');t.add_argument('--tce',action='append',required=True);t.add_argument('--domain-rule');t.add_argument('--allow-draft',action='store_true');t.add_argument('--check',action='store_true');t.add_argument('-o','--output',required=True)
     args=cli.parse_args(argv)
     try:
         if args.command=='model':
@@ -5186,8 +5083,7 @@ def main(argv=None):
                         vectors=current_vectors(model,vectors,queue,model_bytes,vector_bytes)
                     else:
                         require(args.allow_draft, 'normative test generation requires --queue with exactly one current item')
-                    write(args.output,(emit_junit(model,vectors,args.binding) if args.framework=='junit'
-                                       else emit_vitest(model,vectors,args.binding)),args.check)
+                    write(args.output,emit_tests(model,vectors,args.binding,args.framework),args.check)
         return 0
     except (Blocked,TypeError,KeyError,ValueError,FileNotFoundError) as e:
         print('BLOCKED: '+str(e),file=sys.stderr);return 2
