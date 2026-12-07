@@ -149,7 +149,7 @@ public class SyncDriver {
                       'specification':{'status':'confirmed','decision_ref':'https://example.org/approved','artifact_refs':[]},
                       'scope':{'process_ids':['demo.process'],'changed_ids':[],'preserved_ids':[]},
                       'technologies':['Vitest' if framework=='vitest' else 'JUnit'],
-                      'repositories':[{'name':'app','path':str(root),'allowed_paths':['src/**','tests/**'],
+                      'repositories':[{'name':'app','path':str(root),'allowed_paths':['src/**','tests/**','.cat-flow/*'],
                                        'production_paths':['src/**'],'test_paths':['tests/**'],
                                        'test_support_paths':[binding_rel,driver_rel]}],
                       'checks':[],'gates':[],
