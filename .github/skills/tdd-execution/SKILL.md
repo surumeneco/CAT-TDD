@@ -11,7 +11,7 @@ This TDD Queue/current-test/Red procedure applies to `spec-implementation`. Exis
 
 ## Test preparation（必要時のみ）
 
-有効な既存Binding/Driver/直接生成手段があれば再利用し、AIを起動しない。不足時はConfirmed・fresh Closure/Model Gate・canonical vectorsを確認後、`cat_flow.py handoff --stage test-preparation` で既存 `tdd-test-generator` を起動し、`guard --stage test-preparation --phase finish` を完了してからQueue/生成・Suite同期へ進む。WorkのBinding宛先と明示test-only `test_support_paths` はAIがintakeで定める。生成テストや業務ロジックを接続コードで代替しない。詳細はAgentと[開発フロー](../../docs/開発フロー.md)。
+有効な既存Binding/Driver/直接生成手段があれば再利用し、AIを起動しない。不足時はConfirmed・fresh Closure/Model Gate・canonical vectorsを確認後、`cat_flow.py handoff --stage test-preparation` で既存 `tdd-test-generator` を起動し、`guard --stage test-preparation --phase finish` を完了してからQueue/生成・Suite同期へ進む。WorkのBinding宛先と明示test-only `test_support_paths` はAIがintakeで定める。生成テストや業務ロジックを接続コードで代替しない。詳細はAgentと `.cat-system/docs/開発フロー.md`。
 
 ## Queue
 
