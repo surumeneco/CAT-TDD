@@ -51,12 +51,18 @@ def verify_target(receipt, target, evidence_root):
             'Green JUnit report does not establish canonical target success')
 
 
-def verify(work_id,queue_path,model_path,vectors_path,evidence_root,*,binding_path,technologies):
+def verify(work_id,queue_path,model_path,vectors_path,evidence_root,*,binding_path,technologies,model=None):
     qpath,q=cat_queue.load(queue_path)
     model_bytes=Path(model_path).read_bytes()
     vectors_bytes=Path(vectors_path).read_bytes()
-    model=json.loads(model_bytes)
-    vectors=json.loads(vectors_bytes)
+    if Path(model_path).suffix.lower()=='.md':
+        require(isinstance(model,dict) and model_bytes==compiler.render_model_markdown(model).encode('utf-8'),
+                'canonical Source-derived TestModel Markdown required')
+    else:
+        parsed=compiler.decimal_integer.loads(model_bytes)
+        require(model is None or model==parsed,'TestModel content mismatch')
+        model=parsed
+    vectors=compiler.decimal_integer.loads(vectors_bytes)
     compiler.validate_queue(q,model,vectors,model_bytes,vectors_bytes)
     cases=compiler.expand_cases(model,vectors)
     refs={c['id']:c['source_tce'] for c in cases}

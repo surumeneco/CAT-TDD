@@ -22,6 +22,7 @@ from catlib.markdown import parse_frontmatter
 from catlib import test_renderers, junit_evidence
 from catlib.work import RETIRED_EFFECT_FIELDS, ALL_GATES, CONFORMANCE_GATES, EXTERNAL_GATES, ID, STAGES, read_work_markdown, render_work_markdown, validate, work_file
 import cat_queue
+import cat_compile_v2 as compiler
 import cat_project_typecheck as project_typecheck
 import cat_test_technology as test_technology
 import cat_node_service_technology as node_service_technology
@@ -772,7 +773,8 @@ def conformance_work(wpath, w, kind):
                     compilation_path(wpath,w,conf,'vectors',True),
                     wpath.parent/'.cat-flow'/'evidence',
                     binding_path=compilation_path(wpath,w,conf,'binding',True),
-                    technologies=w.get('technologies',[]))
+                    technologies=w.get('technologies',[]),
+                    model=work_test_model(wpath,w))
             except (Blocked,ValueError,KeyError,OSError,TypeError) as exc:
                 return {'gate':kind,'status':'blocked',
                         'reason':'Queue Green evidence invalid: '+str(exc)}
@@ -1339,12 +1341,31 @@ def _queue_context(wpath,w):
             'current_item_id':current[0]['id'] if current else None}
 
 
+def work_test_model(wpath,w):
+    conf=w['compilation']
+    path=Path(compilation_path(wpath,w,conf,'model',True))
+    if path.suffix.lower()!='.md':
+        return read_json(path)
+    # Markdown TestModel is a canonical rendering, not an alternate parser.
+    # Reconstruct it from exactly the same Source inventory as the Compiler.
+    model=compiler.load(compilation_path(wpath,w,conf,'process',True),
+                        compilation_pi_paths(wpath,w,conf,True),
+                        compilation_tce_paths(wpath,w,conf,True),
+                        compilation_path(wpath,w,conf,'domain_rule',True) if conf.get('domain_rule') else None,
+                        False, common_rules=compilation_paths(wpath,w,conf,'common_rules','common_rule',True),
+                        domain_specs=compilation_paths(wpath,w,conf,'domain_specs','domain_spec',True),
+                        allow_partial=conf.get('allow_partial',True))
+    require(path.read_bytes()==compiler.render_model_markdown(model).encode('utf-8'),
+            'stale TestModel Markdown')
+    return model
+
+
 def current_tdd_target(wpath,w):
     conf=w['compilation']
     _, queue=cat_queue.load(compilation_path(wpath,w,conf,'queue',True))
     item=cat_queue.current(queue)
     require(item is not None, 'named TDD check requires current Queue item')
-    model=read_json(Path(compilation_path(wpath,w,conf,'model',True)))
+    model=work_test_model(wpath,w)
     targets=queue_evidence.report_ids(model,[item],compilation_path(wpath,w,conf,'binding',True),w.get('technologies',[]))
     return targets[item['id']]
 

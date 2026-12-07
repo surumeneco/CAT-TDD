@@ -14,12 +14,12 @@ from test_domain_rule_responsibility import fixture
 
 
 class ImplementationTestCompletion(unittest.TestCase):
-    def prepare(self,root):
+    def prepare(self,root,model_suffix='.json'):
         p,pi,tce,_=fixture(root)
         pi.write_text(pi.read_text(encoding='utf-8').replace('| input.extra | receive | boolean | optional |\n',''),encoding='utf-8')
         model=compiler.load(p,pi,tce,allow_partial=True)
         self.assertEqual(model['status'],'confirmed')
-        model_path=root/'Model.json'
+        model_path=root/('Model'+model_suffix)
         compiler.write(model_path,compiler._model_content(model,model_path),False)
         vectors=compiler.selection_vectors(model)
         self.assertGreaterEqual(len(vectors['cases']),2)
@@ -35,7 +35,8 @@ class ImplementationTestCompletion(unittest.TestCase):
     def queue(self,wp,model,vectors,done):
         root=wp.parent;vpath=root/'Vectors.json';qpath=root/'Queue.json'
         compiler.write(vpath,compiler.decimal_integer.dumps(vectors,sort_keys=True,ensure_ascii=False,indent=2)+'\n',False)
-        queue=compiler.make_queue(model,vectors,(root/'Model.json').read_bytes(),vpath.read_bytes())
+        model_path=root/json.loads(wp.read_bytes())['compilation']['model']
+        queue=compiler.make_queue(model,vectors,model_path.read_bytes(),vpath.read_bytes())
         qpath.write_bytes(json_bytes(queue))
         evidence_dir=root/'.cat-flow'/'evidence';evidence_dir.mkdir(parents=True,exist_ok=True)
         reports=evidence_dir.parent/'reports';reports.mkdir(exist_ok=True)
@@ -98,6 +99,19 @@ class ImplementationTestCompletion(unittest.TestCase):
             result=self.gate(wp,w)
             self.assertEqual(result['status'],'blocked',result)
             self.assertIn('canonical Queue vector',result['reason'])
+
+    def test_canonical_markdown_model_supports_target_and_final_gate(self):
+        with tempfile.TemporaryDirectory() as td:
+            wp,w,m,v=self.prepare(Path(td),'.md')
+            self.queue(wp,m,v,0)
+            self.assertEqual(cat_flow.current_tdd_target(wp,w),
+                             m['process']+' CAT symbolic contract > '+v['cases'][0]['id'])
+            self.queue(wp,m,v,len(v['cases']))
+            result=self.gate(wp,w)
+            self.assertEqual(result['status'],'passed',result)
+            mp=wp.parent/'Model.md'
+            mp.write_text(mp.read_text(encoding='utf-8')+'\n',encoding='utf-8')
+            self.assertEqual(self.gate(wp,w)['status'],'blocked')
 
     def test_complete_canonical_selection_has_its_own_verdict(self):
         with tempfile.TemporaryDirectory() as td:
