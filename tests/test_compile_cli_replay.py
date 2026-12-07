@@ -79,9 +79,12 @@ class SourceReplayCLITest(unittest.TestCase):
                     self.assertEqual(flow.compile_work(workpath,work,'tests',True)['status'],'passed')
                     (root/output).write_text(generated+'// changed',encoding='utf-8')
                     self.assertEqual(flow.compile_work(workpath,work,'tests',True)['status'],'blocked')
+            for adopted in (['JUnit'], [], ['MadeUpFramework'], ['TypeScript']):
+                with self.subTest(unselected_renderer=adopted):
+                    work['technologies']=adopted
+                    with self.assertRaisesRegex(flow.Blocked,'contradicts'):
+                        flow.compile_work(workpath,work,'tests',False)
             work['technologies']=['JUnit']
-            with self.assertRaisesRegex(flow.Blocked,'contradicts'):
-                flow.compile_work(workpath,work,'tests',False)
             for bad in ({'schema':'unknown'}, {}, {'schema':[]}, []):
                 binding.write_text(json.dumps(bad),encoding='utf-8')
                 with self.assertRaises(flow.Blocked):
