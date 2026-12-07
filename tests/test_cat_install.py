@@ -11,6 +11,7 @@ from pathlib import Path
 sys.path.insert(0,str(Path(__file__).resolve().parents[1] / '.cat-system' / 'scripts'))
 import cat_install as installer
 import cat_flow as flow
+from catlib import test_renderers
 
 
 class InstallTest(unittest.TestCase):
@@ -198,6 +199,56 @@ class InstallTest(unittest.TestCase):
         for dest in ('.cat-system/skills','.github/skills','.agents/skills','.claude/skills'):
             self.assertTrue((self.project/dest/'tech-vitest/SKILL.md').is_file())
             self.assertFalse((self.project/dest/'tech-typescript').exists())
+
+    def test_catalogue_only_registration_selects_existing_renderer(self):
+        # Test-only registration of an existing implementation: no new
+        # production technology, Skill, renderer or shared dispatch code.
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td)
+            shutil.copytree(installer.ROOT,root/'runtime',ignore=shutil.ignore_patterns('__pycache__','*.pyc'))
+            root=root/'runtime';catalogue=root/'config/routing.json'
+            config=json.loads(catalogue.read_bytes())
+            row=config['test_renderers'].pop('junit')
+            row['technology']='FixtureFramework'
+            config['test_renderers']['fixture']=row
+            config['technology_skills']['FixtureFramework']=row['skill']
+            catalogue.write_text(json.dumps(config),encoding='utf-8')
+            self.work['technologies']=['FixtureFramework','UnknownTool']
+            with mock.patch.object(installer,'ROOT',root),mock.patch.object(flow,'ROOT',root),mock.patch.object(flow,'CATALOG',catalogue):
+                _,skills,_=self.selected()
+                self.assertIn(row['skill'],{p.parent.name for p in skills})
+                self.assertNotIn('tech-vitest',{p.parent.name for p in skills})
+                routed=flow.route(self.work,'tests')
+                self.assertEqual(routed['status'],'ready',routed)
+                self.assertIn(row['skill'],routed['skills'])
+                self.assertEqual(routed['unknown_technologies'],['UnknownTool'])
+            binding={'schema':row['binding_schema'],'process':'demo','test_package':'probe','test_class':'ProbeTest','driver_class':'probe.Driver'}
+            name,selected=test_renderers.select(root,binding,technologies=self.work['technologies'])
+            self.assertEqual(name,'fixture')
+            renderer,path=test_renderers.load(root,name,selected)
+            self.assertTrue(path.is_file())
+            self.assertTrue(renderer.suite_report_id({'process':'demo'},binding,'case.demo').startswith('probe.'))
+            with self.assertRaisesRegex(flow.Blocked,'contradicts'):
+                test_renderers.select(root,binding,technologies=['UnknownTool'])
+            path.unlink()
+            with self.assertRaisesRegex(flow.Blocked,'installed'):
+                test_renderers.load(root,name,selected)
+
+    def test_retained_skill_is_not_selected_for_a_different_work(self):
+        for adopted in (['Vitest'],['JUnit']):
+            self.work['technologies']=adopted
+            with mock.patch.object(installer,'work_file',return_value=(self.workpath,self.work)),mock.patch('sys.stdout',new_callable=io.StringIO):
+                self.assertEqual(installer.main(['--project-root',str(self.project),'--work',str(self.workpath),'--apply']),0)
+        root=self.project/'.cat-system'
+        self.assertTrue((root/'skills/tech-vitest/SKILL.md').is_file())
+        self.assertTrue((root/'skills/tech-junit/SKILL.md').is_file())
+        with mock.patch.object(flow,'ROOT',root),mock.patch.object(flow,'CATALOG',root/'config/routing.json'):
+            routed=flow.route(self.work,'tests')
+        self.assertEqual(routed['status'],'ready',routed)
+        self.assertIn('tech-junit',routed['skills'])
+        self.assertNotIn('tech-vitest',routed['skills'])
+        with self.assertRaisesRegex(flow.Blocked,'contradicts'):
+            test_renderers.select(root,{'schema':'cat-test-driver/v2'},technologies=self.work['technologies'])
 
     def test_conflicts_are_not_silently_overwritten(self):
         agents,skills,ext=self.selected()
