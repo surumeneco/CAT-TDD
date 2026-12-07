@@ -104,6 +104,8 @@ CI / merge / deployの状態はproviderから再取得する。AIが「成功し
 
 Agent切替時は全資料を毎回再読させない。`handoff`が少なくともWork/scope ID、flow/stage、normative ref + revision/hash、current Queue item、permissions、unresolved decision、必要なevidence ref、stale/changed input、next permitted actionを返す。
 
+仕様Gateの鮮度は当該Workの決定・Process scope・規範Source/Modelの実pathとhash・関連policy・runtime版に拘束する。採用テスト技術、Binding/Queue/生成テスト宛先、実装write scopeや実行Checkだけの変更では再閉包を要求しない。最終implementation-conformanceは前段の独立Gate receiptも入力とし、その変更・失効で総合証拠を失効させる。
+
 hash/revisionが不変なら同一実行内の全文再取得を必須にしない。外部正本の最新性が境界条件ならprovider metadataを再取得し、変更時だけ本文を更新する。
 
 ## 失敗状態

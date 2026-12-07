@@ -64,7 +64,7 @@ class ConformanceRuntimeTest(unittest.TestCase):
                 'schema': 'cat-conformance-evidence/v1',
                 'work_id': work['id'],
                 'gate': 'process-closure',
-                'context_sha256': flow.conformance_context_sha(work),
+                'context_sha256': flow.conformance_context_sha(work,'process-closure'),
                 'input_sha256': {},
                 'runtime_sha256': flow.conformance_runtime_fingerprint(),
                 'verdict': 'blocked',
@@ -86,7 +86,7 @@ class ConformanceRuntimeTest(unittest.TestCase):
                 'schema': 'cat-conformance-evidence/v1',
                 'work_id': work['id'],
                 'gate': 'process-closure',
-                'context_sha256': flow.conformance_context_sha(work),
+                'context_sha256': flow.conformance_context_sha(work,'process-closure'),
                 'input_sha256': {},
                 'runtime_sha256': flow.conformance_runtime_fingerprint(),
                 'verdict': 'inconclusive',
@@ -142,7 +142,7 @@ class ConformanceRuntimeTest(unittest.TestCase):
                 'schema': 'cat-conformance-evidence/v1',
                 'work_id': 'unrelated.work',
                 'gate': 'model-conformance',
-                'context_sha256': flow.conformance_context_sha(work),
+                'context_sha256': flow.conformance_context_sha(work,'model-conformance'),
                 'input_sha256': {},
                 'runtime_sha256': flow.conformance_runtime_fingerprint(), 'verdict': 'inconclusive',
             }))
@@ -163,7 +163,7 @@ class ConformanceRuntimeTest(unittest.TestCase):
             (evidence_dir / 'model-conformance.json').write_bytes(flow.json_bytes({
                 'schema': 'cat-conformance-evidence/v1',
                 'work_id': work['id'], 'gate': 'model-conformance',
-                'context_sha256': flow.conformance_context_sha(work),
+                'context_sha256': flow.conformance_context_sha(work,'model-conformance'),
                 'input_sha256': {},
                 'runtime_sha256': flow.conformance_runtime_fingerprint(), 'verdict': 'passed',
             }))
@@ -302,6 +302,85 @@ class ConformanceRuntimeTest(unittest.TestCase):
             result=flow.conformance_evidence_status(wp,work,'implementation-conformance')
             self.assertEqual(result['status'],'stale',result)
             self.assertIn('context',result['reason'])
+
+    def test_semantic_gates_survive_connection_changes_but_not_semantic_inputs(self):
+        from test_cat_compile_readable import write_v2
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td).resolve();work=base_work()
+            process,pi,tce=write_v2(root,False)
+            for source in (process,pi,tce):
+                source.write_text(source.read_text(encoding='utf-8').replace(
+                    'status: draft','status: confirmed').replace(
+                    "decision_ref: ''",'decision_ref: https://example.org/approved'),encoding='utf-8')
+            work['compilation']={'process':process.name,'pi':pi.name,'tce':tce.name,
+                                 'model':'Model.json','allow_draft':False}
+            wp=self.write_work(root,work)
+            def gates():
+                return {gate:flow.conformance_evidence_status(wp,work,gate)['status']
+                        for gate in ('process-closure','model-conformance')}
+            for phase in ('process-closure','model','model-conformance'):
+                if phase=='model':
+                    r=flow.compile_work(wp,work,phase,False)
+                else:
+                    r=flow.conformance_work(wp,work,phase)
+                    flow.record_conformance_evidence(wp,work,phase,r)
+                self.assertEqual(r['status'],'passed',r)
+            accepted={'process-closure':'passed','model-conformance':'passed'}
+            self.assertEqual(gates(),accepted)
+            work['technologies']=['JUnit']
+            work['repositories']=[{'name':'app','path':'app','allowed_paths':['src/*']}]
+            work['compilation'].update(binding='Binding.json',vectors='Vectors.json',
+                                       queue='Queue.json',tests_output='tests/current.java',
+                                       obligations='Obligations.json')
+            self.write_work(root,work)
+            self.assertEqual(gates(),accepted)
+            work['scope']['changed_ids']=['demo.change']
+            self.write_work(root,work)
+            self.assertEqual(gates(),accepted)
+            model=root/'Model.json';original=model.read_bytes()
+            model.write_bytes(original+b' ')
+            self.assertEqual(gates(),{'process-closure':'passed','model-conformance':'stale'})
+            model.write_bytes(original)
+            self.assertEqual(gates(),accepted)
+            work['scope']['process_ids']=['other.process']
+            self.assertEqual(set(gates().values()),{'stale'})
+            work['scope']['process_ids']=['demo.process']
+            self.assertEqual(gates(),accepted)
+            work['specification']['decision_ref']='different-authority'
+            self.assertEqual(set(gates().values()),{'stale'})
+            work['specification']['decision_ref']='decision'
+            self.assertEqual(gates(),accepted)
+            work['compilation']['verifier_registry']='retired.json'
+            self.assertEqual(set(gates().values()),{'stale'})
+            del work['compilation']['verifier_registry']
+            self.assertEqual(gates(),accepted)
+            tce.write_bytes(tce.read_bytes()+b'\n')
+            self.assertEqual(set(gates().values()),{'stale'})
+
+    def test_final_gate_freshness_binds_independent_predecessor_verdicts(self):
+        # Receipt lifecycle fixture, not a real product pass.
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td).resolve();work=base_work()
+            for name in ('Process.md','PI.md','TCE.md'):
+                (root/name).write_text('fixture '+name,encoding='utf-8')
+            work['compilation']={'process':'Process.md','pi':'PI.md','tce':'TCE.md'}
+            wp=self.write_work(root,work)
+            def record(gate,status):
+                return flow.record_conformance_evidence(wp,work,gate,{'status':status})
+            def final():
+                return flow.conformance_evidence_status(wp,work,'implementation-conformance')
+            for gate in ('process-closure','model-conformance'):
+                record(gate,'passed')
+            record('implementation-conformance','passed')
+            self.assertEqual(final()['status'],'passed')
+            record('model-conformance','blocked')
+            self.assertEqual(final()['status'],'stale')
+            record('implementation-conformance','passed')
+            self.assertEqual(final()['status'],'stale')
+            record('model-conformance','passed')
+            self.assertEqual(final()['status'],'stale')
+            record('implementation-conformance','passed')
+            self.assertEqual(final()['status'],'passed')
 
     def test_gate_receipt_stales_on_runtime_script_change_without_source_change(self):
         """U06: new CAT verifier semantics invalidate old Gate receipts."""
