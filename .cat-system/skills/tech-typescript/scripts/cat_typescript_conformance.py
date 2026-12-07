@@ -261,8 +261,7 @@ class PrimitivePureModule:
         return names
 
 
-def primitive_capability_analysis(repo, binding, sources, entrypoints, operations,
-                                  process, interface_symbols):
+def primitive_capability_analysis(repo, binding, sources, entrypoints, process):
     report = {'contract': PURE_CONTRACT, 'status': 'inconclusive',
               'scope': 'explicit public TypeScript source modules; excludes callers, loader and build transforms'}
     try:
@@ -277,23 +276,25 @@ def primitive_capability_analysis(repo, binding, sources, entrypoints, operation
             raise UnsupportedPureSource('requires exact source files equal to public entrypoints')
         names = set()
         hashes = {}
+        candidates = []
         for path in sources:
             data = path.read_bytes()
             found = PrimitivePureModule(data.decode('utf-8-sig')).module()
             if names & found:
                 raise UnsupportedPureSource('duplicate public symbol across modules')
             names.update(found)
-            hashes[path.relative_to(repo).as_posix()] = hashlib.sha256(data).hexdigest()
-        if names != set(interface_symbols) or set(interface_symbols.values()) != operations:
-            raise UnsupportedPureSource('pure module public symbols do not exactly cover the PI operations')
-        report.update(status='passed', source_sha256=hashes, public_symbols=sorted(names))
+            relative=path.relative_to(repo).as_posix()
+            hashes[relative] = hashlib.sha256(data).hexdigest()
+            candidates.extend({'symbol':name,'path':relative} for name in sorted(found))
+        # Absence of external capability use is independent of PI mapping.
+        report.update(status='passed', source_sha256=hashes, public_symbols=sorted(names),
+                      export_candidates=candidates, analyzed_source_files=sorted(hashes))
     except (UnsupportedPureSource, UnicodeError, RecursionError) as exc:
         report['reason'] = str(exc) or 'unsupported grammar depth'
     return report
 
 
-def typed_data_capability_analysis(repo, binding, sources, entrypoints, operations,
-                                   process, interface_symbols):
+def typed_data_capability_analysis(repo, binding, sources, entrypoints, process):
     report = {'contract': TYPED_DATA_CONTRACT, 'status': 'inconclusive',
               'scope': 'typed data arguments and standard intrinsics; excludes callers and build transforms'}
     try:
@@ -309,9 +310,10 @@ def typed_data_capability_analysis(repo, binding, sources, entrypoints, operatio
         payload = json.loads(result.stdout)
         if result.returncode != 0 or payload.get('status') != 'passed':
             raise UnsupportedPureSource(payload.get('reason', 'typed data inspector did not pass'))
-        if set(payload.get('public_symbols', [])) != set(interface_symbols) or set(interface_symbols.values()) != operations:
-            raise UnsupportedPureSource('typed data exports do not exactly cover the PI operations')
         hashes = payload.get('source_sha256', {})
+        analyzed = set(payload.get('analyzed_source_files', []))
+        if not actual.issubset(analyzed) or not analyzed.issubset(hashes):
+            raise UnsupportedPureSource('typed data runtime source analysis inventory missing')
         if not actual.issubset(hashes) or any((repo / name).resolve().is_relative_to(repo) is False or
               hashlib.sha256((repo / name).read_bytes()).hexdigest() != digest for name,digest in hashes.items()):
             raise UnsupportedPureSource('typed data source evidence missing or changed')
@@ -415,7 +417,7 @@ def inspect(repo, binding_path, process_path, pi_path, pi_extras=()):
             analyzer = primitive_capability_analysis if binding['capability_analysis'] == PURE_CONTRACT else typed_data_capability_analysis
             # The bounded parser/AST owns this proof. A comment, type export
             # or API spelling cannot veto or discharge the analysis.
-            analysis = analyzer(repo, binding, sources, entrypoints, operations, process, interface_symbols)
+            analysis = analyzer(repo, binding, sources, entrypoints, process)
         else:
             analysis = {'contract': binding['capability_analysis'], 'status': 'inconclusive',
                         'reason': 'invalid semantic mapping declaration'}
@@ -468,15 +470,19 @@ def inspect_work(wpath, work, repo, binding_path, *, repository, technologies, s
     if 'capability.closed-set' in payload.get('covered_obligation_ids',[]):
         # A local proof is useful, but it is not evidence for production
         # files or repositories outside its inspected inventory. Both existing
-        # bounded profiles use exact source paths (including type dependencies).
+        # bounded profiles distinguish runtime analysis from hashed type
+        # dependencies: hashing an imported type file does not inspect its
+        # runtime declarations or independently reachable entrypoints.
         proof=payload.get('capability_analysis',{})
         hashes=proof.get('source_sha256',{})
+        analyzed=set(proof.get('analyzed_source_files',[]))
         production=repository.get('production_paths',[])
         other_scope=any(r['name']!=repository['name'] and
                         (r.get('production_paths') or r.get('allowed_paths'))
                         for r in work.get('repositories',[]))
         complete=(bool(production) and isinstance(hashes,dict)
-                  and all(Path(raw).as_posix() in hashes for raw in production)
+                  and analyzed.issubset(hashes)
+                  and all(Path(raw).as_posix() in analyzed for raw in production)
                   and not other_scope)
         if not complete:
             payload['covered_obligation_ids']=[x for x in payload['covered_obligation_ids']

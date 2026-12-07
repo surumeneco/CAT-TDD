@@ -170,5 +170,27 @@ try {
   function walk(id){requireThat(!visiting.has(id),'recursive call graph unsupported');if(visited.has(id))return;visiting.add(id);graph.get(id).forEach(walk);visiting.delete(id);visited.add(id);}
   funcs.forEach((_,id)=>walk(id));
   const source_sha256=Object.fromEntries([...new Set([...files,...typeFiles])].sort().map(f=>[path.relative(repo,f).split(path.sep).join('/'),digest(f)]));
-  console.log(JSON.stringify({status:'passed',scope,source_sha256,public_symbols:[...publicNames].sort(),compiler:{version:ts.version,sha256:digest(compiler)}}));
+  // Reuse the existing compiler-resolved declarations for non-normative
+  // boundary discovery. A language export is not a Process Interface.
+  const export_candidates = [...funcs.values()].map(fn => {
+    const sf=fn.getSourceFile();
+    const at=sf.getLineAndCharacterOfPosition(fn.name.getStart(sf));
+    return {symbol:fn.name.text,path:path.relative(repo,sf.fileName).split(path.sep).join('/'),
+      line:at.line+1,column:at.character+1};
+  }).sort((a,b)=>a.path<b.path?-1:a.path>b.path?1:a.line-b.line||a.column-b.column);
+  // Type dependencies are hashed for freshness, not automatically analyzed
+  // for runtime capability use. Only primary checked modules and dependencies
+  // with exclusively erased declarations may discharge production scope.
+  const analyzed = new Set(files);
+  for (const sf of program.getSourceFiles()) {
+    if (program.isSourceFileDefaultLibrary(sf)) continue;
+    const file=fs.realpathSync(sf.fileName);
+    if (typeFiles.has(file) && (sf.isDeclarationFile || sf.statements.every(n=>
+      ts.isInterfaceDeclaration(n) || ts.isTypeAliasDeclaration(n) ||
+      (ts.isImportDeclaration(n) && n.importClause?.isTypeOnly) ||
+      (ts.isExportDeclaration(n) && n.isTypeOnly)))) analyzed.add(file);
+  }
+  const analyzed_source_files=[...analyzed].map(f=>path.relative(repo,f).split(path.sep).join('/')).sort();
+  console.log(JSON.stringify({status:'passed',scope,source_sha256,public_symbols:[...publicNames].sort(),
+    export_candidates,analyzed_source_files,compiler:{version:ts.version,sha256:digest(compiler)}}));
 }catch(e){console.log(JSON.stringify({status:'inconclusive',scope,reason:String(e.message??e)}));process.exitCode=3;}
