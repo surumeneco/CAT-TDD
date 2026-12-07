@@ -4,6 +4,7 @@ import json
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -191,6 +192,33 @@ export function provideResult() { return false; }
             w['technologies']=['Docker']
             with self.assertRaisesRegex(flow.Blocked,'no matching adopted technology'):
                 flow.obligations_work(wp,w)
+
+    def test_catalogue_selected_profile_drives_obligations_inspection_and_freshness(self):
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td);repo=root/'app';self.write_api(repo)
+            process,pi,tce=self.confirmed_sources(root)
+            binding=self.binding(root);obs=root/'obligations.json'
+            w=self.work(root,process,pi,tce,binding,obs)
+            wp=root/'Work.json';catalogue=root/'routing.json'
+            profile=root/'typecheck.json'
+            profile.write_text(json.dumps({'schema':'cat-project-typecheck/v1','repository':'app','projects':[{'config':'tsconfig.json','compiler':'tsc'}]}),encoding='utf-8')
+            config=json.loads(flow.CATALOG.read_text(encoding='utf-8'))
+            row=config['implementation_profiles'].pop('technology_constraints')
+            config['implementation_profiles']['fixture_typecheck']=row
+            catalogue.write_text(json.dumps(config),encoding='utf-8')
+            w['compilation']['fixture_typecheck']=profile.name
+            w['technologies']=['TypeScript','UnknownTool']
+            wp.write_bytes(flow.json_bytes(w))
+            with patch.object(flow,'CATALOG',catalogue):
+                self.assertEqual(flow.declared_constraint_technologies(wp,w,w['compilation']),{'TypeScript'})
+                self.assertEqual(flow.obligations_work(wp,w)['status'],'passed')
+                actual=flow.technology_conformance(wp,w,w['compilation'])
+                self.assertTrue(any(x.get('constraint_contract')=='cat-project-typecheck/v1' for x in actual['results']))
+                self.assertEqual(flow.compile_work(wp,w,'model',False)['status'],'passed')
+                self.assertIn('fixture_typecheck',flow.conformance_input_hashes(wp,w,'implementation-conformance'))
+                w['technologies']=['UnknownTool']
+                with self.assertRaisesRegex(flow.Blocked,'no matching adopted technology'):
+                    flow.technology_conformance(wp,w,w['compilation'])
 
     def test_obligation_generator_derives_all_categories_and_starts_not_run(self):
         with tempfile.TemporaryDirectory() as td:

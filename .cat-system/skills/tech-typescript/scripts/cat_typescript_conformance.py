@@ -446,6 +446,33 @@ def inspect(repo, binding_path, process_path, pi_path, pi_extras=()):
     }
 
 
+def inspect_work(wpath, work, repo, binding_path, *, repository, technologies, sources):
+    # Preserve the existing inspector and its independent CLI boundary.
+    from catlib.common import require as work_require
+    binding=json.loads(Path(binding_path).read_text(encoding='utf-8'))
+    work_require(binding.get('schema')=='cat-typescript-conformance-binding/v1',
+            'wrong TypeScript conformance binding schema')
+    if binding.get('capability_analysis')=='typed-data-functions/v1':
+        work_require(set(binding.get('source_globs',[])) <= set(repository.get('production_paths',[])),
+                'typed data proof requires explicit Work production paths')
+    pis=sources['pis']
+    argv=[sys.executable,str(Path(__file__).resolve()),'--repo',str(repo),
+          '--binding',str(binding_path),'--process',sources['process'],'--pi',pis[0]]
+    for pi in pis[1:]:
+        argv+=['--pi-extra',pi]
+    p=subprocess.run(argv,cwd=PACKAGE,text=True,capture_output=True,timeout=60,check=False)
+    payload=None
+    raw=(p.stdout or p.stderr).strip()
+    if raw:
+        try:
+            payload=json.loads(raw)
+        except ValueError:
+            payload={'status':'inconclusive','error':raw[-1600:]}
+    if not isinstance(payload,dict):
+        payload={'status':'inconclusive','error':'technology inspector produced no structured result'}
+    return [{'technology':'TypeScript',**payload}]
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument('--repo', required=True)
