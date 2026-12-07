@@ -82,7 +82,7 @@ Issueの意味的Task/Work分解は`cycle-scope-divider`が行う。graphのcycl
 
 ### refactor
 
-`ref-scoper`が保存意味と変更範囲を決め、production変更前に`refactor-baseline`を実測する。`ref-refactor`のwrite guard開始時にbaseline evidenceと現在source contextを再照合し、staleなら起動を拒否する。`ref-refactor`はproduction sourceだけを書ける。testsと仕様は固定し、behavior change要求は別flowへ返す。
+`ref-scoper`が保存意味と変更範囲を決め、production変更前に`refactor-baseline`を実測する。`ref-refactor`のwrite guard開始時にbaseline evidenceと現在source contextを再照合し、staleなら起動を拒否する。共通Check鮮度検査を再利用し、Work/実行Check・入力/出力・named JUnit reportの同一性を確認する。`ref-refactor`はproduction sourceだけを書ける。testsと仕様は固定し、behavior change要求は別flowへ返す。
 
 ## GateとReviewer
 
@@ -103,6 +103,8 @@ CI / merge / deployの状態はproviderから再取得する。AIが「成功し
 ## Handoff / context
 
 Agent切替時は全資料を毎回再読させない。`handoff`が少なくともWork/scope ID、flow/stage、normative ref + revision/hash、current Queue item、permissions、unresolved decision、必要なevidence ref、stale/changed input、next permitted actionを返す。
+
+仕様Gateの鮮度は当該Workの決定・Process scope・規範Source/Modelの実pathとhash・関連policy・runtime版に拘束する。採用テスト技術、Binding/Queue/生成テスト宛先、実装write scopeや実行Checkだけの変更では再閉包を要求しない。最終implementation-conformanceは前段の独立Gate receiptも入力とし、その変更・失効で総合証拠を失効させる。
 
 hash/revisionが不変なら同一実行内の全文再取得を必須にしない。外部正本の最新性が境界条件ならprovider metadataを再取得し、変更時だけ本文を更新する。
 

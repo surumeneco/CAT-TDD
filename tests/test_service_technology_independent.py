@@ -53,6 +53,20 @@ class IndependentRuntimeEvidence(unittest.TestCase):
             run(repo,wp,w)
             self.assertEqual(inspect(repo,wp,w)['Node']['status'],'inconclusive') # actual wrong version
 
+    def test_same_work_alias_preserves_real_node_receipt_identity(self):
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td).resolve()
+            repo,wp,w,b=setup(root,['Node'],{'engine_package':'package.json'})
+            (root/'alias').mkdir()
+            alias=root/'alias'/'..'/wp.name
+            receipt=run(repo,wp,w)
+            self.assertEqual(inspect(repo,alias,w)['Node']['status'],'passed')
+            path=Path(receipt['evidence'])
+            payload=json.loads(path.read_bytes())
+            payload['argv'][3]='--test-reporter-destination=wrong.xml'
+            path.write_bytes(json_bytes(payload))
+            self.assertEqual(inspect(repo,alias,w)['Node']['status'],'inconclusive')
+
     def test_adopted_node_pass_does_not_cover_unobserved_pg_nest(self):
         with tempfile.TemporaryDirectory() as td:
             repo,wp,w,b=setup(Path(td),['Node','NestJS','PostgreSQL'],{'engine_package':'package.json'})
