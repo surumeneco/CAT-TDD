@@ -47,7 +47,7 @@ class ProvenRuleSuiteSyncTests(unittest.TestCase):
                 a=sync.render_suite(root/'Work.json',{},'tests/generated/')
                 b=sync.render_suite(root/'Work.json',{},'tests/generated/')
             self.assertEqual(a,b)
-            desired,rendered,inputs=a
+            desired,rendered,inputs,report_ids=a
             self.assertEqual(len(desired),2)
             self.assertEqual(len(rendered),2)
             self.assertEqual(len(inputs['source_sha256']),64)
@@ -95,7 +95,7 @@ class ProvenRuleSuiteSyncTests(unittest.TestCase):
                 json.dumps(compiler.selection_vectors(model),ensure_ascii=False,sort_keys=True),
                 encoding='utf-8')
             with patch.object(sync,'source_paths',return_value=(paths,tces,None)):
-                desired,rendered,inputs=sync.render_suite(root/'Work.json',{},'tests/generated/')
+                desired,rendered,inputs,report_ids=sync.render_suite(root/'Work.json',{},'tests/generated/')
             self.assertEqual(len(desired),2)
             self.assertEqual(len(rendered),2)
             pi2.write_text(pi2.read_text(encoding='utf-8')+'\n',encoding='utf-8')

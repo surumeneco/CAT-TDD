@@ -61,9 +61,12 @@ class ConfirmedSyncIntegration(unittest.TestCase):
                                 "allow_draft": False},
             }
 
+            _, renderer, _ = compiler.resolve_test_renderer(root / 'binding.json', technologies=work['technologies'])
+            report_ids = {case['id']: renderer.suite_report_id(model, binding, case['id']) for case in vectors['cases']}
             suite_xml = "<testsuite>" + "".join(
-                '<testcase name="' + case["id"] + '"/>'
-                for case in vectors["cases"]) + "</testsuite>"
+                ('<testcase classname="' + target.split('#',1)[0] + '" name="' + target.split('#',1)[1] + '"/>'
+                 if '#' in target else '<testcase name="' + target + '"/>')
+                for target in report_ids.values()) + "</testsuite>"
             command = ("from pathlib import Path;import sys;"
                        "Path(sys.argv[1]).write_text(" + repr(suite_xml) + ")")
             work["repositories"] = [{"name": "app", "path": str(root),
@@ -72,7 +75,7 @@ class ConfirmedSyncIntegration(unittest.TestCase):
                 "id": "suite", "stage": "suite-run", "runner": "junit",
                 "cwd": "@repo:app",
                 "argv": [sys.executable, "-c", command, "{report}"],
-                "test_ids": [case["id"] for case in vectors["cases"]]}]
+                "test_ids": list(report_ids.values())}]
             workpath = root / "Work.json"
             workpath.write_text(json.dumps(work), encoding="utf-8")
             self.assertEqual(cat_flow.validate(work), [])
@@ -106,9 +109,16 @@ class ConfirmedSyncIntegration(unittest.TestCase):
             execution = json.loads((root / ".cat-flow/evidence/test-suite-execution.json").read_text())
             self.assertEqual(execution["test_execution"]["status"], "test-execution-passed")
             self.assertEqual(cat_flow.status_work(workpath, work)["checks"]["suite"]["status"], "passed")
-            self.assertEqual(
-                set(execution["test_execution"]["observed_targets"]),
-                {case["id"] for case in vectors["cases"]})
+            self.assertEqual(execution['vector_report_ids'],report_ids)
+            self.assertEqual(set(execution['test_execution']['observed_targets']),set(report_ids.values()))
+            # A stale/forged summary must not override the actual named receipt.
+            report_path = root / ".cat-flow/evidence/test-suite-execution.json"
+            altered = json.loads(report_path.read_bytes())
+            altered['test_execution']['status']='test-execution-failed'
+            report_path.write_text(json.dumps(altered),encoding='utf-8')
+            self.assertEqual(sync_main(["report", *args]),2)
+            report_path.write_text(json.dumps(execution),encoding='utf-8')
+            self.assertEqual(sync_main(["report", *args]),0)
             # For the CI-only real Vitest smoke, export the already verified test
             # sources into a disposable project after the canonical gates pass.
             if framework == "vitest" and os.environ.get("CAT_SYNC_VITEST_SMOKE_DIR"):
