@@ -86,7 +86,10 @@ class TestTechnologyTests(unittest.TestCase):
             app=root/'app';app.mkdir()
             browser=root/'browser';browser.mkdir()
             (browser/'node_modules').symlink_to(Path(modules).resolve(),target_is_directory=True)
-            (browser/'.gitignore').write_text('node_modules/\n',encoding='utf-8')
+            # Git treats a directory symlink as a file, so the slash-suffixed
+            # ignore pattern would incorrectly track the external toolchain.
+            (browser/'.gitignore').write_text('node_modules\n',encoding='utf-8')
+            shutil.copyfile(Path(modules).resolve().parent/'package-lock.json',browser/'package-lock.json')
             script=browser/'browser.mjs'
             script.write_text("""import test from 'node:test';
 import assert from 'node:assert/strict';
