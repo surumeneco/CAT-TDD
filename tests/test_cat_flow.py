@@ -59,6 +59,70 @@ class CatFlowTest(unittest.TestCase):
         self.work['flow'] = 'refactor'
         self.assertEqual(flow.route(self.work, 'refactor-scope')['executor']['id'], 'ref-scoper')
 
+    def test_handoff_contains_current_route_skills_and_no_blocked_action(self):
+        self.work['flow']='spec-implementation'
+        self.work['technologies']=['JUnit','UnknownTool']
+        self.save()
+        expected=flow.route(self.work,'tests')
+        out=flow.handoff_work(self.workpath,self.work,'tests')
+        self.assertEqual(out['route_status'],'ready')
+        self.assertEqual(out['skills'],expected['skills'])
+        self.assertIn('tech-junit',out['skills'])
+        self.assertNotIn('tech-vitest',out['skills'])
+        self.assertEqual(out['unknown_technologies'],['UnknownTool'])
+        self.assertEqual(out['next_permitted_action'],expected['executor'])
+        self.assertIsNone(out['guard'])
+        self.work['flow']='issue-work'
+        self.save()
+        out=flow.handoff_work(self.workpath,self.work,'tests')
+        self.assertEqual(out['route_status'],'blocked')
+        self.assertIsNone(out['next_permitted_action'])
+        self.assertIsNone(out['guard'])
+        # Exercise the actual CLI rather than interpreting blocked JSON as success.
+        p=subprocess.run([sys.executable,str(flow.ROOT/'scripts/cat_flow.py'),
+                          'handoff','--work',str(self.workpath),'--stage','tests'],
+                         text=True,capture_output=True)
+        self.assertEqual(p.returncode,2,p.stderr)
+        self.assertIsNone(json.loads(p.stdout)['next_permitted_action'])
+
+    def test_handoff_preserves_observed_git_worktree_identity(self):
+        root=self.workpath.parent.resolve()
+        def git(path,*args):
+            return subprocess.check_output(['git','-C',str(path),*args],text=True).strip()
+        repos=[]
+        expected={}
+        for name in ('one','two'):
+            origin=root/'Room0'/name
+            origin.mkdir(parents=True)
+            git(origin,'init','-q')
+            git(origin,'config','user.name','CAT test')
+            git(origin,'config','user.email','cat@example.invalid')
+            (origin/'source.txt').write_text(name,encoding='utf-8')
+            git(origin,'add','source.txt')
+            git(origin,'commit','-qm','base')
+            target=root/'Room3'/name
+            target.parent.mkdir(exist_ok=True)
+            branch='work-'+name
+            git(origin,'worktree','add','-qb',branch,str(target))
+            repos.append({'name':name,'path':str(target),'allowed_paths':['source.txt']})
+            expected[name]=(str(target.resolve()),branch,git(target,'rev-parse','HEAD'))
+        unavailable=root/'Room3'/'unavailable'
+        unavailable.mkdir()
+        repos.append({'name':'unavailable','path':str(unavailable),'allowed_paths':[]})
+        self.work.update(flow='spec-implementation',repositories=repos)
+        self.save()
+        out=flow.handoff_work(self.workpath,self.work,'tests')
+        by_name={item['name']:item for item in out['git']}
+        for name,(path,branch,head) in expected.items():
+            with self.subTest(name=name):
+                item=by_name[name]
+                self.assertEqual(item['status'],'passed')
+                self.assertEqual((item['path'],item['branch'],item['head']),(path,branch,head))
+                self.assertEqual(git(Path(item['path']),'rev-parse','HEAD'),head)
+        self.assertEqual(by_name['unavailable']['status'],'not-run')
+        self.assertNotIn('head',by_name['unavailable'])
+        self.assertNotIn('branch',by_name['unavailable'])
+
     def test_routing_flattens_multi_skill_technology(self):
         self.work['flow']='spec-implementation'
         self.work['technologies']=['Docker']
