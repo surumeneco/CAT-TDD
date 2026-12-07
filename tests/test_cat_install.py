@@ -144,6 +144,22 @@ class InstallTest(unittest.TestCase):
         self.assertEqual(selected.returncode, 0, selected.stderr)
         self.assertTrue((self.project/'.agents/skills/tech-vitest/SKILL.md').is_file())
 
+    def test_installed_skill_scripts_use_canonical_runtime_in_all_harnesses(self):
+        self.work['technologies']=['TypeScript']
+        with mock.patch.object(installer,'work_file',return_value=(self.workpath,self.work)),mock.patch('sys.stdout',new_callable=io.StringIO):
+            self.assertEqual(installer.main(['--project-root',str(self.project),'--work',str(self.workpath),'--apply']),0)
+        scripts=('cat-specification-gate/scripts/cat_artifact_lint.py',
+                 'tech-typescript/scripts/cat_typescript_conformance.py')
+        for root in ('.cat-system','.github','.agents','.claude'):
+            for script in scripts:
+                with self.subTest(root=root,script=script):
+                    path=self.project/root/'skills'/script
+                    self.assertTrue(path.is_file())
+                    result=subprocess.run([sys.executable,str(path),'--help'],
+                                          cwd=self.project,text=True,capture_output=True)
+                    self.assertEqual(result.returncode,0,result.stderr)
+                    self.assertIn('usage:',result.stdout)
+
     def test_copilot_only_installs_shared_contract(self):
         agents, skills, extension = self.selected()
         rows = installer.plan(self.project, agents, skills, False, extension, 'copilot')

@@ -21,7 +21,7 @@ TestModelをcurrent confirmed sourceから完全再生成し、一致、source h
 
 `cat_flow.py obligations`でconfirmed assembled specificationから検査obligation骨格を決定論的に生成できる。生成時点は`not-run`であり、実測証拠によってのみ状態を進める。
 
-`cat-implementation-obligations/v1`でInterface / Capability / Domain / implementation-constraintを独立obligationとして集約する。TCEの振る舞い・許容結果は生成テストの正規選択全件とGreen receiptの `tce_test_evidence` で独立判定し、実装適合義務に重複生成しない。各obligationは`source_ref`と検証`method`を持ち、passed/failedはevidence、not-run/inconclusiveはreasonを持つ。Green/CIをGate代替にしない。Technology Skillが決定論的Inspectorを提供する場合は同Gateから直接使用する。TypeScriptでは公開exportとPI operation、既知の外部能力使用とObservation/Actionを照合し、仕様外Interface/能力をblockedにする。
+`cat-implementation-obligations/v1`でInterface / Capability / Domain / implementation-constraintを独立obligationとして集約する。TCEの振る舞い・許容結果は生成テストの正規選択全件とGreen receiptの `tce_test_evidence` で独立判定し、実装適合義務に重複生成しない。各obligationは`source_ref`と検証`method`を持ち、passed/failedはevidence、not-run/inconclusiveはreasonを持つ。Green/CIをGate代替にしない。Technology Skillが決定論的Inspectorを提供する場合は同Gateから直接使用する。TypeScriptではexport/API名は診断候補に限り、実InterfaceやObservation/Actionへの個別coverageまたは規範違反の証拠にしない。実境界・意味対応の証拠が未成立ならinconclusiveとする。限定能力閉集合の検査範囲は `tech-typescript/SKILL.md` の契約を参照する。
 
 Validator結果は`.cat-flow/conformance/`のScript所有証拠へ保存し、Work本文の`passed`だけではGateを成立させない。Reviewerは対象Artifactを修正せず、deterministic verdictが`inconclusive`の場合だけ独立Review evidenceで閉じる。failed / blocked / stale / not-runをpassへ上書きしない。CommonRule / DomainSpecが宣言されているのにdeterministic mapping / verifierが無い場合はnormative pathをblockedにする。
 
