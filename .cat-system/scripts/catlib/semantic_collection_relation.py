@@ -7,7 +7,7 @@ in the symbolic proof. No external observation or business predicate is guessed.
 """
 from __future__ import annotations
 import json
-from catlib import semantic_types as typed, semantic_structural_copy as copy_relation
+from catlib import semantic_types as typed, semantic_structural_copy as copy_relation, semantic_subtyping
 
 TOKEN='@cat:collection-relation/v1'
 PREFIX='collection-relation '
@@ -25,21 +25,28 @@ def operator_domain(expr,fields):
     try:
         op=expr['op'];args=expr['args']
         if op not in OPERATORS or set(expr)!={'op','args'} or len(args)!=3:return None
-        if set(args[0])!={'ref'} or any(set(x)!={'literal'} for x in args[1:]):return None
+        if set(args[0])!={'ref'} or set(args[1])!={'literal'}:return None
+        if set(args[2])!={'literal'} and not (op=='filter-by' and set(args[2])=={'ref'}):return None
         f=fields[args[0]['ref']]
         if f['role'] not in ('input','state') or not copy_relation._supported_value(f['domain']):return None
         collection=_unwrap(f['domain'])
         if collection['type'] not in ('sequence','set') or (op=='stable-sort-by' and collection['type']!='sequence'):return None
         record=_unwrap(collection['element'])
         if record['type']!='record' or not record.get('resolved'):return None
-        key=args[1]['literal'];value=args[2]['literal']
+        key=args[1]['literal'];selector=args[2]
         if type(key) is not str:return None
         members=[m for m in record['fields'] if m['id']==key and m['presence']=='required']
         if len(members)!=1:return None
         domain=_unwrap(members[0]['domain'])
         if op=='filter-by':
-            if domain['type'] not in ('boolean','integer','string','enum','null') or not typed.contains(domain,value):return None
-        elif domain['type']!='integer' or value not in ('asc','desc'):return None
+            if domain['type'] not in ('boolean','integer','string','enum','null'):return None
+            if 'literal' in selector:
+                if not typed.contains(domain,selector['literal']):return None
+            else:
+                comparison=fields[selector['ref']]
+                if (comparison['role'] not in ('input','state') or not copy_relation._supported(comparison['domain'])
+                        or semantic_subtyping.subset(comparison['domain'],members[0]['domain']) is not True):return None
+        elif domain['type']!='integer' or selector['literal'] not in ('asc','desc'):return None
         return f['domain']
     except (KeyError,TypeError,ValueError,AttributeError):return None
 
@@ -71,8 +78,16 @@ def resolve(scope,fields,pi_docs,invariants=()):
         same_scope={**spec,'relation':f'after.{target} == {source}'}
         bound=copy_relation.resolve(copy_relation.PREFIX+json.dumps(same_scope),fields,pi_docs,invariants)
         if bound is None or bound[1]!={target:source}:return None
+        selector=expression['args'][2]
+        if 'ref' in selector:
+            comparison=fields[selector['ref']]
+            if comparison['role']=='input':
+                if comparison.get('source_pi')!=spec['pi']:return None
+                pi=next(pi for _,fm,pi in pi_docs if fm['id']==spec['pi'])
+                overrides=[x['presence'] for x in pi.get('operation_presence',[]) if x['operation']==spec['operation'] and x['field']==selector['ref']]
+                if len(overrides)>1 or (overrides[0] if overrides else comparison.get('presence','required'))!='required':return None
         return bound[0],target,expression
-    except (Blocked,ValueError,TypeError,KeyError,AttributeError):return None
+    except (Blocked,ValueError,TypeError,KeyError,AttributeError,StopIteration):return None
 
 
 def prove(scope,fields,pi_docs,rules,checks,invariants=()):
@@ -109,11 +124,12 @@ def verify(scope,fields,pi_docs,tces,checks,rejected,invariants=()):
     return True
 
 
-def example(domain,expr):
+def example(domain,expr,fields=None,selection=None):
     """Discriminating finite test witness; never the proof of all lengths."""
     from copy import deepcopy
     collection=_unwrap(domain);element=collection['element'];record=_unwrap(element)
-    key=expr['args'][1]['literal'];value=expr['args'][2]['literal']
+    key=expr['args'][1]['literal'];selector=expr['args'][2]
+    value=selector['literal'] if 'literal' in selector else (selection[0] if selection is not None else copy_relation._example(fields[selector['ref']]['domain'],0))
     a,b=copy_relation._example(element,0),copy_relation._example(element,1)
     if expr['op']=='filter-by':
         # Include a selected row, a contrasting row when possible, and a
@@ -137,3 +153,53 @@ def example(domain,expr):
         items=unique
     if not typed.contains(domain,items):raise ValueError('invalid collection witness')
     return items
+
+
+def dynamic_expressions(model,rule,fields):
+    """Only proved direct dynamic filters in the unconditional, unconstrained cut.
+
+    A selected test case is not a proof. Other guards/constraints retain the
+    existing selection path; they are not overridden by synthesized cases.
+    """
+    if (rule['when']!={'literal':True} or model.get('coverage_requirement')!='closed'
+            or model.get('coverage_checks',{}).get(rule['trigger'],{}).get('result')!='proved'
+            or model.get('pi_constraints') or model.get('pi_constraint_scopes')
+            or model.get('state_invariants') or model.get('intrinsic_rule_proofs') and any(
+                p.get('requirement')!='@cat:collection-relation/v1' for p in model['intrinsic_rule_proofs'])
+            or any(f['role']=='observation' for f in fields.values())):
+        return []
+    result=[]
+    for n,outcome in enumerate(rule['allowed'],1):
+        for i,write in enumerate(outcome['write'],1):
+            expr=write['expr'];target=write['target']
+            if (expr.get('op')!='filter-by' or operator_domain(expr,fields) is None
+                    or 'ref' not in expr['args'][2]):continue
+            check=model.get('effect_checks',{}).get(f"{rule['source_artifact']}#{rule['id']}:{n}:{i}:{target}",{})
+            if check.get('result')=='proved' and expr not in result:result.append(expr)
+    return result
+
+
+def contrast_values(domain,expr,fields):
+    """Bounded test inputs covering distinct selections and collection shapes."""
+    from copy import deepcopy
+    key=expr['args'][1]['literal'];selector=expr['args'][2]['ref']
+    d=fields[selector]['domain'];values=[]
+    for i in (0,1):
+        v=copy_relation._example(d,i)
+        if typed.contains(d,v) and not any(typed.same(v,x) for x in values):values.append(v)
+    if not values:return []
+    first=values[0];items=example(domain,expr,fields,[first])
+    if len(values)>1:
+        # Include a member for the second actual selector even when its
+        # narrower Domain differs from the member Domain's own examples.
+        row=copy_relation._example(_unwrap(domain)['element'],1);row[key]=values[1]
+        if not any(typed.same(x[key],values[1]) for x in items):
+            items.append(row)
+    full=[deepcopy(x) for x in items if typed.same(x[key],first)]
+    none=[deepcopy(x) for x in items if not typed.same(x[key],first)]
+    pairs=[(items,v) for v in values]+[([],first),(full,first)]
+    if none:pairs.append((none,first))
+    result=[]
+    for rows,v in pairs:
+        if typed.contains(domain,rows) and not any(typed.same(rows,r) and typed.same(v,k) for r,k in result):result.append((rows,v))
+    return result

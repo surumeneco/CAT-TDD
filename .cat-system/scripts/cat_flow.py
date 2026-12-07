@@ -18,9 +18,8 @@ import xml.etree.ElementTree as ET
 from pathlib import Path, PurePath
 
 from catlib.common import Blocked, json_bytes, read_json, require, sha
-from catlib import semantic_rules
 from catlib.markdown import parse_frontmatter
-from catlib.work import ALL_GATES, CONFORMANCE_GATES, EXTERNAL_GATES, ID, STAGES, read_work_markdown, render_work_markdown, validate, work_file
+from catlib.work import RETIRED_EFFECT_FIELDS, ALL_GATES, CONFORMANCE_GATES, EXTERNAL_GATES, ID, STAGES, read_work_markdown, render_work_markdown, validate, work_file
 import cat_queue
 import cat_project_typecheck as project_typecheck
 import cat_test_technology as test_technology
@@ -28,12 +27,8 @@ import cat_node_service_technology as node_service_technology
 import cat_queue_evidence as queue_evidence
 import cat_scope_order
 import cat_implementation_obligations as obligation_runtime
-import cat_verifier_contracts as verifier_runtime
 import cat_model_conformance as source_model_runtime
 import cat_process_composition as composition_runtime
-import cat_effect_trace_correlation as effect_correlation_runtime
-import cat_external_effect_receipts as effect_receipts_runtime
-import cat_runtime_boundary as runtime_boundary
 
 ROOT = Path(__file__).resolve().parent.parent
 CATALOG = ROOT / 'config' / 'routing.json'
@@ -398,9 +393,12 @@ def technology_conformance(wpath, w, conf):
             if not isinstance(payload, dict):
                 payload = {'status': 'inconclusive', 'error': 'technology inspector produced no structured result'}
             results.append({'technology': 'TypeScript', **payload})
-    if conf.get('runtime_constraints') and len(w['repositories'])==1:
+    if conf.get('runtime_constraints') and technologies.intersection(node_service_technology.TECHNOLOGIES):
         runtime_binding=Path(compilation_path(wpath,w,conf,'runtime_constraints',True)).resolve()
-        results.extend(node_service_technology.inspect(wpath,w,resolve_dir(wpath,w,'@repo:'+w['repositories'][0]['name']),runtime_binding))
+        binding=read_json(runtime_binding)
+        repo_name=binding.get('repository')
+        require(any(r['name']==repo_name for r in w['repositories']), 'service technology binding repository not declared')
+        results.extend(node_service_technology.inspect(wpath,w,resolve_dir(wpath,w,'@repo:'+repo_name),runtime_binding))
     # A passing Inspector for one technology does not cover other declared
     # technologies. In particular, JUnit runs tests but is not itself an
     # implementation Inspector; a successful TypeScript check cannot cover it.
@@ -432,12 +430,6 @@ def conformance_context_sha(w):
     return sha(json_bytes(payload))
 
 
-def _runtime_boundary_repositories(wpath,w):
-    return {repo['name']:{'root':resolve_dir(wpath,w,'@repo:'+repo['name']),
-                          'production_paths':repo.get('production_paths',[]),
-                          'test_paths':repo.get('test_paths',[])} for repo in w['repositories']}
-
-
 def conformance_input_hashes(wpath, w, kind):
     conf = w.get('compilation') or {}
     keys = ['process', 'pi', 'domain_rule']
@@ -449,16 +441,8 @@ def conformance_input_hashes(wpath, w, kind):
             keys.append('conformance_binding')
         if conf.get('technology_constraints'):
             keys.append('technology_constraints')
-        if conf.get('runtime_constraints'):
+        if conf.get('runtime_constraints') and set(w.get('technologies',[])).intersection(node_service_technology.TECHNOLOGIES):
             keys.append('runtime_constraints')
-        if conf.get('runtime_boundary_binding'):
-            keys.append('runtime_boundary_binding')
-        keys.extend(key for key in ('effect_trace','effect_packet','effect_driver')
-                    if conf.get(key))
-    # Runtime rule verification must be invalidated when its registered
-    # runner/fixture/assertion identities change, even if the Work is unchanged.
-    if kind in ('process-closure','implementation-conformance') and conf.get('verifier_registry'):
-        keys.append('verifier_registry')
     if kind=='process-closure' and conf.get('composition_binding'):
         keys.append('composition_binding')
     result = {}
@@ -474,29 +458,15 @@ def conformance_input_hashes(wpath, w, kind):
     for index, raw in enumerate(compilation_tce_paths(wpath, w, conf, True), 1):
         path = Path(raw)
         result['tce:' + str(index)] = {'path': str(path), 'sha256': sha(path.read_bytes())}
-    if kind=='implementation-conformance' and conf.get('runtime_boundary_binding'):
-        try:
-            deps=runtime_boundary.input_hashes(result['runtime_boundary_binding']['path'],
-                    _runtime_boundary_repositories(wpath,w))
-        except (ValueError, OSError, KeyError, TypeError, subprocess.TimeoutExpired) as exc:
-            raise Blocked('runtime boundary dependencies invalid: '+str(exc)) from exc
-        result.update({'runtime-boundary:'+k:v for k,v in deps.items()})
-    if kind=='implementation-conformance' and conf.get('effect_packet'):
-        packet_path=Path(compilation_path(wpath,w,conf,'effect_packet',True))
-        packet=read_json(packet_path)
-        observations=packet.get('observations')
-        require(isinstance(observations,list),'Effect packet observations required')
-        for index,receipt in enumerate(observations,1):
-            require(isinstance(receipt,dict),'Effect receipt must be an object')
-            if receipt.get('reported_status')=='not-observed':
-                continue
-            try:
-                path=effect_receipts_runtime._local(packet_path.parent,
-                                                    receipt.get('observation_file'))
-            except (effect_receipts_runtime.ReceiptError,ValueError,OSError) as exc:
-                raise Blocked('Effect observation input invalid: '+str(exc)) from exc
-            result['effect_observation:'+str(index)]={'path':str(path),
-                                                     'sha256':sha(path.read_bytes())}
+    if kind=='implementation-conformance' and conf.get('runtime_constraints') and set(w.get('technologies',[])).intersection(node_service_technology.TECHNOLOGIES):
+        binding=read_json(Path(compilation_path(wpath,w,conf,'runtime_constraints',True)))
+        check=next((c for c in w.get('checks',[]) if c['id']==binding.get('check') and c['stage']=='implementation-conformance'),None)
+        if check:
+            for role,relative in (('receipt','evidence/'+check['id']+'.json'),('report','reports/'+check['id']+'.xml')):
+                path=wpath.parent/'.cat-flow'/relative
+                if path.is_file():
+                    require(not path.is_symlink() and path.resolve().is_relative_to((wpath.parent/'.cat-flow').resolve()),'runtime check evidence must be regular and in the script-owned root')
+                    result['runtime-check:'+role]={'path':str(path.resolve()),'sha256':sha(path.read_bytes())}
     if kind=='implementation-conformance' and conf.get('queue'):
         queue_file=Path(compilation_path(wpath,w,conf,'queue',True))
         queue_data=read_json(queue_file)
@@ -513,7 +483,7 @@ def conformance_input_hashes(wpath, w, kind):
             result['green:'+item['id']]={'path':str(evidence.resolve()),
                                          'sha256':sha(evidence.read_bytes())}
     if kind=='process-closure':
-        for key in ('verifier_registry','composition_binding'):
+        for key in ('composition_binding',):
             if conf.get(key):
                 path=Path(compilation_path(wpath,w,conf,key,True))
                 result[key]={'path':str(path),'sha256':sha(path.read_bytes())}
@@ -529,31 +499,6 @@ def conformance_input_hashes(wpath, w, kind):
             entry={**conf,'model':rel}
             path=Path(compilation_path(wpath,w,entry,'model',True))
             result['composition_model:'+str(i)]={'path':str(path),'sha256':sha(path.read_bytes())}
-    if kind in ('process-closure','implementation-conformance') and conf.get('verifier_registry'):
-        registry_path=Path(compilation_path(wpath,w,conf,'verifier_registry',True))
-        registry=read_json(registry_path)
-        deferred=set()
-        if kind=='process-closure' and len(w['scope']['process_ids'])==1:
-            # Source, not submitted Model labels, determines which verifier
-            # dependencies belong to this Gate. Keep the registry itself bound.
-            paths=compilation_paths(wpath,w,conf,'common_rules','common_rule',True)+compilation_paths(wpath,w,conf,'domain_specs','domain_spec',True)
-            try:
-                process=Path(compilation_path(wpath,w,conf,'process',True))
-                docs=semantic_rules.load_many(paths,parse_frontmatter(process)['process'],False)
-            except (ValueError,OSError,KeyError):
-                # An invalid Source never earns an exemption from hashing.
-                docs=[]
-            deferred={r['id'] for doc in docs for r in doc['rules']
-                      if r.get('responsibility')==semantic_rules.DOMAIN_RESPONSIBILITY}
-        for i,entry in enumerate(registry.get('entries',[]),1):
-            if entry.get('rule_id') in deferred:continue
-            for label in ('fixture','runner'):
-                if not entry.get(label):continue
-                try:dep=verifier_runtime.resolve(registry_path.parent,entry[label]['path'])
-                except (verifier_runtime.VerifierError,KeyError,OSError) as exc:
-                    raise Blocked('invalid verifier dependency: '+str(exc)) from exc
-                result['verifier:'+str(i)+':'+label]={'path':str(dep),
-                                                       'sha256':sha(dep.read_bytes())}
     return result
 
 
@@ -614,21 +559,16 @@ def record_conformance_evidence(wpath, w, kind, result):
         'verdict': result['status'],
         'reason': result.get('reason', ''),
         'supporting_evidence': supporting,
-        'verifier_evidence':result.get('verifier_evidence'),
         'source_model_evidence':result.get('source_model_evidence'),
         **({'unverified_domain_rule_ids':result['unverified_domain_rule_ids']}
            if result.get('unverified_domain_rule_ids') else {}),
         'composition_evidence':result.get('composition_evidence'),
-        'effect_correlation_evidence':result.get('effect_correlation_evidence'),
     }
     if kind == 'implementation-conformance':
         payload['repo_state_sha256'] = _implementation_repository_fingerprint(wpath, w)
         payload['technology_results'] = result.get('technology_results', [])
         if 'tce_test_evidence' in result:
             payload['tce_test_evidence']=result['tce_test_evidence']
-        if result.get('runtime_boundary_evidence'):
-            path=Path(result['runtime_boundary_evidence'])
-            payload['runtime_boundary_evidence']={'path':str(path),'sha256':sha(path.read_bytes())}
     path = runtime / (kind + '.json')
     path.write_bytes(json_bytes(payload))
     output = dict(result)
@@ -649,8 +589,8 @@ def conformance_evidence_status(wpath, w, kind):
             return {'status': 'stale', 'evidence': str(path), 'reason': 'conformance context changed'}
         if e.get('runtime_sha256') != conformance_runtime_fingerprint():
             return {'status': 'stale', 'evidence': str(path), 'reason': 'CAT Gate runtime code/routing changed'}
-        # A recorded subset is not sufficient: deleting the TCE, verifier
-        # runner or fixture entries must not preserve an old 'passed' verdict.
+        # A recorded subset is not sufficient: deleting the TCE
+        # or any other required inputs must not preserve an old 'passed' verdict.
         # Reconstruct the entire dependency set from the current Work and
         # require both its members and every byte digest to match exactly.
         stored_inputs=e.get('input_sha256')
@@ -665,61 +605,30 @@ def conformance_evidence_status(wpath, w, kind):
         if stored_inputs != current_inputs:
             return {'status': 'stale', 'evidence': str(path),
                     'reason': 'conformance input inventory changed'}
+        if e.get('verifier_evidence') is not None:
+            return {'status':'stale','evidence':str(path),'reason':'retired fixture diagnostic attachment requires regeneration'}
         if kind == 'implementation-conformance':
             if e.get('repo_state_sha256') != _implementation_repository_fingerprint(wpath, w):
                 return {'status': 'stale', 'evidence': str(path), 'reason': 'implementation repository state changed'}
-            if e.get('runtime_boundary_evidence'):
-                obs=wpath.parent/'.cat-flow'/'cache'/'implementation-runtime-boundary.json'
-                if not obs.is_file() or obs.is_symlink() or e['runtime_boundary_evidence']!={'path':str(obs),'sha256':sha(obs.read_bytes())}:
-                    return {'status':'stale','evidence':str(path),'reason':'runtime boundary observation changed'}
-            elif (w.get('compilation') or {}).get('runtime_boundary_binding') and e.get('verdict')=='passed':
-                return {'status':'stale','evidence':str(path),'reason':'runtime boundary observation missing'}
+            if e.get('effect_correlation_evidence') is not None:
+                return {'status':'stale','evidence':str(path),'reason':'retired Effect diagnostic attachment requires regeneration'}
+            if 'runtime_boundary_evidence' in e:
+                return {'status':'stale','evidence':str(path),'reason':'retired runtime boundary evidence requires regeneration'}
         return {'status': e.get('verdict', 'inconclusive'), 'evidence': str(path), 'reason': e.get('reason', '')}
     except (OSError, KeyError, Blocked):
         return {'status': 'stale', 'evidence': str(path), 'reason': 'conformance evidence cannot be revalidated'}
 
 
 
-def implementation_effect_preflight(wpath,w,conf):
-    """Source-bound packet/trace preflight; never grants a CAT Gate pass."""
-    files=('effect_trace','effect_packet','effect_driver')
-    selected=[key for key in files if conf.get(key)]
-    require(not selected or len(selected)==3,
-            'Effect evidence requires trace, packet and driver together')
-    if not selected:
-        return None
-    def loc(key):return Path(compilation_path(wpath,w,conf,key,True))
-    model=loc('model')
-    trace=loc('effect_trace')
-    packet=loc('effect_packet')
-    driver=loc('effect_driver')
-    repo=None
-    driver_repo_path=None
-    if conf.get('effect_repo') or conf.get('effect_repo_path'):
-        require(conf.get('effect_repo') and conf.get('effect_repo_path'),
-                'Effect checkout verification requires repository and relative path')
-        repo=resolve_dir(wpath,w,'@repo:'+conf['effect_repo'])
-        driver_repo_path=conf['effect_repo_path']
-    try:
-        result=effect_correlation_runtime.correlate(
-            model.read_bytes(), read_json(trace), read_json(packet), driver.read_bytes(),
-            packet.parent,repo,driver_repo_path)
-    except (effect_correlation_runtime.CorrelationError,ValueError,OSError,KeyError,
-            TypeError,IndexError,subprocess.TimeoutExpired) as exc:
-        raise Blocked('Effect/trace evidence invalid: '+str(exc)) from exc
-    runtime=wpath.parent/'.cat-flow'/'cache'
-    runtime.mkdir(parents=True,exist_ok=True)
-    path=runtime/'implementation-effect-correlation.json'
-    path.write_bytes(json_bytes(result))
-    return {'path':str(path),'status':result['status'],
-            'normative_status':result['normative_status'],
-            'provider_authentication_status':result['provider_authentication_status']}
-
-
 def conformance_work(wpath, w, kind):
     require(kind in CONFORMANCE_GATES, 'unknown conformance gate')
     conf = w.get('compilation')
     require(conf is not None, 'conformance requires Compilation inputs')
+    if 'verifier_registry' in conf:
+        return {'gate':kind,'status':'blocked','reason':'retired verifier_registry; remove from Work and run fixture diagnostic separately'}
+    retired=sorted(RETIRED_EFFECT_FIELDS.intersection(conf))
+    if retired:
+        return {'gate':kind,'status':'blocked','reason':'retired Effect diagnostic fields: '+', '.join(retired)+'; remove from Work and run diagnostic separately'}
     if kind == 'process-closure':
         if len(w['scope']['process_ids']) != 1:
             if not conf.get('composition_models'):
@@ -780,36 +689,9 @@ def conformance_work(wpath, w, kind):
                         'source_model_evidence':str(source_receipt),
                         'reason':'independent Source-to-Model comparison rejected the generated Model: '
                                  +', '.join(source_check.get('mismatches', []))[:900]}
-            rule_status='passed'
-            verifier_evidence=None
-            # An explicitly submitted registry is evidence to validate even
-            # when every Rule already has an intrinsic model proof. Otherwise
-            # malformed or failed submitted evidence is silently bypassed.
-            # Its non-normative fixture status cannot *replace* a valid source-
-            # bound intrinsic proof or upgrade an unverified free-text Rule.
-            if model.get('unverified_rule_ids') and not conf.get('verifier_registry'):
-                rule_status='inconclusive'
-            if conf.get('verifier_registry'):
-                try:
-                    registry_path=compilation_path(wpath,w,conf,'verifier_registry',True)
-                    verified=verifier_runtime.evaluate(runtime/'process-closure.model.json',registry_path,phase='model')
-                    verifier_path=runtime/'process-closure-verifiers.json'
-                    verifier_path.write_bytes(json_bytes(verified))
-                    verifier_evidence=str(verifier_path)
-                    if verified.get('status')=='failed':
-                        # Failed submitted assertions invalidate the evidence,
-                        # not the underlying normative Rule itself.
-                        rule_status='failed'
-                    elif model.get('unverified_rule_ids'):
-                        rule_status=verified.get('normative_status','inconclusive')
-                except (verifier_runtime.VerifierError,ValueError,OSError,KeyError) as exc:
-                    return {'gate':kind,'status':'blocked','reason':'rule verifier registry invalid: '+str(exc)}
-            if rule_status=='failed':
-                return {'gate':kind,'status':'blocked','verifier_evidence':verifier_evidence,
-                        'reason':'one or more registered verifier fixture assertions failed; normative meaning remains unproved'}
+            rule_status='inconclusive' if model.get('unverified_rule_ids') else 'passed'
             if model.get('status')!='confirmed' or rule_status!='passed' or model.get('unresolved_domains') or model.get('presence_unproven') or model.get('unresolved_interfaces'):
                 return {'gate':kind,'status':'inconclusive','evidence':str(runtime/'process-closure.model.json'),
-                        'verifier_evidence':verifier_evidence,
                         'reason':'model has partial, unverified, unresolved or non-confirmed normative inputs'}
             if model.get('coverage_requirement') != 'closed':
                 return {'gate':kind,'status':'inconclusive','evidence':str(runtime/'process-closure.model.json'),
@@ -818,7 +700,6 @@ def conformance_work(wpath, w, kind):
                 return {'gate':kind,'status':'inconclusive','evidence':str(runtime/'process-closure.model.json'),
                         'reason':'closed-world declaration exists but closure proof is incomplete'}
             return {'gate':kind,'status':'passed','evidence':str(runtime/'process-closure.model.json'),
-                    'verifier_evidence':verifier_evidence,
                     'source_model_evidence':str(source_receipt),
                     **({'unverified_domain_rule_ids':model['unverified_domain_rule_ids']}
                        if model.get('unverified_domain_rule_ids') else {}),
@@ -844,12 +725,6 @@ def conformance_work(wpath, w, kind):
         msg=(p.stderr or p.stdout).strip()
         status='inconclusive' if any(x in msg for x in ('unsupported','currently supports','unproven','cannot compare')) else 'blocked'
         return {'gate':kind,'status':status,'reason':msg[-1800:]}
-    effect_correlation=None
-    if any(conf.get(key) for key in ('effect_trace','effect_packet','effect_driver')):
-        try:
-            effect_correlation=implementation_effect_preflight(wpath,w,conf)
-        except Blocked as exc:
-            return {'gate':kind,'status':'blocked','reason':str(exc)}
     tech = technology_conformance(wpath, w, conf)
     if tech['status'] == 'blocked':
         return {'gate': kind, 'status': 'blocked', 'reason': tech['reason'],
@@ -888,36 +763,8 @@ def conformance_work(wpath, w, kind):
             tech['results']=[x for x in tech['results'] if x['technology']!=result['technology']]+[result]
         tech['status']='passed' if all(x['status']=='passed' for x in tech['results']) else 'inconclusive'
     model_gate=conformance_evidence_status(wpath,w,'model-conformance')
-    rule_verification=None
-    if any(x.get('method')=='normative-rule-verifier' for x in skeleton['items']):
-        if conf.get('verifier_registry') and conf.get('model'):
-            try:
-                model_path=compilation_path(wpath,w,conf,'model',True)
-                registry_path=compilation_path(wpath,w,conf,'verifier_registry',True)
-                rule_verification=verifier_runtime.evaluate(model_path,registry_path)
-            except (verifier_runtime.VerifierError,Blocked,ValueError,OSError,KeyError,TypeError) as exc:
-                return {'gate':kind,'status':'blocked','reason':'invalid normative rule verifier: '+str(exc)}
     runtime=wpath.parent/'.cat-flow'/'cache'
     runtime.mkdir(parents=True,exist_ok=True)
-    boundary=None
-    boundary_path=None
-    if conf.get('runtime_boundary_binding'):
-        try:
-            # Never retain a prior observation as evidence of this execution.
-            (runtime/'implementation-runtime-boundary.json').unlink(missing_ok=True)
-            require(conf.get('model'),'runtime boundary verification requires current Model')
-            binding_path=compilation_path(wpath,w,conf,'runtime_boundary_binding',True)
-            repo_roots=_runtime_boundary_repositories(wpath,w)
-            before=_implementation_repository_fingerprint(wpath,w)
-            boundary=runtime_boundary.evaluate(binding_path,repo_roots,
-                      compilation_path(wpath,w,conf,'model',True),skeleton['source_sha256'])
-            require(before==_implementation_repository_fingerprint(wpath,w),'implementation repository changed during runtime boundary observation')
-            require(set(boundary.get('covered_obligation_ids',[]))<={o['id'] for o in skeleton['items'] if o['method']=='integration-contract'},
-                    'runtime boundary evidence targets undeclared obligation')
-            boundary_path=runtime/'implementation-runtime-boundary.json'
-            boundary_path.write_bytes(json_bytes(boundary))
-        except (Blocked,ValueError,OSError,KeyError,TypeError,subprocess.TimeoutExpired) as exc:
-            return {'gate':kind,'status':'blocked','reason':'runtime boundary observation rejected: '+str(exc)}
     # Execution completion is a separate check from the obligation inventory.
     # A valid receipt for a rule is not evidence that the entire current
     # deterministic selection was executed. Preserve known obligation
@@ -939,13 +786,13 @@ def conformance_work(wpath, w, kind):
                     tce_test_evidence.update(status='blocked',reason=selection_check.get('stderr') or 'canonical normative vector selection check failed')
             except (Blocked,ValueError,KeyError,OSError,TypeError,subprocess.TimeoutExpired) as exc:
                 tce_test_evidence.update(status='blocked',reason='canonical normative vector selection check failed: '+str(exc))
-    data=obligation_runtime.aggregate(skeleton,queue,tech['results'],model_gate,rule_verification,verified_green,boundary)
+    data=obligation_runtime.aggregate(skeleton,queue,tech['results'],model_gate,verified_green=verified_green)
     data['tce_test_evidence']=tce_test_evidence
     evaluated=runtime/'implementation-obligations-evaluated.json'
     evaluated.write_bytes(json_bytes(data))
     items=data.get('items')
     require(isinstance(items,list) and items,'implementation obligations required')
-    required={'interface','capability','cross-process','domain','implementation-constraint'}
+    required={'interface','capability','domain','implementation-constraint'}
     categories=set()
     for item in items:
         require(isinstance(item,dict),'obligation must be object')
@@ -962,10 +809,6 @@ def conformance_work(wpath, w, kind):
     missing=sorted(required-categories)
     base={'missing_categories':missing,'technology_results':tech['results'],
           'evaluated_obligations':str(evaluated),'tce_test_evidence':tce_test_evidence}
-    if effect_correlation is not None:
-        base['effect_correlation_evidence']=effect_correlation['path']
-    if boundary_path is not None:
-        base['runtime_boundary_evidence']=str(boundary_path)
     if any(x['status']=='failed' for x in items):
         return {'gate':kind,'status':'blocked','reason':'one or more implementation obligations failed',**base}
     if tce_test_evidence['status']=='blocked':
@@ -978,12 +821,6 @@ def conformance_work(wpath, w, kind):
     if predecessor.get('status')!='passed' or model_gate.get('status')!='passed':
         return {'gate':kind,'status':'inconclusive',
                 'reason':'fresh passed process-closure and model-conformance evidence required',**base}
-    if effect_correlation is not None:
-        # A self-submitted trace/receipt has not proved that an Effect happened,
-        # or that the declared Rule's free-text meaning equals the verifier.
-        # Even checked-out driver bytes do not attest runner execution.
-        return {'gate':kind,'status':'inconclusive',
-                'reason':'Effect/trace receipt identities are consistent but provider authenticity and normative meaning are unproved',**base}
     if tce_test_evidence['status']!='passed':
         return {'gate':kind,'status':'inconclusive','reason':tce_test_evidence['reason'],**base}
     return {'gate':kind,'status':'passed',

@@ -15,7 +15,6 @@ from test_effect_trace_correlation import data, bound, BINDING, DRIVER
 from test_effect_trace_work_gate import setup
 import cat_execution_trace_diagnostic as trace_runtime
 import cat_effect_trace_correlation as correlation
-import cat_flow
 
 
 def other_request_id():
@@ -129,19 +128,18 @@ class TraceRequestResponseCausalityTests(unittest.TestCase):
             self.assertEqual(checked['external_effect_proof'], 'not-run')
             self.assertEqual(checked['provider_authentication_status'], 'not-run')
 
-    def test_canonical_implementation_effect_preflight_rejects_response_mismatch(self):
+    def test_diagnostic_files_rejects_response_mismatch(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            work, workpath = setup(root)
+            setup(root)
             raw, trace, packet = bound(*data(root))
             trace['events'][2]['correlation'] = other_request_id()
             (root / 'Model.json').write_bytes(raw)
             (root / 'Trace.json').write_text(json.dumps(trace), encoding='utf-8')
             (root / 'Packet.json').write_text(json.dumps(packet), encoding='utf-8')
-            with self.assertRaisesRegex(cat_flow.Blocked,
+            with self.assertRaisesRegex(correlation.CorrelationError,
                                         'causal request/response correlation'):
-                cat_flow.implementation_effect_preflight(
-                    workpath, work, work['compilation'])
+                correlation.correlate((root / 'Model.json').read_bytes(), json.loads((root / 'Trace.json').read_text()), json.loads((root / 'Packet.json').read_text()), DRIVER, root)
 
 
     def test_explicit_run_correlation_rejects_malformed_identity_even_without_receipt(self):

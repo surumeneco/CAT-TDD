@@ -15,7 +15,6 @@ from test_effect_trace_correlation import data, DRIVER
 from test_effect_trace_work_gate import setup
 import cat_execution_trace_diagnostic as trace_runtime
 import cat_effect_trace_correlation as correlation
-import cat_flow
 
 
 def bound_fixture(root, rule_trigger='startup-t'):
@@ -90,17 +89,16 @@ class TraceRuleEntryTriggerCausalityTests(unittest.TestCase):
             with self.assertRaisesRegex(correlation.CorrelationError, 'Rule.*Trigger'):
                 correlation.correlate(raw, trace, packet, DRIVER, root)
 
-    def test_formal_work_effect_preflight_rejects_cross_trigger_claim(self):
+    def test_diagnostic_files_rejects_cross_trigger_claim(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
-            work, workpath = setup(root)
+            setup(root)
             raw, trace, packet = bound_fixture(root, rule_trigger='manual-t')
             (root / 'Model.json').write_bytes(raw)
             (root / 'Trace.json').write_text(json.dumps(trace), encoding='utf-8')
             (root / 'Packet.json').write_text(json.dumps(packet), encoding='utf-8')
-            with self.assertRaisesRegex(cat_flow.Blocked, 'Rule.*Trigger'):
-                cat_flow.implementation_effect_preflight(
-                    workpath, work, work['compilation'])
+            with self.assertRaisesRegex(correlation.CorrelationError, 'Rule.*Trigger'):
+                correlation.correlate((root / 'Model.json').read_bytes(), json.loads((root / 'Trace.json').read_text()), json.loads((root / 'Packet.json').read_text()), DRIVER, root)
 
     def test_different_explicit_entry_trigger_can_use_its_own_rule(self):
         with tempfile.TemporaryDirectory() as temp:

@@ -229,12 +229,12 @@ class ConformanceRuntimeTest(unittest.TestCase):
                 flow.compile_work(path, work, 'model', True)
 
 
-    def test_implementation_gate_freshness_tracks_rule_runner_and_fixture(self):
+    def test_implementation_gate_freshness_excludes_optional_fixture_diagnostics(self):
         with tempfile.TemporaryDirectory() as td:
             root=Path(td);work=base_work()
             work['compilation']={'schema':'cat-compile/v2','process':'Process.md',
                                  'pi':'PI.md','tce':'TCE.md','model':'Model.json',
-                                 'obligations':'Obligations.json','verifier_registry':'Registry.json',
+                                 'obligations':'Obligations.json',
                                  'allow_draft':False}
             for name in ('Process.md','PI.md','TCE.md','Model.json','Obligations.json'):
                 (root/name).write_text('{}',encoding='utf-8')
@@ -245,15 +245,13 @@ class ConformanceRuntimeTest(unittest.TestCase):
                 'runner':{'path':'runner.py','sha256':'0'*64}}]}),encoding='utf-8')
             work_path=self.write_work(root,work)
             before=flow.conformance_input_hashes(work_path,work,'implementation-conformance')
-            self.assertIn('verifier:1:runner',before)
+            self.assertNotIn('verifier:1:runner',before)
             (root/'runner.py').write_text('print("changed")',encoding='utf-8')
             after=flow.conformance_input_hashes(work_path,work,'implementation-conformance')
-            self.assertNotEqual(before['verifier:1:runner']['sha256'],
-                                after['verifier:1:runner']['sha256'])
+            self.assertEqual(before,after)
             (root/'fixture.json').write_text('{"version":2}',encoding='utf-8')
             final=flow.conformance_input_hashes(work_path,work,'implementation-conformance')
-            self.assertNotEqual(after['verifier:1:fixture']['sha256'],
-                                final['verifier:1:fixture']['sha256'])
+            self.assertEqual(after,final)
 
     def test_implementation_obligations_require_trace_and_method(self):
         with tempfile.TemporaryDirectory() as td:
@@ -265,7 +263,7 @@ class ConformanceRuntimeTest(unittest.TestCase):
                 'items': [
                     {'category': category, 'status': 'passed', 'evidence': 'e:' + category}
                     for category in ('interface', 'capability',
-                                     'cross-process', 'domain', 'implementation-constraint')
+                                     'domain', 'implementation-constraint')
                 ],
             }), encoding='utf-8')
             work['compilation'] = {
@@ -446,7 +444,7 @@ class ConformanceRuntimeTest(unittest.TestCase):
             self.assertEqual(flow.conformance_evidence_status(path,work,'model-conformance')['status'],
                              'stale')
 
-    def test_external_verifier_dependencies_cannot_be_deleted_from_fresh_receipt(self):
+    def test_retired_verifier_evidence_cannot_be_added_to_fresh_receipt(self):
         with tempfile.TemporaryDirectory() as td:
             root=Path(td)
             work=base_work()
@@ -459,7 +457,7 @@ class ConformanceRuntimeTest(unittest.TestCase):
                  'runner':{'path':'runner.py','sha256':'0'*64}}]}),encoding='utf-8')
             work['compilation']={
                 'schema':'cat-compile/v2','process':'Process.md','pi':'PI.md','tce':'TCE.md',
-                'verifier_registry':'Registry.json','allow_draft':False}
+                'allow_draft':False}
             path=self.write_work(root,work)
             outcome=flow.record_conformance_evidence(path,work,'process-closure',
                                                        {'status':'passed','reason':'synthetic fixture'})
@@ -468,12 +466,16 @@ class ConformanceRuntimeTest(unittest.TestCase):
             self.assertEqual(flow.conformance_evidence_status(path,work,'process-closure')['status'],
                              'passed')
             removed=json.loads(json.dumps(original))
-            del removed['input_sha256']['verifier:1:runner']
+            removed['input_sha256']['verifier:1:runner']={'sha256':'0'*64}
             receipt.write_bytes(flow.json_bytes(removed))
             self.assertEqual(flow.conformance_evidence_status(path,work,'process-closure')['status'],
                              'stale')
-            # Even if the omitted runner is edited, the old receipt must not pass.
+            receipt.write_bytes(flow.json_bytes(original))
             (root/'runner.py').write_text('print("tampered")',encoding='utf-8')
+            self.assertEqual(flow.conformance_evidence_status(path,work,'process-closure')['status'],
+                             'passed')
+            original['verifier_evidence']={'path':'fixture.json'}
+            receipt.write_bytes(flow.json_bytes(original))
             self.assertEqual(flow.conformance_evidence_status(path,work,'process-closure')['status'],
                              'stale')
 

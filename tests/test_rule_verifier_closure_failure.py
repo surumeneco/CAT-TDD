@@ -11,6 +11,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / '.cat-system' / 'scripts'))
 import cat_flow
+import cat_verifier_contracts as verifier
 from test_intrinsic_rule_proofs import build
 
 
@@ -60,19 +61,21 @@ class RuleVerifierClosureFailureTests(unittest.TestCase):
             (root / 'registry.json').write_text(json.dumps(registry), encoding='utf-8')
             w['compilation']['verifier_registry'] = 'registry.json'
             wp.write_text(json.dumps(w), encoding='utf-8')
+            retired = cat_flow.conformance_work(wp, w, 'process-closure')
+            self.assertEqual(retired['status'], 'blocked', retired)
+            self.assertIn('retired verifier_registry', retired['reason'])
+            del w['compilation']['verifier_registry']
+            wp.write_text(json.dumps(w), encoding='utf-8')
             verdict = cat_flow.conformance_work(wp, w, 'process-closure')
-            verifier_receipt = root / '.cat-flow' / 'cache' / 'process-closure-verifiers.json'
-            self.assertTrue(verifier_receipt.is_file())
-            receipt = json.loads(verifier_receipt.read_text(encoding='utf-8'))
+            receipt = verifier.evaluate(model_path, root / 'registry.json', phase='model')
             self.assertEqual(receipt['normative_status'], 'inconclusive')
             self.assertEqual(receipt['status'], 'failed' if expected is False else ('passed' if with_runner else 'inconclusive'))
             return verdict
 
-    def test_registered_failed_assertion_blocks_formal_gate(self):
+    def test_failed_assertion_does_not_change_unproved_rule(self):
         verdict = self._gate(False)
-        self.assertEqual(verdict['status'], 'blocked', verdict)
-        self.assertIn('verifier', verdict['reason'].lower())
-        self.assertIn('fixture', verdict['reason'].lower())
+        self.assertEqual(verdict['status'], 'inconclusive', verdict)
+        self.assertIn('unverified', verdict['reason'].lower())
 
     def test_green_fixture_cannot_discharge_normative_rule(self):
         verdict = self._gate(True)

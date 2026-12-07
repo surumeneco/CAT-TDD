@@ -24,7 +24,7 @@ class ImplementationTestCompletion(unittest.TestCase):
         vectors=compiler.selection_vectors(model)
         self.assertGreaterEqual(len(vectors['cases']),2)
         skeleton={'schema':'cat-implementation-obligations/v1','items':[]}
-        for category in ('interface','capability','cross-process','domain','implementation-constraint'):
+        for category in ('interface','capability','domain','implementation-constraint'):
             skeleton['items'].append({'id':category,'category':category,'source_ref':'fixture#'+category,'method':'model-conformance','status':'passed','evidence':'fixture','limitation':'isolated non-test obligations'})
         (root/'Obligations.json').write_bytes(json_bytes(skeleton))
         w={'id':'demo.work','scope':{'process_ids':['demo.process']},'technologies':[], 'repositories':[], 'compilation':{'process':p.name,'pi':pi.name,'tce':tce.name,'model':model_path.name,'vectors':'Vectors.json','queue':'Queue.json','obligations':'Obligations.json','allow_partial':True,'allow_draft':False}}
@@ -73,14 +73,16 @@ class ImplementationTestCompletion(unittest.TestCase):
             self.assertEqual(result['status'],'blocked',result)
             self.assertEqual(result['tce_test_evidence']['status'],'blocked')
 
-    def test_effect_trace_reason_is_not_hidden_by_missing_queue(self):
+    def test_retired_trace_does_not_replace_missing_queue(self):
         with tempfile.TemporaryDirectory() as td:
             wp,w,m,v=self.prepare(Path(td));w['compilation'].pop('queue')
             w['compilation']['effect_trace']='trace.json'
-            with patch.object(cat_flow,'implementation_effect_preflight',return_value={'path':'trace.json'}):
-                result=self.gate(wp,w)
+            result=self.gate(wp,w)
+            self.assertEqual(result['status'],'blocked',result)
+            self.assertIn('retired Effect diagnostic fields',result['reason'])
+            del w['compilation']['effect_trace']
+            result=self.gate(wp,w)
             self.assertEqual(result['status'],'inconclusive',result)
-            self.assertIn('Effect/trace receipt identities',result['reason'])
             self.assertEqual(result['tce_test_evidence']['status'],'not-run')
 
     def test_complete_canonical_selection_has_its_own_verdict(self):

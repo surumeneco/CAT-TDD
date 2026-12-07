@@ -81,17 +81,6 @@ def generate(process_path, pi_path, tce_paths, domain_path=None, technologies=()
                 'semantic_role': 'source-to-model-frame-correspondence',
             })
 
-    for pif,pi in pi_docs:
-        boundary=pi.get('boundary')
-        peers=boundary.get('peers',[boundary['peer']]) if boundary else [None]
-        for peer in peers:
-            obligations.append(item(
-                'cross-process.boundary.' + pif['id'] + ('.'+peer if peer else ''),
-                'cross-process',
-                pif['id'] + (('#'+peer) if peer else ''),
-                'integration-contract',
-            ))
-
     # These rules have meaning independent of TCE tests; preserve each as a
     # first-class implementation obligation with source attribution.
     for rule in model.get('rule_obligations',[]):
@@ -104,7 +93,7 @@ def generate(process_path, pi_path, tce_paths, domain_path=None, technologies=()
         obligations.append(item(
             'normative-rule.' + rule['id'], 'domain',
             rule['source_artifact']+'#'+rule['id'],
-            'normative-rule-verifier',
+            'domain-conformance' if rule.get('responsibility')=='domain-conformance' else 'source-bound-rule',
         ))
         if rule.get('responsibility')=='domain-conformance':
             obligations[-1]['responsibility']='domain-conformance'
@@ -162,8 +151,8 @@ def generate(process_path, pi_path, tce_paths, domain_path=None, technologies=()
 
 
 def aggregate(document, queue=None, technology_results=(), model_conformance=None,
-              rule_verification=None, verified_green=None, verified_boundary=None):
-    """Evaluate non-TCE obligations; legacy receipt aggregation is for historical documents only."""
+              rule_verification=None, verified_green=None):
+    """Evaluate non-TCE obligations. The legacy rule_verification argument is ignored: fixture assertions are diagnostics only."""
     result=json.loads(json.dumps(document))
     items=result.get('items',[])
     # The caller must verify model/vectors hashes, pre-transition Queue SHA and
@@ -179,6 +168,14 @@ def aggregate(document, queue=None, technology_results=(), model_conformance=Non
         evidence=[]
         limitation=''
         if method=='normative-rule-verifier':
+            ob.update(status='inconclusive',reason='retired verifier obligation requires skeleton regeneration')
+            ob.pop('evidence',None)
+            limitation='legacy fixture evidence is not a normative proof'
+        elif method=='domain-conformance':
+            ob.update(status='inconclusive',reason='explicit domain-conformance requires source-bound evidence of the declared actual subject')
+            ob.pop('evidence',None)
+            limitation='fixture assertions and Model structure cannot establish actual domain conformance'
+        elif method=='source-bound-rule':
             source_artifact,rid=(source.split('#',1)+[''])[:2]
             source_hash=result.get('source_sha256',{}).get(source_artifact)
             proofs=[p for p in result.get('intrinsic_rule_proofs',[])
@@ -206,39 +203,15 @@ def aggregate(document, queue=None, technology_results=(), model_conformance=Non
                              and isinstance(p.get('scope'),str)
                              and p['scope'].startswith('observation-relation ')))
                     and p.get('status')=='passed']
-            observed=next((r for r in (rule_verification or {}).get('results',[])
-                           if r.get('rule_id')==rid and r.get('source_artifact')==source_artifact),None)
-            # An actually evaluated, source-bound verifier receipt can refute
-            # its *own submitted evidence*. It cannot refute a free-text Rule.
-            # Do not downgrade failed runner/assertion evidence to the same
-            # inconclusive verdict as a successfully executed but non-normative
-            # fixture. The formal Work caller runs the pinned registry/runner;
-            # this aggregator must not infer failure from a bare status claim.
-            receipt=rule_verification or {}
-            bound_failure=(source_hash and observed and observed.get('status')=='failed'
-                           and receipt.get('schema')=='cat-verifier-result/v1'
-                           and all(isinstance(receipt.get(key),str)
-                                   and len(receipt[key])==64
-                                   and all(ch in '0123456789abcdef' for ch in receipt[key])
-                                   for key in ('model_sha256','registry_sha256'))
-                           and isinstance(observed.get('fixture_sha256'),str))
-            if bound_failure:
-                ob.update(status='failed',
-                          evidence='cat-verifier-result/v1:'+receipt['registry_sha256']+':'+rid,
-                          reason='registered verifier fixture/runner failed; normative meaning remains unproved')
-                limitation='failed fixture/runner evidence does not disprove the source Rule'
-            elif (model_pass and source_hash and len(proofs)==1
+            if (model_pass and source_hash and len(proofs)==1
                   and ob.get('responsibility')!='domain-conformance'):
                 ob.update(status='passed',evidence='cat:intrinsic-model/v1:'+rid)
                 ob.pop('reason',None)
                 limitation='source-bound model predicate only; no external implementation effect is proved'
             else:
-                detail=('runner observation passed but normative predicate equivalence is unproved'
-                        if observed and observed.get('status')=='passed'
-                        else 'missing or non-passing source-bound rule verification')
-                ob.update(status='inconclusive',reason=detail)
+                ob.update(status='inconclusive',reason='missing or non-passing source-bound model proof')
                 ob.pop('evidence',None)
-                limitation='fixture/runner evidence cannot discharge free-text semantics without a source-bound proof'
+                limitation='arbitrary fixture/runner evidence cannot establish the normative predicate'
         elif method in ('generated-test','generated-test-allowed-set'):
             # Historical reports only. Current skeleton generation never
             # emits these methods, and the final Gate rechecks that skeleton.
@@ -298,18 +271,10 @@ def aggregate(document, queue=None, technology_results=(), model_conformance=Non
             ob.pop('evidence',None)
             limitation='DomainRule expression correspondence belongs to Model Conformance; TCE owns observed behavior'
         elif method=='integration-contract':
-            # Only cat_flow's fresh independent runtime evaluator supplies this
-            # parameter. A submitted trace, Queue flag or inspector result is
-            # never sufficient to discharge a boundary obligation.
-            if (verified_boundary and verified_boundary.get('status')=='passed'
-                    and ob['id'] in verified_boundary.get('covered_obligation_ids',[])):
-                ob.update(status='passed',evidence='live-runtime-boundary:'+ob['id'])
-                ob.pop('reason',None)
-                limitation=verified_boundary['limitation']
-            else:
-                ob.update(status='inconclusive',reason='independent cross-process runtime evidence required')
-                ob.pop('evidence',None)
-                limitation='model/technology inspection is not remote integration evidence'
+            # Legacy skeletons are never promoted by historical evidence.
+            ob.update(status='inconclusive',reason='retired boundary obligation requires skeleton regeneration')
+            ob.pop('evidence',None)
+            limitation='PI consistency, implementation interfaces/capabilities and TCE behavior own the respective checks'
         elif method.startswith('technology-skill:'):
             tech_name=method.split(':',1)[1]
             # An Inspector may only have checked PI symbols/capabilities. A

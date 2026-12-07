@@ -133,7 +133,8 @@ def checked_receipt(wpath, work, cwd, check, receipt_path, generated=None):
     verify_report(report,check['test_ids'],receipt)
     browser=observed.get('browser') or {}
     return {'kind':live['kind'],'browser':bool(browser.get('launched')) and browser.get('launched')==browser.get('clean_exit'),
-            'check_id':check['id'],'receipt_sha256':file_hash(receipt_path)}
+            'check_id':check['id'],'receipt_sha256':file_hash(receipt_path),
+            'node':live['node'],'head':live['head']}
 
 
 def inspect(wpath, work, cwd, model, vectors, queue, binding, test_path):

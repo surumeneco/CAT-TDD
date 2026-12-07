@@ -4318,6 +4318,7 @@ def _ordered_effect_witness_values(model, trigger, fields, guard_names, observed
     refs = set()
     typed_refs = set()
     partition_refs = set()
+    collection_ops = {}
     scoped={n:{**f,'presence':presence.get(n,f.get('presence','required'))}
             if f['role']=='input' else f for n,f in fields.items()}
     for rule in model['rules']:
@@ -4334,6 +4335,10 @@ def _ordered_effect_witness_values(model, trigger, fields, guard_names, observed
                             or _symbolic_effect_containment(expr, fields[target]['domain'], fields) is not True):
                         return {}
                     refs.update(used_refs(expr, definitions))
+                elif expr in collection_relation.dynamic_expressions(model,rule,scoped):
+                    names=used_refs(expr,definitions)
+                    if names & guard_names or any(scoped[name].get('presence','required')!='required' for name in names):continue
+                    refs.update(names);collection_ops[expr['args'][0]['ref']]=expr
                 elif expr.get('op') == 'partition-offsets':
                     # A representative for a guard-independent bytes
                     # coordinate is an existential vector, not a universal
@@ -4378,6 +4383,10 @@ def _ordered_effect_witness_values(model, trigger, fields, guard_names, observed
             palette=logical_guard.candidates(domain,[])
             sample=next((v for v in palette if v),None)
             if sample is not None and typed.contains(domain,sample):values[name]=[sample]
+            continue
+        if name in collection_ops:
+            sample=collection_relation.example(domain,collection_ops[name],fields)
+            if typed.contains(domain,sample):values[name]=[sample]
             continue
         if (shape.get('type') not in ('record', 'sequence')
                 or not (_supported(domain) or name in typed_refs and typed_domain_rule.supported(domain))):
@@ -4601,9 +4610,32 @@ def selection_vectors(model, strategy='rule-witness/v1'):
             if logical_mode and all(r['id'] in witnesses for r in rules_here):break
     missing=[r['id'] for r in model['rules'] if r['id'] not in witnesses]
     require(not missing,'test-selection produced no witness for TestModel rule(s): '+str(missing))
-    return {'schema':V,'process':model['process'],'selection_rule':strategy,
-            'cases':[witnesses[r['id']] for r in model['rules']],
+    vectors={'schema':V,'process':model['process'],'selection_rule':strategy,
+            'cases':[],
             **({'semantic_value_transport':'cat-exact-values/v1'} if any(_exact_value_kind(f['domain']) or typed.has_rational_domain(f['domain']) for f in fields.values()) else {})}
+    allocated={sample['id'] for sample in witnesses.values()}
+    for rule in model['rules']:
+        sample=witnesses[rule['id']];vectors['cases'].append(sample)
+        count=0
+        for expr in collection_relation.dynamic_expressions(model,rule,fields):
+            source=expr['args'][0]['ref'];selector=expr['args'][2]['ref']
+            source_role=fields[source]['role'];selector_role=fields[selector]['role']
+            if source not in sample[source_role] or selector not in sample[selector_role]:continue
+            for rows,value in collection_relation.contrast_values(fields[source]['domain'],expr,fields):
+                candidate=deepcopy(sample)
+                candidate[source_role][source]=_encode_vector_value(fields[source]['domain'],rows)
+                candidate[selector_role][selector]=_encode_vector_value(fields[selector]['domain'],value)
+                if any(all(typed.same(candidate[k],previous[k]) for k in ('input','state'))
+                       for previous in vectors['cases'] if previous['trigger']==sample['trigger']):continue
+                count+=1;identifier=sample['id']+'.filter.'+str(count)
+                while identifier in allocated:count+=1;identifier=sample['id']+'.filter.'+str(count)
+                candidate['id']=identifier
+                # Re-run canonical typed input, Guard, and Outcome evaluation
+                # rather than bypassing constraints or trusting a witness.
+                expanded=expand_cases(model,{**vectors,'cases':[candidate]})
+                require(expanded[0]['source_tce']==rule['id'],'dynamic filter contrast changed Rule')
+                allocated.add(identifier);vectors['cases'].append(candidate)
+    return vectors
 
 def _vitest_renderer():
     import importlib.util
