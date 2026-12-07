@@ -467,6 +467,16 @@ def technology_conformance(wpath, w, conf):
 
 
 def conformance_context_sha(w,kind=None):
+    if kind in ('process-closure','model-conformance'):
+        conf=w.get('compilation') or {}
+        # Resolved Source/Model paths and bytes belong to input_sha256.
+        # Test destinations and production scope are not semantic inputs.
+        policy={key:conf[key] for key in ('allow_draft','allow_partial')
+                if key in conf}
+        retired=sorted(set(conf) & (RETIRED_EFFECT_FIELDS | {'verifier_registry'}))
+        return sha(json_bytes({'id':w['id'],'specification':w['specification'],
+                               'process_ids':w['scope']['process_ids'],
+                               'compilation_policy':policy,'retired_fields':retired}))
     payload = {
         'id': w['id'],
         'flow': infer_flow(w),
@@ -508,6 +518,14 @@ def conformance_input_hashes(wpath, w, kind):
         path = Path(raw)
         result['tce:' + str(index)] = {'path': str(path), 'sha256': sha(path.read_bytes())}
     if kind=='implementation-conformance':
+        # Bind the actual independent Gate verdicts consumed by final acceptance.
+        for gate in ('process-closure','model-conformance'):
+            path=wpath.parent/'.cat-flow'/'conformance'/(gate+'.json')
+            if path.is_file():
+                require(not path.is_symlink() and path.resolve().is_relative_to(
+                    (wpath.parent/'.cat-flow').resolve()),
+                    'predecessor Gate evidence outside script-owned root')
+                result['predecessor:'+gate]={'path':str(path.resolve()),'sha256':sha(path.read_bytes())}
         for _,row,_,binding_path in selected_implementation_profiles(wpath,w,conf):
             prefix=row.get('receipt_prefix')
             if not prefix:
@@ -683,6 +701,10 @@ def conformance_evidence_status(wpath, w, kind):
                 return {'status':'stale','evidence':str(path),'reason':'retired Effect diagnostic attachment requires regeneration'}
             if 'runtime_boundary_evidence' in e:
                 return {'status':'stale','evidence':str(path),'reason':'retired runtime boundary evidence requires regeneration'}
+            if e.get('verdict')=='passed' and any(
+                    conformance_evidence_status(wpath,w,gate)['status']!='passed'
+                    for gate in ('process-closure','model-conformance')):
+                return {'status':'stale','evidence':str(path),'reason':'predecessor Gate is not currently passed'}
         return {'status': e.get('verdict', 'inconclusive'), 'evidence': str(path), 'reason': e.get('reason', '')}
     except (OSError, KeyError, Blocked):
         return {'status': 'stale', 'evidence': str(path), 'reason': 'conformance evidence cannot be revalidated'}
