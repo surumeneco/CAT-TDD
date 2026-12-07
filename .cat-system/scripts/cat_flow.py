@@ -11,6 +11,7 @@ import argparse
 import datetime as dt
 import fnmatch
 import hashlib
+import importlib.util
 import os
 import subprocess
 import sys
@@ -23,9 +24,7 @@ from catlib import test_renderers, junit_evidence
 from catlib.work import RETIRED_EFFECT_FIELDS, ALL_GATES, CONFORMANCE_GATES, EXTERNAL_GATES, ID, STAGES, read_work_markdown, render_work_markdown, validate, work_file
 import cat_queue
 import cat_compile_v2 as compiler
-import cat_project_typecheck as project_typecheck
 import cat_test_technology as test_technology
-import cat_node_service_technology as node_service_technology
 import cat_queue_evidence as queue_evidence
 import cat_scope_order
 import cat_implementation_obligations as obligation_runtime
@@ -303,24 +302,44 @@ def compile_work(wpath, w, kind, check):
             'stdout': p.stdout.strip()[-1000:], 'stderr': p.stderr.strip()[-1800:],
             'normative': not conf['allow_draft'], 'check_only': check}
 
-def declared_constraint_technologies(wpath, w, conf):
-    """Derive existing explicit constraint profiles, not one duty per inventory name.
+def selected_implementation_profiles(wpath,w,conf):
+    """Select existing bounded checks by the canonical catalogue and Work.
 
-    A selected profile's missing evidence remains a required obligation.
-    Interface/capability/domain and canonical TCE duties are independent.
+    The Work declares a binding, never an executable module. Unregistered
+    inventory alone creates neither a check nor an obligation.
     """
+    config=read_json(CATALOG)
+    rows=config.get('implementation_profiles')
+    require(isinstance(rows,dict) and rows,'invalid implementation profile catalogue')
+    adopted=set(w.get('technologies',[]))
+    selected=[]
+    for field,row in rows.items():
+        if not conf.get(field):
+            continue
+        require(isinstance(row,dict) and isinstance(row.get('technologies'),list)
+                and all(isinstance(t,str) and t for t in row['technologies'])
+                and isinstance(row.get('script'),str) and type(row.get('constraint')) is bool,
+                'invalid implementation profile: '+field)
+        technologies=adopted.intersection(row['technologies'])
+        require(technologies,field+' has no matching adopted technology')
+        script=Path(row['script'])
+        if len(script.parts)==4 and script.parts[0]=='skills':
+            for technology in technologies:
+                skills=config.get('technology_skills',{}).get(technology,[])
+                skills=[skills] if isinstance(skills,str) else skills
+                require(script.parts[1] in skills,'implementation profile Skill not mapped to adopted technology')
+        binding=Path(compilation_path(wpath,w,conf,field,True))
+        selected.append((field,row,technologies,binding))
+    return selected
+
+
+def declared_constraint_technologies(wpath, w, conf):
+    """Derive obligations from selected profiles, not technology inventory."""
     adopted = set(w.get('technologies', []))
     required = set()
-    for field, supported in (
-        ('technology_constraints', {'TypeScript', 'Vue'}),
-        ('runtime_constraints', set(node_service_technology.TECHNOLOGIES)),
-    ):
-        if conf.get(field):
-            selected = adopted & supported
-            require(selected, field + ' has no matching adopted technology')
-            # Resolve the declared binding even when evidence is unavailable.
-            compilation_path(wpath, w, conf, field, True)
-            required.update(selected)
+    for _,row,technologies,_ in selected_implementation_profiles(wpath,w,conf):
+        if row['constraint']:
+            required.update(technologies)
     if conf.get('binding') and conf.get('tests_output'):
         binding = read_json(Path(compilation_path(wpath, w, conf, 'binding', True)))
         _, renderer = test_renderers.select(ROOT, binding, technologies=adopted)
@@ -361,60 +380,55 @@ def obligations_work(wpath, w, check=False):
             'check_only': check, 'output': output}
 
 
+def load_implementation_profile(row):
+    root=ROOT.resolve()
+    raw=Path(row['script'])
+    require(not raw.is_absolute() and '..' not in raw.parts and raw.suffix=='.py'
+            and (len(raw.parts)==2 and raw.parts[0]=='scripts'
+                 or len(raw.parts)==4 and raw.parts[0]=='skills' and raw.parts[2]=='scripts'),
+            'invalid implementation profile script path')
+    path=root/raw
+    require(path.resolve()==path,'implementation profile must be a canonical regular file')
+    if not path.is_file():
+        return None
+    # Reuse a loaded canonical module where available; otherwise load only
+    # this selected, installed implementation, never a Work-provided path.
+    module=sys.modules.get(path.stem)
+    if module is None or Path(getattr(module,'__file__','')).resolve()!=path:
+        spec=importlib.util.spec_from_file_location('_cat_implementation_'+path.stem,path)
+        require(spec is not None and spec.loader is not None,'cannot load implementation profile')
+        module=importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+    require(callable(getattr(module,'inspect_work',None)),
+            'selected implementation profile has no inspect_work entrypoint')
+    return module
+
+
 def technology_conformance(wpath, w, conf):
     results = []
-    technologies = set(w.get('technologies', []))
-    declared_constraint_technologies(wpath, w, conf)
-    if conf.get('technology_constraints'):
-        binding_path = Path(compilation_path(wpath, w, conf, 'technology_constraints', True))
-        binding = read_json(binding_path)
-        repo_name = binding.get('repository')
-        declared_repo = next((r for r in w['repositories'] if r['name'] == repo_name), None)
-        require(declared_repo is not None, 'project typecheck binding repository not declared')
-        # v1 deliberately covers a single production repository; it cannot
-        # silently claim another repository's source files were checked.
-        require(not any(r.get('production_paths') for r in w['repositories'] if r is not declared_repo),
-                'project typecheck v1 requires all production scope in the bound repository')
-        results.extend(project_typecheck.inspect(resolve_dir(wpath, w, '@repo:' + repo_name),
-                        binding_path, declared_repo.get('production_paths', []), technologies))
-    if conf.get('conformance_binding'):
-        require('TypeScript' in technologies, 'conformance binding has no matching adopted technology')
-        if 'TypeScript' in technologies:
-            binding_path = Path(compilation_path(wpath, w, conf, 'conformance_binding', True))
-            binding = read_json(binding_path)
-            require(binding.get('schema') == 'cat-typescript-conformance-binding/v1',
-                    'wrong TypeScript conformance binding schema')
-            repo_name = binding.get('repository')
-            require(isinstance(repo_name, str) and repo_name, 'TypeScript conformance binding repository required')
-            repo_root = resolve_dir(wpath, w, '@repo:' + repo_name)
-            if binding.get('capability_analysis') == 'typed-data-functions/v1':
-                declared = next((r for r in w['repositories'] if r['name'] == repo_name), None)
-                require(declared is not None and set(binding.get('source_globs', [])) <= set(declared.get('production_paths', [])),
-                        'typed data proof requires explicit Work production paths')
-            pis=compilation_pi_paths(wpath,w,conf,True)
-            argv = [sys.executable,
-                    str(ROOT / 'skills/tech-typescript/scripts/cat_typescript_conformance.py'),
-                    '--repo', str(repo_root), '--binding', str(binding_path),
-                    '--process', compilation_path(wpath, w, conf, 'process', True),
-                    '--pi', pis[0]]
-            for pi in pis[1:]:argv+=['--pi-extra',pi]
-            p = subprocess.run(argv, cwd=ROOT, text=True, capture_output=True, timeout=60, check=False)
-            payload = None
-            raw = (p.stdout or p.stderr).strip()
-            if raw:
-                try:
-                    payload = __import__('json').loads(raw)
-                except ValueError:
-                    payload = {'status': 'inconclusive', 'error': raw[-1600:]}
-            if not isinstance(payload, dict):
-                payload = {'status': 'inconclusive', 'error': 'technology inspector produced no structured result'}
-            results.append({'technology': 'TypeScript', **payload})
-    if conf.get('runtime_constraints') and technologies.intersection(node_service_technology.TECHNOLOGIES):
-        runtime_binding=Path(compilation_path(wpath,w,conf,'runtime_constraints',True)).resolve()
-        binding=read_json(runtime_binding)
+    declared_constraint_technologies(wpath,w,conf)
+    for field,row,technologies,binding_path in selected_implementation_profiles(wpath,w,conf):
+        binding=read_json(binding_path)
+        require(isinstance(binding,dict),'implementation profile binding must be an object')
         repo_name=binding.get('repository')
-        require(any(r['name']==repo_name for r in w['repositories']), 'service technology binding repository not declared')
-        results.extend(node_service_technology.inspect(wpath,w,resolve_dir(wpath,w,'@repo:'+repo_name),runtime_binding))
+        declared_repo=next((r for r in w['repositories'] if r['name']==repo_name),None)
+        require(declared_repo is not None,'implementation profile repository not declared: '+field)
+        repo_root=resolve_dir(wpath,w,'@repo:'+repo_name)
+        module=load_implementation_profile(row)
+        if module is None:
+            results.extend({'technology':t,'status':'inconclusive','reason':'selected implementation profile is not installed',
+                            'covered_obligation_ids':[]} for t in sorted(technologies))
+            continue
+        sources={}
+        if row.get('source_inputs'):
+            sources={'process':compilation_path(wpath,w,conf,'process',True),
+                     'pis':compilation_pi_paths(wpath,w,conf,True)}
+        observed=module.inspect_work(wpath,w,repo_root,binding_path,
+                    repository=declared_repo,technologies=technologies,sources=sources)
+        require(isinstance(observed,list) and all(isinstance(x,dict) and x.get('technology') in technologies
+                                                  for x in observed),
+                'implementation profile returned evidence outside its selected technology scope')
+        results.extend(observed)
     # Empty result inventory means no selected independent inspector ran.
     # It is not implementation conformance; actual obligations are checked below.
     if not results:
@@ -448,12 +462,7 @@ def conformance_input_hashes(wpath, w, kind):
         keys.append('model')
     elif kind == 'implementation-conformance':
         keys.extend(['model','vectors','queue','obligations','binding'])
-        if conf.get('conformance_binding'):
-            keys.append('conformance_binding')
-        if conf.get('technology_constraints'):
-            keys.append('technology_constraints')
-        if conf.get('runtime_constraints') and set(w.get('technologies',[])).intersection(node_service_technology.TECHNOLOGIES):
-            keys.append('runtime_constraints')
+        keys.extend(field for field,_,_,_ in selected_implementation_profiles(wpath,w,conf))
     if kind=='process-closure' and conf.get('composition_binding'):
         keys.append('composition_binding')
     result = {}
@@ -469,15 +478,19 @@ def conformance_input_hashes(wpath, w, kind):
     for index, raw in enumerate(compilation_tce_paths(wpath, w, conf, True), 1):
         path = Path(raw)
         result['tce:' + str(index)] = {'path': str(path), 'sha256': sha(path.read_bytes())}
-    if kind=='implementation-conformance' and conf.get('runtime_constraints') and set(w.get('technologies',[])).intersection(node_service_technology.TECHNOLOGIES):
-        binding=read_json(Path(compilation_path(wpath,w,conf,'runtime_constraints',True)))
-        check=next((c for c in w.get('checks',[]) if c['id']==binding.get('check') and c['stage']=='implementation-conformance'),None)
-        if check:
-            for role,relative in (('receipt','evidence/'+check['id']+'.json'),('report','reports/'+check['id']+'.xml')):
-                path=wpath.parent/'.cat-flow'/relative
-                if path.is_file():
-                    require(not path.is_symlink() and path.resolve().is_relative_to((wpath.parent/'.cat-flow').resolve()),'runtime check evidence must be regular and in the script-owned root')
-                    result['runtime-check:'+role]={'path':str(path.resolve()),'sha256':sha(path.read_bytes())}
+    if kind=='implementation-conformance':
+        for _,row,_,binding_path in selected_implementation_profiles(wpath,w,conf):
+            prefix=row.get('receipt_prefix')
+            if not prefix:
+                continue
+            binding=read_json(binding_path)
+            check=next((c for c in w.get('checks',[]) if c['id']==binding.get('check') and c['stage']=='implementation-conformance'),None)
+            if check:
+                for role,relative in (('receipt','evidence/'+check['id']+'.json'),('report','reports/'+check['id']+'.xml')):
+                    path=wpath.parent/'.cat-flow'/relative
+                    if path.is_file():
+                        require(not path.is_symlink() and path.resolve().is_relative_to((wpath.parent/'.cat-flow').resolve()),'runtime check evidence must be regular and in the script-owned root')
+                        result[prefix+':'+role]={'path':str(path.resolve()),'sha256':sha(path.read_bytes())}
     if kind=='implementation-conformance' and conf.get('queue'):
         queue_file=Path(compilation_path(wpath,w,conf,'queue',True))
         queue_data=read_json(queue_file)
@@ -781,7 +794,7 @@ def conformance_work(wpath, w, kind):
     required_constraints = declared_constraint_technologies(wpath,w,conf)
     if queue and required_constraints.intersection({'Vitest','Playwright'}) and conf.get('binding') and conf.get('tests_output') and len(w['repositories'])==1:
         evidence=test_technology.inspect(wpath,w,resolve_dir(wpath,w,'@repo:'+w['repositories'][0]['name']),
-            read_json(compilation_path(wpath,w,conf,'model',True)),read_json(compilation_path(wpath,w,conf,'vectors',True)),queue,
+            work_test_model(wpath,w),read_json(compilation_path(wpath,w,conf,'vectors',True)),queue,
             Path(compilation_path(wpath,w,conf,'binding',True)).resolve(),Path(compilation_path(wpath,w,conf,'tests_output',True)).resolve())
         for result in evidence:
             tech['results']=[x for x in tech['results'] if x['technology']!=result['technology']]+[result]

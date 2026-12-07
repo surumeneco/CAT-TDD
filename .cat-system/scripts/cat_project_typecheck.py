@@ -147,6 +147,13 @@ def run_project(repo, config, name, required, lock):
     return result, required & observed
 
 
+def inspect_work(wpath, work, repo, binding_path, *, repository, technologies, sources):
+    # The bounded compiler profile covers a single production repository.
+    require(not any(r.get('production_paths') for r in work['repositories'] if r is not repository),
+            'project typecheck v1 requires all production scope in the bound repository')
+    return inspect(repo,binding_path,repository.get('production_paths',[]),technologies)
+
+
 def inspect(repo, binding_path, production_paths, technologies):
     repo = Path(repo).resolve()
     declared = set(technologies) & {'TypeScript', 'Vue'}

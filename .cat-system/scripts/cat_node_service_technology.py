@@ -180,6 +180,10 @@ def _nest_package_versions(repo, paths, manifest_path, observed):
     return versions
 
 
+def inspect_work(wpath, work, repo, binding_path, *, repository, technologies, sources):
+    return inspect(wpath,work,repo,binding_path)
+
+
 def inspect(wpath, work, repo, binding_path):
     selected=[x for x in TECHNOLOGIES if x in work.get('technologies',[])]
     if not selected:return []
