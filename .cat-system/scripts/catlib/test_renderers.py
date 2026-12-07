@@ -61,6 +61,6 @@ def load(root, name, row):
     require(spec is not None and spec.loader is not None, 'cannot load test renderer')
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    require(callable(getattr(module, 'emit', None)) and callable(getattr(module, 'suite_filename', None)),
+    require(all(callable(getattr(module, method, None)) for method in ('emit', 'suite_filename', 'suite_report_id')),
             'test renderer does not implement the selected binding contract')
     return module, path

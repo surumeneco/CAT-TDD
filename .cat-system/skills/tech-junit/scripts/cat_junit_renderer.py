@@ -193,7 +193,7 @@ def render_junit(model, cases, binding):
             "",
             "    @Test",
             "    @DisplayName(" + _quote(c['id']) + ")",
-            "    public void catCase" + str(i).zfill(4) + "() throws Exception {",
+            "    public void " + _method_name(i) + "() throws Exception {",
             "        // Source TCE: " + c['source_tce'],
             "        " + driver + " driver = new " + driver + "();",
             "        Map<String,Object> pre = " + _map(c['initial_state']) + ";",
@@ -284,3 +284,13 @@ def emit(model, vectors, binding, compiler):
     require(framed or not any('output_operation' in c or 'output_operations' in c for c in cases),
             'JUnit scalar renderer cannot carry output-operation identity')
     return render_junit(model,cases,binding)
+
+
+def _method_name(index):
+    return 'catCase' + str(index).zfill(4)
+
+
+def suite_report_id(model, binding, identity):
+    # Existing JUnit Platform legacy XML uses the class and Java method name.
+    # spec-test-sync writes one selected case per generated class.
+    return binding['test_package'] + '.' + _class_name(binding['test_class'], [identity]) + '#' + _method_name(1) + '()'

@@ -58,9 +58,9 @@ class TypedSyncTests(unittest.TestCase):
             self.assertEqual(model['status'],'confirmed')
             self.assertEqual(model['rule_obligations'],[])
             with patch.object(sync,'source_paths',return_value=(paths,tces,None)):
-                desired,rendered,inputs=sync.render_suite(root/'Work.json',{},'tests/generated/')
+                desired,rendered,inputs,report_ids=sync.render_suite(root/'Work.json',{},'tests/generated/')
                 again=sync.render_suite(root/'Work.json',{},'tests/generated/')
-            self.assertEqual((desired,rendered,inputs),again)
+            self.assertEqual((desired,rendered,inputs,report_ids),again)
             self.assertEqual(len(desired),2)
             self.assertEqual(len(rendered),2)
             self.assertTrue(all('isDeepStrictEqual' in data.decode() for data in rendered.values()))

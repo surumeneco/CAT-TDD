@@ -72,7 +72,7 @@ def render_suite(work_path, work, prefix):
     if not vectors["cases"]:
         raise Blocked("no selected test vectors")
     binding, renderer, renderer_path = compiler.resolve_test_renderer(paths['binding'], technologies=work.get('technologies', []))
-    rendered, desired = {}, []
+    rendered, desired, report_ids = {}, [], {}
 
     for vector in vectors["cases"]:
         identity = vector["id"]
@@ -84,6 +84,10 @@ def render_suite(work_path, work, prefix):
         if name in rendered:
             raise Blocked("generated test filename collision")
         rendered[name] = data
+        report_id = renderer.suite_report_id(model, binding, identity)
+        if not isinstance(report_id, str) or not report_id or report_id in report_ids.values():
+            raise Blocked('generated report target identity collision or missing identity')
+        report_ids[identity] = report_id
         desired.append({"test_id": identity, "model_ref": case["source_tce"],
                         "vector_ref": identity, "path": name,
                         "content_sha256": digest(data)})
@@ -105,7 +109,7 @@ def render_suite(work_path, work, prefix):
               "selection_rule": vectors["selection_rule"],
               "renderer_version": "cat-v2:" + digest(b"".join(p.read_bytes() for p in scripts)),
               "binding_version": digest(Path(paths["binding"]).read_bytes())}
-    return desired, rendered, inputs
+    return desired, rendered, inputs, report_ids
 
 
 def repo_sha(root, expected):
@@ -146,12 +150,18 @@ def run_declared_check(work_path, work, root, selected_ids, check_id):
     if cat_flow.route(work, "suite-run")["status"] != "ready":
         raise Blocked("suite-run stage is not ready")
     executed = cat_flow.command_work(work_path, work, check_id, True)
+    return execution_result(executed, Path(executed['evidence']))
+
+
+def execution_result(executed, evidence_path):
     verdict = executed["verdict"]
+    if verdict not in ('passed','blocked','inconclusive'):
+        raise Blocked('invalid suite execution verdict')
     state = ("test-execution-passed" if verdict == "passed" else
              "test-execution-failed" if verdict == "blocked" else
              "test-execution-not-run")
-    return {"status": state, "check_id": check_id,
-            "work_evidence_sha256": digest(Path(executed["evidence"]).read_bytes()),
+    return {"status": state, "check_id": executed["check_id"],
+            "work_evidence_sha256": digest(evidence_path.read_bytes()),
             "observed_targets": executed["observed_targets"],
             "reason": executed["reason"], "exit_code": executed["exit_code"]}
 
@@ -168,7 +178,7 @@ def execute(args):
     ]
     if len(declared) != 1:
         raise Blocked("target repository must be uniquely declared by Work")
-    desired, rendered, inputs = render_suite(work_path, work, args.prefix)
+    desired, rendered, inputs, report_ids = render_suite(work_path, work, args.prefix)
     owned_paths = [item["path"] for item in desired]
     owned_paths += [args.manifest]
     if args.phase in ("run", "report"):
@@ -199,10 +209,9 @@ def execute(args):
     if args.phase == "run":
         if not args.check_id:
             raise Blocked("run requires --check-id for a declared Work JUnit check")
+        execution = run_declared_check(work_path, work, root, list(report_ids.values()), args.check_id)
         outcome = {**verified, "repo_revision": args.repo_revision,
-                   "test_execution": run_declared_check(
-                       work_path, work, root,
-                       [item["test_id"] for item in desired], args.check_id)}
+                   "vector_report_ids": report_ids, "test_execution": execution}
         atomic_write(evidence_path, encoded(outcome))
         return outcome
     record = json.loads(evidence_path.read_text(encoding="utf-8"))
@@ -212,15 +221,27 @@ def execute(args):
     check_id = record.get("test_execution", {}).get("check_id")
     if not check_id:
         raise Blocked("run report requires declared suite-run evidence")
-    if not any(item["id"] == check_id and item["stage"] == "suite-run" for item in work["checks"]):
-        raise Blocked("unknown suite-run check in stored report")
+    check = next((item for item in work["checks"] if item["id"] == check_id
+                  and item["stage"] == "suite-run" and item["runner"] == "junit"), None)
+    if (not check or len(check.get('test_ids', [])) != len(report_ids)
+            or set(check.get('test_ids', [])) != set(report_ids.values())):
+        raise Blocked("unknown or wrong-target suite-run check in stored report")
     expected = work_path.parent / ".cat-flow" / "evidence" / (check_id + ".json")
     if not expected.is_file() or digest(expected.read_bytes()) != record["test_execution"].get("work_evidence_sha256"):
         raise Blocked("declared JUnit evidence was replaced or removed")
     check_state = cat_flow.status_work(work_path, work)["checks"][check_id]["status"]
     if check_state not in ("passed", "blocked", "inconclusive"):
         raise Blocked("JUnit evidence freshness check failed: " + check_state)
-    return record
+    receipt = json.loads(expected.read_text(encoding='utf-8'))
+    if (receipt.get('schema') != 'cat-flow-evidence/v1' or receipt.get('work_id') != work['id']
+            or receipt.get('check_id') != check_id or receipt.get('stage') != 'suite-run'
+            or receipt.get('runner') != 'junit' or receipt.get('verdict') != check_state):
+        raise Blocked('suite execution receipt context mismatch')
+    actual = {**verified, "repo_revision": args.repo_revision, "vector_report_ids": report_ids,
+              "test_execution": execution_result(receipt, expected)}
+    if record != actual:
+        raise Blocked('suite execution summary differs from current named receipt')
+    return actual
 
 
 def main(argv=None):

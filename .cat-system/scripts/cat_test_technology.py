@@ -13,6 +13,7 @@ from pathlib import Path
 
 import cat_compile_v2 as compiler
 from catlib.common import Blocked, read_json, require, sha
+from catlib import junit_evidence
 
 VITEST = ['node', 'node_modules/vitest/vitest.mjs', 'run']
 NODE_TEST = ['node', '--test', '--test-reporter=junit']
@@ -102,11 +103,10 @@ def observation(before, after, stdout, stderr, report):
 
 def verify_report(path, expected, receipt):
     require(file_hash(path)==receipt.get('junit_sha256'), 'test technology report changed')
-    nodes=ET.parse(path).getroot().findall('.//testcase')
-    require(nodes and len({n.get('name') for n in nodes})==len(nodes), 'test technology report missing or ambiguous')
-    require({n.get('name') for n in nodes}==set(expected), 'test technology report has unexpected test inventory')
-    require(all(not any(n.find(t) is not None for t in ('error','failure','skipped')) for n in nodes), 'test technology report contains failed or skipped cases')
-    require(receipt.get('observed_targets')=={x:'passed' for x in expected}, 'test technology target receipt mismatch')
+    all_outcomes, target = junit_evidence.report(path, expected)
+    require(len(all_outcomes)==len(expected), 'test technology report has unexpected test inventory')
+    require(all(v=='passed' for v in target.values()), 'test technology report contains failed or skipped cases')
+    require(receipt.get('observed_targets')==target, 'test technology target receipt mismatch')
 
 
 def checked_receipt(wpath, work, cwd, check, receipt_path, generated=None):

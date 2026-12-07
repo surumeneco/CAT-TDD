@@ -14,6 +14,31 @@ import cat_flow
 from cat_spec_test_sync import main as sync_main
 from test_cat_compile_readable import write_v2
 
+def real_runner_fixture(root, framework):
+    """Use an existing installed real runner; copy its XML bytes unchanged."""
+    target = root/'tests/generated'
+    jar = os.environ.get('CAT_SYNC_JUNIT_JAR') if framework=='junit' else None
+    entry = os.environ.get('CAT_SYNC_VITEST_ENTRY') if framework=='vitest' else None
+    if not (jar or entry):
+        return None
+    target.mkdir(parents=True,exist_ok=True)
+    (root/'.gitignore').write_text('node_modules\n.cat-flow/\n',encoding='utf-8')
+    if jar:
+        driver = target/'SyncDriver.java'
+        driver.write_text("package cat.generated;\nimport java.util.*;\npublic class SyncDriver {\n  private Map<String,Object> state;\n  public void prepare(Map<String,Object> before,Map<String,Object> input) { state=new HashMap<>(before); }\n  public Map<String,Object> observeState() { return new HashMap<>(state); }\n  public Map<String,Object> trigger(String id,Map<String,Object> input) {\n    boolean enabled=Boolean.TRUE.equals(input.get(\"input.enabled\"));\n    if(enabled) state.put(\"state.ready\",Boolean.TRUE);\n    return Map.of(\"output.accepted\", enabled);\n  }\n}\n",encoding='utf-8')
+        (root/'run_junit_fixture.py').write_text("import shutil, subprocess, sys\nfrom pathlib import Path\njar, report = map(Path, sys.argv[1:])\nroot = Path.cwd()\nclasses = report.parent / 'classes'\nif classes.exists():\n    shutil.rmtree(classes)\nclasses.mkdir()\nsources = sorted((root/'tests/generated').glob('*.java'))\nsubprocess.run(['javac','-encoding','UTF-8','-cp',str(jar),'-d',str(classes),*map(str,sources)],check=True)\nout = report.parent/'junit-platform'\nif out.exists():\n    shutil.rmtree(out)\nrun = subprocess.run(['java','-jar',str(jar),'execute','--class-path',str(classes),\n                      '--scan-class-path','--reports-dir',str(out),'--fail-if-no-tests'])\nactual = out/'TEST-junit-jupiter.xml'\nif actual.is_file():\n    shutil.copyfile(actual,report)\nraise SystemExit(run.returncode)\n",encoding='utf-8')
+        argv = [sys.executable,'run_junit_fixture.py',str(Path(jar).resolve()),'{report}']
+        before, after = '"output.accepted", enabled','"output.accepted", !enabled'
+    else:
+        entry = Path(entry).resolve()
+        (root/'node_modules').symlink_to(entry.parent.parent,target_is_directory=True)
+        driver = target/'driver.ts'
+        driver.write_text("export function createDriver() {\n  let state: Record<string, unknown> = {};\n  return {\n    async prepare(before: Record<string, unknown>) { state = { ...before }; },\n    async observeState() { return { ...state }; },\n    async trigger(_trigger: string, input: Record<string, unknown>) {\n      const enabled = input['input.enabled'] === true;\n      if (enabled) state['state.ready'] = true;\n      return { 'output.accepted': enabled };\n    },\n  };\n}\n",encoding='utf-8')
+        argv = ['node',str(entry),'run','tests/generated','--reporter=junit','--outputFile={report}']
+        before, after = "'output.accepted': enabled","'output.accepted': !enabled"
+    return argv,driver,before,after
+
+
 class ConfirmedSyncIntegration(unittest.TestCase):
     def test_confirmed_process_generates_all_rule_tests_without_red_queue(self):
         self.assert_suite('vitest')
@@ -61,18 +86,24 @@ class ConfirmedSyncIntegration(unittest.TestCase):
                                 "allow_draft": False},
             }
 
+            _, renderer, _ = compiler.resolve_test_renderer(root / 'binding.json', technologies=work['technologies'])
+            report_ids = {case['id']: renderer.suite_report_id(model, binding, case['id']) for case in vectors['cases']}
             suite_xml = "<testsuite>" + "".join(
-                '<testcase name="' + case["id"] + '"/>'
-                for case in vectors["cases"]) + "</testsuite>"
+                ('<testcase classname="' + target.split('#',1)[0] + '" name="' + target.split('#',1)[1] + '"/>'
+                 if '#' in target else '<testcase name="' + target + '"/>')
+                for target in report_ids.values()) + "</testsuite>"
             command = ("from pathlib import Path;import sys;"
                        "Path(sys.argv[1]).write_text(" + repr(suite_xml) + ")")
+            real = real_runner_fixture(root, framework)
             work["repositories"] = [{"name": "app", "path": str(root),
                                       "allowed_paths": ["tests/generated/*", ".cat-flow/*"]}]
             work["checks"] = [{
                 "id": "suite", "stage": "suite-run", "runner": "junit",
                 "cwd": "@repo:app",
-                "argv": [sys.executable, "-c", command, "{report}"],
-                "test_ids": [case["id"] for case in vectors["cases"]]}]
+                "argv": real[0] if real else [sys.executable, "-c", command, "{report}"],
+                "test_ids": list(report_ids.values())}]
+            if real:
+                work['checks'][0]['input_paths']=[real[1].relative_to(root).as_posix()]
             workpath = root / "Work.json"
             workpath.write_text(json.dumps(work), encoding="utf-8")
             self.assertEqual(cat_flow.validate(work), [])
@@ -92,6 +123,8 @@ class ConfirmedSyncIntegration(unittest.TestCase):
             for phase in ("plan", "sync", "verify"):
                 self.assertEqual(sync_main([phase, *args]), 0, phase)
             generated = list((root / "tests/generated").glob("*.test.ts" if framework == "vitest" else "*.java"))
+            if real:
+                generated = [p for p in generated if p != real[1]]
             self.assertEqual(len(generated), 2)
             self.assertFalse((root / "TDD/Queue").exists())
             self.assertTrue(all(("isDeepStrictEqual" if framework == "vitest" else "accepts(after, output, allowed)") in p.read_text()
@@ -106,9 +139,35 @@ class ConfirmedSyncIntegration(unittest.TestCase):
             execution = json.loads((root / ".cat-flow/evidence/test-suite-execution.json").read_text())
             self.assertEqual(execution["test_execution"]["status"], "test-execution-passed")
             self.assertEqual(cat_flow.status_work(workpath, work)["checks"]["suite"]["status"], "passed")
-            self.assertEqual(
-                set(execution["test_execution"]["observed_targets"]),
-                {case["id"] for case in vectors["cases"]})
+            self.assertEqual(execution['vector_report_ids'],report_ids)
+            self.assertEqual(set(execution['test_execution']['observed_targets']),set(report_ids.values()))
+            # A stale/forged summary must not override the actual named receipt.
+            report_path = root / ".cat-flow/evidence/test-suite-execution.json"
+            altered = json.loads(report_path.read_bytes())
+            altered['test_execution']['status']='test-execution-failed'
+            report_path.write_text(json.dumps(altered),encoding='utf-8')
+            self.assertEqual(sync_main(["report", *args]),2)
+            report_path.write_text(json.dumps(execution),encoding='utf-8')
+            self.assertEqual(sync_main(["report", *args]),0)
+            if real:
+                _,driver,before,after=real
+                original=driver.read_text(encoding='utf-8')
+                self.assertEqual(original.count(before),1)
+                driver.write_text(original.replace(before,after),encoding='utf-8')
+                self.assertEqual(sync_main(["report",*args]),2)
+                self.assertEqual(sync_main(["run",*args,"--check-id","suite"]),2)
+                failed=json.loads(report_path.read_bytes())
+                self.assertEqual(failed['test_execution']['status'],'test-execution-failed')
+                self.assertEqual(failed['test_execution']['observed_targets'],
+                                 {target:'failed' for target in report_ids.values()})
+                self.assertEqual(sync_main(["report",*args]),2)
+                # A forged Green summary cannot reverse a real failed receipt.
+                failed['test_execution']['status']='test-execution-passed'
+                report_path.write_text(json.dumps(failed),encoding='utf-8')
+                self.assertEqual(sync_main(["report",*args]),2)
+                driver.write_text(original,encoding='utf-8')
+                self.assertEqual(sync_main(["run",*args,"--check-id","suite"]),0)
+                self.assertEqual(sync_main(["report",*args]),0)
             # For the CI-only real Vitest smoke, export the already verified test
             # sources into a disposable project after the canonical gates pass.
             if framework == "vitest" and os.environ.get("CAT_SYNC_VITEST_SMOKE_DIR"):

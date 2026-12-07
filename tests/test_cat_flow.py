@@ -224,6 +224,35 @@ class CatFlowTest(unittest.TestCase):
         self.work['checks'] = [c];self.save()
         self.assertEqual(flow.command_work(self.workpath, self.work, 'red', True)['verdict'], 'blocked')
 
+    def test_duplicate_foreign_name_cannot_hide_failure_or_skip(self):
+        self.confirmed()
+        for bad in ('<failure/>', '<skipped/>', '<error/>'):
+            with self.subTest(bad=bad):
+                c = self.junit_check('green', '', 0)
+                c['argv'][2] = c['argv'][2].replace('</testsuite>',
+                    '<testcase classname="A" name="same">'+bad+'</testcase>'
+                    '<testcase classname="B" name="same"/></testsuite>')
+                self.work['checks']=[c];self.save()
+                self.assertEqual(flow.command_work(self.workpath,self.work,'green',True)['verdict'],'blocked')
+
+    def test_qualified_target_matches_only_exact_class_and_name(self):
+        self.confirmed()
+        c = self.junit_check('green', '', 0)
+        c['argv'][2] = c['argv'][2].replace('</testsuite>',
+            '<testcase classname="other" name="target"/></testsuite>')
+        c['test_ids']=['suite#target','other#target']
+        self.work['checks']=[c];self.save()
+        result=flow.command_work(self.workpath,self.work,'green',True)
+        self.assertEqual(result['verdict'],'passed')
+        self.assertEqual(result['observed_targets'],{'suite#target':'passed','other#target':'passed'})
+        for wrong in (['target'],['unknown#target'],['suite#target','suite#target']):
+            c['test_ids']=wrong;self.save()
+            self.assertNotEqual(flow.command_work(self.workpath,self.work,'green',True)['verdict'],'passed')
+        c=self.junit_check('green','',0)
+        c['test_ids']=['target','suite#target']
+        self.work['checks']=[c];self.save()
+        self.assertNotEqual(flow.command_work(self.workpath,self.work,'green',True)['verdict'],'passed')
+
     def test_manifest_edit_invalidates_prior_evidence(self):
         self.implementation()
         self.work['checks'] = [{'id':'lint','stage':'review','runner':'exit-zero',
