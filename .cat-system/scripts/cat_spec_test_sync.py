@@ -211,6 +211,18 @@ def execute(args):
         if not args.check_id:
             raise Blocked("run requires --check-id for a declared Work JUnit check")
         execution = run_declared_check(work_path, work, root, list(report_ids.values()), args.check_id)
+        # Revalidate the already rendered suite against current disk/manifest;
+        # do not rerender all vectors merely to check freshness.
+        repo_sha(root, args.repo_revision)
+        live_paths, _, _ = source_paths(work_path, work)
+        for key, field in (("model", "model_sha256"), ("vectors", "vectors_sha256"),
+                           ("binding", "binding_version")):
+            if digest(Path(live_paths[key]).read_bytes()) != inputs[field]:
+                raise Blocked("suite input changed during execution: " + key)
+        live_plan, live_manifest = create_plan(root, args.manifest, args.prefix,
+                                               desired, rendered, inputs, args.repo_revision)
+        if verify_plan(live_plan, live_manifest) != verified:
+            raise Blocked("suite Manifest changed during execution")
         outcome = {**verified, "repo_revision": args.repo_revision,
                    "vector_report_ids": report_ids, "test_execution": execution}
         atomic_write(evidence_path, encoded(outcome))

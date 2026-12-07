@@ -496,6 +496,22 @@ public class SyncDriver {
   }
 }
 """, encoding="utf-8")
+            # The common Check can report the named tests passed even if an
+            # undeclared generated suite input is overwritten by the invocation.
+            # The suite-run boundary must reject that stale suite immediately.
+            victim=generated[0]
+            saved=victim.read_bytes()
+            old_summary=report_path.read_bytes()
+            old_work=workpath.read_bytes()
+            work['checks'][0]['argv']=[sys.executable,'-c',
+                command+";Path("+repr(str(victim))+").write_bytes(b'changed')",'{report}']
+            work['checks'][0].pop('input_paths',None)
+            workpath.write_bytes(cat_flow.json_bytes(work))
+            self.assertEqual(sync_main(["run",*args,"--check-id","suite"]),2)
+            self.assertEqual(report_path.read_bytes(),old_summary)
+            self.assertEqual(sync_main(["report",*args]),2)
+            victim.write_bytes(saved)
+            workpath.write_bytes(old_work)
             (root / ".cat-flow/evidence/suite.json").write_text("{}")
             self.assertEqual(sync_main(["report", *args]), 2)
             # Mutating the source makes the earlier canonical Gate evidence stale.

@@ -342,6 +342,39 @@ class CatFlowTest(unittest.TestCase):
         (self.workpath.parent/'source.txt').write_text('after')
         self.assertEqual(flow.status_work(self.workpath, self.work)['checks']['lint']['status'],'stale')
 
+    def test_check_cannot_pass_when_execution_changes_declared_input_or_work(self):
+        self.confirmed()
+        root=self.workpath.parent
+        for runner in ('exit-zero','junit'):
+            for mutation in ('none','input','remove','work'):
+                with self.subTest(runner=runner,mutation=mutation):
+                    (root/'input.txt').write_text('before',encoding='utf-8')
+                    code="from pathlib import Path;Path('output.txt').write_text('normal output');"
+                    if mutation=='input':
+                        code+="Path('input.txt').write_text('after');"
+                    elif mutation=='remove':
+                        code+="Path('input.txt').unlink();"
+                    elif mutation=='work':
+                        code+="p=Path('work.json');p.write_bytes(p.read_bytes()+b' ');"
+                    if runner=='junit':
+                        c=self.junit_check('green','',0)
+                        c['argv'][2]=code+c['argv'][2]
+                    else:
+                        c={'id':'lint','stage':'review','runner':'exit-zero','cwd':'@work',
+                           'argv':[sys.executable,'-c',code]}
+                    c.update(input_paths=['input.txt'],output_paths=['output.txt'])
+                    self.work['checks']=[c];self.save()
+                    manifest=flow.sha(self.workpath.read_bytes())
+                    outcome=flow.command_work(self.workpath,self.work,c['id'],True)
+                    self.assertEqual(outcome['manifest_sha256'],manifest)
+                    self.assertEqual(outcome['verdict'],'passed' if mutation=='none' else 'blocked',outcome)
+                    if mutation=='none':
+                        self.assertEqual(flow.check_evidence_status(self.workpath,self.work,c)['status'],'passed')
+                    else:
+                        self.assertIn('changed during',outcome['reason'])
+                        self.assertNotEqual(flow.check_evidence_status(self.workpath,self.work,c)['status'],'passed')
+                    self.assertEqual((root/'output.txt').read_text(),'normal output')
+
     def test_untrusted_absolute_source_path_rejected(self):
         self.work['checks'] = [{'id':'lint','stage':'review','runner':'exit-zero',
             'cwd':'@work','argv':['python','-V'], 'input_paths':['/etc/passwd']}]
