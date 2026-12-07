@@ -52,12 +52,26 @@ jobs:
           npm install --no-audit --no-fund
       - name: Execute actual PostgreSQL and Nest runtime regression
         run: python -m unittest discover -s tests -p test_service_technology_independent.py -k LiveRuntimeEvidence -v
+  live-browser-technology:
+    # Pin the test fixture OS to the existing Playwright version's supported
+    # runner. Service acceptance retains its independent ubuntu-latest job.
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
       - name: Install isolated existing browser checker fixture
-        working-directory: .cat-live-service-smoke
         run: |
-          npm install --save-exact --no-audit --no-fund playwright@1.51.1
+          mkdir -p .cat-browser-smoke
+          cd .cat-browser-smoke
+          printf '%s\n' '{"private":true,"dependencies":{"playwright":"1.51.1"}}' > package.json
+          npm install --no-audit --no-fund
           npx playwright install --with-deps chromium
       - name: Verify independent real browser evidence and freshness
         env:
-          CAT_TEST_PLAYWRIGHT_MODULES: ${{ github.workspace }}/.cat-live-service-smoke/node_modules
+          CAT_TEST_PLAYWRIGHT_MODULES: ${{ github.workspace }}/.cat-browser-smoke/node_modules
         run: python -m unittest discover -s tests -p test_test_technology.py -k test_real_independent_browser_check_and_freshness -v
