@@ -66,7 +66,7 @@ class TestTechnologyTests(unittest.TestCase):
             self.assertEqual(ev['verdict'],'passed',ev)
             ep=Path(ev['evidence'])
             cat_queue.done_from_green(q,ep,expected_work_id=w['id'],allowed_evidence_root=ep.parent)
-            cat_queue_evidence.verify(w['id'],q,m,v,ep.parent)
+            cat_queue_evidence.verify(w['id'],q,m,v,ep.parent,binding_path=binding,technologies=w['technologies'])
             def inspect():return tech.inspect(wpath,w,root,model,vectors,json.loads(q.read_text()),binding,test)[0]
             self.assertEqual(inspect()['covered_obligation_ids'],['implementation-constraint.vitest'],inspect())
             (root/'driver.ts').write_text('// changed source\n')

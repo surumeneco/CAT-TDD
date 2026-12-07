@@ -22,6 +22,7 @@ from catlib.markdown import parse_frontmatter
 from catlib import test_renderers, junit_evidence
 from catlib.work import RETIRED_EFFECT_FIELDS, ALL_GATES, CONFORMANCE_GATES, EXTERNAL_GATES, ID, STAGES, read_work_markdown, render_work_markdown, validate, work_file
 import cat_queue
+import cat_compile_v2 as compiler
 import cat_project_typecheck as project_typecheck
 import cat_test_technology as test_technology
 import cat_node_service_technology as node_service_technology
@@ -446,7 +447,7 @@ def conformance_input_hashes(wpath, w, kind):
     if kind == 'model-conformance':
         keys.append('model')
     elif kind == 'implementation-conformance':
-        keys.extend(['model','vectors','queue','obligations'])
+        keys.extend(['model','vectors','queue','obligations','binding'])
         if conf.get('conformance_binding'):
             keys.append('conformance_binding')
         if conf.get('technology_constraints'):
@@ -492,6 +493,14 @@ def conformance_input_hashes(wpath, w, kind):
                     'Queue Green evidence must remain in script-owned root')
             result['green:'+item['id']]={'path':str(evidence.resolve()),
                                          'sha256':sha(evidence.read_bytes())}
+            try:
+                report=queue_evidence.report_path(root,read_json(evidence))
+                if report.is_file():
+                    result['green-report:'+item['id']]={'path':str(report.resolve()),'sha256':sha(report.read_bytes())}
+            except (Blocked,OSError,ValueError,TypeError):
+                # Invalid or missing reports cannot prove Green; preserve the
+                # receipt hash and let the canonical Gate return non-passed.
+                pass
     if kind=='process-closure':
         for key in ('composition_binding',):
             if conf.get(key):
@@ -757,11 +766,15 @@ def conformance_work(wpath, w, kind):
                 return {'gate':kind,'status':'inconclusive',
                         'reason':'completed Queue needs exact model/vectors and Green receipts'}
             try:
+                require(conf.get('binding'), 'canonical Queue Green evidence requires selected test binding')
                 verified_green=queue_evidence.verify(
                     w['id'],qpath,
                     compilation_path(wpath,w,conf,'model',True),
                     compilation_path(wpath,w,conf,'vectors',True),
-                    wpath.parent/'.cat-flow'/'evidence')
+                    wpath.parent/'.cat-flow'/'evidence',
+                    binding_path=compilation_path(wpath,w,conf,'binding',True),
+                    technologies=w.get('technologies',[]),
+                    model=work_test_model(wpath,w))
             except (Blocked,ValueError,KeyError,OSError,TypeError) as exc:
                 return {'gate':kind,'status':'blocked',
                         'reason':'Queue Green evidence invalid: '+str(exc)}
@@ -1149,6 +1162,12 @@ def queue_state_work(wpath,w,evidence_path):
     require(conf.get('queue'),'queue-state requires Compilation Queue')
     qpath=Path(compilation_path(wpath,w,conf,'queue',True))
     allowed=(wpath.parent/'.cat-flow'/'evidence').resolve()
+    if conf.get('binding'):
+        # Refuse an incorrectly named report before mutating a formal Queue.
+        receipt_path=Path(evidence_path).resolve()
+        require(receipt_path.is_relative_to(allowed),'Queue evidence is outside script-owned evidence root')
+        target=current_tdd_target(wpath,w)
+        queue_evidence.verify_target(read_json(receipt_path),target,allowed)
     result=cat_queue.done_from_green(
         qpath,Path(evidence_path).resolve(),
         expected_work_id=w['id'],allowed_evidence_root=allowed)
@@ -1322,6 +1341,35 @@ def _queue_context(wpath,w):
             'current_item_id':current[0]['id'] if current else None}
 
 
+def work_test_model(wpath,w):
+    conf=w['compilation']
+    path=Path(compilation_path(wpath,w,conf,'model',True))
+    if path.suffix.lower()!='.md':
+        return read_json(path)
+    # Markdown TestModel is a canonical rendering, not an alternate parser.
+    # Reconstruct it from exactly the same Source inventory as the Compiler.
+    model=compiler.load(compilation_path(wpath,w,conf,'process',True),
+                        compilation_pi_paths(wpath,w,conf,True),
+                        compilation_tce_paths(wpath,w,conf,True),
+                        compilation_path(wpath,w,conf,'domain_rule',True) if conf.get('domain_rule') else None,
+                        False, common_rules=compilation_paths(wpath,w,conf,'common_rules','common_rule',True),
+                        domain_specs=compilation_paths(wpath,w,conf,'domain_specs','domain_spec',True),
+                        allow_partial=conf.get('allow_partial',True))
+    require(path.read_bytes()==compiler.render_model_markdown(model).encode('utf-8'),
+            'stale TestModel Markdown')
+    return model
+
+
+def current_tdd_target(wpath,w):
+    conf=w['compilation']
+    _, queue=cat_queue.load(compilation_path(wpath,w,conf,'queue',True))
+    item=cat_queue.current(queue)
+    require(item is not None, 'named TDD check requires current Queue item')
+    model=work_test_model(wpath,w)
+    targets=queue_evidence.report_ids(model,[item],compilation_path(wpath,w,conf,'binding',True),w.get('technologies',[]))
+    return targets[item['id']]
+
+
 def command_work(wpath, w, key, execute=False):
     require(execute, 'commands do not run without the explicit --execute switch')
     check = next((c for c in w['checks'] if c['id'] == key), None)
@@ -1330,6 +1378,10 @@ def command_work(wpath, w, key, execute=False):
     if check['stage'] in ('red', 'green'):
         require(w['specification']['status'] == 'confirmed',
                 'no TDD gate without declared confirmed specification')
+    if check['stage'] in ('red','green') and (w.get('compilation') or {}).get('binding'):
+        target=current_tdd_target(wpath,w)
+        require(check['runner']=='junit' and check.get('test_ids')==[target],
+                'declared TDD check target differs from canonical Queue vector')
     if check['stage'] in ('refactor-baseline', 'regression'):
         require(infer_flow(w) == 'refactor',
                 'independent refactor checks require the refactor flow')
