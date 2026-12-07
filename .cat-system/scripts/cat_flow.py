@@ -156,7 +156,7 @@ def route(w, stage):
             'on_result': on_result, 'skills': sorted(set(items)),
             'unknown_technologies': unknown, 'missing_skills': absent,
             'missing_agents': missing_agents, 'stage_in_flow': permitted,
-            'status': 'blocked' if unknown or absent or missing_agents or not permitted or normative_blocked else 'ready',
+            'status': 'blocked' if absent or missing_agents or not permitted or normative_blocked else 'ready',
             'adoption_authority': 'project technical documents, not this catalogue'}
 def execution_route(w, stage, conditional=None):
     r=route(w,stage)
@@ -1169,6 +1169,8 @@ def context_fingerprint(cwd, *, evidence_root=None, declared_paths=()):
     cwd = Path(cwd).resolve()
     evidence_root = Path(evidence_root).absolute() if evidence_root is not None else cwd / '.cat-flow'
     require(not evidence_root.is_symlink(), 'context evidence root must not be a symlink')
+    # Match cwd/Git root normalization, including Windows short-path aliases.
+    evidence_root = evidence_root.resolve()
     git = _git_context_fingerprint(cwd, evidence_root)
     h = hashlib.sha256()
     if git is not None:

@@ -35,7 +35,8 @@ def sources(work, adapter):
                     if p.parent.name not in configured)
     selected = []
     for tech in sorted(set(work.get('technologies', []))):
-        require(tech in cat, f'no configured technology Skill for documented Work tech: {tech}')
+        if tech not in cat:
+            continue
         mapped = cat[tech]
         selected.extend(ROOT / 'skills' / name / 'SKILL.md'
                         for name in ([mapped] if isinstance(mapped, str) else mapped))
@@ -44,7 +45,7 @@ def sources(work, adapter):
         require(adapter.endswith('-adapter'), 'adapter name must end in -adapter')
         extension = ROOT / 'extensions' / adapter
         require((extension / 'SKILL.md').is_file(), f'adapter absent: {adapter}')
-    skills = common + selected
+    skills = sorted(set(common + selected))
     require(all(p.is_file() for p in skills), 'selected skill absent')
     agents = sorted((ROOT / 'agents').glob('*.agent.md'))
     return agents, skills, extension
@@ -182,8 +183,11 @@ def main(argv=None):
                 require(not temp.exists(), f'leftover temporary file: {temp}')
                 shutil.copyfile(source, temp)
                 os.replace(temp, dest)
+        configured_techs = set(read_json(ROOT / 'config/routing.json')['technology_skills'])
+        adopted_techs = set(w['technologies'])
         result = {'project_root': str(target), 'work_id': w['id'], 'apply': args.apply,
-                  'installed_techs': sorted(set(w['technologies'])),
+                  'installed_techs': sorted(adopted_techs & configured_techs),
+                  'unknown_technologies': sorted(adopted_techs - configured_techs),
                   'adapter': args.adapter, 'harness': args.harness, 'bootstrap': args.bootstrap,
                   'agent_files': len(agents), 'skill_files': len(skills),
                   'created': sum(s == 'create' for _, _, s in files),

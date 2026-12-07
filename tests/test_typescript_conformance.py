@@ -278,14 +278,26 @@ export function provideResult() { return false; }
         # PI operation scopes or claim different covered obligations.
         import runpy
         canonical = ROOT / '.cat-system' / 'skills' / 'tech-typescript' / 'scripts' / 'cat_typescript_conformance.py'
-        distributed = ROOT / '.github' / 'skills' / 'tech-typescript' / 'scripts' / 'cat_typescript_conformance.py'
+        import cat_install as installer
+        import shutil
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        target = Path(tmp.name)
+        agents, skills, extension = installer.sources({'technologies':['TypeScript']}, None)
+        for source,dest,state in installer.plan(target,agents,skills,False,extension,'copilot'):
+            self.assertEqual(state,'create')
+            dest.parent.mkdir(parents=True,exist_ok=True)
+            shutil.copyfile(source,dest)
+        distributed = target / '.github' / 'skills' / 'tech-typescript' / 'scripts' / 'cat_typescript_conformance.py'
         self.assertEqual(distributed.read_bytes(), canonical.read_bytes())
+        self.assertEqual(distributed.with_name('cat_typed_data_capabilities.mjs').read_bytes(),
+                         canonical.with_name('cat_typed_data_capabilities.mjs').read_bytes())
         # Direct invocation must resolve the core parser from the repository,
         # without relying on an inherited PYTHONPATH.
         import subprocess
         cli = subprocess.run(
             [sys.executable, '-I', str(distributed), '--help'],
-            cwd=ROOT, capture_output=True, text=True, check=False)
+            cwd=target, capture_output=True, text=True, check=False)
         self.assertEqual(cli.returncode, 0, cli.stderr)
         self.assertIn('--pi-extra', cli.stdout)
         published = runpy.run_path(str(distributed), run_name='published_typescript_inspector')
