@@ -1639,7 +1639,8 @@ def command_work(wpath, w, key, execute=False):
     argv = [a.replace('{report}', str(report)) for a in check['argv']]
     if check['runner'] == 'junit':
         require(any('{report}' in x for x in check['argv']), 'JUnit command must include {report}')
-    # Hash explicitly declared local sources; never assume remote sources are current.
+    # Hash the Work and explicitly declared inputs before execution.
+    manifest_sha = sha(wpath.read_bytes())
     inputs = {}
     for name in check.get('input_paths', []):
         source = (cwd / name).resolve()
@@ -1695,6 +1696,16 @@ def command_work(wpath, w, key, execute=False):
         code = None
         stdout_hash = stderr_hash = None
         named = None
+    # A receipt cannot claim success for an input or Work changed by the invocation.
+    # Outputs are separate and may legitimately be created/updated.
+    try:
+        require(sha(wpath.read_bytes())==manifest_sha,'Work changed during Check execution')
+        for name,digest in inputs.items():
+            path=(cwd/name).resolve()
+            require(under(path,cwd) and path.is_file() and sha(path.read_bytes())==digest,
+                    'Check input changed during execution: '+name)
+    except (Blocked,OSError) as exc:
+        outcome='blocked';reason=str(exc)
     outputs = {}
     for name in check.get('output_paths', []):
         dest = (cwd / name).resolve()
@@ -1713,7 +1724,7 @@ def command_work(wpath, w, key, execute=False):
         except (Blocked,ValueError,KeyError,OSError,TypeError) as exc:
             outcome='blocked';reason=str(exc)
     evidence = {'schema': 'cat-flow-evidence/v1', 'work_id': w['id'],
-                'manifest_sha256': sha(wpath.read_bytes()), 'check_id': key,
+                'manifest_sha256': manifest_sha, 'check_id': key,
                 'stage': check['stage'], 'runner': check['runner'],
                 'cwd': str(cwd), 'argv': argv, 'timestamp_utc': started,
                 'exit_code': code, 'stdout_sha256': stdout_hash,
