@@ -1160,6 +1160,12 @@ def queue_state_work(wpath,w,evidence_path):
     require(conf.get('queue'),'queue-state requires Compilation Queue')
     qpath=Path(compilation_path(wpath,w,conf,'queue',True))
     allowed=(wpath.parent/'.cat-flow'/'evidence').resolve()
+    if conf.get('binding'):
+        # Refuse an incorrectly named report before mutating a formal Queue.
+        receipt_path=Path(evidence_path).resolve()
+        require(receipt_path.is_relative_to(allowed),'Queue evidence is outside script-owned evidence root')
+        target=current_tdd_target(wpath,w)
+        queue_evidence.verify_target(read_json(receipt_path),target,allowed)
     result=cat_queue.done_from_green(
         qpath,Path(evidence_path).resolve(),
         expected_work_id=w['id'],allowed_evidence_root=allowed)
@@ -1333,6 +1339,16 @@ def _queue_context(wpath,w):
             'current_item_id':current[0]['id'] if current else None}
 
 
+def current_tdd_target(wpath,w):
+    conf=w['compilation']
+    _, queue=cat_queue.load(compilation_path(wpath,w,conf,'queue',True))
+    item=cat_queue.current(queue)
+    require(item is not None, 'named TDD check requires current Queue item')
+    model=read_json(Path(compilation_path(wpath,w,conf,'model',True)))
+    targets=queue_evidence.report_ids(model,[item],compilation_path(wpath,w,conf,'binding',True),w.get('technologies',[]))
+    return targets[item['id']]
+
+
 def command_work(wpath, w, key, execute=False):
     require(execute, 'commands do not run without the explicit --execute switch')
     check = next((c for c in w['checks'] if c['id'] == key), None)
@@ -1342,13 +1358,8 @@ def command_work(wpath, w, key, execute=False):
         require(w['specification']['status'] == 'confirmed',
                 'no TDD gate without declared confirmed specification')
     if check['stage'] in ('red','green') and (w.get('compilation') or {}).get('binding'):
-        conf=w['compilation']
-        _, queue=cat_queue.load(compilation_path(wpath,w,conf,'queue',True))
-        item=cat_queue.current(queue)
-        require(item is not None, 'named TDD check requires current Queue item')
-        model=read_json(Path(compilation_path(wpath,w,conf,'model',True)))
-        targets=queue_evidence.report_ids(model,[item],compilation_path(wpath,w,conf,'binding',True),w.get('technologies',[]))
-        require(check['runner']=='junit' and check.get('test_ids')==[targets[item['id']]],
+        target=current_tdd_target(wpath,w)
+        require(check['runner']=='junit' and check.get('test_ids')==[target],
                 'declared TDD check target differs from canonical Queue vector')
     if check['stage'] in ('refactor-baseline', 'regression'):
         require(infer_flow(w) == 'refactor',

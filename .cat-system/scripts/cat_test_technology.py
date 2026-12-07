@@ -146,6 +146,7 @@ def inspect(wpath, work, cwd, model, vectors, queue, binding, test_path):
     try:
         require(queue and queue.get('items') and all(x['status']=='done' for x in queue['items']), 'test technology requires all Queue items complete')
         require(len({x['evidence_ref'] for x in queue['items']})==len(queue['items']), 'test technology receipt reused')
+        selected_binding, renderer, _ = compiler.resolve_test_renderer(binding, framework='vitest', technologies=work['technologies'])
         for item in queue['items']:
             path=Path(item['evidence_ref'])
             check=checks.get(read_json(path).get('check_id'))
@@ -153,13 +154,13 @@ def inspect(wpath, work, cwd, model, vectors, queue, binding, test_path):
             chosen=[x for x in vectors['cases'] if x['id']==item['vector_ref']]
             require(len(chosen)==1,'test technology vector missing')
             subset={**vectors,'cases':chosen}
-            text=compiler.emit_vitest(model,subset,binding)
-            expected=model['process']+' CAT symbolic contract > '+item['vector_ref']
+            text=compiler.render_selected_tests(model,subset,selected_binding,renderer)
+            expected=renderer.suite_report_id(model,selected_binding,item['vector_ref'])
             require(check['test_ids']==[expected],'generated test technology target differs')
             kind,raw=command_kind(check['argv'])
             require(kind=='vitest' and (cwd/raw).resolve()==test_path,'Green command does not execute current generated test')
             inputs={(cwd/p).resolve() for p in check.get('input_paths',[])}
-            driver=read_json(binding)['driver']
+            driver=selected_binding['driver']
             driver_base=(test_path.parent/driver).resolve()
             matches=[p for p in inputs if p==driver_base or p.with_suffix('')==driver_base]
             require(binding in inputs and len(matches)==1,'generated test driver/binding not pinned')

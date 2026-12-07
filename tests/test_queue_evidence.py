@@ -9,6 +9,7 @@ sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'.cat-system'/'scripts
 import cat_compile_v2 as compiler
 import cat_queue
 import cat_queue_evidence
+import cat_flow as flow
 import cat_implementation_obligations as obligations
 from catlib.common import Blocked,json_bytes,sha
 
@@ -112,6 +113,28 @@ class QueueEvidenceTest(unittest.TestCase):
             e.write_bytes(json_bytes(receipt))
             with self.assertRaises(Blocked):
                 verify()
+
+    def test_wrong_target_is_rejected_before_command_or_queue_transition(self):
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td);m,v,q,ev,e=self.prepare(root)
+            wp=root/'Work.json'
+            w={'id':'demo.work','mode':'implementation','specification':{'status':'confirmed'},
+               'technologies':['Vitest'],'repositories':[],
+               'compilation':{'model':m.name,'queue':q.name,'binding':'binding.json'},
+               'checks':[{'id':'green','stage':'green','runner':'junit','cwd':'@work',
+                          'argv':[sys.executable,'-c','raise SystemExit(0)','{report}'],
+                          'test_ids':['unrelated']}]}
+            wp.write_bytes(json_bytes(w))
+            with self.assertRaisesRegex(Blocked,'canonical Queue vector'):
+                flow.command_work(wp,w,'green',True)
+            before=q.read_bytes()
+            receipt=json.loads(e.read_bytes())
+            e.write_bytes(json_bytes({**receipt,'observed_targets':{'unrelated':'passed'}}))
+            with self.assertRaisesRegex(Blocked,'canonical Queue vector'):
+                flow.queue_state_work(wp,w,str(e))
+            self.assertEqual(q.read_bytes(),before)
+            e.write_bytes(json_bytes(receipt))
+            self.assertEqual(flow.queue_state_work(wp,w,str(e))['outcome'],'complete')
 
     def test_model_change_after_queue_generation_is_blocked(self):
         with tempfile.TemporaryDirectory() as td:

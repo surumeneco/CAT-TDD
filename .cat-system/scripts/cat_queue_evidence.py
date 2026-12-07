@@ -13,6 +13,7 @@ import cat_compile_v2 as compiler
 import cat_queue
 from catlib.common import Blocked, require, json_bytes, sha
 from catlib import junit_evidence
+from catlib.work import ID as CHECK_ID
 import xml.etree.ElementTree as ET
 
 
@@ -27,7 +28,7 @@ def report_ids(model, items, binding_path, technologies):
 
 def report_path(evidence_root, receipt):
     key = receipt.get('check_id')
-    require(isinstance(key, str) and compiler.ID.fullmatch(key), 'invalid Green check identity')
+    require(isinstance(key, str) and CHECK_ID.fullmatch(key), 'invalid Green check identity')
     root = Path(evidence_root).parent / 'reports'
     path = root / (key + '.xml')
     require(not root.is_symlink() and not path.is_symlink() and
