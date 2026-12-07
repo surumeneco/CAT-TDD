@@ -1590,6 +1590,8 @@ def current_tdd_generated(wpath,w):
 
 
 def command_work(wpath, w, key, execute=False):
+    # Use the same Work identity as work_file(), including Windows path aliases.
+    wpath = Path(wpath).resolve()
     require_test_preparation_finished(wpath,w)
     require(execute, 'commands do not run without the explicit --execute switch')
     check = next((c for c in w['checks'] if c['id'] == key), None)
@@ -1716,6 +1718,7 @@ def command_work(wpath, w, key, execute=False):
 
 def check_evidence_status(wpath,w,check):
     """Freshness of a single declared Check, shared by status and consumers."""
+    wpath = Path(wpath).resolve()
     key=check['id']
     result={'stage':check['stage']}
     path=wpath.parent/'.cat-flow'/'evidence'/(key+'.json')
