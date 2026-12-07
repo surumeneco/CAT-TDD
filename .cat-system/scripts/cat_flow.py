@@ -819,54 +819,111 @@ def conformance_work(wpath, w, kind):
             'reason':'all CAT implementation obligations, predecessor Gates and technology inspectors passed',**base}
 
 
-def _repo_state(wpath,w):
-    result={}
-    for repo in w['repositories']:
-        root=resolve_dir(wpath,w,'@repo:'+repo['name'])
-        if not (root/'.git').exists():
-            continue
-        p=subprocess.run(['git','-C',str(root),'ls-files','-co','--exclude-standard','-z'],
-                         stdout=subprocess.PIPE,stderr=subprocess.PIPE,check=False)
-        require(p.returncode==0,'cannot snapshot repository files')
-        state={}
-        for raw in p.stdout.split(b'\0'):
-            if not raw: continue
-            rel=raw.decode(errors='surrogateescape');path=root/rel
-            if path.is_file(): state[rel]=sha(path.read_bytes())
-        result[repo['name']]=state
-    return result
-
-
 def _guard_relative_name(path):
     """Portable relative paths; retain literal backslashes on POSIX."""
     require(isinstance(path, PurePath), 'guard path must be a pathlib value')
     return path.as_posix()
 
 
-def _workspace_state(wpath, w):
-    root = workspace_root(wpath)
-    repo_roots = []
-    for repo in w.get('repositories', []):
-        try:
-            repo_roots.append(resolve_dir(wpath, w, '@repo:' + repo['name']))
-        except Blocked:
-            pass
-    excluded = {'.git', '__pycache__', 'node_modules', '.gradle', '.venv', 'venv', 'dist', 'build', 'target'}
+def _declared_check_files(wpath, w, root):
+    """Exact Work-declared dependencies, including Git-ignored inputs/outputs."""
+    result = set()
+    for check in w.get('checks', []):
+        cwd = resolve_dir(wpath, w, check['cwd'])
+        for name in check.get('input_paths', []) + check.get('output_paths', []):
+            path = cwd / name
+            require(not Path(name).is_absolute() and '..' not in Path(name).parts and under(path, cwd),
+                    f'check dependency outside cwd: {name}')
+            if path.is_relative_to(root):
+                result.add(path.relative_to(root).as_posix())
+    if wpath.resolve().is_relative_to(root):
+        result.add(wpath.resolve().relative_to(root).as_posix())
+    return result
+
+
+def _snapshot_files(root, *, ignored_patterns=(), declared=(), excluded_roots=()):
+    """Inventory actual files, not language-specific cache/build directory names.
+
+    Git supplies tracked and non-ignored candidates. Ignored files enter the
+    inventory when a declared Work scope or explicit dependency requires them.
+    Non-Git roots are conservatively bounded, not silently pruned by name.
+    This is change detection within the stated inventory, not an OS sandbox.
+    """
+    root = Path(root).resolve()
+    require(root.is_dir(), f'snapshot root unavailable: {root}')
+    excluded = tuple(Path(p).resolve() for p in excluded_roots)
+
+    def outside_inventory(path):
+        return any(path.is_relative_to(p) for p in excluded)
+
+    def git_names(*args):
+        p = subprocess.run(['git', '-C', str(root), 'ls-files', *args, '-z'],
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
+        require(p.returncode == 0, 'cannot snapshot repository files')
+        return {raw.decode(errors='surrogateescape') for raw in p.stdout.split(b'\0') if raw}
+
+    if (root / '.git').exists():
+        names = git_names('-co', '--exclude-standard')
+        if ignored_patterns:
+            names.update(name for name in git_names('--others', '--ignored', '--exclude-standard')
+                         if any(fnmatch.fnmatchcase(name, pat) for pat in ignored_patterns))
+    else:
+        names = set()
+        def scan_error(exc):
+            raise exc
+        for directory, dirs, files in os.walk(root, onerror=scan_error, followlinks=False):
+            base = Path(directory)
+            if outside_inventory(base):
+                dirs[:] = []
+                continue
+            for name in list(dirs):
+                path = base / name
+                if path == root / '.git' or outside_inventory(path):
+                    dirs.remove(name)
+                    continue
+                require(not path.is_symlink() and path.resolve() == path,
+                        f'snapshot refuses linked directory: {path.relative_to(root)}')
+            names.update((base / name).relative_to(root).as_posix() for name in files)
+            require(len(names) <= 20000, 'non-Git snapshot too large; select a narrower Work root')
+    names.update(declared)
     state = {}
-    for path in sorted(root.rglob('*')):
-        if not path.is_file() or path.is_symlink():
+    total = 0
+    for name in sorted(names):
+        path = root / name
+        if outside_inventory(path) or path == root / '.git':
             continue
-        rel = path.relative_to(root)
-        if any(part in excluded for part in rel.parts):
-            continue
-        parts=rel.parts
-        if any(parts[i]=='.cat-flow' and i+1 < len(parts) and parts[i+1]=='guards'
-               for i in range(len(parts))):
-            continue
-        if any(under(path, repo_root) for repo_root in repo_roots):
-            continue
-        state[_guard_relative_name(rel)] = sha(path.read_bytes())
+        require(path.is_relative_to(root) and not path.is_symlink() and path.resolve() == path,
+                f'snapshot refuses linked or escaped path: {name}')
+        if not path.exists():
+            continue  # deletion is a difference from an existing baseline
+        require(path.is_file(), f'snapshot requires regular file: {name}')
+        total += path.stat().st_size
+        require(len(state) < 20000 and total <= 256 * 1024 * 1024,
+                'snapshot too large; narrow the Work scope or separate the dependency root')
+        state[name] = sha(path.read_bytes())
     return state
+
+
+def _repo_state(wpath,w):
+    result = {}
+    for repo in w['repositories']:
+        root = resolve_dir(wpath, w, '@repo:' + repo['name']).resolve()
+        patterns = set(repo.get('allowed_paths', []) + repo.get('production_paths', []) +
+                       repo.get('test_paths', []))
+        result[repo['name']] = _snapshot_files(root, ignored_patterns=patterns,
+                                              declared=_declared_check_files(wpath,w,root))
+    return result
+
+
+def _workspace_state(wpath, w):
+    root = workspace_root(wpath).resolve()
+    repo_roots = [resolve_dir(wpath, w, '@repo:' + repo['name']) for repo in w.get('repositories', [])]
+    guard_root = wpath.parent.resolve() / '.cat-flow' / 'guards'
+    # Lifecycle/Docs/TestModels are existing CAT-owned data scopes, not
+    # technology conventions. They may intentionally be ignored by Git.
+    return _snapshot_files(root, ignored_patterns=('Lifecycle/**','Docs/**','TestModels/**'),
+                           declared=_declared_check_files(wpath,w,root),
+                           excluded_roots=(*repo_roots, guard_root))
 
 
 def _workspace_write_patterns(wpath, w, permissions):
@@ -1002,7 +1059,10 @@ def guard_work(wpath,w,stage,phase,conditional=None):
     require(r['status']=='ready', 'cannot guard blocked route')
     require(r.get('guard_required'), 'write guard is only required for writing Agent stages')
     guard_id=stage + (('--'+conditional) if conditional else '')
-    path=wpath.parent/'.cat-flow'/'guards'/(guard_id+'.json')
+    guard_root=wpath.parent.resolve()/'.cat-flow'/'guards'
+    path=guard_root/(guard_id+'.json')
+    require(guard_root.resolve()==guard_root and not path.is_symlink(),
+            'guard evidence path must not use symlinks or redirected directories')
     if phase=='start':
         if path.is_file():
             previous=read_json(path)
@@ -1013,7 +1073,7 @@ def guard_work(wpath,w,stage,phase,conditional=None):
         scope=_lifecycle_scope_ready(wpath,w)
         refactor_baseline=_verified_refactor_baseline(wpath,w) if stage=='refactor' else []
         path.parent.mkdir(parents=True,exist_ok=True)
-        payload={'schema':'cat-write-guard/v3','work_id':w['id'],'stage':stage,
+        payload={'schema':'cat-write-guard/v4','work_id':w['id'],'stage':stage,
                  'conditional':conditional,
                  'manifest_sha256':sha(wpath.read_bytes()),'repo_state':_repo_state(wpath,w),
                  'workspace_state':_workspace_state(wpath,w),
@@ -1024,7 +1084,7 @@ def guard_work(wpath,w,stage,phase,conditional=None):
                 'scope_order':scope}
     require(path.is_file(),'guard baseline missing')
     base=read_json(path);require(base.get('manifest_sha256')==sha(wpath.read_bytes()),'Work changed after guard start')
-    require(base.get('schema')=='cat-write-guard/v3','guard baseline schema stale; restart guard')
+    require(base.get('schema')=='cat-write-guard/v4','guard baseline schema stale; restart guard')
     after=_repo_state(wpath,w);violations=[]
     repo_write='repo:production' in r['permissions'].get('write',[])
     for repo in w['repositories']:

@@ -134,19 +134,19 @@ class ConfirmedSyncIntegration(unittest.TestCase):
                 target.mkdir(parents=True, exist_ok=True)
                 for source in generated:
                     shutil.copyfile(source, target / source.name)
-                (target / "SyncDriver.java").write_text(
-                    "package cat.generated;\\n"
-                    "import java.util.*;\\n"
-                    "public class SyncDriver {\\n"
-                    "  private Map<String,Object> state;\\n"
-                    "  public void prepare(Map<String,Object> before,Map<String,Object> input) { state=new HashMap<>(before); }\\n"
-                    "  public Map<String,Object> observeState() { return new HashMap<>(state); }\\n"
-                    "  public Map<String,Object> trigger(String id,Map<String,Object> input) {\\n"
-                    "    boolean enabled=Boolean.TRUE.equals(input.get(\\\"input.enabled\\\"));\\n"
-                    "    if(enabled) state.put(\\\"state.ready\\\",Boolean.TRUE);\\n"
-                    "    return Map.of(\\\"output.accepted\\\", \\\"wrong\\\".equals(System.getenv(\\\"CAT_SYNC_MODE\\\")) ? !enabled : enabled);\\n"
-                    "  }\\n"
-                    "}\\n", encoding="utf-8")
+                (target / "SyncDriver.java").write_text("""package cat.generated;
+import java.util.*;
+public class SyncDriver {
+  private Map<String,Object> state;
+  public void prepare(Map<String,Object> before,Map<String,Object> input) { state=new HashMap<>(before); }
+  public Map<String,Object> observeState() { return new HashMap<>(state); }
+  public Map<String,Object> trigger(String id,Map<String,Object> input) {
+    boolean enabled=Boolean.TRUE.equals(input.get("input.enabled"));
+    if(enabled) state.put("state.ready",Boolean.TRUE);
+    return Map.of("output.accepted", "wrong".equals(System.getenv("CAT_SYNC_MODE")) ? !enabled : enabled);
+  }
+}
+""", encoding="utf-8")
             (root / ".cat-flow/evidence/suite.json").write_text("{}")
             self.assertEqual(sync_main(["report", *args]), 2)
             # Mutating the source makes the earlier canonical Gate evidence stale.
