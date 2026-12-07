@@ -27,7 +27,8 @@ class ImplementationTestCompletion(unittest.TestCase):
         for category in ('interface','capability','domain','implementation-constraint'):
             skeleton['items'].append({'id':category,'category':category,'source_ref':'fixture#'+category,'method':'model-conformance','status':'passed','evidence':'fixture','limitation':'isolated non-test obligations'})
         (root/'Obligations.json').write_bytes(json_bytes(skeleton))
-        w={'id':'demo.work','scope':{'process_ids':['demo.process']},'technologies':[], 'repositories':[], 'compilation':{'process':p.name,'pi':pi.name,'tce':tce.name,'model':model_path.name,'vectors':'Vectors.json','queue':'Queue.json','obligations':'Obligations.json','allow_partial':True,'allow_draft':False}}
+        (root/'Binding.json').write_bytes(json_bytes({'schema':compiler.D,'process':model['process'],'driver':'./driver'}))
+        w={'id':'demo.work','scope':{'process_ids':['demo.process']},'technologies':['Vitest'], 'repositories':[], 'compilation':{'process':p.name,'pi':pi.name,'tce':tce.name,'model':model_path.name,'vectors':'Vectors.json','queue':'Queue.json','binding':'Binding.json','obligations':'Obligations.json','allow_partial':True,'allow_draft':False}}
         wp=root/'Work.json';wp.write_bytes(json_bytes(w))
         return wp,w,model,vectors
 
@@ -37,9 +38,12 @@ class ImplementationTestCompletion(unittest.TestCase):
         queue=compiler.make_queue(model,vectors,(root/'Model.json').read_bytes(),vpath.read_bytes())
         qpath.write_bytes(json_bytes(queue))
         evidence_dir=root/'.cat-flow'/'evidence';evidence_dir.mkdir(parents=True,exist_ok=True)
+        reports=evidence_dir.parent/'reports';reports.mkdir(exist_ok=True)
         for i in range(done):
             current=cat_queue.current(cat_queue.load(qpath)[1]);ep=evidence_dir/f'green-{i}.json'
-            ep.write_bytes(json_bytes({'schema':'cat-flow-evidence/v1','work_id':'demo.work','stage':'green','verdict':'passed','queue_context':{'current_item_id':current['id'],'sha256':sha(qpath.read_bytes())}}))
+            target=model['process']+' CAT symbolic contract > '+current['vector_ref']
+            report=reports/f'green-{i}.xml';report.write_text('<testsuite><testcase name="'+target.replace('>','&gt;')+'"/></testsuite>',encoding='utf-8')
+            ep.write_bytes(json_bytes({'schema':'cat-flow-evidence/v1','work_id':'demo.work','stage':'green','verdict':'passed','check_id':f'green-{i}','runner':'junit','exit_code':0,'observed_targets':{target:'passed'},'junit_sha256':sha(report.read_bytes()),'queue_context':{'current_item_id':current['id'],'sha256':sha(qpath.read_bytes())}}))
             cat_queue.done_from_green(qpath,ep,expected_work_id='demo.work',allowed_evidence_root=evidence_dir)
 
     def gate(self,wp,w):
@@ -84,6 +88,16 @@ class ImplementationTestCompletion(unittest.TestCase):
             result=self.gate(wp,w)
             self.assertEqual(result['status'],'inconclusive',result)
             self.assertEqual(result['tce_test_evidence']['status'],'not-run')
+
+    def test_complete_queue_without_named_target_evidence_is_blocked(self):
+        with tempfile.TemporaryDirectory() as td:
+            wp,w,m,v=self.prepare(Path(td));self.queue(wp,m,v,len(v['cases']))
+            ep=wp.parent/'.cat-flow'/'evidence'/'green-0.json'
+            receipt=json.loads(ep.read_bytes());receipt['observed_targets']={'unrelated':'passed'}
+            ep.write_bytes(json_bytes(receipt))
+            result=self.gate(wp,w)
+            self.assertEqual(result['status'],'blocked',result)
+            self.assertIn('canonical Queue vector',result['reason'])
 
     def test_complete_canonical_selection_has_its_own_verdict(self):
         with tempfile.TemporaryDirectory() as td:

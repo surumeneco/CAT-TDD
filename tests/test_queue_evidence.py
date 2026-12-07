@@ -40,7 +40,12 @@ class QueueEvidenceTest(unittest.TestCase):
         queue_path=root/'queue.json';queue_path.write_bytes(json_bytes(queue))
         evidence_dir=root/'.cat-flow'/'evidence';evidence_dir.mkdir(parents=True)
         evidence_path=evidence_dir/'green.json'
+        binding=root/'binding.json';binding.write_bytes(json_bytes({'schema':compiler.D,'process':model['process'],'driver':'./driver'}))
+        target='demo.process CAT symbolic contract > case.demo.rule'
+        report=evidence_dir.parent/'reports'/'green.xml';report.parent.mkdir()
+        report.write_text('<testsuite><testcase name="'+target.replace('>','&gt;')+'"/></testsuite>',encoding='utf-8')
         receipt={'schema':'cat-flow-evidence/v1','stage':'green','verdict':'passed',
+                 'check_id':'green','runner':'junit','exit_code':0,'observed_targets':{target:'passed'},'junit_sha256':sha(report.read_bytes()),
                  'work_id':'demo.work','queue_context':{
                      'current_item_id':queue['items'][0]['id'],
                      'sha256':sha(queue_path.read_bytes())}}
@@ -52,7 +57,7 @@ class QueueEvidenceTest(unittest.TestCase):
             m,v,q,root,e=self.prepare(Path(td))
             cat_queue.done_from_green(q,e,expected_work_id='demo.work',
                                       allowed_evidence_root=root)
-            verified=cat_queue_evidence.verify('demo.work',q,m,v,root)
+            verified=cat_queue_evidence.verify('demo.work',q,m,v,root,binding_path=m.parent/'binding.json',technologies=['Vitest'])
             self.assertEqual(len(verified['demo.rule']),1)
             self.assertIn('#sha256=',verified['demo.rule'][0])
             obligation={'schema':'cat-implementation-obligations/v1',
@@ -72,10 +77,10 @@ class QueueEvidenceTest(unittest.TestCase):
             rec=json.loads(e.read_text())
             rec['verdict']='failed';e.write_bytes(json_bytes(rec))
             with self.assertRaisesRegex(Blocked,'does not prove'):
-                cat_queue_evidence.verify('demo.work',q,m,v,root)
+                cat_queue_evidence.verify('demo.work',q,m,v,root,binding_path=m.parent/'binding.json',technologies=['Vitest'])
             rec['verdict']='passed';e.write_bytes(json_bytes(rec))
             with self.assertRaisesRegex(Blocked,'does not prove'):
-                cat_queue_evidence.verify('different.work',q,m,v,root)
+                cat_queue_evidence.verify('different.work',q,m,v,root,binding_path=m.parent/'binding.json',technologies=['Vitest'])
 
     def test_changed_queue_pretransition_hash_is_blocked(self):
         with tempfile.TemporaryDirectory() as td:
@@ -85,7 +90,28 @@ class QueueEvidenceTest(unittest.TestCase):
             rec=json.loads(e.read_text());rec['queue_context']['sha256']='0'*64
             e.write_bytes(json_bytes(rec))
             with self.assertRaisesRegex(Blocked,'pre-transition'):
-                cat_queue_evidence.verify('demo.work',q,m,v,root)
+                cat_queue_evidence.verify('demo.work',q,m,v,root,binding_path=m.parent/'binding.json',technologies=['Vitest'])
+
+    def test_wrong_named_target_or_changed_report_is_blocked(self):
+        with tempfile.TemporaryDirectory() as td:
+            m,v,q,root,e=self.prepare(Path(td))
+            cat_queue.done_from_green(q,e,expected_work_id='demo.work',allowed_evidence_root=root)
+            receipt=json.loads(e.read_bytes())
+            def verify():
+                return cat_queue_evidence.verify('demo.work',q,m,v,root,binding_path=m.parent/'binding.json',technologies=['Vitest'])
+            self.assertTrue(verify())
+            e.write_bytes(json_bytes({**receipt,'observed_targets':{'unrelated':'passed'}}))
+            with self.assertRaisesRegex(Blocked,'canonical Queue vector'):
+                verify()
+            e.write_bytes(json_bytes(receipt))
+            report=root.parent/'reports'/'green.xml'
+            report.write_text('<testsuite><testcase name="unrelated"/></testsuite>',encoding='utf-8')
+            with self.assertRaisesRegex(Blocked,'missing or changed'):
+                verify()
+            receipt['junit_sha256']=sha(report.read_bytes())
+            e.write_bytes(json_bytes(receipt))
+            with self.assertRaises(Blocked):
+                verify()
 
     def test_model_change_after_queue_generation_is_blocked(self):
         with tempfile.TemporaryDirectory() as td:
@@ -95,7 +121,7 @@ class QueueEvidenceTest(unittest.TestCase):
             data=json.loads(m.read_text());data['fields'][0]['presence']='optional'
             m.write_bytes(json_bytes(data))
             with self.assertRaisesRegex(compiler.Blocked,'stale'):
-                cat_queue_evidence.verify('demo.work',q,m,v,root)
+                cat_queue_evidence.verify('demo.work',q,m,v,root,binding_path=m.parent/'binding.json',technologies=['Vitest'])
 
 
 if __name__=='__main__':unittest.main()

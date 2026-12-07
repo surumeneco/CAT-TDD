@@ -446,7 +446,7 @@ def conformance_input_hashes(wpath, w, kind):
     if kind == 'model-conformance':
         keys.append('model')
     elif kind == 'implementation-conformance':
-        keys.extend(['model','vectors','queue','obligations'])
+        keys.extend(['model','vectors','queue','obligations','binding'])
         if conf.get('conformance_binding'):
             keys.append('conformance_binding')
         if conf.get('technology_constraints'):
@@ -492,6 +492,14 @@ def conformance_input_hashes(wpath, w, kind):
                     'Queue Green evidence must remain in script-owned root')
             result['green:'+item['id']]={'path':str(evidence.resolve()),
                                          'sha256':sha(evidence.read_bytes())}
+            try:
+                report=queue_evidence.report_path(root,read_json(evidence))
+                if report.is_file():
+                    result['green-report:'+item['id']]={'path':str(report.resolve()),'sha256':sha(report.read_bytes())}
+            except (Blocked,OSError,ValueError,TypeError):
+                # Invalid or missing reports cannot prove Green; preserve the
+                # receipt hash and let the canonical Gate return non-passed.
+                pass
     if kind=='process-closure':
         for key in ('composition_binding',):
             if conf.get(key):
@@ -757,11 +765,14 @@ def conformance_work(wpath, w, kind):
                 return {'gate':kind,'status':'inconclusive',
                         'reason':'completed Queue needs exact model/vectors and Green receipts'}
             try:
+                require(conf.get('binding'), 'canonical Queue Green evidence requires selected test binding')
                 verified_green=queue_evidence.verify(
                     w['id'],qpath,
                     compilation_path(wpath,w,conf,'model',True),
                     compilation_path(wpath,w,conf,'vectors',True),
-                    wpath.parent/'.cat-flow'/'evidence')
+                    wpath.parent/'.cat-flow'/'evidence',
+                    binding_path=compilation_path(wpath,w,conf,'binding',True),
+                    technologies=w.get('technologies',[]))
             except (Blocked,ValueError,KeyError,OSError,TypeError) as exc:
                 return {'gate':kind,'status':'blocked',
                         'reason':'Queue Green evidence invalid: '+str(exc)}
@@ -1330,6 +1341,15 @@ def command_work(wpath, w, key, execute=False):
     if check['stage'] in ('red', 'green'):
         require(w['specification']['status'] == 'confirmed',
                 'no TDD gate without declared confirmed specification')
+    if check['stage'] in ('red','green') and (w.get('compilation') or {}).get('binding'):
+        conf=w['compilation']
+        _, queue=cat_queue.load(compilation_path(wpath,w,conf,'queue',True))
+        item=cat_queue.current(queue)
+        require(item is not None, 'named TDD check requires current Queue item')
+        model=read_json(Path(compilation_path(wpath,w,conf,'model',True)))
+        targets=queue_evidence.report_ids(model,[item],compilation_path(wpath,w,conf,'binding',True),w.get('technologies',[]))
+        require(check['runner']=='junit' and check.get('test_ids')==[targets[item['id']]],
+                'declared TDD check target differs from canonical Queue vector')
     if check['stage'] in ('refactor-baseline', 'regression'):
         require(infer_flow(w) == 'refactor',
                 'independent refactor checks require the refactor flow')

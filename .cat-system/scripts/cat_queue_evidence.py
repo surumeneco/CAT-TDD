@@ -12,9 +12,45 @@ from pathlib import Path
 import cat_compile_v2 as compiler
 import cat_queue
 from catlib.common import Blocked, require, json_bytes, sha
+from catlib import junit_evidence
+import xml.etree.ElementTree as ET
 
 
-def verify(work_id,queue_path,model_path,vectors_path,evidence_root):
+def report_ids(model, items, binding_path, technologies):
+    binding, renderer, _ = compiler.resolve_test_renderer(binding_path, technologies=technologies)
+    targets = {item['id']: renderer.suite_report_id(model, binding, item['vector_ref'])
+               for item in items}
+    require(all(isinstance(x, str) and x for x in targets.values()) and
+            len(set(targets.values())) == len(targets), 'invalid or duplicate Queue report identity')
+    return targets
+
+
+def report_path(evidence_root, receipt):
+    key = receipt.get('check_id')
+    require(isinstance(key, str) and compiler.ID.fullmatch(key), 'invalid Green check identity')
+    root = Path(evidence_root).parent / 'reports'
+    path = root / (key + '.xml')
+    require(not root.is_symlink() and not path.is_symlink() and
+            path.resolve().is_relative_to(root.resolve()), 'Green report outside script-owned reports')
+    return path
+
+
+def verify_target(receipt, target, evidence_root):
+    require(receipt.get('runner') == 'junit' and receipt.get('exit_code') == 0 and
+            receipt.get('observed_targets') == {target: 'passed'},
+            'Green receipt target differs from canonical Queue vector')
+    report = report_path(evidence_root, receipt)
+    require(report.is_file() and sha(report.read_bytes()) == receipt.get('junit_sha256'),
+            'Green JUnit report missing or changed')
+    try:
+        all_outcomes, named = junit_evidence.report(report, [target])
+    except (ET.ParseError, OSError) as exc:
+        raise Blocked('invalid Green JUnit report: ' + str(exc)) from exc
+    require(named == {target: 'passed'} and all(v == 'passed' for v in all_outcomes.values()),
+            'Green JUnit report does not establish canonical target success')
+
+
+def verify(work_id,queue_path,model_path,vectors_path,evidence_root,*,binding_path,technologies):
     qpath,q=cat_queue.load(queue_path)
     model_bytes=Path(model_path).read_bytes()
     vectors_bytes=Path(vectors_path).read_bytes()
@@ -30,6 +66,7 @@ def verify(work_id,queue_path,model_path,vectors_path,evidence_root):
     evidence_dir=Path(evidence_root).resolve(strict=True)
     require(evidence_dir.is_dir(),'script-owned Green evidence directory missing')
     items=q['items']
+    targets=report_ids(model,items,binding_path,technologies)
     verified={}
     seen_not_done=False
     for index,item in enumerate(items):
@@ -62,6 +99,7 @@ def verify(work_id,queue_path,model_path,vectors_path,evidence_root):
         require(ctx.get('current_item_id')==item['id'] and
                 ctx.get('sha256')==sha(json_bytes(previous)),
                 'Green evidence does not match Queue pre-transition content')
+        verify_target(receipt,targets[item['id']],evidence_dir)
         verified.setdefault(item['model_ref'],[]).append(
             str(path)+'#sha256='+hashlib.sha256(raw).hexdigest())
     return verified
