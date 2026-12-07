@@ -428,7 +428,12 @@ public class SyncDriver {
             self.assertEqual(sync_main(["report", *args]), 0)
             execution = json.loads((root / ".cat-flow/evidence/test-suite-execution.json").read_text())
             self.assertEqual(execution["test_execution"]["status"], "test-execution-passed")
-            self.assertEqual(cat_flow.status_work(workpath, work)["checks"]["suite"]["status"], "passed")
+            scoped=cat_flow.status_work(workpath, work)
+            self.assertEqual(scoped['checks']['suite']['status'],'passed')
+            self.assertEqual(scoped['applicable_gates'],['process-closure','model-conformance'])
+            self.assertEqual(scoped['overall'],'endpoint-required')
+            self.assertEqual(scoped['endpoint'],'suite-result')
+            self.assertFalse(scoped['independent_unverified_gates'])
             self.assertEqual(execution['vector_report_ids'],report_ids)
             self.assertEqual(set(execution['test_execution']['observed_targets']),set(report_ids.values()))
             # A stale/forged summary must not override the actual named receipt.

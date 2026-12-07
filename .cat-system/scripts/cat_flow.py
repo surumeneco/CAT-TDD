@@ -1822,39 +1822,113 @@ def status_work(wpath, w):
                 'reason': 'Work-declared evidence is not a verified machine Gate result',
             }
     spec_gate = 'reported-confirmed/unverified' if spec['status'] == 'confirmed' else spec['status']
+    flow = infer_flow(w)
+    kind = w.get('work_kind')
+    stages = read_json(CATALOG)['flows'][flow]['stages']
+    # Only the semantic prerequisites of this independent flow are required.
+    # Other Gate receipts remain visible, but are not its completion conditions.
+    required_machine = (list(CONFORMANCE_GATES) if flow == 'spec-implementation'
+                        else ['process-closure','model-conformance'] if flow == 'spec-test-sync'
+                        else ['process-closure'] if flow == 'code-to-spec' or
+                        (flow == 'issue-work' and kind == 'specification') else [])
+    # Preserve the established implementation integration contract. Other
+    # flows use their own endpoint and scoped acceptance; a default table
+    # of not-run external gates is not a demand for deployment or Red.
+    required_external = list(EXTERNAL_GATES) if flow == 'spec-implementation' else []
+    required_gates = required_machine + required_external
+    requires_spec = bool(required_machine) or flow == 'refactor'
+    selected = [c for c in w['checks'] if c['stage'] in stages or c['stage']=='review']
+    pending = _pending_guard(wpath,w)
     next_actions = []
-    if spec['status'] != 'confirmed':
-        next_actions.append('Review observed/candidate behavior against normative sources; obtain semantic decision before using as oracle')
-    if gate_map['semantic-review']['status'] not in ('passed', 'not-applicable'):
-        next_actions.append('semantic-review: external/authority evidence not completed')
-    for c in w['checks']:
-        st = evidence[c['id']]['status']
-        red_reviewed = c['stage'] == 'red' and st == 'inconclusive' and gate_map['red-review']['status'] == 'passed'
-        if st != 'passed' and not red_reviewed:
-            next_actions.append(f"{c['stage']}/{c['id']}: {st}; {evidence[c['id']].get('reason', 'execute or review')}")
-    for gid in EXTERNAL_GATES:
+    if requires_spec and spec['status'] != 'confirmed':
+        next_actions.append('Obtain the applicable normative decision before using specification as oracle')
+    for gid in required_machine:
+        if gate_map[gid]['status'] != 'passed':
+            next_actions.append(f"{gid}: {gate_map[gid]['status']}; current deterministic evidence required")
+    for gid in required_external:
         if gate_map[gid]['status'] not in ('passed', 'not-applicable'):
             next_actions.append(f"{gid}: {gate_map[gid]['status']}; external evidence or explicit rationale required")
-    if not w['checks']:
-        next_actions.append('Define executable checks for the scoped Work; no Red/Green evidence exists')
+    if pending is not None:
+        next_actions.append('Finish or resolve the pending/blocked Agent guard: '+str(pending))
+
+    # A refactor baseline is a *pre-change* prerequisite consumed by the
+    # guard. Its expected staleness after a legitimate edit must not demand
+    # a new pre-change run on the changed source.
+    refactor_guard = False
+    if flow == 'refactor':
+        try:
+            guard=read_json(wpath.parent/'.cat-flow/guards/refactor.json')
+            manifest=sha(wpath.read_bytes())
+            baseline_ids={c['id'] for c in selected if c['stage']=='refactor-baseline'}
+            refactor_guard=(guard.get('schema')=='cat-write-guard/v5'
+                            and guard.get('work_id')==w['id'] and guard.get('stage')=='refactor'
+                            and guard.get('conditional') is None and guard.get('verdict')=='passed'
+                            and guard.get('manifest_sha256')==manifest
+                            and guard.get('finished_manifest_sha256')==manifest
+                            and bool(baseline_ids)
+                            and {b['check_id'] for b in guard.get('refactor_baseline',[])}==baseline_ids)
+        except (OSError,Blocked,ValueError,KeyError,TypeError):
+            pass
+        if refactor_guard:
+            selected=[c for c in selected if c['stage']!='refactor-baseline']
+        else:
+            next_actions.append('refactor: current passed baseline and finished write guard required')
+
+    def check_ok(c):
+        st=evidence[c['id']]['status']
+        return st=='passed' or (flow=='spec-implementation' and c['stage']=='red'
+                                and st=='inconclusive' and gate_map['red-review']['status']=='passed')
+    for c in selected:
+        if not check_ok(c):
+            next_actions.append(f"{c['stage']}/{c['id']}: {evidence[c['id']]['status']}; {evidence[c['id']].get('reason', 'execute or review')}")
+    missing_check = ('suite-run' if flow=='spec-test-sync' and not any(c['stage']=='suite-run' for c in selected)
+                     else 'regression' if flow=='refactor' and not any(c['stage']=='regression' for c in selected)
+                     else None)
+    if missing_check:
+        next_actions.append('Declare the required '+missing_check+' Check')
+    if flow=='spec-implementation' and not selected:
+        next_actions.append('Define executable checks for the scoped implementation Work')
     git = git_snapshot(wpath, w)
-    checks_ok = all(evidence[c['id']]['status'] == 'passed' or
-                    (c['stage'] == 'red' and evidence[c['id']]['status'] == 'inconclusive' and
-                     gate_map['red-review']['status'] == 'passed') for c in w['checks'])
-    required_gates = list(EXTERNAL_GATES)
-    if infer_flow(w) == 'spec-implementation':
-        required_gates += list(CONFORMANCE_GATES)
-    gates_ok = all(gate_map[g]['status'] in ('passed', 'not-applicable') for g in required_gates)
     git_ok = all(x['status'] == 'passed' for x in git)
-    reported_complete = (w['mode'] == 'implementation' and spec['status'] == 'confirmed' and
-                         checks_ok and gates_ok and git_ok and bool(w['checks']))
-    overall = 'reported-complete/unverified-external-evidence' if reported_complete else 'not-complete'
+    gates_ok = (all(gate_map[g]['status']=='passed' for g in required_machine) and
+                all(gate_map[g]['status'] in ('passed','not-applicable') for g in required_external))
+    scoped_ready = (w['mode']=='implementation' and (not requires_spec or spec['status']=='confirmed')
+                    and gates_ok and all(check_ok(c) for c in selected) and git_ok
+                    and pending is None and missing_check is None
+                    and (flow!='refactor' or refactor_guard)
+                    and (flow!='spec-implementation' or bool(selected)))
+    # status is not the suite-result verifier or a normative/lifecycle
+    # authority. In particular a passing named Check does not establish the
+    # generated suite's ownership, Manifest, current bytes or selected IDs.
+    if flow=='spec-test-sync':
+        endpoint='suite-result'
+        next_actions.append('Verify synchronization and execution separately with cat_spec_test_sync.py report')
+    elif flow=='refactor':
+        endpoint='regression'
+    elif flow=='spec-implementation':
+        endpoint='integration'
+    elif flow=='issue-work' and kind in ('implementation','test-maintenance'):
+        endpoint=read_json(CATALOG)['flows'][flow]['handoff_by_work_kind'][kind]
+        next_actions.append('Complete intake/specification and explicitly hand off to '+endpoint)
+    elif flow=='code-to-spec' or kind=='specification':
+        endpoint='normative-decision'
+        next_actions.append('Verify normative decision and specification acceptance; no production execution required')
+    else:
+        endpoint='scoped-acceptance'
+        next_actions.append('Verify the Work-specific acceptance criteria; no TDD or deployment required')
+
+    overall = ('reported-complete/unverified-external-evidence'
+               if scoped_ready and flow=='spec-implementation' else
+               'endpoint-required' if scoped_ready else 'not-complete')
     return {'work_id': w['id'], 'entry': w['entry'], 'mode': w['mode'],
+            'flow':flow,'endpoint':endpoint,'applicable_gates':required_gates,
+            'applicable_checks':[c['id'] for c in selected],
             'specification': spec_gate, 'checks': evidence, 'gates': gate_map,
             'review_claims': review_claims,
             'git': git, 'next_actions': next_actions,
             'external_evidence_verification': 'required',
-            'independent_unverified_gates': [g for g in required_gates if gate_map[g]['status'] not in ('passed', 'not-applicable')],
+            'independent_unverified_gates': [g for g in required_machine if gate_map[g]['status']!='passed']+
+                [g for g in required_external if gate_map[g]['status'] not in ('passed','not-applicable')],
             'overall': overall}
 
 
