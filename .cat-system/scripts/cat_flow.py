@@ -1167,7 +1167,10 @@ def queue_state_work(wpath,w,evidence_path):
         receipt_path=Path(evidence_path).resolve()
         require(receipt_path.is_relative_to(allowed),'Queue evidence is outside script-owned evidence root')
         target=current_tdd_target(wpath,w)
-        queue_evidence.verify_target(read_json(receipt_path),target,allowed)
+        receipt=read_json(receipt_path)
+        queue_evidence.verify_target(receipt,target,allowed)
+        _, expected=current_tdd_generated(wpath,w)
+        queue_evidence.verify_generated(receipt,expected)
     result=cat_queue.done_from_green(
         qpath,Path(evidence_path).resolve(),
         expected_work_id=w['id'],allowed_evidence_root=allowed)
@@ -1370,6 +1373,26 @@ def current_tdd_target(wpath,w):
     return targets[item['id']]
 
 
+def current_tdd_generated(wpath,w):
+    conf=w['compilation']
+    for key in ('vectors','tests_output'):
+        require(conf.get(key), 'canonical TDD requires compilation.'+key)
+    queue_path=Path(compilation_path(wpath,w,conf,'queue',True))
+    model_path=Path(compilation_path(wpath,w,conf,'model',True))
+    vectors_path=Path(compilation_path(wpath,w,conf,'vectors',True))
+    model=work_test_model(wpath,w)
+    vectors=compiler.decimal_integer.loads(vectors_path.read_bytes())
+    _,queue=cat_queue.load(queue_path)
+    item=compiler.validate_queue(queue,model,vectors,model_path.read_bytes(),vectors_path.read_bytes())
+    require(item is not None,'canonical TDD requires current Queue item')
+    identity=queue_evidence.generated_identity(model,vectors,item,
+               compilation_path(wpath,w,conf,'binding',True),w.get('technologies',[]))
+    test=Path(compilation_path(wpath,w,conf,'tests_output',True))
+    require(sha(test.read_bytes())==identity['test_sha256'],
+            'current generated test differs from canonical Queue vector')
+    return test,identity
+
+
 def command_work(wpath, w, key, execute=False):
     require(execute, 'commands do not run without the explicit --execute switch')
     check = next((c for c in w['checks'] if c['id'] == key), None)
@@ -1395,14 +1418,20 @@ def command_work(wpath, w, key, execute=False):
     argv = [a.replace('{report}', str(report)) for a in check['argv']]
     if check['runner'] == 'junit':
         require(any('{report}' in x for x in check['argv']), 'JUnit command must include {report}')
-        if report.exists():
-            report.unlink()  # ensure evidence was created by THIS invocation
     # Hash explicitly declared local sources; never assume remote sources are current.
     inputs = {}
     for name in check.get('input_paths', []):
         source = (cwd / name).resolve()
         require(under(source, cwd) and source.is_file(), f'check input not found under cwd: {name}')
         inputs[name] = sha(source.read_bytes())
+    queue_context = _queue_context(wpath,w) if check['stage'] in ('red','green') else None
+    canonical = None
+    if check['stage'] in ('red','green') and (w.get('compilation') or {}).get('binding'):
+        test, canonical=current_tdd_generated(wpath,w)
+        matches=[name for name in inputs if (cwd/name).resolve()==test]
+        require(len(matches)==1 and inputs[matches[0]]==canonical['test_sha256'],
+                'canonical generated test must be a declared Check input')
+        queue_context['generated_test']={'input':matches[0],'binding_sha256':canonical['binding_sha256']}
     runner_identity=test_technology.identity(cwd,argv,w.get('technologies',[]))
     env=os.environ.copy()
     if runner_identity and 'playwright' in runner_identity:
@@ -1412,6 +1441,8 @@ def command_work(wpath, w, key, execute=False):
     outcome = 'inconclusive'
     reason = ''
     try:
+        if check['runner']=='junit' and report.exists():
+            report.unlink()  # remove stale report only after preflight succeeds
         p = subprocess.run(argv, cwd=cwd, text=True, errors='replace', capture_output=True,
                            timeout=check.get('timeout_seconds', 120), check=False, env=env)
         runner_observation=test_technology.observation(runner_identity,test_technology.identity(cwd,argv,w.get('technologies',[])),p.stdout,p.stderr,report)
@@ -1454,7 +1485,14 @@ def command_work(wpath, w, key, execute=False):
             outcome = 'blocked'
             reason += f'; declared output missing: {name}'
     context_sha = check_context_fingerprint(wpath,w,check)
-    queue_context = _queue_context(wpath,w) if check['stage'] in ('red','green') else None
+    if canonical is not None:
+        try:
+            _, after=current_tdd_generated(wpath,w)
+            live=_queue_context(wpath,w)
+            require(after==canonical and all(queue_context[k]==live[k] for k in ('path','sha256','current_item_id')),
+                    'canonical TDD inputs changed during execution')
+        except (Blocked,ValueError,KeyError,OSError,TypeError) as exc:
+            outcome='blocked';reason=str(exc)
     evidence = {'schema': 'cat-flow-evidence/v1', 'work_id': w['id'],
                 'manifest_sha256': sha(wpath.read_bytes()), 'check_id': key,
                 'stage': check['stage'], 'runner': check['runner'],

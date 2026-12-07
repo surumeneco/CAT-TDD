@@ -56,13 +56,12 @@ class TestTechnologyTests(unittest.TestCase):
             binding.write_bytes(json_bytes({'schema':compiler.D,'process':'demo.process','driver':'./driver'}))
             model,vectors=spec();m=root/'model.json';v=root/'vectors.json';q=root/'queue.json'
             m.write_bytes(json_bytes(model));v.write_bytes(json_bytes(vectors));q.write_bytes(json_bytes(compiler.make_queue(model,vectors,m.read_bytes(),v.read_bytes())))
-            test.write_text(compiler.emit_vitest(model,vectors,binding),encoding='utf-8')
+            compiler.write(test,compiler.emit_vitest(model,vectors,binding),False)
             check={'id':'green','stage':'green','runner':'junit','cwd':'@repo:demo','argv':['node','node_modules/vitest/vitest.mjs','run','current.test.ts','--maxWorkers=1','--reporter=junit','--outputFile={report}'],'input_paths':['current.test.ts','binding.json','driver.ts'],'test_ids':['demo.process CAT symbolic contract > case.demo.rule'],'timeout_seconds':60}
-            w={'id':'demo.work','mode':'implementation','specification':{'status':'confirmed'},'technologies':['Vitest'],'checks':[check],'repositories':[{'name':'demo','path':str(root)}],'compilation':{'queue':'queue.json'}}
+            w={'id':'demo.work','mode':'implementation','specification':{'status':'confirmed'},'technologies':['Vitest'],'checks':[check],'repositories':[{'name':'demo','path':str(root)}],'compilation':{'queue':'queue.json','model':'model.json','vectors':'vectors.json','binding':'binding.json','tests_output':'current.test.ts'}}
             wpath.write_bytes(json_bytes(w));subprocess.run(['git','-C',str(root),'add','.'],check=True);subprocess.run(['git','-C',str(root),'-c','user.name=CAT test','-c','user.email=cat@example.invalid','commit','-qm','fixture'],check=True)
             # This is actual runner execution of the canonical generated test.
-            with patch.object(flow,'compilation_path',return_value=str(q)):
-                ev=flow.command_work(wpath,w,'green',execute=True)
+            ev=flow.command_work(wpath,w,'green',execute=True)
             self.assertEqual(ev['verdict'],'passed',ev)
             ep=Path(ev['evidence'])
             cat_queue.done_from_green(q,ep,expected_work_id=w['id'],allowed_evidence_root=ep.parent)

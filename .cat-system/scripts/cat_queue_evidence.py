@@ -26,6 +26,29 @@ def report_ids(model, items, binding_path, technologies):
     return targets
 
 
+def generated_identity(model, vectors, item, binding_path, technologies):
+    """Reproduce the exact generated test and binding used by a selected item."""
+    binding_path=Path(binding_path)
+    before=sha(binding_path.read_bytes())
+    binding, renderer, _ = compiler.resolve_test_renderer(binding_path, technologies=technologies)
+    chosen=[case for case in vectors['cases'] if case['id']==item['vector_ref']]
+    require(len(chosen)==1, 'Queue vector must resolve exactly once')
+    generated=compiler.render_selected_tests(model,{**vectors,'cases':chosen},binding,renderer)
+    require(before==sha(binding_path.read_bytes()), 'test binding changed during rendering')
+    return {'binding_sha256':before, 'test_sha256':sha(generated.encode('utf-8'))}
+
+
+def verify_generated(receipt, expected):
+    context=receipt.get('queue_context') or {}
+    identity=context.get('generated_test') or {}
+    require(identity.get('binding_sha256')==expected['binding_sha256'],
+            'Green receipt does not identify the current test binding')
+    key=identity.get('input')
+    require(isinstance(key,str) and key and
+            (receipt.get('input_sha256') or {}).get(key)==expected['test_sha256'],
+            'Green receipt does not identify the canonical generated test')
+
+
 def report_path(evidence_root, receipt):
     key = receipt.get('check_id')
     require(isinstance(key, str) and CHECK_ID.fullmatch(key), 'invalid Green check identity')
@@ -107,6 +130,7 @@ def verify(work_id,queue_path,model_path,vectors_path,evidence_root,*,binding_pa
                 ctx.get('sha256')==sha(json_bytes(previous)),
                 'Green evidence does not match Queue pre-transition content')
         verify_target(receipt,targets[item['id']],evidence_dir)
+        verify_generated(receipt,generated_identity(model,vectors,item,binding_path,technologies))
         verified.setdefault(item['model_ref'],[]).append(
             str(path)+'#sha256='+hashlib.sha256(raw).hexdigest())
     return verified

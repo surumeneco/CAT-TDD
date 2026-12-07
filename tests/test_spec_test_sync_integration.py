@@ -11,6 +11,9 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / ".cat-system" / "scripts"))
 import cat_compile_v2 as compiler
 import cat_flow
+import cat_queue
+import cat_queue_evidence
+from catlib.common import sha
 from cat_spec_test_sync import main as sync_main
 from test_cat_compile_readable import write_v2
 
@@ -45,6 +48,107 @@ class ConfirmedSyncIntegration(unittest.TestCase):
 
     def test_same_confirmed_source_generates_junit_suite_without_red_queue(self):
         self.assert_suite('junit')
+
+    def test_confirmed_process_tdd_current_item_real_vitest(self):
+        self.assert_current_item_tdd('vitest')
+
+    def test_same_confirmed_source_tdd_current_item_real_junit(self):
+        self.assert_current_item_tdd('junit')
+
+    def assert_current_item_tdd(self, framework):
+        # Use exactly the existing real runner and Confirmed source fixture.
+        # Unlike the independent suite-sync flow, this explicitly exercises
+        # current-item generation, historical receipts and ordered transitions.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            real = real_runner_fixture(root, framework)
+            if not real:
+                self.skipTest('requires the installed real runner fixture')
+            argv, driver, correct, incorrect = real
+            original = driver.read_text(encoding='utf-8')
+            self.assertEqual(original.count(correct),1)
+            process,pi,tce = write_v2(root,False)
+            for source in (process,pi,tce):
+                source.write_text(source.read_text(encoding='utf-8').replace(
+                    "status: draft","status: confirmed").replace(
+                    "decision_ref: ''","decision_ref: https://example.org/approved"),encoding='utf-8')
+            binding = ({"schema":compiler.D,"process":"demo.process","driver":"./driver"}
+                       if framework=='vitest' else
+                       {"schema":"cat-junit-driver-binding/v1","process":"demo.process",
+                        "test_package":"cat.generated","test_class":"CurrentTest",
+                        "driver_class":"cat.generated.SyncDriver"})
+            bp=root/'binding.json'
+            bp.write_text(json.dumps(binding),encoding='utf-8')
+            generated='tests/generated/current.test.ts' if framework=='vitest' else 'tests/generated/Current.java'
+            wpath=root/'Work.json'
+            work={"schema":"cat-work/v1","id":"demo.tdd","entry":"confirmed-spec",
+                  "mode":"implementation","flow":"spec-implementation","work_kind":"implementation",
+                  "issue_ref":"issue:demo","project_entry_ref":"https://example.org/project",
+                  "normative":[{"uri":"https://example.org/confirmed"}],
+                  "evidence":[{"uri":"https://example.org/current-source"}],
+                  "specification":{"status":"confirmed","decision_ref":"https://example.org/approved","artifact_refs":[]},
+                  "scope":{"process_ids":["demo.process"],"changed_ids":[],"preserved_ids":[]},
+                  "technologies":["Vitest" if framework=='vitest' else "JUnit"],
+                  "repositories":[{"name":"app","path":str(root),
+                                   "allowed_paths":["tests/generated/*",".cat-flow/*"]}],
+                  "checks":[],"gates":[],
+                  "compilation":{"schema":"cat-compile/v2","process":process.name,"pi":pi.name,"tce":tce.name,
+                                 "model":"Model.json","vectors":"Vectors.json","queue":"Queue.json",
+                                 "binding":"binding.json","tests_output":generated,"allow_draft":False}}
+            # The inputs to the existing Compiler and independent model Gate
+            # are Source files, not manually authored expected outcomes.
+            wpath.write_text(json.dumps(work),encoding='utf-8')
+            for gate in ('process-closure',):
+                result=cat_flow.conformance_work(wpath,work,gate)
+                self.assertEqual(result['status'],'passed',result)
+            for phase in ('model','vectors','queue'):
+                result=cat_flow.compile_work(wpath,work,phase,False)
+                self.assertEqual(result['status'],'passed',result)
+            result=cat_flow.conformance_work(wpath,work,'model-conformance')
+            self.assertEqual(result['status'],'passed',result)
+            m=root/'Model.json';v=root/'Vectors.json';q=root/'Queue.json'
+            model=compiler.decimal_integer.loads(m.read_bytes())
+            vectors=compiler.decimal_integer.loads(v.read_bytes())
+            self.assertGreaterEqual(len(vectors['cases']),2)
+            _,renderer,_=compiler.resolve_test_renderer(bp,technologies=work['technologies'])
+            inputs=[generated,bp.name,driver.relative_to(root).as_posix()]
+            if framework=='junit':
+                inputs.append('run_junit_fixture.py')
+            for index,item in enumerate(cat_queue.load(q)[1]['items']):
+                target=renderer.suite_report_id(model,binding,item['vector_ref'])
+                for stage in ('red','green'):
+                    work['checks'].append({'id':f'{stage}-{index}','stage':stage,'runner':'junit',
+                                           'cwd':'@repo:app','argv':argv,'test_ids':[target],
+                                           'input_paths':inputs,'timeout_seconds':120})
+            wpath.write_text(json.dumps(work),encoding='utf-8')
+            def git(*args):
+                subprocess.run(['git','-C',str(root),*args],check=True,capture_output=True)
+            git('init','-q')
+            git('config','user.name','CAT test')
+            git('config','user.email','cat@example.invalid')
+            git('add','.')
+            git('commit','-qm','fixture')
+            for index,item in enumerate(cat_queue.load(q)[1]['items']):
+                result=cat_flow.compile_work(wpath,work,'tests',False)
+                self.assertEqual(result['status'],'passed',result)
+                driver.write_text(original.replace(correct,incorrect),encoding='utf-8')
+                red=cat_flow.command_work(wpath,work,f'red-{index}',True)
+                target=renderer.suite_report_id(model,binding,item['vector_ref'])
+                self.assertEqual(red['observed_targets'],{target:'failed'},red)
+                self.assertEqual(red['verdict'],'inconclusive',red)
+                self.assertIn('target Red failure observed',red['reason'])
+                driver.write_text(original,encoding='utf-8')
+                green=cat_flow.command_work(wpath,work,f'green-{index}',True)
+                self.assertEqual(green['verdict'],'passed',green)
+                self.assertEqual(green['observed_targets'],{target:'passed'},green)
+                self.assertEqual(green['input_sha256'][generated],sha((root/generated).read_bytes()))
+                cat_flow.queue_state_work(wpath,work,green['evidence'])
+            # Earlier generated bytes have now been replaced by the last
+            # current item. Verify them by deterministic reconstruction.
+            verified=cat_queue_evidence.verify(work['id'],q,m,v,
+                root/'.cat-flow'/'evidence',binding_path=bp,technologies=work['technologies'])
+            self.assertEqual(sum(map(len,verified.values())),len(vectors['cases']))
+            self.assertTrue(all(item['status']=='done' for item in cat_queue.load(q)[1]['items']))
 
     def assert_suite(self, framework):
         with tempfile.TemporaryDirectory() as directory:

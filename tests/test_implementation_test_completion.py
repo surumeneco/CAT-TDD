@@ -9,6 +9,7 @@ sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'.cat-system'/'scripts
 import cat_compile_v2 as compiler
 import cat_flow
 import cat_queue
+import cat_queue_evidence
 from catlib.common import json_bytes,sha
 from test_domain_rule_responsibility import fixture
 
@@ -43,8 +44,9 @@ class ImplementationTestCompletion(unittest.TestCase):
         for i in range(done):
             current=cat_queue.current(cat_queue.load(qpath)[1]);ep=evidence_dir/f'green-{i}.json'
             target=model['process']+' CAT symbolic contract > '+current['vector_ref']
+            identity=cat_queue_evidence.generated_identity(model,vectors,current,root/'Binding.json',['Vitest'])
             report=reports/f'green-{i}.xml';report.write_text('<testsuite><testcase name="'+target.replace('>','&gt;')+'"/></testsuite>',encoding='utf-8')
-            ep.write_bytes(json_bytes({'schema':'cat-flow-evidence/v1','work_id':'demo.work','stage':'green','verdict':'passed','check_id':f'green-{i}','runner':'junit','exit_code':0,'observed_targets':{target:'passed'},'junit_sha256':sha(report.read_bytes()),'queue_context':{'current_item_id':current['id'],'sha256':sha(qpath.read_bytes())}}))
+            ep.write_bytes(json_bytes({'schema':'cat-flow-evidence/v1','work_id':'demo.work','stage':'green','verdict':'passed','check_id':f'green-{i}','runner':'junit','exit_code':0,'observed_targets':{target:'passed'},'junit_sha256':sha(report.read_bytes()),'input_sha256':{'current.test.ts':identity['test_sha256']},'queue_context':{'current_item_id':current['id'],'sha256':sha(qpath.read_bytes()),'generated_test':{'input':'current.test.ts','binding_sha256':identity['binding_sha256']}}}))
             cat_queue.done_from_green(qpath,ep,expected_work_id='demo.work',allowed_evidence_root=evidence_dir)
 
     def gate(self,wp,w):
