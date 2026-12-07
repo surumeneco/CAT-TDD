@@ -89,5 +89,30 @@ class GuardInventoryTest(unittest.TestCase):
             with self.assertRaises(flow.Blocked):
                 flow.guard_work(wp,w,'spec','start')
 
+    def test_guard_and_gate_do_not_invalidate_own_receipts_when_work_is_in_repo(self):
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td); wp=root/'work.json'; w=work()
+            w['repositories']=[{'name':'app','path':'.','allowed_paths':['src/**']}]
+            wp.write_bytes(flow.json_bytes(w))
+            source=root/'source.txt';source.write_text('a',encoding='utf-8')
+            def git(*args):
+                subprocess.run(['git','-C',str(root),*args],check=True,capture_output=True)
+            git('init');git('add','source.txt','work.json')
+            git('-c','user.name=Fixture','-c','user.email=fixture@example.invalid','commit','-m','fixture')
+            before=flow._implementation_repository_fingerprint(wp,w)
+            flow.guard_work(wp,w,'spec','start')
+            self.assertEqual(flow.guard_work(wp,w,'spec','finish')['status'],'passed')
+            receipt=root/'.cat-flow'/'conformance'/'implementation-conformance.json'
+            receipt.parent.mkdir(parents=True);receipt.write_text('receipt',encoding='utf-8')
+            self.assertEqual(before,flow._implementation_repository_fingerprint(wp,w))
+            # A declared actual dependency remains relevant even in the
+            # executor-owned directory; only incidental receipts are excluded.
+            w['checks']=[{'cwd':'@work','input_paths':['.cat-flow/required.txt']}]
+            wp.write_bytes(flow.json_bytes(w))
+            required=root/'.cat-flow'/'required.txt';required.write_text('a',encoding='utf-8')
+            before=flow._implementation_repository_fingerprint(wp,w)
+            required.write_text('b',encoding='utf-8')
+            self.assertNotEqual(before,flow._implementation_repository_fingerprint(wp,w))
+
 
 if __name__=='__main__': unittest.main()

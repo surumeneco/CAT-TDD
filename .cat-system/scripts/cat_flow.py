@@ -510,7 +510,7 @@ def _implementation_repository_fingerprint(wpath, w):
     another commit, even when that checkout's file tree is unchanged. Write
     guards continue to compare file paths only (via _repo_state).
     """
-    state = _repo_state(wpath, w)
+    state = _repo_state(wpath, w, for_gate=True)
     heads = {}
     for repository in w.get('repositories', []):
         root = resolve_dir(wpath, w, '@repo:' + repository['name'])
@@ -837,7 +837,7 @@ def _declared_check_files(wpath, w, root):
     """Exact Work-declared dependencies, including Git-ignored inputs/outputs."""
     result = set()
     for check in w.get('checks', []):
-        cwd = resolve_dir(wpath, w, check['cwd'])
+        cwd = resolve_dir(wpath, w, check['cwd']).resolve()
         for name in check.get('input_paths', []) + check.get('output_paths', []):
             path = cwd / name
             require(not Path(name).is_absolute() and '..' not in Path(name).parts and under(path, cwd),
@@ -849,7 +849,7 @@ def _declared_check_files(wpath, w, root):
     return result
 
 
-def _snapshot_files(root, *, ignored_patterns=(), declared=(), excluded_roots=()):
+def _snapshot_files(root, *, ignored_patterns=(), declared=(), excluded_roots=(), include_declared=False):
     """Inventory actual files, not language-specific cache/build directory names.
 
     Git supplies tracked and non-ignored candidates. Ignored files enter the
@@ -898,7 +898,7 @@ def _snapshot_files(root, *, ignored_patterns=(), declared=(), excluded_roots=()
     total = 0
     for name in sorted(names):
         path = root / name
-        if outside_inventory(path) or path == root / '.git':
+        if (outside_inventory(path) and not (include_declared and name in declared)) or path == root / '.git':
             continue
         require(path.is_relative_to(root) and not path.is_symlink() and path.resolve() == path,
                 f'snapshot refuses linked or escaped path: {name}')
@@ -912,14 +912,19 @@ def _snapshot_files(root, *, ignored_patterns=(), declared=(), excluded_roots=()
     return state
 
 
-def _repo_state(wpath,w):
+def _repo_state(wpath,w, *, for_gate=False):
     result = {}
+    evidence_root = wpath.parent.resolve() / '.cat-flow'
+    # Guard owns only its own baseline; Gate receipts must not invalidate
+    # themselves when the Work happens to reside inside the bound repository.
+    exclusion = evidence_root if for_gate else evidence_root / 'guards'
     for repo in w['repositories']:
         root = resolve_dir(wpath, w, '@repo:' + repo['name']).resolve()
         patterns = set(repo.get('allowed_paths', []) + repo.get('production_paths', []) +
                        repo.get('test_paths', []))
         result[repo['name']] = _snapshot_files(root, ignored_patterns=patterns,
-                                              declared=_declared_check_files(wpath,w,root))
+                                              declared=_declared_check_files(wpath,w,root),
+                                              excluded_roots=(exclusion,), include_declared=for_gate)
     return result
 
 
@@ -1081,7 +1086,7 @@ def guard_work(wpath,w,stage,phase,conditional=None):
         scope=_lifecycle_scope_ready(wpath,w)
         refactor_baseline=_verified_refactor_baseline(wpath,w) if stage=='refactor' else []
         path.parent.mkdir(parents=True,exist_ok=True)
-        payload={'schema':'cat-write-guard/v4','work_id':w['id'],'stage':stage,
+        payload={'schema':'cat-write-guard/v5','work_id':w['id'],'stage':stage,
                  'conditional':conditional,
                  'manifest_sha256':sha(wpath.read_bytes()),'repo_state':_repo_state(wpath,w),
                  'workspace_state':_workspace_state(wpath,w),
@@ -1092,7 +1097,7 @@ def guard_work(wpath,w,stage,phase,conditional=None):
                 'scope_order':scope}
     require(path.is_file(),'guard baseline missing')
     base=read_json(path);require(base.get('manifest_sha256')==sha(wpath.read_bytes()),'Work changed after guard start')
-    require(base.get('schema')=='cat-write-guard/v4','guard baseline schema stale; restart guard')
+    require(base.get('schema')=='cat-write-guard/v5','guard baseline schema stale; restart guard')
     after=_repo_state(wpath,w);violations=[]
     repo_write='repo:production' in r['permissions'].get('write',[])
     for repo in w['repositories']:
