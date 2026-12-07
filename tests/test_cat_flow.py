@@ -76,12 +76,20 @@ class CatFlowTest(unittest.TestCase):
         self.assertEqual(catalogue['stages']['model']['executor']['type'],'compiler')
         self.assertEqual(catalogue['stages']['green']['executor']['type'],'script')
 
-    def test_unknown_technology_blocks_instead_of_guessing(self):
+    def test_unknown_technology_does_not_block_common_routing(self):
         self.work['flow']='spec-implementation'
         self.work['technologies'] = ['Rust']
         r = flow.route(self.work, 'tests')
-        self.assertEqual(r['status'], 'blocked')
+        self.assertEqual(r['status'], 'ready')
         self.assertEqual(r['unknown_technologies'], ['Rust'])
+        self.assertNotIn('tech-typescript',r['skills'])
+        self.work['technologies'].append('Vitest')
+        r = flow.route(self.work, 'tests')
+        self.assertEqual(r['status'], 'ready')
+        self.assertEqual(r['unknown_technologies'], ['Rust'])
+        self.assertIn('tech-vitest',r['skills'])
+        self.assertNotIn('tech-typescript',r['skills'])
+        self.assertEqual(flow.route(self.work,'model')['status'],'ready')
 
     def test_java_junit_without_inspector_is_inconclusive(self):
         self.work['technologies'] = ['Java', 'JUnit']
