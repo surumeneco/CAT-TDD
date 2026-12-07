@@ -115,7 +115,7 @@ class ConformanceRuntimeTest(unittest.TestCase):
                 (target / (gid + '.json')).write_bytes(flow.json_bytes({
                     'schema': 'cat-conformance-evidence/v1',
                     'work_id': work['id'], 'gate': gid,
-                    'context_sha256': flow.conformance_context_sha(work),
+                    'context_sha256': flow.conformance_context_sha(work,gid),
                     'input_sha256': {},
                 'runtime_sha256': flow.conformance_runtime_fingerprint(),
                     **({'repo_state_sha256': flow._implementation_repository_fingerprint(path, work)}
@@ -280,6 +280,28 @@ class ConformanceRuntimeTest(unittest.TestCase):
                 with self.assertRaisesRegex(flow.Blocked, 'source_ref'):
                     flow.conformance_work(path, work, 'implementation-conformance')
 
+
+    def test_implementation_receipt_stales_when_check_changes_without_spec_change(self):
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td)
+            work=base_work()
+            for name in ('Process.md','PI.md','TCE.md'):
+                (root/name).write_text('fixture '+name,encoding='utf-8')
+            work['compilation']={'process':'Process.md','pi':'PI.md','tce':'TCE.md'}
+            # Use existing receipt machinery to isolate the context dependency.
+            work['checks']=[{'id':'browser-real','stage':'implementation-conformance',
+                            'cwd':'@work','argv':['node','first.mjs'],
+                            'runner':'junit','input_paths':[],'test_ids':['case']}]
+            wp=self.write_work(root,work)
+            for kind in ('process-closure','model-conformance','implementation-conformance'):
+                flow.record_conformance_evidence(wp,work,kind,{'status':'inconclusive'})
+            work['checks'][0]['argv']=['node','different.mjs']
+            wp.write_bytes(flow.json_bytes(work))
+            for kind in ('process-closure','model-conformance'):
+                self.assertEqual(flow.conformance_evidence_status(wp,work,kind)['status'],'inconclusive')
+            result=flow.conformance_evidence_status(wp,work,'implementation-conformance')
+            self.assertEqual(result['status'],'stale',result)
+            self.assertIn('context',result['reason'])
 
     def test_gate_receipt_stales_on_runtime_script_change_without_source_change(self):
         """U06: new CAT verifier semantics invalidate old Gate receipts."""

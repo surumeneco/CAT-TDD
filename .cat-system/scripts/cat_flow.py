@@ -357,11 +357,16 @@ def test_execution_conformance(wpath,w,conf,queue):
     if not required:
         return []
     args=(None,None,None,None,None,None)
-    if queue and test_technology.queue_constraints(w,renderer) and len(w['repositories'])==1:
-        args=(resolve_dir(wpath,w,'@repo:'+w['repositories'][0]['name']),
-              work_test_model(wpath,w),read_json(compilation_path(wpath,w,conf,'vectors',True)),queue,
-              Path(compilation_path(wpath,w,conf,'binding',True)).resolve(),
-              Path(compilation_path(wpath,w,conf,'tests_output',True)).resolve())
+    if queue and test_technology.queue_constraints(w,renderer):
+        output=Path(compilation_path(wpath,w,conf,'tests_output',True)).resolve()
+        roots=[resolve_dir(wpath,w,'@repo:'+r['name']) for r in w['repositories']]
+        # Select the generated test's declared repository, not the first
+        # repository or the number of repositories in the Work.
+        matches=[root for root in roots if output.is_relative_to(root)]
+        if len(matches)==1:
+            args=(matches[0],work_test_model(wpath,w),
+                  read_json(compilation_path(wpath,w,conf,'vectors',True)),queue,
+                  Path(compilation_path(wpath,w,conf,'binding',True)).resolve(),output)
     return test_technology.inspect(wpath,w,*args,required=required)
 
 
@@ -454,7 +459,7 @@ def technology_conformance(wpath, w, conf):
     return {'status': 'passed', 'results': results, 'reason': 'available technology inspectors passed'}
 
 
-def conformance_context_sha(w):
+def conformance_context_sha(w,kind=None):
     payload = {
         'id': w['id'],
         'flow': infer_flow(w),
@@ -464,6 +469,11 @@ def conformance_context_sha(w):
         'compilation': w.get('compilation'),
         'repositories': w.get('repositories', []),
     }
+    if kind=='implementation-conformance':
+        # The final implementation Gate consumes these declared commands.
+        # Changing a command is not a change to the normative specification.
+        payload['checks']=[c for c in w.get('checks',[])
+                           if c.get('stage') in ('green','implementation-conformance')]
     return sha(json_bytes(payload))
 
 
@@ -605,7 +615,7 @@ def record_conformance_evidence(wpath, w, kind, result):
         'schema': 'cat-conformance-evidence/v1',
         'work_id': w['id'],
         'gate': kind,
-        'context_sha256': conformance_context_sha(w),
+        'context_sha256': conformance_context_sha(w,kind),
         'input_sha256': conformance_input_hashes(wpath, w, kind),
         'runtime_sha256': conformance_runtime_fingerprint(),
         'verdict': result['status'],
@@ -637,7 +647,7 @@ def conformance_evidence_status(wpath, w, kind):
         e = read_json(path)
         if e.get('schema') != 'cat-conformance-evidence/v1' or e.get('work_id') != w['id'] or e.get('gate') != kind:
             return {'status': 'stale', 'evidence': str(path), 'reason': 'conformance evidence identity mismatch'}
-        if e.get('context_sha256') != conformance_context_sha(w):
+        if e.get('context_sha256') != conformance_context_sha(w,kind):
             return {'status': 'stale', 'evidence': str(path), 'reason': 'conformance context changed'}
         if e.get('runtime_sha256') != conformance_runtime_fingerprint():
             return {'status': 'stale', 'evidence': str(path), 'reason': 'CAT Gate runtime code/routing changed'}

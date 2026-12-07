@@ -71,9 +71,22 @@ def identity(cwd, argv, technologies):
         if kind == 'vitest':
             info['vitest'] = package(cwd,'vitest','vitest.mjs')
         if 'Playwright' in technologies:
-            info['playwright'] = package(cwd,'playwright','index.mjs')
-            info['playwright_core'] = package(cwd,'playwright-core','lib/server/browserType.js',
-                (cwd/'node_modules'/'playwright').resolve().parent/'playwright-core')
+            # Adoption elsewhere in the Work does not imply installation in
+            # this command's cwd. Missing/invalid browser identity must not
+            # erase an independently observed Vitest or Node runtime.
+            try:
+                browser=package(cwd,'playwright','index.mjs')
+                core=package(cwd,'playwright-core','lib/server/browserType.js',
+                    (cwd/'node_modules'/'playwright').resolve().parent/'playwright-core')
+            except (Blocked,OSError,ValueError,KeyError,TypeError):
+                pass
+            else:
+                info.update(playwright=browser,playwright_core=core)
+        if kind=='vitest' and 'Vitest' not in technologies:
+            return None
+        if kind=='node-test' and not ('playwright' in info or
+                any(t in technologies for t in ('Node','NestJS','PostgreSQL'))):
+            return None
         return info
     except (Blocked,OSError,subprocess.SubprocessError,ValueError,KeyError):
         return None
@@ -139,7 +152,7 @@ def checked_receipt(wpath, work, cwd, check, receipt_path, generated=None):
         require(digest==actual,'test technology input changed: '+raw)
     verify_report(report,check['test_ids'],receipt)
     browser=observed.get('browser') or {}
-    return {'kind':live['kind'],'browser':bool(browser.get('launched')) and browser.get('launched')==browser.get('clean_exit'),
+    return {'kind':live['kind'],'browser':'playwright' in live and bool(browser.get('launched')) and browser.get('launched')==browser.get('clean_exit'),
             'check_id':check['id'],'receipt_sha256':file_hash(receipt_path),
             'node':live['node'],'head':live['head']}
 
@@ -192,6 +205,9 @@ def inspect(wpath, work, cwd, model, vectors, queue, binding, test_path, *, requ
             path=Path(item['evidence_ref'])
             check=checks.get(read_json(path).get('check_id'))
             require(check and check['stage']=='green','missing Green check declaration')
+            declared=next((r for r in work['repositories'] if check.get('cwd')=='@repo:'+r['name']),None)
+            require(declared is not None and (wpath.parent/Path(declared['path'])).resolve()==cwd,
+                    'Green check repository differs from generated test repository')
             chosen=[x for x in vectors['cases'] if x['id']==item['vector_ref']]
             require(len(chosen)==1,'test technology vector missing')
             subset={**vectors,'cases':chosen}
