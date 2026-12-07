@@ -13,7 +13,7 @@ ROUTING = ROOT / ".cat-system" / "config" / "routing.json"
 
 SYNC_STAGES = (
     "process-closure", "model", "model-conformance", "vectors",
-    "suite-plan", "suite-sync", "suite-validate", "suite-run", "suite-result",
+    "test-preparation", "suite-plan", "suite-sync", "suite-validate", "suite-run", "suite-result",
 )
 FORBIDDEN_WRITES = {
     "production-source", "confirmed-spec", "TDD/Queue", "queue",
@@ -47,7 +47,7 @@ class SpecTestSyncRoutingTests(unittest.TestCase):
 
     def test_sync_stages_are_deterministic_and_cannot_modify_production(self):
         stages = self.catalog["stages"]
-        for name in SYNC_STAGES[4:]:
+        for name in SYNC_STAGES[5:]:
             with self.subTest(stage=name):
                 stage = stages[name]
                 self.assertIn(stage["executor"]["type"],
@@ -63,6 +63,13 @@ class SpecTestSyncRoutingTests(unittest.TestCase):
                     "executor")
                 self.assertFalse(
                     stage["evidence_policy"]["agent_may_edit_execution_evidence"])
+
+    def test_optional_preparation_is_guarded_connection_only(self):
+        stage=self.catalog['stages']['test-preparation']
+        self.assertEqual(stage['executor'],{'type':'agent','id':'tdd-test-generator'})
+        self.assertEqual(set(stage['permissions']['write']),{'binding','repo:test-support-new'})
+        self.assertTrue({'production-source','handwritten-test','generated-test-suite','queue','evidence'}.issubset(stage['permissions']['prohibited']))
+        self.assertEqual(stage['evidence_policy']['execution_evidence_owner'],'none')
 
     def test_suite_sync_owns_only_generated_tests_and_manifest(self):
         stage = self.catalog["stages"]["suite-sync"]

@@ -49,6 +49,7 @@
         "model",
         "model-conformance",
         "vectors",
+        "test-preparation",
         "queue",
         "tests",
         "red",
@@ -108,6 +109,7 @@
         "model",
         "model-conformance",
         "vectors",
+        "test-preparation",
         "suite-plan",
         "suite-sync",
         "suite-validate",
@@ -449,6 +451,65 @@
       },
       "evidence_policy": {
         "execution_evidence_owner": "executor",
+        "agent_may_edit_execution_evidence": false,
+        "external_facts": "provider-required",
+        "interpretation": "reference-only"
+      }
+    },
+    "test-preparation": {
+      "executor": {
+        "type": "agent",
+        "id": "tdd-test-generator"
+      },
+      "skills": [
+        "tdd-execution"
+      ],
+      "include_technology_skills": true,
+      "permissions": {
+        "read": [
+          "confirmed-spec",
+          "TestModels",
+          "vectors",
+          "production-source",
+          "tests",
+          "binding",
+          "CAT/Candidates",
+          "technology-skill"
+        ],
+        "write": [
+          "binding",
+          "repo:test-support-new"
+        ],
+        "commands": [
+          "search",
+          "git-read",
+          "renderer-inspection"
+        ],
+        "authority": [
+          "test-connection"
+        ],
+        "prohibited": [
+          "confirmed-spec",
+          "test-model",
+          "vectors",
+          "queue",
+          "generated-test-current",
+          "generated-test-suite",
+          "handwritten-test",
+          "production-source",
+          "evidence",
+          "integration-state",
+          "Work"
+        ]
+      },
+      "on_result": {
+        "passed": "queue",
+        "failed": "stop",
+        "inconclusive": "stop",
+        "decision-required": "normative-authority"
+      },
+      "evidence_policy": {
+        "execution_evidence_owner": "none",
         "agent_may_edit_execution_evidence": false,
         "external_facts": "provider-required",
         "interpretation": "reference-only"

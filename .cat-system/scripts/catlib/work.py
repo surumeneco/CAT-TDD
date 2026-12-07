@@ -13,7 +13,7 @@ from catlib.common import Blocked, read_json, require
 from catlib.markdown import parse_frontmatter
 
 STAGES = ("intake", "reverse", "spec", "review", "spec-closure", "process-closure", "model", "model-conformance",
-          "vectors", "queue", "tests", "test-review", "red", "implementation", "green", "queue-state",
+          "vectors", "test-preparation", "queue", "tests", "test-review", "red", "implementation", "green", "queue-state",
           "implementation-conformance", "integration", "refactor-scope", "refactor-baseline", "refactor", "regression",
           "promotion", "ci", "git", "merge", "deployment", "real-use",
           "suite-plan", "suite-sync", "suite-validate", "suite-run", "suite-result")
@@ -138,6 +138,8 @@ def read_work_markdown(path):
                 'allowed_paths': _items(_cell(row, 'Allowed paths', 'Allowed Paths', 'allowed_paths', '許可パス')),
                 'production_paths': _items(_cell(row, 'Production paths', 'Production Paths', 'production_paths', 'Production許可パス', required=False)),
                 'test_paths': _items(_cell(row, 'Test paths', 'Test Paths', 'test_paths', 'Test許可パス', required=False))}
+        support = _items(_cell(row, 'Test support paths', 'test_support_paths', required=False))
+        if support: repo['test_support_paths'] = support
         base = _cell(row, 'Base ref', 'Base Ref', 'base_ref', '基準ref', required=False)
         branch = _cell(row, 'Branch pattern', 'Branch Pattern', 'branch_pattern', 'ブランチ規則', required=False)
         if not _none(base): repo['base_ref'] = base
@@ -269,8 +271,8 @@ Multiple IDs in one cell are separated by `;`.
 
 `Allowed paths` uses `;` between path patterns.
 
-| Name | Path | Base ref | Branch pattern | Allowed paths | Production paths | Test paths |
-| --- | --- | --- | --- | --- | --- | --- |
+| Name | Path | Base ref | Branch pattern | Allowed paths | Production paths | Test paths | Test support paths |
+| --- | --- | --- | --- | --- | --- | --- | --- |
 
 ## Checks
 
@@ -379,7 +381,7 @@ def validate(w):
             names.add(repo['name'])
             if not isinstance(repo.get('allowed_paths', []), list) or not all(isinstance(v, str) and v for v in repo.get('allowed_paths', [])):
                 errs.append(f'repositories[{i}].allowed_paths invalid')
-            for path_kind in ('production_paths', 'test_paths'):
+            for path_kind in ('production_paths', 'test_paths', 'test_support_paths'):
                 vals = repo.get(path_kind, [])
                 if not isinstance(vals, list) or not all(isinstance(v, str) and v for v in vals):
                     errs.append(f'repositories[{i}].{path_kind} invalid')

@@ -55,6 +55,174 @@ class ConfirmedSyncIntegration(unittest.TestCase):
     def test_same_confirmed_source_tdd_current_item_real_junit(self):
         self.assert_current_item_tdd('junit')
 
+    def test_confirmed_process_prepared_connection_real_vitest(self):
+        self.assert_prepared_connection('vitest')
+
+    def test_same_confirmed_source_prepared_connection_real_junit(self):
+        self.assert_prepared_connection('junit')
+
+    def assert_prepared_connection(self,framework):
+        # A thin driver delegates to a product method; never embeds the
+        # expected behavior. The two flows share the real existing runner.
+        import xml.etree.ElementTree as ET
+        for mode in ('spec-implementation','spec-test-sync'):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as directory:
+                root=Path(directory).resolve()
+                real=real_runner_fixture(root,framework)
+                if not real:
+                    self.skipTest('requires the installed real runner fixture')
+                argv,driver,_,_=real
+                driver.unlink()
+                (root/'src').mkdir()
+                if framework=='vitest':
+                    production=root/'src/subject.ts'
+                    correct="""export class Subject {
+  constructor(private ready: boolean) {}
+  submit(enabled: boolean) { if (enabled) this.ready = true; return enabled; }
+  observe() { return this.ready; }
+}
+"""
+                    adapter="""import {Subject} from '../../src/subject';
+export function createDriver() {
+  let subject: Subject;
+  return {
+    async prepare(before: Record<string, unknown>) { subject = new Subject(before['state.ready'] as boolean); },
+    async trigger(_id: string, input: Record<string, unknown>) {
+      return {'output.accepted': subject.submit(input['input.enabled'] as boolean)};
+    },
+    async observeState() { return {'state.ready': subject.observe()}; }
+  };
+}
+"""
+                    binding={'schema':compiler.D,'process':'demo.process','driver':'./driver'}
+                    generated='tests/generated/current.test.ts'
+                    runner_inputs=[]
+                else:
+                    production=root/'src/Subject.java'
+                    correct="""package cat.generated;
+public class Subject {
+  private boolean ready;
+  public Subject(boolean before) { ready=before; }
+  public boolean submit(boolean enabled) { if (enabled) ready=true; return enabled; }
+  public boolean observe() { return ready; }
+}
+"""
+                    adapter="""package cat.generated;
+import java.util.*;
+public class SyncDriver {
+  private Subject subject;
+  public void prepare(Map<String,Object> before,Map<String,Object> input) {
+    subject=new Subject((Boolean)before.get("state.ready"));
+  }
+  public Map<String,Object> observeState() { return Map.of("state.ready",subject.observe()); }
+  public Map<String,Object> trigger(String id,Map<String,Object> input) {
+    return Map.of("output.accepted",subject.submit((Boolean)input.get("input.enabled")));
+  }
+}
+"""
+                    binding={'schema':'cat-junit-driver-binding/v1','process':'demo.process',
+                             'test_package':'cat.generated','test_class':'CurrentTest','driver_class':'cat.generated.SyncDriver'}
+                    generated='tests/generated/Current.java'
+                    runner=root/'run_junit_fixture.py'
+                    data=runner.read_text(encoding='utf-8')
+                    old="sources = sorted((root/'tests/generated').glob('*.java'))"
+                    self.assertEqual(data.count(old),1)
+                    runner.write_text(data.replace(old,old+" + sorted((root/'src').glob('*.java'))"),encoding='utf-8')
+                    runner_inputs=[runner.name]
+                incorrect=correct.replace('return enabled;','return !enabled;')
+                self.assertNotEqual(incorrect,correct)
+                production.write_text(incorrect if mode=='spec-implementation' else correct,encoding='utf-8')
+                process,pi,tce=write_v2(root,False)
+                for source in (process,pi,tce):
+                    source.write_text(source.read_text(encoding='utf-8').replace(
+                        'status: draft','status: confirmed').replace(
+                        "decision_ref: ''",'decision_ref: https://example.org/approved'),encoding='utf-8')
+                driver_rel=driver.relative_to(root).as_posix()
+                binding_rel='tests/Binding.json';bp=root/binding_rel
+                wp=root/'Work.json'
+                work={'schema':'cat-work/v1','id':'demo.prepared','entry':'confirmed-spec',
+                      'mode':'implementation','flow':mode,
+                      'work_kind':'implementation' if mode=='spec-implementation' else 'test-maintenance',
+                      'issue_ref':'issue:demo','project_entry_ref':'https://example.org/project',
+                      'normative':[{'uri':'https://example.org/confirmed'}],
+                      'evidence':[{'uri':'https://example.org/fixture'}],
+                      'specification':{'status':'confirmed','decision_ref':'https://example.org/approved','artifact_refs':[]},
+                      'scope':{'process_ids':['demo.process'],'changed_ids':[],'preserved_ids':[]},
+                      'technologies':['Vitest' if framework=='vitest' else 'JUnit'],
+                      'repositories':[{'name':'app','path':str(root),'allowed_paths':['src/**','tests/**','.cat-flow/*'],
+                                       'production_paths':['src/**'],'test_paths':['tests/**'],
+                                       'test_support_paths':[binding_rel,driver_rel]}],
+                      'checks':[],'gates':[],
+                      'compilation':{'schema':'cat-compile/v2','process':process.name,'pi':pi.name,'tce':tce.name,
+                                     'model':'Model.json','vectors':'Vectors.json','binding':binding_rel,'allow_draft':False}}
+                if mode=='spec-implementation':
+                    work['compilation'].update(queue='Queue.json',tests_output=generated)
+                wp.write_bytes(cat_flow.json_bytes(work))
+                for phase in ('process-closure','model','model-conformance','vectors'):
+                    if phase in ('process-closure','model-conformance'):
+                        outcome=cat_flow.conformance_work(wp,work,phase)
+                        self.assertEqual(outcome['status'],'passed',outcome)
+                        cat_flow.record_conformance_evidence(wp,work,phase,outcome)
+                    else:
+                        outcome=cat_flow.compile_work(wp,work,phase,False)
+                        self.assertEqual(outcome['status'],'passed',outcome)
+                model=compiler.decimal_integer.loads((root/'Model.json').read_bytes())
+                vectors=compiler.decimal_integer.loads((root/'Vectors.json').read_bytes())
+                name,row=cat_flow.test_renderers.select(cat_flow.ROOT,binding,technologies=work['technologies'])
+                renderer,_=cat_flow.test_renderers.load(cat_flow.ROOT,name,row)
+                ids=[renderer.suite_report_id(model,binding,v['id']) for v in vectors['cases']]
+                inputs=[driver_rel,binding_rel,production.relative_to(root).as_posix(),*runner_inputs]
+                if mode=='spec-implementation':
+                    for stage in ('red','green'):
+                        work['checks'].append({'id':stage,'stage':stage,'runner':'junit','cwd':'@repo:app',
+                                               'argv':argv,'test_ids':[ids[0]],'input_paths':inputs+[generated],
+                                               'timeout_seconds':120})
+                else:
+                    work['checks'].append({'id':'suite','stage':'suite-run','runner':'junit','cwd':'@repo:app',
+                                           'argv':argv,'test_ids':ids,'input_paths':inputs,'timeout_seconds':120})
+                wp.write_bytes(cat_flow.json_bytes(work))
+                self.assertEqual(cat_flow.validate(work),[])
+                def git(*args):
+                    return subprocess.check_output(['git','-C',str(root),*args],text=True).strip()
+                git('init','-q');git('config','user.name','CAT test');git('config','user.email','cat@example.invalid')
+                git('add','.');git('commit','-qm','fixture before connection preparation')
+                self.assertFalse(bp.exists());self.assertFalse(driver.exists())
+                result=cat_flow.handoff_work(wp,work,'test-preparation')
+                self.assertEqual(result['guard']['status'],'passed')
+                bp.write_bytes(cat_flow.json_bytes(binding))
+                driver.write_text(adapter,encoding='utf-8')
+                self.assertEqual(cat_flow.guard_work(wp,work,'test-preparation','finish')['status'],'passed')
+                pinned={p:sha(p.read_bytes()) for p in (bp,driver,root/'Model.json',root/'Vectors.json')}
+                if mode=='spec-implementation':
+                    for phase in ('queue','tests'):
+                        result=cat_flow.compile_work(wp,work,phase,False)
+                        self.assertEqual(result['status'],'passed',result)
+                    red=cat_flow.command_work(wp,work,'red',True)
+                    self.assertEqual(red['observed_targets'],{ids[0]:'failed'},red)
+                    self.assertEqual(red['verdict'],'inconclusive',red)
+                    cases=ET.parse(root/'.cat-flow/reports/red.xml').getroot().findall('.//testcase')
+                    self.assertEqual(len(cases),1)
+                    self.assertIsNotNone(cases[0].find('failure'))
+                    self.assertIsNone(cases[0].find('error'))
+                    self.assertIsNone(cases[0].find('skipped'))
+                    cat_flow.handoff_work(wp,work,'implementation')
+                    production.write_text(correct,encoding='utf-8')
+                    self.assertEqual(cat_flow.guard_work(wp,work,'implementation','finish')['status'],'passed')
+                    green=cat_flow.command_work(wp,work,'green',True)
+                    self.assertEqual(green['observed_targets'],{ids[0]:'passed'},green)
+                    self.assertEqual(green['verdict'],'passed',green)
+                    cat_flow.queue_state_work(wp,work,green['evidence'])
+                    self.assertEqual(cat_queue.load(root/'Queue.json')[1]['items'][0]['status'],'done')
+                else:
+                    args=['--work',str(wp),'--repo',str(root),'--repo-revision',git('rev-parse','HEAD')]
+                    for phase in ('plan','sync','verify'):
+                        self.assertEqual(sync_main([phase,*args]),0,phase)
+                    self.assertEqual(sync_main(['run',*args,'--check-id','suite']),0)
+                    production.write_text(incorrect,encoding='utf-8')
+                    self.assertEqual(sync_main(['run',*args,'--check-id','suite']),2)
+                    self.assertFalse((root/'Queue.json').exists())
+                self.assertEqual(pinned,{p:sha(p.read_bytes()) for p in pinned})
+
     def assert_current_item_tdd(self, framework):
         # Use exactly the existing real runner and Confirmed source fixture.
         # Unlike the independent suite-sync flow, this explicitly exercises

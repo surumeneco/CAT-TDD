@@ -20,6 +20,7 @@ class Blocked(ValueError):
     pass
 
 def source_paths(work_path, work):
+    cat_flow.require_test_preparation_finished(work_path,work)
     route = cat_flow.route(work, "suite-plan")
     if cat_flow.infer_flow(work) != "spec-test-sync" or route["status"] != "ready":
         raise Blocked("confirmed spec-test-sync Work is not ready")
