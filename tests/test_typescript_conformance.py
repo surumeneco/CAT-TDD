@@ -151,56 +151,46 @@ export function provideResult() { return false; }
                                 for x in evaluated['items'] if x['category'] in
                                 ('implementation-constraint')))
 
-    def test_technology_conformance_does_not_skip_other_declared_skills(self):
+    def test_inventory_does_not_create_independent_inspector_duties(self):
         with tempfile.TemporaryDirectory() as td:
             root=Path(td);repo=root/'app';self.write_api(repo)
             process,pi,tce=self.confirmed_sources(root)
-            binding=self.binding(root);obs=self.passed_obligations(root)
+            binding=self.binding(root);obs=root/'obligations.json'
             w=self.work(root,process,pi,tce,binding,obs)
-            wp=root/'Work.json';wp.write_bytes(flow.json_bytes(w))
-            typescript_only=flow.technology_conformance(wp,w,w['compilation'])
-            self.assertEqual(typescript_only['status'],'passed',typescript_only)
-            self.assertEqual({x['technology'] for x in typescript_only['results']}, {'TypeScript'})
-            # A successful TypeScript interface inspection cannot prove that
-            # an independently declared Docker/JUnit skill was also inspected.
-            for extra in ('Docker','JUnit'):
-                with self.subTest(extra=extra):
-                    w['technologies']=['TypeScript',extra]
-                    result=flow.technology_conformance(wp,w,w['compilation'])
-                    self.assertEqual(result['status'],'inconclusive',result)
-                    by_name={x['technology']:x for x in result['results']}
-                    self.assertEqual(by_name['TypeScript']['status'],'passed')
-                    self.assertEqual(by_name[extra]['status'],'inconclusive')
-                    self.assertIn('inspector',by_name[extra]['reason'])
-
-    def test_technology_results_account_for_every_declared_skill_even_when_binding_missing(self):
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
-            process, pi, tce = self.confirmed_sources(root)
-            binding = self.binding(root)
-            obligations_file = self.passed_obligations(root)
-            w = self.work(root, process, pi, tce, binding, obligations_file)
-            wp = root / 'Work.json'
+            wp=root/'Work.json'
+            w['technologies']=['TypeScript','Docker','JUnit']
             wp.write_bytes(flow.json_bytes(w))
-            conf = dict(w['compilation'])
-            conf.pop('conformance_binding')
-            w['technologies'] = ['TypeScript', 'JUnit', 'Docker']
-            result = flow.technology_conformance(wp, w, conf)
-            self.assertEqual(result['status'], 'inconclusive')
-            self.assertEqual({entry['technology'] for entry in result['results']},
-                             {'TypeScript', 'JUnit', 'Docker'}, result)
-            self.assertTrue(all(entry['status'] == 'inconclusive'
-                                for entry in result['results']))
+            result=flow.technology_conformance(wp,w,w['compilation'])
+            self.assertEqual(result['status'],'passed',result)
+            self.assertEqual({x['technology'] for x in result['results']},{'TypeScript'})
+            self.assertEqual(flow.obligations_work(wp,w)['status'],'passed')
+            skeleton=json.loads(obs.read_text(encoding='utf-8'))
+            self.assertFalse(any(x['category']=='implementation-constraint' for x in skeleton['items']))
+            evaluated=obligations.aggregate(skeleton,technology_results=result['results'])
+            self.assertEqual(next(x for x in evaluated['items'] if x['id']=='capability.closed-set')['status'],'inconclusive')
+            self.assertEqual(flow.conformance_work(wp,w,'implementation-conformance')['status'],'inconclusive')
 
-            w['technologies'] = ['Docker']
-            unsupported = flow.technology_conformance(wp, w, conf)
-            self.assertEqual(unsupported['status'], 'inconclusive')
-            self.assertEqual([entry['technology'] for entry in unsupported['results']],
-                             ['Docker'])
-            w['technologies'] = []
-            absent = flow.technology_conformance(wp, w, conf)
-            self.assertEqual(absent['status'], 'passed')
-            self.assertEqual(absent['results'], [])
+    def test_explicit_constraint_profile_retains_duty_and_missing_evidence(self):
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td);repo=root/'app';self.write_api(repo)
+            process,pi,tce=self.confirmed_sources(root)
+            binding=self.binding(root);obs=root/'obligations.json'
+            w=self.work(root,process,pi,tce,binding,obs)
+            w['technologies']=['TypeScript','Docker']
+            wp=root/'Work.json'
+            profile=root/'typecheck.json'
+            profile.write_text(json.dumps({'schema':'cat-project-typecheck/v1','repository':'app','projects':[{'config':'tsconfig.json','compiler':'tsc'}]}),encoding='utf-8')
+            w['compilation']['technology_constraints']=profile.name
+            wp.write_bytes(flow.json_bytes(w))
+            self.assertEqual(flow.obligations_work(wp,w)['status'],'passed')
+            skeleton=json.loads(obs.read_text(encoding='utf-8'))
+            self.assertEqual([x['id'] for x in skeleton['items'] if x['category']=='implementation-constraint'],['implementation-constraint.typescript'])
+            result=flow.technology_conformance(wp,w,w['compilation'])
+            evaluated=obligations.aggregate(skeleton,technology_results=result['results'])
+            self.assertEqual(next(x for x in evaluated['items'] if x['id']=='implementation-constraint.typescript')['status'],'inconclusive')
+            w['technologies']=['Docker']
+            with self.assertRaisesRegex(flow.Blocked,'no matching adopted technology'):
+                flow.obligations_work(wp,w)
 
     def test_obligation_generator_derives_all_categories_and_starts_not_run(self):
         with tempfile.TemporaryDirectory() as td:
@@ -223,7 +213,7 @@ export function provideResult() { return false; }
             result=flow.obligations_work(wp,w,False)
             self.assertEqual(result['status'],'passed',result)
             data=json.loads(target.read_text(encoding='utf-8'))
-            self.assertEqual({x['category'] for x in data['items']},set(CATEGORIES))
+            self.assertEqual({x['category'] for x in data['items']},set(CATEGORIES)-{'implementation-constraint'})
             self.assertTrue(all(x['status']=='not-run' for x in data['items']))
 
     def test_obligation_aggregator_does_not_reaggregate_tce_queue_evidence(self):
