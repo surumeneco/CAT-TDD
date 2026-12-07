@@ -1462,9 +1462,7 @@ def command_work(wpath, w, key, execute=False):
                 'canonical generated test must be a declared Check input')
         queue_context['generated_test']={'input':matches[0],'binding_sha256':canonical['binding_sha256']}
     runner_identity=test_technology.identity(cwd,argv,w.get('technologies',[]))
-    env=os.environ.copy()
-    if runner_identity and 'playwright' in runner_identity:
-        env['DEBUG']='pw:browser'
+    env=test_technology.execution_environment(os.environ,runner_identity)
     runner_observation=None
     started = dt.datetime.now(dt.timezone.utc).isoformat()
     outcome = 'inconclusive'

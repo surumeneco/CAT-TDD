@@ -8,6 +8,7 @@ on:
       - '.cat-system/scripts/cat_test_technology.py'
       - '.cat-system/scripts/cat_flow.py'
       - 'tests/test_service_technology_independent.py'
+      - 'tests/test_test_technology.py'
   workflow_dispatch:
 
 permissions:
@@ -51,3 +52,12 @@ jobs:
           npm install --no-audit --no-fund
       - name: Execute actual PostgreSQL and Nest runtime regression
         run: python -m unittest discover -s tests -p test_service_technology_independent.py -k LiveRuntimeEvidence -v
+      - name: Install isolated existing browser checker fixture
+        working-directory: .cat-live-service-smoke
+        run: |
+          npm install --save-exact --no-audit --no-fund playwright@1.51.1
+          npx playwright install --with-deps chromium
+      - name: Verify independent real browser evidence and freshness
+        env:
+          CAT_TEST_PLAYWRIGHT_MODULES: ${{ github.workspace }}/.cat-live-service-smoke/node_modules
+        run: python -m unittest discover -s tests -p test_test_technology.py -k test_real_independent_browser_check_and_freshness -v

@@ -92,6 +92,13 @@ def browser_events(stdout, stderr, report):
     return {'launched': sorted(set(launched)), 'clean_exit': sorted(set(exited))}
 
 
+def execution_environment(environment, identity):
+    env=dict(environment)
+    if identity and 'playwright' in identity:
+        env['DEBUG']='pw:browser'
+    return env
+
+
 def observation(before, after, stdout, stderr, report):
     if before is None or before != after:
         return None
