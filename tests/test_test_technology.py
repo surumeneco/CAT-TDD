@@ -43,6 +43,39 @@ class TestTechnologyTests(unittest.TestCase):
                 p.write_text(xml)
                 with self.assertRaises(Blocked):tech.verify_report(p,['case'],{'junit_sha256':sha(p.read_bytes()),'observed_targets':{'case':'passed'}})
 
+    def test_independent_browser_check_does_not_depend_on_vitest_queue(self):
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td).resolve(); wp=root/'Work.json'
+            app=root/'app'; app.mkdir()
+            browser=root/'browser'; browser.mkdir()
+            binding=root/'binding.json'
+            binding.write_bytes(json_bytes({'schema':'cat-junit-driver-binding/v1','process':'demo.process',
+                                            'test_package':'cat.generated','test_class':'DemoTest',
+                                            'driver_class':'cat.generated.Driver'}))
+            (app/'generated.java').touch()
+            check={'id':'browser-real','stage':'implementation-conformance','runner':'junit',
+                   'cwd':'@repo:browser','argv':['node','--test','--test-reporter=junit',
+                    '--test-reporter-destination={report}','--test-reporter=spec',
+                    '--test-reporter-destination=stdout','browser.mjs'],
+                   'test_ids':['browser'],'input_paths':['browser.mjs']}
+            w={'id':'demo.work','technologies':['JUnit','Playwright'],'checks':[check],
+               'repositories':[{'name':'app','path':str(app)},
+                               {'name':'browser','path':str(browser),'test_paths':['browser.mjs']}],
+               'compilation':{'binding':'binding.json','tests_output':'@repo:app/generated.java'}}
+            wp.write_bytes(json_bytes(w))
+            # The bounded receipt reader is independently tested against actual
+            # runner evidence; here isolate the selection and scope boundary.
+            with patch.object(tech,'checked_receipt',return_value={'browser':True}) as observed:
+                self.assertEqual(flow.declared_constraint_technologies(wp,w,w['compilation']),{'Playwright'})
+                result=flow.test_execution_conformance(wp,w,w['compilation'],None)
+                self.assertEqual([(x['technology'],x['status']) for x in result],[('Playwright','passed')])
+                self.assertEqual(observed.call_args.args[2],browser)
+                w['repositories'][1]['test_paths']=[]
+                self.assertEqual(flow.test_execution_conformance(wp,w,w['compilation'],None)[0]['status'],'inconclusive')
+                self.assertEqual(observed.call_count,1)
+                w['technologies']=['JUnit']
+                self.assertEqual(flow.test_execution_conformance(wp,w,w['compilation'],None),[])
+
     def test_real_generated_vitest_current_item_and_stale_source(self):
         modules=os.environ.get('CAT_TEST_VITEST_MODULES')
         if not modules or not shutil.which('node') or not shutil.which('git'):

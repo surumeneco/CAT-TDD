@@ -137,13 +137,47 @@ def checked_receipt(wpath, work, cwd, check, receipt_path, generated=None):
             'node':live['node'],'head':live['head']}
 
 
-def inspect(wpath, work, cwd, model, vectors, queue, binding, test_path):
+def independent_checks(work):
+    """Existing opt-in browser Check convention; no Queue dependency."""
+    if 'Playwright' not in work.get('technologies',[]):
+        return []
+    return [c for c in work.get('checks',[]) if c.get('stage')=='implementation-conformance'
+            and c.get('id','').startswith('browser-')]
+
+
+def queue_constraints(work, renderer_technology):
+    return (set(work.get('technologies',[])) & {'Vitest','Playwright'}
+            if renderer_technology=='Vitest' else set())
+
+
+def required_constraints(work, renderer_technology):
+    return queue_constraints(work,renderer_technology) | ({'Playwright'} if independent_checks(work) else set())
+
+
+def independent_browser_observation(wpath,work,check):
+    # The independently declared Check owns its repository, not the
+    # repository containing the generated TCE test.
+    repo=next((r for r in work.get('repositories',[]) if check.get('cwd')=='@repo:'+r['name']),None)
+    require(repo is not None,'independent browser Check requires a declared repository')
+    cwd=(wpath.parent/Path(repo['path'])).resolve()
+    kind,raw=command_kind(check['argv'])
+    require(kind=='node-test' and raw in repo.get('test_paths',[]),'independent browser test not scoped to Work')
+    receipt=wpath.parent/'.cat-flow'/'evidence'/(check['id']+'.json')
+    actual=checked_receipt(wpath,work,cwd,check,receipt)
+    require(actual['browser'],'real browser launch/clean exit not observed')
+    return actual
+
+
+def inspect(wpath, work, cwd, model, vectors, queue, binding, test_path, *, required=None):
     """Caller must first verify current Queue receipts with cat_queue_evidence."""
     results=[]
     observations=[]
     error=None
     checks={c['id']:c for c in work['checks']}
+    selected=set(required if required is not None else work.get('technologies',[]))
     try:
+        require(cwd is not None and binding is not None and test_path is not None,
+                'no applicable generated-test execution profile')
         require(queue and queue.get('items') and all(x['status']=='done' for x in queue['items']), 'test technology requires all Queue items complete')
         require(len({x['evidence_ref'] for x in queue['items']})==len(queue['items']), 'test technology receipt reused')
         selected_binding, renderer, _ = compiler.resolve_test_renderer(binding, framework='vitest', technologies=work['technologies'])
@@ -168,7 +202,7 @@ def inspect(wpath, work, cwd, model, vectors, queue, binding, test_path):
     except (Blocked,OSError,ValueError,KeyError,TypeError,ET.ParseError) as exc:
         error=str(exc)
     for tech in ('Vitest','Playwright'):
-        if tech not in work['technologies']: continue
+        if tech not in selected: continue
         observed=[] if error else observations
         passed=bool(observed) and (tech=='Vitest' or all(x['browser'] for x in observed))
         reason=error or 'browser execution not observed for every current vector'
@@ -176,14 +210,9 @@ def inspect(wpath, work, cwd, model, vectors, queue, binding, test_path):
         # execution when the generated vectors use a pure policy driver.
         # It is deliberately NOT promoted to a CAT vector/behavior receipt.
         if tech=='Playwright' and not passed:
-            for check in work['checks']:
-                if check['stage']!='implementation-conformance' or not check['id'].startswith('browser-'):continue
+            for check in independent_checks(work):
                 try:
-                    kind,raw=command_kind(check['argv'])
-                    require(kind=='node-test' and raw in work['repositories'][0].get('test_paths',[]), 'independent browser test not scoped to Work')
-                    receipt=wpath.parent/'.cat-flow'/'evidence'/(check['id']+'.json')
-                    actual=checked_receipt(wpath,work,cwd,check,receipt)
-                    require(actual['browser'],'real browser launch/clean exit not observed')
+                    actual=independent_browser_observation(wpath,work,check)
                     observed=[actual];passed=True;break
                 except (Blocked,OSError,ValueError,KeyError,TypeError,ET.ParseError) as exc:
                     reason=str(exc)

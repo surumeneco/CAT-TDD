@@ -335,22 +335,34 @@ def selected_implementation_profiles(wpath,w,conf):
 
 def declared_constraint_technologies(wpath, w, conf):
     """Derive obligations from selected profiles, not technology inventory."""
-    adopted = set(w.get('technologies', []))
     required = set()
     for _,row,technologies,_ in selected_implementation_profiles(wpath,w,conf):
         if row['constraint']:
             required.update(technologies)
-    if conf.get('binding') and conf.get('tests_output'):
-        binding = read_json(Path(compilation_path(wpath, w, conf, 'binding', True)))
-        _, renderer = test_renderers.select(ROOT, binding, technologies=adopted)
-        if renderer['technology'] == 'Vitest':
-            required.update(adopted & {'Vitest', 'Playwright'})
-    if 'Playwright' in adopted and any(
-        c.get('stage') == 'implementation-conformance' and
-        c.get('id', '').startswith('browser-') for c in w.get('checks', [])
-    ):
-        required.add('Playwright')
+    required.update(test_technology.required_constraints(w,selected_renderer_technology(wpath,w,conf)))
     return required
+
+
+def selected_renderer_technology(wpath,w,conf):
+    if conf.get('binding') and conf.get('tests_output'):
+        binding=read_json(Path(compilation_path(wpath,w,conf,'binding',True)))
+        _,renderer=test_renderers.select(ROOT,binding,technologies=w.get('technologies',[]))
+        return renderer['technology']
+    return None
+
+
+def test_execution_conformance(wpath,w,conf,queue):
+    renderer=selected_renderer_technology(wpath,w,conf)
+    required=test_technology.required_constraints(w,renderer)
+    if not required:
+        return []
+    args=(None,None,None,None,None,None)
+    if queue and test_technology.queue_constraints(w,renderer) and len(w['repositories'])==1:
+        args=(resolve_dir(wpath,w,'@repo:'+w['repositories'][0]['name']),
+              work_test_model(wpath,w),read_json(compilation_path(wpath,w,conf,'vectors',True)),queue,
+              Path(compilation_path(wpath,w,conf,'binding',True)).resolve(),
+              Path(compilation_path(wpath,w,conf,'tests_output',True)).resolve())
+    return test_technology.inspect(wpath,w,*args,required=required)
 
 
 def obligations_work(wpath, w, check=False):
@@ -491,6 +503,14 @@ def conformance_input_hashes(wpath, w, kind):
                     if path.is_file():
                         require(not path.is_symlink() and path.resolve().is_relative_to((wpath.parent/'.cat-flow').resolve()),'runtime check evidence must be regular and in the script-owned root')
                         result[prefix+':'+role]={'path':str(path.resolve()),'sha256':sha(path.read_bytes())}
+    if kind=='implementation-conformance':
+        for check in test_technology.independent_checks(w):
+            for role,relative in (('receipt','evidence/'+check['id']+'.json'),('report','reports/'+check['id']+'.xml')):
+                path=wpath.parent/'.cat-flow'/relative
+                if path.is_file():
+                    require(not path.is_symlink() and path.resolve().is_relative_to((wpath.parent/'.cat-flow').resolve()),
+                            'independent Check evidence must be regular and in the script-owned root')
+                    result['check:'+check['id']+':'+role]={'path':str(path.resolve()),'sha256':sha(path.read_bytes())}
     if kind=='implementation-conformance' and conf.get('queue'):
         queue_file=Path(compilation_path(wpath,w,conf,'queue',True))
         queue_data=read_json(queue_file)
@@ -792,13 +812,9 @@ def conformance_work(wpath, w, kind):
                 return {'gate':kind,'status':'blocked',
                         'reason':'Queue Green evidence invalid: '+str(exc)}
     required_constraints = declared_constraint_technologies(wpath,w,conf)
-    if queue and required_constraints.intersection({'Vitest','Playwright'}) and conf.get('binding') and conf.get('tests_output') and len(w['repositories'])==1:
-        evidence=test_technology.inspect(wpath,w,resolve_dir(wpath,w,'@repo:'+w['repositories'][0]['name']),
-            work_test_model(wpath,w),read_json(compilation_path(wpath,w,conf,'vectors',True)),queue,
-            Path(compilation_path(wpath,w,conf,'binding',True)).resolve(),Path(compilation_path(wpath,w,conf,'tests_output',True)).resolve())
-        for result in evidence:
-            tech['results']=[x for x in tech['results'] if x['technology']!=result['technology']]+[result]
-        tech['status']='passed' if all(x['status']=='passed' for x in tech['results']) else 'inconclusive'
+    for result in test_execution_conformance(wpath,w,conf,queue):
+        tech['results']=[x for x in tech['results'] if x['technology']!=result['technology']]+[result]
+    tech['status']='passed' if all(x['status']=='passed' for x in tech['results']) else 'inconclusive'
     model_gate=conformance_evidence_status(wpath,w,'model-conformance')
     runtime=wpath.parent/'.cat-flow'/'cache'
     runtime.mkdir(parents=True,exist_ok=True)
