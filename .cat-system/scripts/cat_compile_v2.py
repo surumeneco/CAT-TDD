@@ -4661,7 +4661,7 @@ def _check_observation_transport(model, binding, expected):
     return True
 
 
-def resolve_test_renderer(binding_path, framework=None, technologies=()):
+def resolve_test_renderer(binding_path, framework=None, technologies=None):
     require(binding_path is not None, 'test renderer requires explicit driver binding')
     binding=json.loads(Path(binding_path).read_text(encoding='utf-8'))
     try:
@@ -4679,7 +4679,7 @@ def render_selected_tests(model, vectors, binding, renderer):
         raise Blocked(str(exc)) from exc
 
 
-def emit_tests(model, vectors, binding_path, framework=None, technologies=()):
+def emit_tests(model, vectors, binding_path, framework=None, technologies=None):
     binding, renderer, _ = resolve_test_renderer(binding_path, framework, technologies)
     return render_selected_tests(model, vectors, binding, renderer)
 

@@ -44,8 +44,11 @@ class ProvenRuleSuiteSyncTests(unittest.TestCase):
             self.assertEqual(model['status'],'confirmed')
             self.assertEqual([p['rule_id'] for p in model['intrinsic_rule_proofs']],['demo.common.check'])
             with patch.object(sync,'source_paths',return_value=(paths,tces,None)):
-                a=sync.render_suite(root/'Work.json',{},'tests/generated/')
-                b=sync.render_suite(root/'Work.json',{},'tests/generated/')
+                a=sync.render_suite(root/'Work.json',{'technologies':['Vitest']},'tests/generated/')
+                b=sync.render_suite(root/'Work.json',{'technologies':['Vitest']},'tests/generated/')
+                for adopted in ([], ['MadeUpFramework'], ['TypeScript'], ['JUnit']):
+                    with self.subTest(unselected_renderer=adopted), self.assertRaisesRegex(compiler.Blocked,'contradicts'):
+                        sync.render_suite(root/'Work.json',{'technologies':adopted},'tests/generated/')
             self.assertEqual(a,b)
             desired,rendered,inputs,report_ids=a
             self.assertEqual(len(desired),2)
@@ -54,7 +57,7 @@ class ProvenRuleSuiteSyncTests(unittest.TestCase):
             cr.write_text(cr.read_text(encoding='utf-8')+'\n',encoding='utf-8')
             with patch.object(sync,'source_paths',return_value=(paths,tces,None)):
                 with self.assertRaises((sync.Blocked,compiler.Blocked)):
-                    sync.render_suite(root/'Work.json',{},'tests/generated/')
+                    sync.render_suite(root/'Work.json',{'technologies':['Vitest']},'tests/generated/')
 
     def test_free_text_rule_cannot_enter_spec_test_sync(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -66,7 +69,7 @@ class ProvenRuleSuiteSyncTests(unittest.TestCase):
             self.assertEqual(m['status'],'draft')
             with patch.object(sync,'source_paths',return_value=(paths,tces,None)):
                 with self.assertRaises((sync.Blocked,compiler.Blocked)):
-                    sync.render_suite(root/'Work.json',{},'tests/generated/')
+                    sync.render_suite(root/'Work.json',{'technologies':['Vitest']},'tests/generated/')
 
     def test_extra_pi_is_both_compiled_and_hashed(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -95,13 +98,13 @@ class ProvenRuleSuiteSyncTests(unittest.TestCase):
                 json.dumps(compiler.selection_vectors(model),ensure_ascii=False,sort_keys=True),
                 encoding='utf-8')
             with patch.object(sync,'source_paths',return_value=(paths,tces,None)):
-                desired,rendered,inputs,report_ids=sync.render_suite(root/'Work.json',{},'tests/generated/')
+                desired,rendered,inputs,report_ids=sync.render_suite(root/'Work.json',{'technologies':['Vitest']},'tests/generated/')
             self.assertEqual(len(desired),2)
             self.assertEqual(len(rendered),2)
             pi2.write_text(pi2.read_text(encoding='utf-8')+'\n',encoding='utf-8')
             with patch.object(sync,'source_paths',return_value=(paths,tces,None)):
                 with self.assertRaises((sync.Blocked,compiler.Blocked)):
-                    sync.render_suite(root/'Work.json',{},'tests/generated/')
+                    sync.render_suite(root/'Work.json',{'technologies':['Vitest']},'tests/generated/')
 
 
 if __name__=='__main__':unittest.main()
