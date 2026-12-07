@@ -123,6 +123,8 @@ class ConfirmedSyncIntegration(unittest.TestCase):
             for phase in ("plan", "sync", "verify"):
                 self.assertEqual(sync_main([phase, *args]), 0, phase)
             generated = list((root / "tests/generated").glob("*.test.ts" if framework == "vitest" else "*.java"))
+            if real:
+                generated = [p for p in generated if p != real[1]]
             self.assertEqual(len(generated), 2)
             self.assertFalse((root / "TDD/Queue").exists())
             self.assertTrue(all(("isDeepStrictEqual" if framework == "vitest" else "accepts(after, output, allowed)") in p.read_text()

@@ -1174,7 +1174,7 @@ def handoff_work(wpath,w,stage,conditional=None):
 junit_report = junit_evidence.report
 
 
-def _git_context_fingerprint(cwd, evidence_root):
+def _git_context_fingerprint(cwd, evidence_root, ignored_patterns=()):
     probe = subprocess.run(['git', '-C', str(cwd), 'rev-parse', '--show-toplevel'],
                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=False)
     if probe.returncode != 0:
@@ -1186,32 +1186,53 @@ def _git_context_fingerprint(cwd, evidence_root):
     diff = subprocess.run(['git', '-C', str(root), 'diff', '--binary', 'HEAD'], stdout=subprocess.PIPE,
                           stderr=subprocess.PIPE, check=False)
     require(diff.returncode == 0, 'cannot fingerprint Git diff')
-    untracked = subprocess.run(['git', '-C', str(root), 'ls-files', '--others', '--exclude-standard', '-z'],
-                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
-    require(untracked.returncode == 0, 'cannot fingerprint untracked files')
+    def names(*args):
+        result = subprocess.run(['git', '-C', str(root), 'ls-files', *args, '-z'],
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
+        require(result.returncode == 0, 'cannot fingerprint Git file inventory')
+        return {raw for raw in result.stdout.split(b'\0') if raw}
+
+    # Git diff represents a symlink's target name, not the target's content.
+    # A tracked submodule directory likewise cannot be proved by a diff hash.
+    for raw in names('--cached'):
+        rel = raw.decode(errors='surrogateescape')
+        path = root / rel
+        require(not path.is_symlink() and path.resolve() == path,
+                f'context fingerprint refuses linked tracked path: {rel}')
+        require(not path.exists() or path.is_file(),
+                f'context fingerprint requires regular tracked file: {rel}')
+
+    candidates = names('--others', '--exclude-standard')
+    if ignored_patterns:
+        for raw in names('--others', '--ignored', '--exclude-standard'):
+            path = root / raw.decode(errors='surrogateescape')
+            if path.is_relative_to(cwd) and any(
+                    fnmatch.fnmatchcase(path.relative_to(cwd).as_posix(), pattern)
+                    for pattern in ignored_patterns):
+                candidates.add(raw)
     h = hashlib.sha256(); h.update(head.stdout); h.update(sha(diff.stdout).encode('ascii'))
-    for raw in sorted(x for x in untracked.stdout.split(b'\0') if x):
+    for raw in sorted(candidates):
         rel = raw.decode(errors='surrogateescape'); path = root / rel
         if path.is_relative_to(evidence_root):
             continue  # only this Work's executor-owned evidence
-        require(not path.is_symlink(), f'context fingerprint refuses symlink: {rel}')
-        h.update(raw); h.update(b'\0')
-        if path.is_file(): h.update(sha(path.read_bytes()).encode('ascii'))
-        else: h.update(b'<missing>')
+        require(not path.is_symlink() and path.resolve() == path,
+                f'context fingerprint refuses linked path: {rel}')
+        require(path.is_file(), f'context fingerprint requires regular file: {rel}')
+        h.update(raw); h.update(b'\0'); h.update(sha(path.read_bytes()).encode('ascii'))
     return 'git:' + h.hexdigest()
 
 
-def context_fingerprint(cwd, *, evidence_root=None, declared_paths=()):
+def context_fingerprint(cwd, *, evidence_root=None, declared_paths=(), ignored_patterns=()):
     cwd = Path(cwd).resolve()
     evidence_root = Path(evidence_root).absolute() if evidence_root is not None else cwd / '.cat-flow'
     require(not evidence_root.is_symlink(), 'context evidence root must not be a symlink')
     # Match cwd/Git root normalization, including Windows short-path aliases.
     evidence_root = evidence_root.resolve()
-    git = _git_context_fingerprint(cwd, evidence_root)
+    git = _git_context_fingerprint(cwd, evidence_root, ignored_patterns)
     h = hashlib.sha256()
     if git is not None:
         h.update(git.encode('ascii'))
-        prefix = 'git:v2:'
+        prefix = 'git:v3:'
     else:
         # Work-selected cwd is the conservative non-Git input boundary. No
         # language/build/cache directory name implies that a file is irrelevant.
@@ -1226,14 +1247,16 @@ def context_fingerprint(cwd, *, evidence_root=None, declared_paths=()):
                 if path == evidence_root or name == '.git':
                     dirs.remove(name)
                     continue
-                require(not path.is_symlink(), f'context fingerprint refuses symlink: {path.relative_to(cwd)}')
+                require(not path.is_symlink() and path.resolve() == path,
+                        f'context fingerprint refuses linked directory: {path.relative_to(cwd)}')
             dirs.sort()
             for name in sorted(files):
                 path = base / name
                 if path == evidence_root or name == '.git':
                     continue
                 rel = path.relative_to(cwd)
-                require(not path.is_symlink(), f'context fingerprint refuses symlink: {rel}')
+                require(not path.is_symlink() and path.resolve() == path,
+                        f'context fingerprint refuses linked file: {rel}')
                 require(path.is_file(), f'context fingerprint requires regular file: {rel}')
                 count += 1; total += path.stat().st_size
                 require(count <= 20000 and total <= 256 * 1024 * 1024,
@@ -1247,16 +1270,24 @@ def context_fingerprint(cwd, *, evidence_root=None, declared_paths=()):
     h.update(b'\0declared-paths\0')
     for name in sorted(set(declared_paths)):
         path = cwd / name
-        require(under(path, cwd) and not path.is_symlink(), f'check dependency outside cwd or symlink: {name}')
+        require(under(path, cwd) and not path.is_symlink() and path.resolve() == path,
+                f'check dependency outside cwd or linked path: {name}')
         h.update(name.encode('utf-8', errors='surrogateescape')); h.update(b'\0')
         h.update(sha(path.read_bytes()).encode('ascii') if path.is_file() else b'<missing>')
     return prefix + h.hexdigest()
 
 
 def check_context_fingerprint(wpath, w, check):
+    # The declared production/test scope is relevant even when Git ignores
+    # those files. Write-only allowance is not itself a Check dependency.
+    patterns = ()
+    if check['cwd'].startswith('@repo:'):
+        repo = next(r for r in w['repositories'] if r['name'] == check['cwd'][6:])
+        patterns = tuple(repo.get('production_paths', []) + repo.get('test_paths', []))
     return context_fingerprint(resolve_dir(wpath, w, check['cwd']),
                                evidence_root=wpath.parent / '.cat-flow',
-                               declared_paths=check.get('input_paths', []) + check.get('output_paths', []))
+                               declared_paths=check.get('input_paths', []) + check.get('output_paths', []),
+                               ignored_patterns=patterns)
 
 
 def _queue_context(wpath,w):

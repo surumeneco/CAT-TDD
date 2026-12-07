@@ -75,4 +75,51 @@ class ContextFingerprintTest(unittest.TestCase):
             with self.assertRaises(flow.Blocked):
                 flow.context_fingerprint(root)
 
+    def test_ignored_production_and_test_scope_invalidates_actual_check_receipt(self):
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td); wp=root/'Work.json'; repo=root/'app'; repo.mkdir()
+            def git(*args):
+                subprocess.run(['git','-C',str(repo),*args],check=True,capture_output=True)
+            git('init')
+            (repo/'.gitignore').write_text('build/\ncache/\n',encoding='utf-8')
+            git('add','.gitignore')
+            git('-c','user.name=Fixture','-c','user.email=fixture@example.invalid','commit','-m','base')
+            for name in ('build/source.txt','build/test.txt','cache/ordinary.txt'):
+                p=repo/name;p.parent.mkdir(exist_ok=True);p.write_text('A',encoding='utf-8')
+            check={'id':'lint','stage':'review','runner':'exit-zero','cwd':'@repo:app',
+                   'argv':[sys.executable,'-c','pass']}
+            w={'id':'fixture.check','mode':'implementation','entry':'issue',
+               'specification':{'status':'candidate'},'technologies':[],
+               'scope':{'process_ids':['fixture']},'checks':[check],'gates':[],
+               'repositories':[{'name':'app','path':str(repo),
+                                'production_paths':['build/source.txt'],
+                                'test_paths':['build/test.txt']}]}
+            wp.write_bytes(flow.json_bytes(w))
+            original=flow.check_context_fingerprint(wp,w,check)
+            (repo/'cache/ordinary.txt').write_text('B',encoding='utf-8')
+            self.assertEqual(original,flow.check_context_fingerprint(wp,w,check))
+            for name in ('build/source.txt','build/test.txt'):
+                p=repo/name;p.write_text('B',encoding='utf-8')
+                self.assertNotEqual(original,flow.check_context_fingerprint(wp,w,check))
+                p.write_text('A',encoding='utf-8')
+            result=flow.command_work(wp,w,'lint',True)
+            self.assertEqual(result['verdict'],'passed')
+            self.assertEqual(result['context_sha256'],flow.check_context_fingerprint(wp,w,check))
+            (repo/'build/source.txt').write_text('C',encoding='utf-8')
+            self.assertNotEqual(result['context_sha256'],flow.check_context_fingerprint(wp,w,check))
+
+    def test_tracked_symlink_cannot_hide_external_dependency(self):
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td); repo=root/'app'; repo.mkdir()
+            target=root/'outside.txt';target.write_text('A',encoding='utf-8')
+            link=repo/'link'
+            try: link.symlink_to(target)
+            except OSError as exc: self.skipTest('symlink unavailable: '+str(exc))
+            def git(*args):
+                subprocess.run(['git','-C',str(repo),*args],check=True,capture_output=True)
+            git('init');git('add','link')
+            git('-c','user.name=Fixture','-c','user.email=fixture@example.invalid','commit','-m','base')
+            with self.assertRaisesRegex(flow.Blocked,'linked tracked path'):
+                flow.context_fingerprint(repo)
+
 if __name__=='__main__': unittest.main()
