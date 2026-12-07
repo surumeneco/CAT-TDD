@@ -18,10 +18,10 @@ class TypedDataCapabilityTest(unittest.TestCase):
         (cls.root/'PI.md').write_text(PI,encoding='utf-8')
         (cls.repo/'record.ts').write_text('export interface RecordData { id: string; name: string }')
 
-    def observe(self, code, version=None):
+    def observe(self, code, version=None, mapping=None):
         (self.repo/'package-lock.json').write_text(json.dumps({'packages':{'node_modules/typescript':{'version':version or self.version}}}))
         (self.repo/'api.ts').write_text(code,encoding='utf-8')
-        binding={'schema':'cat-typescript-conformance-binding/v1','repository':'app','source_globs':['api.ts'],'public_entrypoints':['api.ts'],'interface_symbols':{'check':'check'},'capabilities':{},'capability_analysis':'typed-data-functions/v1'}
+        binding={'schema':'cat-typescript-conformance-binding/v1','repository':'app','source_globs':['api.ts'],'public_entrypoints':['api.ts'],'interface_symbols':{'check':'check'} if mapping is None else mapping,'capabilities':{},'capability_analysis':'typed-data-functions/v1'}
         (self.root/'binding.json').write_text(json.dumps(binding))
         return inspector.inspect(self.repo,self.root/'binding.json',self.root/'Process.md',self.root/'PI.md')
 
@@ -35,6 +35,42 @@ class TypedDataCapabilityTest(unittest.TestCase):
                 r=self.observe(code); self.assertIn('capability.closed-set',r['covered_obligation_ids'],r)
                 self.assertEqual(r['capability_analysis']['compiler']['version'],self.version)
                 if 'RecordData' in code:self.assertIn('record.ts',r['capability_analysis']['source_sha256'])
+
+    def test_compiler_locations_are_candidates_not_pi_proof(self):
+        r=self.observe('export function check(a:boolean){return a;}\nexport function helper(a:boolean){return !a;}',mapping={})
+        self.assertEqual(r['covered_obligation_ids'],['capability.closed-set'],r)
+        self.assertEqual(r['capability_analysis']['export_candidates'],[
+            {'symbol':'check','path':'api.ts','line':1,'column':17},
+            {'symbol':'helper','path':'api.ts','line':2,'column':17}])
+        self.assertEqual(r['capability_analysis']['analyzed_source_files'],['api.ts'])
+
+    def test_hashed_type_dependency_is_not_necessarily_analyzed_runtime(self):
+        dependency=self.repo/'record.ts'
+        old=dependency.read_bytes()
+        try:
+            dependency.write_text('export interface RecordData { id:string; name:string }\nexport function extra(){return Date.now();}',encoding='utf-8')
+            code="import type {RecordData} from './record.js';\nexport function check(a:RecordData){return a.id;}"
+            r=self.observe(code)
+            proof=r['capability_analysis']
+            self.assertEqual(r['covered_obligation_ids'],['capability.closed-set'],r)
+            self.assertIn('record.ts',proof['source_sha256'])
+            self.assertEqual(proof['analyzed_source_files'],['api.ts'])
+            repo={'name':'app','path':str(self.repo),'production_paths':['api.ts','record.ts']}
+            work={'repositories':[repo]}
+            def gate():
+                return inspector.inspect_work(self.root/'Work.json',work,self.repo,self.root/'binding.json',
+                    repository=repo,technologies={'TypeScript'},
+                    sources={'process':str(self.root/'Process.md'),'pis':[str(self.root/'PI.md')]})[0]
+            result=gate()
+            self.assertEqual(result['status'],'inconclusive',result)
+            self.assertEqual(result['covered_obligation_ids'],[])
+            self.assertEqual(result['capability_analysis']['status'],'passed')
+            dependency.write_text('export interface RecordData { id:string; name:string }',encoding='utf-8')
+            result=gate()
+            self.assertEqual(result['covered_obligation_ids'],['capability.closed-set'],result)
+            self.assertEqual(result['capability_analysis']['analyzed_source_files'],['api.ts','record.ts'])
+        finally:
+            dependency.write_bytes(old)
 
     def test_unsupported_or_external(self):
         for code in [

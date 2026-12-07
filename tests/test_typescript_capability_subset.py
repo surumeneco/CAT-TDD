@@ -119,6 +119,19 @@ class PrimitiveCapabilityClosureTest(unittest.TestCase):
                 self.assertIn('api.ts', result['capability_analysis']['source_sha256'])
                 self.assertNotIn('implementation-constraint.typescript', result['covered_obligation_ids'])
 
+    def test_pure_capability_proof_does_not_require_export_pi_bijection(self):
+        code='export function check(a:boolean){return a;}\nexport function helper(a:boolean){return !a;}'
+        for mapping in ({},{'check':'check'},{'missing':'check'}):
+            with self.subTest(mapping=mapping):
+                r=self.observe(code,binding_updates={'interface_symbols':mapping})
+                self.assertEqual(r['covered_obligation_ids'],['capability.closed-set'],r)
+                self.assertEqual(r['capability_analysis']['export_candidates'],
+                                 [{'symbol':'check','path':'api.ts'},{'symbol':'helper','path':'api.ts'}])
+                self.assertEqual(r['capability_analysis']['analyzed_source_files'],['api.ts'])
+        r=self.observe(code,binding_updates={'interface_symbols':{'check':'unknown'}})
+        self.assertEqual(r['status'],'blocked')
+        self.assertEqual(r['covered_obligation_ids'],[])
+
     def test_unknown_capability_or_syntax_is_not_proved(self):
         for code in [
             'export function check(a:boolean) { return globalThis.someExternal; }',

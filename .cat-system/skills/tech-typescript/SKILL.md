@@ -19,7 +19,7 @@ Workの`Compilation / Conformance binding`は`cat-typescript-conformance-binding
 - `repository`: Workで宣言済みのrepository名。
 - `source_globs`: 検査対象TypeScript source。
 - `public_entrypoints`: 外部公開境界として扱うentrypoint。
-- `interface_symbols`: 既存の候補対応（symbol → PI operation ID）。限定profileの明示対象にも使用するが、単独でPI適合を証明しない。
+- `interface_symbols`: 既存の候補対応（symbol → PI operation ID）。能力閉集合の証明に全symbol/PIの一致を要求しない。単独でPI適合を証明しない。
 - `capabilities`: 既存の候補対応（能力class → Process Observation/Action ID）。単独で実際の観測元・作用先を証明しない。
 
 未宣言のPI/Observation/Action IDを明示対応先として指定した不正なbindingは`blocked`。export/API名の有無、未対応の候補、wildcardは診断に限り、それだけで規範違反・合格にしない。`checks`の`candidate`は未確認の抽出結果であり、個別の`interface.*`/`capability.*` coverageを与えない。public entrypointは検査対象source内でなければならない。実境界・由来・意味対応が未証明なら当該義務は`inconclusive`。
@@ -32,10 +32,14 @@ Workの`Compilation / Conformance binding`は`cat-typescript-conformance-binding
 
 限定構文は公開関数宣言、primitive型または文字列literal unionの引数、単一return、引数とliteral、否定・短絡論理・厳密等値・条件式、静的キーのobject literal（`as const`可）に限る。全tokenを認識する。未解釈のimport・呼出し・property access・外部変数・初期化・その他の構文は`inconclusive`とし、未検出を閉包と扱わない。`capability_analysis`の証拠には検査scopeと各source SHAを含める。
 
-正規Workでは既存の両限定profileの証明に含まれるsource SHAの集合が明示production pathを覆う場合のみ、当該閉集合義務へのcoverageを与える。未列挙・globのみ・別repositoryの未検証production scopeはinconclusiveとし、局所解析自体の結果を保存する。ディレクトリ名だけで明示対象sourceを除外しない。これはWorkの範囲外・実際のProcess境界の完全性の証明ではない。
+正規Workでは既存の両限定profileの `analyzed_source_files` が明示production pathを覆う場合のみ、当該閉集合義務へのcoverageを与える。source SHAは鮮度用であり、型参照のみで読み込まれた依存ファイルに未検査のruntime宣言があればscopeを覆ったと扱わない。実ASTで型宣言のみと確認した依存は含められる。未列挙・globのみ・別repositoryの未検証production scopeはinconclusiveとし、局所解析自体の結果を保存する。ディレクトリ名だけで明示対象sourceを除外しない。これはWorkの範囲外・実際のProcess境界の完全性の証明ではない。
 
 この証明は指定されたsource module本体の能力使用に限る。呼出元、loader、build transform、任意のTypeScript型検査、PIの型意味の同値、他Processへの伝達や外部Providerは証明しない。外部参照など限定構文から外れる入力は`inconclusive`。明示された検査範囲の能力閉集合だけを証明し、個別Interface・観測元・作用先の適合性は別の証拠を必要とする。
 
 採用済みstrict型検査は、`Compilation.technology_constraints` の `cat-project-typecheck/v1` を使って独立の実装制約として実行できる。実際のnpm lockfileとコンパイラ、対象ソース包含を検査する。型検査成功はPI・観測/作用能力・実行時挙動の証明ではない。詳細は `docs/機械的変換.md`。
 
 `typed-data-functions/v1` はnpm lockfile一致の実TypeScript ASTで、明示したWork production pathの公開関数を型付き通常データ・局所関数・局所配列コピー/交換・限定標準intrinsicの範囲で検査する。未知の構文、外部参照、runtime import、入力書込み、未解析依存は合格にしない。通常データと未改変intrinsicを前提とし、proxy/getter、呼出元、build transform、実行時型妥当性、全域挙動、相手Processは証明しない。
+
+### 既存資産仕様化・テスト接続準備での再利用
+
+同じ限定解析の `export_candidates`（symbol、source path、実ASTでは行・列）と `source_sha256` を、既存資産仕様化のObservationおよびテスト接続準備の境界候補として再利用できる。Confirmed仕様がまだ無い場合でも、既存の `node .cat-system/skills/tech-typescript/scripts/cat_typed_data_capabilities.mjs <repo> <exact-source-files...>` は採用済みlockfile/実compilerを使って解析できる。追加Bindingや別の抽出成果物は要求しない。限定構文以外ではinconclusiveとし、既存API schema・routing・実観測等を優先する。候補の所在・鮮度は実際のPI対応や観測/作用の意味、必須/許容境界全体の証明ではない。
