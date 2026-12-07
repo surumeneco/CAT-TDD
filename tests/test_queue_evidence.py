@@ -43,13 +43,18 @@ class QueueEvidenceTest(unittest.TestCase):
         evidence_path=evidence_dir/'green.json'
         binding=root/'binding.json';binding.write_bytes(json_bytes({'schema':compiler.D,'process':model['process'],'driver':'./driver'}))
         target='demo.process CAT symbolic contract > case.demo.rule'
+        test=root/'current.test.ts'
+        compiler.write(test,compiler.emit_vitest(model,vectors,binding),False)
+        identity=cat_queue_evidence.generated_identity(model,vectors,queue['items'][0],binding,['Vitest'])
         report=evidence_dir.parent/'reports'/'green.xml';report.parent.mkdir()
         report.write_text('<testsuite><testcase name="'+target.replace('>','&gt;')+'"/></testsuite>',encoding='utf-8')
         receipt={'schema':'cat-flow-evidence/v1','stage':'green','verdict':'passed',
                  'check_id':'green','runner':'junit','exit_code':0,'observed_targets':{target:'passed'},'junit_sha256':sha(report.read_bytes()),
                  'work_id':'demo.work','queue_context':{
                      'current_item_id':queue['items'][0]['id'],
-                     'sha256':sha(queue_path.read_bytes())}}
+                     'sha256':sha(queue_path.read_bytes()),
+                     'generated_test':{'input':test.name,'binding_sha256':identity['binding_sha256']}},
+                 'input_sha256':{test.name:identity['test_sha256']}}
         evidence_path.write_bytes(json_bytes(receipt))
         return model_path,vector_path,queue_path,evidence_dir,evidence_path
 
@@ -120,7 +125,7 @@ class QueueEvidenceTest(unittest.TestCase):
             wp=root/'Work.json'
             w={'id':'demo.work','mode':'implementation','specification':{'status':'confirmed'},
                'technologies':['Vitest'],'repositories':[],
-               'compilation':{'model':m.name,'queue':q.name,'binding':'binding.json'},
+               'compilation':{'model':m.name,'queue':q.name,'vectors':v.name,'binding':'binding.json','tests_output':'current.test.ts'},
                'checks':[{'id':'green','stage':'green','runner':'junit','cwd':'@work',
                           'argv':[sys.executable,'-c','raise SystemExit(0)','{report}'],
                           'test_ids':['unrelated']}]}
@@ -135,6 +140,45 @@ class QueueEvidenceTest(unittest.TestCase):
             self.assertEqual(q.read_bytes(),before)
             e.write_bytes(json_bytes(receipt))
             self.assertEqual(flow.queue_state_work(wp,w,str(e))['outcome'],'complete')
+
+    def test_same_name_wrong_generated_source_and_binding_are_rejected(self):
+        with tempfile.TemporaryDirectory() as td:
+            m,v,q,root,e=self.prepare(Path(td))
+            cat_queue.done_from_green(q,e,expected_work_id='demo.work',allowed_evidence_root=root)
+            binding=m.parent/'binding.json'
+            def verify():
+                return cat_queue_evidence.verify('demo.work',q,m,v,root,binding_path=binding,technologies=['Vitest'])
+            self.assertTrue(verify())
+            receipt=json.loads(e.read_bytes())
+            e.write_bytes(json_bytes({**receipt,'input_sha256':{'current.test.ts':sha(b'wrong same-name test')}}))
+            with self.assertRaisesRegex(Blocked,'canonical generated test'):
+                verify()
+            e.write_bytes(json_bytes(receipt))
+            original=binding.read_bytes()
+            binding.write_bytes(original+b' ')
+            with self.assertRaisesRegex(Blocked,'current test binding'):
+                verify()
+            binding.write_bytes(original)
+            self.assertTrue(verify())
+
+    def test_modified_current_test_refused_before_execution(self):
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td);m,v,q,ev,e=self.prepare(root)
+            wp=root/'Work.json'
+            check={'id':'green','stage':'green','runner':'junit','cwd':'@work',
+                   'argv':[sys.executable,'-c','raise SystemExit(0)','{report}'],
+                   'input_paths':['current.test.ts'],
+                   'test_ids':['demo.process CAT symbolic contract > case.demo.rule']}
+            w={'id':'demo.work','mode':'implementation','specification':{'status':'confirmed'},
+               'technologies':['Vitest'],'repositories':[],'checks':[check],
+               'compilation':{'model':m.name,'vectors':v.name,'queue':q.name,
+                              'binding':'binding.json','tests_output':'current.test.ts'}}
+            wp.write_bytes(json_bytes(w))
+            (root/'current.test.ts').write_text('// same test name, different oracle',encoding='utf-8')
+            with self.assertRaisesRegex(Blocked,'current generated test differs'):
+                flow.command_work(wp,w,'green',True)
+            with self.assertRaisesRegex(Blocked,'current generated test differs'):
+                flow.queue_state_work(wp,w,str(e))
 
     def test_model_change_after_queue_generation_is_blocked(self):
         with tempfile.TemporaryDirectory() as td:
