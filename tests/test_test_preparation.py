@@ -57,6 +57,11 @@ class TestPreparation(unittest.TestCase):
                                  'queue' if mode=='spec-implementation' else 'suite-plan')
                 handoff=flow.handoff_work(wp,w,'test-preparation')
                 self.assertEqual(handoff['guard']['status'],'passed')
+                self.assertEqual(handoff['work_path'],str(wp))
+                self.assertEqual(handoff['repositories'][0]['path'],str(app))
+                self.assertEqual(handoff['repositories'][0]['test_support_paths'],['tests/driver.ts'])
+                self.assertIn({'kind':'binding','path':str(root/'Binding.json'),'status':'missing-or-unresolved'},
+                              handoff['source_state'])
                 if mode=='spec-implementation':
                     with self.assertRaisesRegex(flow.Blocked,'test preparation guard'):
                         flow.compile_work(wp,w,'queue',False)
@@ -73,6 +78,11 @@ class TestPreparation(unittest.TestCase):
                 result=flow.guard_work(wp,w,'test-preparation','finish')
                 self.assertEqual(result['status'],'blocked',result)
                 manual.write_bytes(original)
+                receipt=root/'.cat-flow/conformance/process-closure.json'
+                receipt_bytes=receipt.read_bytes()
+                receipt.write_bytes(receipt_bytes+b' ')
+                self.assertEqual(flow.guard_work(wp,w,'test-preparation','finish')['status'],'blocked')
+                receipt.write_bytes(receipt_bytes)
                 source=app/'src/main.ts';saved=source.read_bytes()
                 source.write_bytes(b'// changed')
                 self.assertEqual(flow.guard_work(wp,w,'test-preparation','finish')['status'],'blocked')

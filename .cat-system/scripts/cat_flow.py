@@ -993,6 +993,8 @@ def _repo_state(wpath,w, *, for_gate=False, extra_paths=()):
         root = resolve_dir(wpath, w, '@repo:' + repo['name']).resolve()
         patterns = set(repo.get('allowed_paths', []) + repo.get('production_paths', []) +
                        repo.get('test_paths', []))
+        if extra_paths and evidence_root.is_relative_to(root):
+            patterns.add(evidence_root.relative_to(root).as_posix()+'/**')
         result[repo['name']] = _snapshot_files(root, ignored_patterns=patterns,
                                               declared=_declared_check_files(wpath,w,root) |
                                                   {p.relative_to(root).as_posix() for p in extra_paths if p.is_relative_to(root)},
@@ -1006,7 +1008,10 @@ def _workspace_state(wpath, w, extra_paths=()):
     guard_root = wpath.parent.resolve() / '.cat-flow' / 'guards'
     # Lifecycle/Docs/TestModels are existing CAT-owned data scopes, not
     # technology conventions. They may intentionally be ignored by Git.
-    return _snapshot_files(root, ignored_patterns=('Lifecycle/**','Docs/**','TestModels/**'),
+    patterns=['Lifecycle/**','Docs/**','TestModels/**']
+    if extra_paths and guard_root.parent.is_relative_to(root):
+        patterns.append(guard_root.parent.relative_to(root).as_posix()+'/**')
+    return _snapshot_files(root, ignored_patterns=patterns,
                            declared=_declared_check_files(wpath,w,root) |
                                {p.relative_to(root).as_posix() for p in extra_paths if p.is_relative_to(root)},
                            excluded_roots=(*repo_roots, guard_root))
@@ -1220,7 +1225,7 @@ def validate_prepared_binding(wpath,w,binding,support):
     preparation_inputs(wpath,w)
     require(all(p.is_file() for p in support | {binding}), 'declared binding/support file missing')
     model=work_test_model(wpath,w)
-    vectors=read_json(Path(compilation_path(wpath,w,w['compilation'],'vectors',True)))
+    vectors=compiler.decimal_integer.loads(Path(compilation_path(wpath,w,w['compilation'],'vectors',True)).read_bytes())
     selected,renderer,_=compiler.resolve_test_renderer(binding,technologies=w['technologies'])
     require(vectors.get('cases'),'test preparation requires selected vectors')
     for case in vectors['cases']:
@@ -1348,13 +1353,17 @@ def handoff_work(wpath,w,stage,conditional=None):
         guard=guard_work(wpath,w,stage,'start',conditional)
     conf=w.get('compilation') or {}
     source=[]
-    for key in ('process','pi','tce','domain_rule','model','queue','obligations'):
+    for key in ('process','pi','tce','domain_rule','model','vectors','queue','binding','tests_output','obligations'):
         if not conf.get(key): continue
         try:
             p=Path(compilation_path(wpath,w,conf,key,True))
             source.append({'kind':key,'path':str(p),'sha256':sha(p.read_bytes())})
         except (Blocked,OSError):
-            source.append({'kind':key,'status':'missing-or-unresolved'})
+            try:
+                source.append({'kind':key,'path':str(compilation_location(wpath,w,conf,key)),
+                               'status':'missing-or-unresolved'})
+            except (Blocked,OSError):
+                source.append({'kind':key,'status':'missing-or-unresolved'})
     current=None
     if conf.get('queue'):
         try:
@@ -1369,6 +1378,13 @@ def handoff_work(wpath,w,stage,conditional=None):
             'unresolved_decision':w['specification']['status']!='confirmed',
             'evidence_refs':[x['uri'] for x in w['evidence']],
             'stale_inputs':stale,'next_permitted_action':r['executor'],
+            'work_path':str(wpath.resolve()),
+            'repositories':[{**entry,'path':str(resolve_dir(wpath,w,'@repo:'+entry['name'])),
+                             'test_paths':entry.get('test_paths',[]),
+                             'test_support_paths':entry.get('test_support_paths',[])}
+                            for entry in w['repositories']],
+            'checks':[{'id':c['id'],'stage':c['stage'],'cwd':str(resolve_dir(wpath,w,c['cwd'])),
+                       'argv':c['argv'],'input_paths':c.get('input_paths',[])} for c in w['checks']],
             'route_status':r['status'],'conditional_key':conditional,'guard':guard}
 # Compatibility name for the shared JUnit XML evidence reader.
 junit_report = junit_evidence.report
