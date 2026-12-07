@@ -76,9 +76,10 @@ def files_for(repo: Path, globs):
     for pattern in globs:
         safe_rel(pattern, 'source_glob')
         for path in repo.glob(pattern):
-            if path.is_file() and not any(x in path.parts for x in ('node_modules', 'dist', 'build', '.git')):
+            if path.is_file() and not path.is_relative_to(repo / '.git'):
                 resolved = path.resolve()
-                require(resolved.is_relative_to(repo), "source path outside repository: " + str(path))
+                require(resolved.is_relative_to(repo) and resolved == path,
+                        "linked or escaped source path: " + str(path))
                 result.add(resolved)
     return sorted(result)
 
@@ -464,6 +465,25 @@ def inspect_work(wpath, work, repo, binding_path, *, repository, technologies, s
             payload={'status':'inconclusive','error':raw[-1600:]}
     if not isinstance(payload,dict):
         payload={'status':'inconclusive','error':'technology inspector produced no structured result'}
+    if 'capability.closed-set' in payload.get('covered_obligation_ids',[]):
+        # A local proof is useful, but it is not evidence for production
+        # files or repositories outside its inspected inventory. Both existing
+        # bounded profiles use exact source paths (including type dependencies).
+        proof=payload.get('capability_analysis',{})
+        hashes=proof.get('source_sha256',{})
+        production=repository.get('production_paths',[])
+        other_scope=any(r['name']!=repository['name'] and
+                        (r.get('production_paths') or r.get('allowed_paths'))
+                        for r in work.get('repositories',[]))
+        complete=(bool(production) and isinstance(hashes,dict)
+                  and all(Path(raw).as_posix() in hashes for raw in production)
+                  and not other_scope)
+        if not complete:
+            payload['covered_obligation_ids']=[x for x in payload['covered_obligation_ids']
+                                              if x!='capability.closed-set']
+            payload['status']='inconclusive'
+            payload.setdefault('incomplete',[]).append(
+                'bounded capability proof does not cover the declared Work production scope')
     return [{'technology':'TypeScript',**payload}]
 
 

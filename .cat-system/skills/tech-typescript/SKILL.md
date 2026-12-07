@@ -32,6 +32,8 @@ Workの`Compilation / Conformance binding`は`cat-typescript-conformance-binding
 
 限定構文は公開関数宣言、primitive型または文字列literal unionの引数、単一return、引数とliteral、否定・短絡論理・厳密等値・条件式、静的キーのobject literal（`as const`可）に限る。全tokenを認識する。未解釈のimport・呼出し・property access・外部変数・初期化・その他の構文は`inconclusive`とし、未検出を閉包と扱わない。`capability_analysis`の証拠には検査scopeと各source SHAを含める。
 
+正規Workでは既存の両限定profileの証明に含まれるsource SHAの集合が明示production pathを覆う場合のみ、当該閉集合義務へのcoverageを与える。未列挙・globのみ・別repositoryの未検証production scopeはinconclusiveとし、局所解析自体の結果を保存する。ディレクトリ名だけで明示対象sourceを除外しない。これはWorkの範囲外・実際のProcess境界の完全性の証明ではない。
+
 この証明は指定されたsource module本体の能力使用に限る。呼出元、loader、build transform、任意のTypeScript型検査、PIの型意味の同値、他Processへの伝達や外部Providerは証明しない。外部参照など限定構文から外れる入力は`inconclusive`。明示された検査範囲の能力閉集合だけを証明し、個別Interface・観測元・作用先の適合性は別の証拠を必要とする。
 
 採用済みstrict型検査は、`Compilation.technology_constraints` の `cat-project-typecheck/v1` を使って独立の実装制約として実行できる。実際のnpm lockfileとコンパイラ、対象ソース包含を検査する。型検査成功はPI・観測/作用能力・実行時挙動の証明ではない。詳細は `docs/機械的変換.md`。

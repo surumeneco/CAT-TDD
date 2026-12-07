@@ -166,6 +166,41 @@ class PrimitiveCapabilityClosureTest(unittest.TestCase):
                          proof=False, binding_updates={'source_globs': ['other.ts']},
                          extra_files={'other.ts': 'const x = 1;'})
 
+    def test_work_does_not_promote_partial_bounded_capability_proof(self):
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td).resolve();repo=root/'app';repo.mkdir()
+            process=root/'Process.md';pi=root/'PI.md'
+            process.write_text(PROCESS,encoding='utf-8');pi.write_text(PI,encoding='utf-8')
+            (repo/'build').mkdir()
+            (repo/'build/api.ts').write_text('export function check(a:boolean) { return a; }',encoding='utf-8')
+            (repo/'other.ts').write_text('export function outside(){return Date.now();}',encoding='utf-8')
+            binding=root/'binding.json'
+            binding.write_text(json.dumps({'schema':'cat-typescript-conformance-binding/v1',
+                'repository':'app','source_globs':['build/api.ts'],'public_entrypoints':['build/api.ts'],
+                'interface_symbols':{'check':'check'},'capabilities':{},
+                'capability_analysis':'primitive-pure-functions/v1'}),encoding='utf-8')
+            # Directory names do not override explicitly selected source.
+            local=inspector.inspect(repo,binding,process,pi)
+            self.assertEqual(local['covered_obligation_ids'],['capability.closed-set'],local)
+            self.assertIn('build/api.ts',local['capability_analysis']['source_sha256'])
+            repository={'name':'app','path':str(repo),'production_paths':['build/api.ts']}
+            work={'repositories':[repository]}
+            def gate():
+                return inspector.inspect_work(root/'Work.json',work,repo,binding,
+                    repository=repository,technologies={'TypeScript'},
+                    sources={'process':str(process),'pis':[str(pi)]})[0]
+            self.assertEqual(gate()['covered_obligation_ids'],['capability.closed-set'])
+            for scope in (['build/api.ts','other.ts'],['**/*.ts'],[]):
+                with self.subTest(scope=scope):
+                    repository['production_paths']=scope
+                    result=gate()
+                    self.assertEqual(result['status'],'inconclusive',result)
+                    self.assertEqual(result['covered_obligation_ids'],[])
+                    self.assertEqual(result['capability_analysis']['status'],'passed')
+            repository['production_paths']=['build/api.ts']
+            work['repositories'].append({'name':'other','path':'elsewhere','production_paths':['service.py']})
+            self.assertEqual(gate()['covered_obligation_ids'],[])
+
     def test_actual_external_reference_is_not_covered_by_bounded_pure_proof(self):
         result = self.observe('export function check(a:boolean) { return fetch("https://example.invalid"); }')
         self.assertEqual(result['status'], 'inconclusive', result)
