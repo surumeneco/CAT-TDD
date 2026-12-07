@@ -299,6 +299,24 @@ public class SyncDriver {
             for index,item in enumerate(cat_queue.load(q)[1]['items']):
                 result=cat_flow.compile_work(wpath,work,'tests',False)
                 self.assertEqual(result['status'],'passed',result)
+                if index==1:
+                    # The old implementation allowed a redeclared check ID
+                    # to destroy the accepted first item's real XML/receipt.
+                    receipt=root/'.cat-flow/evidence/green-0.json'
+                    report=root/'.cat-flow/reports/green-0.xml'
+                    before={p:p.read_bytes() for p in (q,receipt,report)}
+                    rerun=cat_flow.compile_work(wpath,work,'queue',False)
+                    self.assertEqual(rerun['status'],'blocked',rerun)
+                    self.assertIn('Queue contains completed items',rerun['stderr'])
+                    old=next(c for c in work['checks'] if c['id']=='green-0')
+                    original_target=old['test_ids']
+                    old['test_ids']=[renderer.suite_report_id(model,binding,item['vector_ref'])]
+                    wpath.write_text(json.dumps(work),encoding='utf-8')
+                    with self.assertRaisesRegex(cat_flow.Blocked,'completed Queue item'):
+                        cat_flow.command_work(wpath,work,'green-0',True)
+                    old['test_ids']=original_target
+                    wpath.write_text(json.dumps(work),encoding='utf-8')
+                    self.assertEqual(before,{p:p.read_bytes() for p in before})
                 driver.write_text(original.replace(correct,incorrect),encoding='utf-8')
                 red=cat_flow.command_work(wpath,work,f'red-{index}',True)
                 target=renderer.suite_report_id(model,binding,item['vector_ref'])

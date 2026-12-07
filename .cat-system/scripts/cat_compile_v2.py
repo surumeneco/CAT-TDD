@@ -5078,6 +5078,14 @@ def main(argv=None):
                             'test vectors differ from deterministic test-selection output: regenerate')
                 if args.command=='queue':
                     result=make_queue(model,vectors,model_bytes,vector_bytes)
+                    # A new selection must not silently reset accepted
+                    # lifecycle history, even if its source is unchanged.
+                    output=Path(args.output)
+                    if not args.check and output.is_file():
+                        previous=json.loads(output.read_text(encoding='utf-8'))
+                        require(not (isinstance(previous,dict) and previous.get('schema')==Q and
+                                     any(item.get('status')=='done' for item in previous.get('items',[]))),
+                                'Queue contains completed items; retain it and use a new Queue destination for a new Work')
                     write(args.output,decimal_integer.dumps(result,sort_keys=True,ensure_ascii=False,indent=2)+'\n',args.check)
                 else:
                     if args.queue:
