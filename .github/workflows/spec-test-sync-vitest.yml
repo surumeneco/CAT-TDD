@@ -43,6 +43,10 @@ jobs:
           # Pin the smoke runner's transitive Rollup release, not product dependencies.
           printf '{"private":true,"type":"module","devDependencies":{"vitest":"2.1.9","typescript":"5.8.3"},"overrides":{"rollup":"4.69.0"}}\n' > package.json
           npm install --no-audit --no-fund
+      - name: Canonical spec-test-sync run and receipt against real Vitest XML
+        env:
+          CAT_SYNC_VITEST_ENTRY: ${{ github.workspace }}/.cat-vitest-smoke/node_modules/vitest/vitest.mjs
+        run: python -m unittest discover -s tests -p test_spec_test_sync_integration.py -k test_confirmed_process -v
       - name: Verify generated tests accept conforming implementation
         working-directory: .cat-vitest-smoke
         run: |

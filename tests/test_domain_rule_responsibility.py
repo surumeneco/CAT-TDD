@@ -226,7 +226,7 @@ class DomainRuleResponsibility(unittest.TestCase):
                 self.assertEqual(json.loads(result.stdout)['status'],'passed',result.stdout)
             receipt=json.loads((root/'.cat-flow/conformance/process-closure.json').read_bytes())
             self.assertEqual(receipt['unverified_domain_rule_ids'],['demo.view'])
-            desired,rendered,_=sync.render_suite(wp,work,'tests/generated/')
+            desired,rendered,_,report_ids=sync.render_suite(wp,work,'tests/generated/')
             self.assertEqual(len(desired),2)
             self.assertEqual(len(rendered),2)
             self.assertTrue(all(b'isDeepStrictEqual' in value for value in rendered.values()))

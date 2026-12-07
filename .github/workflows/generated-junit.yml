@@ -46,6 +46,10 @@ jobs:
           curl --fail --silent --show-error --location --retry 3 \
             https://repo.maven.apache.org/maven2/org/junit/platform/junit-platform-console-standalone/1.11.4/junit-platform-console-standalone-1.11.4.jar \
             --output "$RUNNER_TEMP/cat-junit-smoke/junit.jar"
+      - name: Canonical spec-test-sync run and receipt against real JUnit XML
+        env:
+          CAT_SYNC_JUNIT_JAR: ${{ runner.temp }}/cat-junit-smoke/junit.jar
+        run: python -m unittest discover -s tests -p test_spec_test_sync_integration.py -k test_same_confirmed_source -v
       - name: Execute actual generated JUnit positive and negative cases
         run: |
           python - <<'PY'

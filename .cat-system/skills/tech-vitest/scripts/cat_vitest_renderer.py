@@ -103,7 +103,7 @@ def render_vitest(model, cases, binding):
         "  return alternatives.some(expected => declared.every(id => Object.prototype.hasOwnProperty.call(after,id) && equalCATValue(id,after[id],expected.state[id],stateSetFields)) && Object.keys(output).length === Object.keys(expected.output).length && Object.keys(output).every(id => Object.prototype.hasOwnProperty.call(expected.output,id) && equalCATValue(id,output[id],expected.output[id],outputSetFields)));",
         "}",
         "",
-        "describe(" + _ts(model["process"] + " CAT symbolic contract") + ", () => {",
+        "describe(" + _ts(suite_name(model)) + ", () => {",
     ]
     if uses_relations:
         if any(r.get('carrier')=={'type':'bytes'} for c in cases for a in c['allowed'] for r in a.get('relations',{}).values()) and binding.get('bytes_transport')!='js-driver-octets/v1':
@@ -432,3 +432,12 @@ def emit(model, vectors, binding, compiler):
 def suite_filename(binding, identity):
     safe = re.sub(r'[^a-z0-9]+', '_', identity.lower()).strip('_')[:40] or 'vector'
     return 'cat_' + safe + '_' + hashlib.sha256(identity.encode()).hexdigest()[:12] + '.test.ts'
+
+
+def suite_name(model):
+    return model['process'] + ' CAT symbolic contract'
+
+
+def suite_report_id(model, binding, identity):
+    # Existing Vitest JUnit reporter full test name.
+    return suite_name(model) + ' > ' + identity
