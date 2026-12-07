@@ -174,11 +174,14 @@ class QueueEvidenceTest(unittest.TestCase):
                'compilation':{'model':m.name,'vectors':v.name,'queue':q.name,
                               'binding':'binding.json','tests_output':'current.test.ts'}}
             wp.write_bytes(json_bytes(w))
+            report=ev.parent/'reports'/'green.xml'
+            before=(q.read_bytes(),e.read_bytes(),report.read_bytes())
             (root/'current.test.ts').write_text('// same test name, different oracle',encoding='utf-8')
             with self.assertRaisesRegex(Blocked,'current generated test differs'):
                 flow.command_work(wp,w,'green',True)
             with self.assertRaisesRegex(Blocked,'current generated test differs'):
                 flow.queue_state_work(wp,w,str(e))
+            self.assertEqual((q.read_bytes(),e.read_bytes(),report.read_bytes()),before)
 
     def test_model_change_after_queue_generation_is_blocked(self):
         with tempfile.TemporaryDirectory() as td:

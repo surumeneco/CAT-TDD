@@ -1418,8 +1418,6 @@ def command_work(wpath, w, key, execute=False):
     argv = [a.replace('{report}', str(report)) for a in check['argv']]
     if check['runner'] == 'junit':
         require(any('{report}' in x for x in check['argv']), 'JUnit command must include {report}')
-        if report.exists():
-            report.unlink()  # ensure evidence was created by THIS invocation
     # Hash explicitly declared local sources; never assume remote sources are current.
     inputs = {}
     for name in check.get('input_paths', []):
@@ -1443,6 +1441,8 @@ def command_work(wpath, w, key, execute=False):
     outcome = 'inconclusive'
     reason = ''
     try:
+        if check['runner']=='junit' and report.exists():
+            report.unlink()  # remove stale report only after preflight succeeds
         p = subprocess.run(argv, cwd=cwd, text=True, errors='replace', capture_output=True,
                            timeout=check.get('timeout_seconds', 120), check=False, env=env)
         runner_observation=test_technology.observation(runner_identity,test_technology.identity(cwd,argv,w.get('technologies',[])),p.stdout,p.stderr,report)
