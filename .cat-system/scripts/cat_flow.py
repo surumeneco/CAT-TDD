@@ -19,6 +19,7 @@ from pathlib import Path, PurePath
 
 from catlib.common import Blocked, json_bytes, read_json, require, sha
 from catlib.markdown import parse_frontmatter
+from catlib import test_renderers
 from catlib.work import RETIRED_EFFECT_FIELDS, ALL_GATES, CONFORMANCE_GATES, EXTERNAL_GATES, ID, STAGES, read_work_markdown, render_work_markdown, validate, work_file
 import cat_queue
 import cat_project_typecheck as project_typecheck
@@ -276,16 +277,7 @@ def compile_work(wpath, w, kind, check):
                     require(conf.get(key), f'compilation.{key} missing')
                 binding_path = loc('binding')
                 binding = read_json(binding_path)
-                require(isinstance(binding, dict), 'driver binding must be an object')
-                schema = binding.get('schema')
-                frameworks = {'cat-test-driver/v2': 'vitest',
-                              'cat-junit-driver-binding/v1': 'junit'}
-                require(isinstance(schema, str) and schema in frameworks,
-                        'unsupported test driver binding schema')
-                framework = frameworks[schema]
-                declared = set(w.get('technologies', [])) & {'Vitest', 'JUnit'}
-                require(not declared or {'vitest': 'Vitest', 'junit': 'JUnit'}[framework] in declared,
-                        'test driver binding contradicts Work test technology')
+                framework, _ = test_renderers.select(ROOT, binding, technologies=w.get('technologies', []))
                 argv += [binding_path, '--queue', loc('queue'), '--framework', framework]
         process = loc('process')
         pis = compilation_pi_paths(wpath, w, conf, check)

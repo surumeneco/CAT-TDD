@@ -16,6 +16,12 @@ from test_cat_compile_readable import write_v2
 
 class ConfirmedSyncIntegration(unittest.TestCase):
     def test_confirmed_process_generates_all_rule_tests_without_red_queue(self):
+        self.assert_suite('vitest')
+
+    def test_same_confirmed_source_generates_junit_suite_without_red_queue(self):
+        self.assert_suite('junit')
+
+    def assert_suite(self, framework):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             process, pi, tce = write_v2(root, False)
@@ -32,9 +38,12 @@ class ConfirmedSyncIntegration(unittest.TestCase):
             (root / "Vectors.json").write_text(
                 json.dumps(vectors, sort_keys=True, ensure_ascii=False, indent=2) + "\n",
                 encoding="utf-8")
-            (root / "binding.json").write_text(json.dumps({
-                "schema": compiler.D, "process": "demo.process", "driver": "./driver"
-            }), encoding="utf-8")
+            binding = ({"schema": compiler.D, "process": "demo.process", "driver": "./driver"}
+                       if framework == "vitest" else
+                       {"schema": "cat-junit-driver-binding/v1", "process": "demo.process",
+                        "test_package": "cat.generated", "test_class": "SyncTest",
+                        "driver_class": "cat.generated.SyncDriver"})
+            (root / "binding.json").write_text(json.dumps(binding), encoding="utf-8")
             work = {
                 "schema": "cat-work/v1", "id": "demo.sync", "entry": "confirmed-spec",
                 "mode": "implementation", "flow": "spec-test-sync",
@@ -45,7 +54,7 @@ class ConfirmedSyncIntegration(unittest.TestCase):
                 "specification": {"status": "confirmed", "decision_ref": "https://example.org/approved",
                                   "artifact_refs": []},
                 "scope": {"process_ids": ["demo.process"], "changed_ids": [], "preserved_ids": []},
-                "technologies": ["Vitest"], "repositories": [], "checks": [], "gates": [],
+                "technologies": ["Vitest" if framework == "vitest" else "JUnit"], "repositories": [], "checks": [], "gates": [],
                 "compilation": {"schema": "cat-compile/v2", "process": "Process.md",
                                 "pi": "PI.md", "tce": "TCE.md", "model": "Model.json",
                                 "vectors": "Vectors.json", "binding": "binding.json",
@@ -82,11 +91,16 @@ class ConfirmedSyncIntegration(unittest.TestCase):
                     "--repo-revision", git("rev-parse", "HEAD")]
             for phase in ("plan", "sync", "verify"):
                 self.assertEqual(sync_main([phase, *args]), 0, phase)
-            generated = list((root / "tests/generated").glob("*.test.ts"))
+            generated = list((root / "tests/generated").glob("*.test.ts" if framework == "vitest" else "*.java"))
             self.assertEqual(len(generated), 2)
             self.assertFalse((root / "TDD/Queue").exists())
-            self.assertTrue(all("isDeepStrictEqual" in p.read_text()
+            self.assertTrue(all(("isDeepStrictEqual" if framework == "vitest" else "accepts(after, output, allowed)") in p.read_text()
                                 for p in generated))
+            for p in generated:
+                content = p.read_text(encoding="utf-8")
+                if framework == "junit":
+                    self.assertIn("final class " + p.stem + " {", content)
+                self.assertTrue(any(case["id"] in content for case in vectors["cases"]))
             self.assertEqual(sync_main(["run", *args, "--check-id", "suite"]), 0)
             self.assertEqual(sync_main(["report", *args]), 0)
             execution = json.loads((root / ".cat-flow/evidence/test-suite-execution.json").read_text())
@@ -97,7 +111,7 @@ class ConfirmedSyncIntegration(unittest.TestCase):
                 {case["id"] for case in vectors["cases"]})
             # For the CI-only real Vitest smoke, export the already verified test
             # sources into a disposable project after the canonical gates pass.
-            if os.environ.get("CAT_SYNC_VITEST_SMOKE_DIR"):
+            if framework == "vitest" and os.environ.get("CAT_SYNC_VITEST_SMOKE_DIR"):
                 target = Path(os.environ["CAT_SYNC_VITEST_SMOKE_DIR"])
                 target.mkdir(parents=True, exist_ok=True)
                 for source in generated:
@@ -115,6 +129,24 @@ class ConfirmedSyncIntegration(unittest.TestCase):
                     "    },\n"
                     "  };\n"
                     "}\n", encoding="utf-8")
+            if framework == "junit" and os.environ.get("CAT_SYNC_JUNIT_SMOKE_DIR"):
+                target = Path(os.environ["CAT_SYNC_JUNIT_SMOKE_DIR"])
+                target.mkdir(parents=True, exist_ok=True)
+                for source in generated:
+                    shutil.copyfile(source, target / source.name)
+                (target / "SyncDriver.java").write_text("""package cat.generated;
+import java.util.*;
+public class SyncDriver {
+  private Map<String,Object> state;
+  public void prepare(Map<String,Object> before,Map<String,Object> input) { state=new HashMap<>(before); }
+  public Map<String,Object> observeState() { return new HashMap<>(state); }
+  public Map<String,Object> trigger(String id,Map<String,Object> input) {
+    boolean enabled=Boolean.TRUE.equals(input.get("input.enabled"));
+    if(enabled) state.put("state.ready",Boolean.TRUE);
+    return Map.of("output.accepted", "wrong".equals(System.getenv("CAT_SYNC_MODE")) ? !enabled : enabled);
+  }
+}
+""", encoding="utf-8")
             (root / ".cat-flow/evidence/suite.json").write_text("{}")
             self.assertEqual(sync_main(["report", *args]), 2)
             # Mutating the source makes the earlier canonical Gate evidence stale.

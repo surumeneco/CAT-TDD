@@ -3,10 +3,8 @@
 
 from __future__ import annotations
 import argparse
-import hashlib
 import fnmatch
 import json
-import re
 import subprocess
 import sys
 from pathlib import Path
@@ -73,16 +71,16 @@ def render_suite(work_path, work, prefix):
         raise Blocked("vectors differ from canonical deterministic selection")
     if not vectors["cases"]:
         raise Blocked("no selected test vectors")
+    binding, renderer, renderer_path = compiler.resolve_test_renderer(paths['binding'], technologies=work.get('technologies', []))
     rendered, desired = {}, []
 
     for vector in vectors["cases"]:
         identity = vector["id"]
-        safe = re.sub(r"[^a-z0-9]+", "_", identity.lower()).strip("_")[:40] or "vector"
-        name = prefix + "cat_" + safe + "_" + hashlib.sha256(identity.encode()).hexdigest()[:12] + ".test.ts"
-        subset = {"schema": vectors["schema"], "process": vectors["process"],
-                  "cases": [vector]}
+        # Preserve the full vector carrier/selection metadata when narrowing to one case.
+        subset = {**vectors, "cases": [vector]}
         case = compiler.expand_cases(model, subset)[0]
-        data = compiler.emit_vitest(model, subset, paths["binding"]).encode("utf-8")
+        data = compiler.render_selected_tests(model, subset, binding, renderer).encode("utf-8")
+        name = prefix + renderer.suite_filename(binding, identity)
         if name in rendered:
             raise Blocked("generated test filename collision")
         rendered[name] = data
@@ -98,7 +96,9 @@ def render_suite(work_path, work, prefix):
                compiler.ROOT / "scripts/catlib/semantic_named_types.py",
                compiler.ROOT / "scripts/catlib/semantic_rules.py",
                compiler.ROOT / "scripts/catlib/semantic_intrinsic_rules.py",
-               compiler.ROOT / "skills/tech-vitest/scripts/cat_vitest_renderer.py"]
+               compiler.ROOT / "scripts/catlib/test_renderers.py",
+               compiler.ROOT / "config/routing.json",
+               renderer_path]
     inputs = {"source_sha256": digest(encoded(hashes)),
               "model_sha256": digest(model_bytes),
               "vectors_sha256": digest(vector_bytes),
