@@ -130,6 +130,8 @@ def verify_report(path, expected, receipt):
 
 
 def checked_receipt(wpath, work, cwd, check, receipt_path, generated=None):
+    # Match command_work's canonical Work path when expanding the report argument.
+    wpath = Path(wpath).resolve()
     receipt = read_json(receipt_path)
     require(receipt.get('schema')=='cat-flow-evidence/v1' and receipt.get('work_id')==work['id'] and
             receipt.get('manifest_sha256')==file_hash(wpath) and receipt.get('check_id')==check['id'] and

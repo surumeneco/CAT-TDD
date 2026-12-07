@@ -467,6 +467,16 @@ def technology_conformance(wpath, w, conf):
 
 
 def conformance_context_sha(w,kind=None):
+    if kind in ('process-closure','model-conformance'):
+        conf=w.get('compilation') or {}
+        # Resolved Source/Model paths and bytes belong to input_sha256.
+        # Test destinations and production scope are not semantic inputs.
+        policy={key:conf[key] for key in ('allow_draft','allow_partial')
+                if key in conf}
+        retired=sorted(set(conf) & (RETIRED_EFFECT_FIELDS | {'verifier_registry'}))
+        return sha(json_bytes({'id':w['id'],'specification':w['specification'],
+                               'process_ids':w['scope']['process_ids'],
+                               'compilation_policy':policy,'retired_fields':retired}))
     payload = {
         'id': w['id'],
         'flow': infer_flow(w),
@@ -508,6 +518,14 @@ def conformance_input_hashes(wpath, w, kind):
         path = Path(raw)
         result['tce:' + str(index)] = {'path': str(path), 'sha256': sha(path.read_bytes())}
     if kind=='implementation-conformance':
+        # Bind the actual independent Gate verdicts consumed by final acceptance.
+        for gate in ('process-closure','model-conformance'):
+            path=wpath.parent/'.cat-flow'/'conformance'/(gate+'.json')
+            if path.is_file():
+                require(not path.is_symlink() and path.resolve().is_relative_to(
+                    (wpath.parent/'.cat-flow').resolve()),
+                    'predecessor Gate evidence outside script-owned root')
+                result['predecessor:'+gate]={'path':str(path.resolve()),'sha256':sha(path.read_bytes())}
         for _,row,_,binding_path in selected_implementation_profiles(wpath,w,conf):
             prefix=row.get('receipt_prefix')
             if not prefix:
@@ -683,6 +701,10 @@ def conformance_evidence_status(wpath, w, kind):
                 return {'status':'stale','evidence':str(path),'reason':'retired Effect diagnostic attachment requires regeneration'}
             if 'runtime_boundary_evidence' in e:
                 return {'status':'stale','evidence':str(path),'reason':'retired runtime boundary evidence requires regeneration'}
+            if e.get('verdict')=='passed' and any(
+                    conformance_evidence_status(wpath,w,gate)['status']!='passed'
+                    for gate in ('process-closure','model-conformance')):
+                return {'status':'stale','evidence':str(path),'reason':'predecessor Gate is not currently passed'}
         return {'status': e.get('verdict', 'inconclusive'), 'evidence': str(path), 'reason': e.get('reason', '')}
     except (OSError, KeyError, Blocked):
         return {'status': 'stale', 'evidence': str(path), 'reason': 'conformance evidence cannot be revalidated'}
@@ -1136,9 +1158,9 @@ def _verified_refactor_baseline(wpath,w):
                 'refactor baseline evidence identity mismatch')
         require(evidence.get('stage')=='refactor-baseline' and evidence.get('verdict')=='passed',
                 'refactor baseline must be passed')
-        cwd=resolve_dir(wpath,w,check['cwd'])
-        require(evidence.get('context_sha256')==check_context_fingerprint(wpath,w,check),
-                'refactor baseline is stale for current source state')
+        current=check_evidence_status(wpath,w,check)
+        require(current['status']=='passed',
+                'refactor baseline is stale or incomplete: '+current.get('reason',current['status']))
         refs.append({'check_id':check['id'],'evidence':str(path),'context_sha256':evidence['context_sha256']})
     return refs
 
@@ -1568,6 +1590,8 @@ def current_tdd_generated(wpath,w):
 
 
 def command_work(wpath, w, key, execute=False):
+    # Use the same Work identity as work_file(), including Windows path aliases.
+    wpath = Path(wpath).resolve()
     require_test_preparation_finished(wpath,w)
     require(execute, 'commands do not run without the explicit --execute switch')
     check = next((c for c in w['checks'] if c['id'] == key), None)
@@ -1692,44 +1716,63 @@ def command_work(wpath, w, key, execute=False):
     return {'evidence': str(evpath), **evidence}
 
 
-def status_work(wpath, w):
-    current_sha = sha(wpath.read_bytes())
-    evidence = {}
-    for c in w['checks']:
-        path = wpath.parent / '.cat-flow' / 'evidence' / (c['id'] + '.json')
-        if not path.is_file():
-            evidence[c['id']] = {'stage': c['stage'], 'status': 'not-run'}
-        else:
-            e = read_json(path)
-            stale_reason = None
-            if e.get('manifest_sha256') != current_sha or e.get('check_id') != c['id']:
-                stale_reason = 'manifest changed after run'
-            else:
-                try:
-                    cwd = resolve_dir(wpath, w, c['cwd'])
-                    if e.get('context_sha256') != check_context_fingerprint(wpath,w,c):
-                        stale_reason = 'command context changed after run'
-                    for path_kind in ('input', 'output'):
-                        if stale_reason:
-                            break
-                        for name, digest in e.get(path_kind + '_sha256', {}).items():
-                            source = (cwd / name).resolve()
-                            if not (under(source, cwd) and source.is_file() and sha(source.read_bytes()) == digest):
-                                stale_reason = f'{path_kind} changed after run: {name}'
-                                break
-                        if stale_reason:
-                            break
-                    if not stale_reason and e.get('junit_sha256'):
-                        report = wpath.parent / '.cat-flow' / 'reports' / (c['id'] + '.xml')
-                        if not report.is_file() or sha(report.read_bytes()) != e['junit_sha256']:
-                            stale_reason = 'JUnit evidence changed after run'
-                except (OSError, Blocked) as exc:
-                    stale_reason = f'input check failed: {exc}'
+def check_evidence_status(wpath,w,check):
+    """Freshness of a single declared Check, shared by status and consumers."""
+    wpath = Path(wpath).resolve()
+    key=check['id']
+    result={'stage':check['stage']}
+    path=wpath.parent/'.cat-flow'/'evidence'/(key+'.json')
+    if not path.is_file():
+        return {**result,'status':'not-run'}
+    stale_reason=None
+    try:
+        e=read_json(path)
+        cwd=resolve_dir(wpath,w,check['cwd'])
+        report=wpath.parent/'.cat-flow'/'reports'/(key+'.xml')
+        argv=[a.replace('{report}',str(report)) for a in check['argv']]
+        if (e.get('schema')!='cat-flow-evidence/v1' or e.get('work_id')!=w['id']
+                or e.get('check_id')!=key or e.get('stage')!=check['stage']
+                or e.get('runner')!=check['runner'] or e.get('cwd')!=str(cwd)
+                or e.get('argv')!=argv):
+            stale_reason='Check execution identity changed after run'
+        elif e.get('manifest_sha256')!=sha(wpath.read_bytes()):
+            stale_reason='manifest changed after run'
+        elif e.get('context_sha256')!=check_context_fingerprint(wpath,w,check):
+            stale_reason='command context changed after run'
+        for path_kind in ('input','output'):
             if stale_reason:
-                evidence[c['id']] = {'stage': c['stage'], 'status': 'stale', 'reason': stale_reason}
-            else:
-                evidence[c['id']] = {'stage': c['stage'], 'status': e['verdict'],
-                                     'reason': e['reason']}
+                break
+            inventory=e.get(path_kind+'_sha256')
+            if not isinstance(inventory,dict) or set(inventory)!=set(check.get(path_kind+'_paths',[])):
+                stale_reason=f'{path_kind} inventory changed after run'
+                break
+            for name,digest in inventory.items():
+                source=(cwd/name).resolve()
+                if not (under(source,cwd) and source.is_file() and sha(source.read_bytes())==digest):
+                    stale_reason=f'{path_kind} changed after run: {name}'
+                    break
+        if not stale_reason and check['runner']=='junit':
+            digest=e.get('junit_sha256')
+            if digest is None and e.get('verdict')=='passed':
+                stale_reason='passing JUnit evidence lacks report identity'
+            elif digest is not None and (not report.is_file() or sha(report.read_bytes())!=digest):
+                stale_reason='JUnit evidence changed after run'
+            elif e.get('verdict')=='passed':
+                all_cases,named=junit_report(report,check['test_ids'])
+                if (e.get('exit_code')!=0 or named!=e.get('observed_targets')
+                        or any(value!='passed' for value in all_cases.values())):
+                    stale_reason='JUnit passing receipt does not match named report'
+        if not stale_reason and e.get('verdict')=='passed' and e.get('exit_code')!=0:
+            stale_reason='passing receipt has nonzero exit'
+    except (OSError,Blocked,ValueError,KeyError,TypeError,ET.ParseError) as exc:
+        stale_reason=f'input check failed: {exc}'
+    if stale_reason:
+        return {**result,'status':'stale','reason':stale_reason}
+    return {**result,'status':e['verdict'],'reason':e['reason']}
+
+
+def status_work(wpath, w):
+    evidence={c['id']:check_evidence_status(wpath,w,c) for c in w['checks']}
     spec = w['specification']
     declared_gates = {g['id']: {'status': g['status'], 'evidence': g.get('evidence', '')} for g in w.get('gates', [])}
     gate_map = dict(declared_gates)

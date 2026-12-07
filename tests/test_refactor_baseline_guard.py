@@ -45,5 +45,68 @@ class RefactorBaselineGuardTest(unittest.TestCase):
                 flow.handoff_work(wp,w,'refactor')
 
 
+    def test_refactor_baseline_rejects_changed_report_and_declared_target(self):
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td).resolve();w=work();wp=root/'work.json'
+            xml='<testsuite><testcase classname="example" name="preserved"/></testsuite>'
+            check={'id':'baseline','stage':'refactor-baseline','runner':'junit',
+                   'cwd':'@work','argv':[sys.executable,'-c',
+                   'from pathlib import Path;import sys;Path(sys.argv[1]).write_text('+repr(xml)+')',
+                   '{report}'],'test_ids':['preserved']}
+            w['checks']=[check];wp.write_bytes(flow.json_bytes(w))
+            self.assertEqual(flow.command_work(wp,w,'baseline',True)['verdict'],'passed')
+            receipt=root/'.cat-flow/evidence/baseline.json'
+            report=root/'.cat-flow/reports/baseline.xml'
+            raw=report.read_bytes()
+            report.write_text('<testsuite><testcase name="other"/></testsuite>',encoding='utf-8')
+            self.assertEqual(flow.status_work(wp,w)['checks']['baseline']['status'],'stale')
+            with self.assertRaisesRegex(flow.Blocked,'baseline is stale'):
+                flow.handoff_work(wp,w,'refactor')
+            report.write_bytes(raw)
+            original=receipt.read_bytes()
+            evidence=flow.read_json(receipt)
+            evidence['observed_targets']={'other':'passed'}
+            receipt.write_bytes(flow.json_bytes(evidence))
+            self.assertEqual(flow.status_work(wp,w)['checks']['baseline']['status'],'stale')
+            with self.assertRaisesRegex(flow.Blocked,'baseline is stale'):
+                flow.handoff_work(wp,w,'refactor')
+            receipt.write_bytes(original)
+            check['test_ids']=['other']
+            wp.write_bytes(flow.json_bytes(w))
+            with self.assertRaisesRegex(flow.Blocked,'baseline is stale'):
+                flow.handoff_work(wp,w,'refactor')
+            check['test_ids']=['preserved']
+            wp.write_bytes(flow.json_bytes(w))
+            self.assertEqual(flow.status_work(wp,w)['checks']['baseline']['status'],'passed')
+            self.assertEqual(flow.handoff_work(wp,w,'refactor')['guard']['status'],'passed')
+
+
+
+    def test_same_work_path_alias_preserves_check_identity(self):
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td).resolve();w=work();wp=root/'work.json'
+            (root/'subdir').mkdir()
+            alias=root/'subdir'/'..'/'work.json'
+            self.assertEqual(alias.resolve(),wp)
+            xml='<testsuite><testcase name="preserved"/></testsuite>'
+            check={'id':'baseline','stage':'refactor-baseline','runner':'junit',
+                   'cwd':'@work','argv':[sys.executable,'-c',
+                   'from pathlib import Path;import sys;Path(sys.argv[1]).write_text('+repr(xml)+')',
+                   '{report}'],'test_ids':['preserved']}
+            w['checks']=[check];wp.write_bytes(flow.json_bytes(w))
+            self.assertEqual(flow.command_work(wp,w,'baseline',True)['verdict'],'passed')
+            self.assertEqual(flow.check_evidence_status(alias,w,check)['status'],'passed')
+            result=flow.command_work(alias,w,'baseline',True)
+            self.assertEqual(result['verdict'],'passed')
+            self.assertEqual(result['cwd'],str(root))
+            self.assertEqual(result['argv'][-1],str(root/'.cat-flow/reports/baseline.xml'))
+            self.assertEqual(flow.check_evidence_status(wp,w,check)['status'],'passed')
+            receipt=root/'.cat-flow/evidence/baseline.json'
+            evidence=flow.read_json(receipt)
+            evidence['argv'][-1]=str(root/'other.xml')
+            receipt.write_bytes(flow.json_bytes(evidence))
+            self.assertEqual(flow.check_evidence_status(alias,w,check)['status'],'stale')
+
+
 if __name__=='__main__':
     unittest.main()
