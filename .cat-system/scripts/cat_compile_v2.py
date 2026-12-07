@@ -4686,6 +4686,7 @@ def emit_tests(model, vectors, binding_path, framework=None, technologies=()):
 
 # Compatibility entrypoints for existing callers; dispatch is catalogue-driven.
 def emit_vitest(model, vectors, binding_path):
+    require(binding_path is not None, 'Vitest renderer requires explicit JSON/instant binding and driver binding')
     return emit_tests(model, vectors, binding_path, 'vitest')
 
 
