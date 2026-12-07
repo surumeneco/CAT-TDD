@@ -69,7 +69,7 @@ CATの仕様記述・開発フロー・TDDをVS Code / GitHub Copilot・Codex・
 - Web UI横断品質: `tech-web-accessibility`（Workの`technologies`に`Web Accessibility`を明示した場合のみ）。
 - Container: Docker公式`docker-project-foundations`、`docker-build-strategies`、`docker-compose-patterns`、`docker-destructive-guardrails`。Dockerは1つの採用技術から複数Skillへrouteする。
 
-採用しない技術のSkillは新規配布先へ入れない。未収録技術は `unknown_technologies` として報告し、共通導入・独立工程を継続する。対応する既存ツール・設定・交換形式を優先し、必要な検査が成立しなければ合格にしない。新規の共用技術別Skill・adapter・同梱スクリプトの作成が必要と判明した場合は、作成前に対象・理由・対応案・影響を人間に提示し、その応答で作業を停止する。承認後に再開し、未承認の新規作成・導入・後続または別作業の継続を行わない。通常の仕様由来テストと製品固有Driverの生成はこの停止条件に含めない。CAT共通Skillへ技術固有の方法を混入させない。Docker外部Skillの固定版・出典は[外部Skill](docs/外部Skill.md)に記録する。
+採用しない技術のSkillは新規配布先へ入れない。既存の共有配置は他Workで利用され得るため、選択外になったことだけを理由に削除しない。現Workのstageに対するroute結果だけを技術Skillの利用対象とし、残存ファイル・native harnessによる候補表示を採用の根拠にしない。未収録技術は `unknown_technologies` として報告し、共通導入・独立工程を継続する。対応する既存ツール・設定・交換形式を優先し、必要な検査が成立しなければ合格にしない。新規の共用技術別Skill・adapter・同梱スクリプトの作成が必要と判明した場合は、作成前に対象・理由・対応案・影響を人間に提示し、その応答で作業を停止する。承認後に再開し、未承認の新規作成・導入・後続または別作業の継続を行わない。通常の仕様由来テストと製品固有Driverの生成はこの停止条件に含めない。CAT共通Skillへ技術固有の方法を混入させない。Docker外部Skillの固定版・出典は[外部Skill](docs/外部Skill.md)に記録する。
 
 詳細な選択規則、GitとGitHubの分離、Adapterの設置判断は[プロジェクト適用](docs/プロジェクト適用.md)を参照。CAT適合性の診断指数が必要な場合は `optional-skills/cat-conformance-review/SKILL.md` を明示的に使用する。
 
