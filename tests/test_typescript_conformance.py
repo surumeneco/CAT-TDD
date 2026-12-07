@@ -50,23 +50,6 @@ class TypeScriptImplementationConformanceTest(unittest.TestCase):
         path.write_text(json.dumps(data,ensure_ascii=False),encoding='utf-8')
         return path
 
-    def passed_obligations(self, root: Path):
-        items=[]
-        for category in CATEGORIES:
-            items.append({
-                'id':'demo.'+category,
-                'category':category,
-                'source_ref':'demo#'+category,
-                'method':'fixture',
-                'status':'passed',
-                'evidence':'fixture:'+category,
-                'limitation':'fixture-only',
-            })
-        path=root/'obligations.json'
-        path.write_text(json.dumps({'schema':'cat-implementation-obligations/v1','items':items},
-                                   ensure_ascii=False),encoding='utf-8')
-        return path
-
     def work(self, root: Path, process, pi, tce, binding, obligation_path):
         return {
             'schema':'cat-work/v1','id':'demo.typescript.conformance',
@@ -104,50 +87,60 @@ export function provideResult() { return false; }
             text += extra + '\n'
         (src/'api.ts').write_text(text,encoding='utf-8')
 
-    def test_undeclared_network_capability_blocks_gate_even_when_obligations_pass(self):
+    def test_api_name_is_candidate_not_normative_violation_or_coverage(self):
         with tempfile.TemporaryDirectory() as td:
             root=Path(td);repo=root/'app';self.write_api(
                 repo,capability='export async function internalNetwork() { return fetch("https://example.invalid"); }')
             process,pi,tce=self.confirmed_sources(root)
-            binding=self.binding(root);obs=self.passed_obligations(root)
+            binding=self.binding(root);obs=root/'obligations.json'
             w=self.work(root,process,pi,tce,binding,obs)
             wp=root/'Work.json';wp.write_bytes(flow.json_bytes(w))
+            self.assertEqual(flow.obligations_work(wp,w)['status'],'passed')
             result=flow.conformance_work(wp,w,'implementation-conformance')
-            self.assertEqual(result['status'],'blocked')
+            self.assertEqual(result['status'],'inconclusive',result)
             tech=result['technology_results'][0]
-            self.assertIn('violations',tech,tech)
-            self.assertTrue(any(x.get('item')=='network' for x in tech['violations']))
+            self.assertEqual(tech['violations'],[])
+            self.assertEqual(tech['covered_obligation_ids'],[])
+            self.assertTrue(any(x.get('item')=='network' and x['status']=='candidate' for x in tech['checks']))
 
-    def test_public_interface_not_in_pi_blocks_gate(self):
+    def test_export_candidates_do_not_establish_public_interface(self):
         with tempfile.TemporaryDirectory() as td:
             root=Path(td);repo=root/'app';self.write_api(
                 repo,extra='export function undocumentedInterface() { return 1; }')
             process,pi,tce=self.confirmed_sources(root)
-            binding=self.binding(root);obs=self.passed_obligations(root)
+            binding=self.binding(root);obs=root/'obligations.json'
             w=self.work(root,process,pi,tce,binding,obs)
             wp=root/'Work.json';wp.write_bytes(flow.json_bytes(w))
+            self.assertEqual(flow.obligations_work(wp,w)['status'],'passed')
             result=flow.conformance_work(wp,w,'implementation-conformance')
-            self.assertEqual(result['status'],'blocked')
+            self.assertEqual(result['status'],'inconclusive',result)
             tech=result['technology_results'][0]
-            self.assertIn('violations',tech,tech)
-            self.assertTrue(any(x.get('item')=='undocumentedInterface' for x in tech['violations']))
+            self.assertEqual(tech['violations'],[])
+            self.assertEqual(tech['covered_obligation_ids'],[])
+            self.assertTrue(any(x.get('item')=='undocumentedInterface' and x['status']=='candidate' for x in tech['checks']))
+            # A malformed explicit semantic mapping remains a genuine violation.
+            value=json.loads(binding.read_bytes())
+            value['interface_symbols']['undocumentedInterface']='unknown-operation'
+            binding.write_bytes(flow.json_bytes(value))
+            result=flow.conformance_work(wp,w,'implementation-conformance')
+            self.assertEqual(result['status'],'blocked',result)
+            self.assertTrue(any(x['kind']=='binding' for x in result['technology_results'][0]['violations']))
 
-    def test_declared_interface_with_no_external_capability_passes_inspector(self):
+    def test_symbol_binding_without_actual_boundary_evidence_is_inconclusive(self):
         with tempfile.TemporaryDirectory() as td:
             root=Path(td);repo=root/'app';self.write_api(repo)
             process,pi,_=self.confirmed_sources(root)
             binding=self.binding(root)
             result=inspector.inspect(repo,binding,process,pi)
-            self.assertEqual(result['status'],'passed',result)
-            self.assertEqual(set(result['covered_obligation_ids']),
-                             {'interface.送信要求','interface.結果提供'})
+            self.assertEqual(result['status'],'inconclusive',result)
+            self.assertEqual(result['covered_obligation_ids'],[])
             skeleton=obligations.generate(process,pi,[self.confirmed_sources(root)[2]],
                                           technologies=['TypeScript'])
             evaluated=obligations.aggregate(
                 skeleton,technology_results=[{'technology':'TypeScript',**result}])
             interfaces=[x for x in evaluated['items'] if x['category']=='interface']
             self.assertTrue(interfaces)
-            self.assertTrue(all(x['status']=='passed' for x in interfaces),interfaces)
+            self.assertTrue(all(x['status']=='inconclusive' for x in interfaces),interfaces)
             self.assertTrue(all(x['status']=='inconclusive'
                                 for x in evaluated['items'] if x['category'] in
                                 ('implementation-constraint')))
@@ -162,7 +155,7 @@ export function provideResult() { return false; }
             w['technologies']=['TypeScript','Docker','JUnit']
             wp.write_bytes(flow.json_bytes(w))
             result=flow.technology_conformance(wp,w,w['compilation'])
-            self.assertEqual(result['status'],'passed',result)
+            self.assertEqual(result['status'],'inconclusive',result)
             self.assertEqual({x['technology'] for x in result['results']},{'TypeScript'})
             self.assertEqual(flow.obligations_work(wp,w)['status'],'passed')
             skeleton=json.loads(obs.read_text(encoding='utf-8'))
@@ -327,9 +320,9 @@ export function provideResult() { return false; }
             binding = self.binding(root)
             self.write_api(repo)
             for source, expected_status in (
-                ('', 'passed'),
+                ('', 'inconclusive'),
                 ('export * from "./other";', 'inconclusive'),
-                ('export async function internalNetwork() { return fetch("https://example.invalid"); }', 'blocked'),
+                ('export async function internalNetwork() { return fetch("https://example.invalid"); }', 'inconclusive'),
             ):
                 with self.subTest(expected_status=expected_status):
                     self.write_api(repo, extra=source)

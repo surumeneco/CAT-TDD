@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
-"""Deterministic TypeScript implementation-boundary inspector for CAT.
+"""Bounded TypeScript source inspection and non-normative candidates for CAT.
 
-The inspector does not infer specification. A project binding declares which
-public TypeScript symbols implement PI operations and which known external
-capability classes implement declared observation/action semantic IDs. Known
-capability use or public exports outside that binding are violations.
+Lexical export/API matches do not establish semantic Interface or actual
+observation/effect identity. Only an existing bounded analysis may contribute
+capability-closure evidence for its explicit scope.
 """
 from __future__ import annotations
 
@@ -349,11 +348,12 @@ def inspect(repo, binding_path, process_path, pi_path, pi_extras=()):
             'capabilities must map class to semantic ID')
     violations = []
     checks = []
+    diagnostics = []
     for kind, semantic_ref in sorted(capabilities.items()):
-        if kind not in KNOWN_CAPABILITIES:
-            violations.append({'kind': 'binding', 'item': kind, 'reason': 'unknown capability class'})
-        elif semantic_ref not in capability_refs:
+        if semantic_ref not in capability_refs:
             violations.append({'kind': 'binding', 'item': kind, 'reason': 'capability maps to undeclared observation/action: ' + semantic_ref})
+        if kind not in KNOWN_CAPABILITIES:
+            diagnostics.append({'kind': 'binding', 'item': kind, 'reason': 'no lexical candidate pattern for capability class'})
 
     detected = {}
     for path in sources:
@@ -364,11 +364,8 @@ def inspect(repo, binding_path, process_path, pi_path, pi_extras=()):
                 detected.setdefault(kind, []).append(rel)
     for kind, paths in sorted(detected.items()):
         ref = capabilities.get(kind)
-        if not ref:
-            violations.append({'kind': 'capability', 'item': kind, 'paths': paths,
-                               'reason': 'known external capability used without CAT semantic binding'})
-        else:
-            checks.append({'kind': 'capability', 'item': kind, 'semantic_ref': ref, 'paths': paths, 'status': 'passed'})
+        checks.append({'kind': 'capability', 'item': kind, 'semantic_ref': ref, 'paths': paths,
+                       'status': 'candidate', 'reason': 'lexical API match; actual observation/effect not established'})
 
     entrypoints = binding.get('public_entrypoints', [])
     require(isinstance(entrypoints, list) and all(isinstance(x, str) and x for x in entrypoints),
@@ -393,51 +390,48 @@ def inspect(repo, binding_path, process_path, pi_path, pi_extras=()):
         if wildcard:
             wildcard_exports.append(rel)
     for symbol in sorted(observed_exports):
-        if symbol not in interface_symbols:
-            violations.append({'kind': 'interface', 'item': symbol,
-                               'reason': 'public export has no PI operation binding'})
-        else:
-            checks.append({'kind': 'interface', 'item': symbol,
-                           'semantic_ref': interface_symbols[symbol], 'status': 'passed'})
+        checks.append({'kind': 'interface', 'item': symbol,
+                       'semantic_ref': interface_symbols.get(symbol), 'status': 'candidate',
+                       'reason': 'lexical export match; actual Process Interface not established'})
     observed_operations = {interface_symbols[symbol] for symbol in observed_exports
                            if symbol in interface_symbols}
     missing_ops = sorted(operations - observed_operations)
     missing_symbols = sorted(set(interface_symbols) - observed_exports)
-    incomplete = []
+    incomplete = ['actual Interface correspondence and individual observation/effect identity are not proved by lexical candidates']
     if wildcard_exports:
-        incomplete.append('wildcard exports cannot be enumerated deterministically: ' + ', '.join(wildcard_exports))
+        incomplete.append('wildcard exports require non-lexical boundary inspection: ' + ', '.join(wildcard_exports))
     if missing_ops:
-        incomplete.append('PI operations without observed public symbol: ' + ', '.join(missing_ops))
+        incomplete.append('PI operations without lexical symbol candidate: ' + ', '.join(missing_ops))
     if missing_symbols:
-        incomplete.append('bound public symbols not observed: ' + ', '.join(missing_symbols))
+        incomplete.append('bound symbol absent from lexical candidates: ' + ', '.join(missing_symbols))
     if operations and not entrypoints:
         incomplete.append('public_entrypoints not declared')
 
-    status = 'blocked' if violations else ('inconclusive' if incomplete else 'passed')
     analysis = None
     if 'capability_analysis' in binding:
         require(binding['capability_analysis'] in (PURE_CONTRACT, TYPED_DATA_CONTRACT), 'unknown capability analysis contract')
-        if status == 'passed':
+        if not violations:
             analyzer = primitive_capability_analysis if binding['capability_analysis'] == PURE_CONTRACT else typed_data_capability_analysis
+            # The bounded parser/AST owns this proof. A comment, type export
+            # or API spelling cannot veto or discharge the analysis.
             analysis = analyzer(repo, binding, sources, entrypoints, operations, process, interface_symbols)
         else:
             analysis = {'contract': binding['capability_analysis'], 'status': 'inconclusive',
-                        'reason': 'base inspector is not passing'}
-    covered = ({
-        'interface.'+x['semantic_ref'] for x in checks
-        if x['kind']=='interface' and x['status']=='passed'
-    } | {
-        'capability.'+x['semantic_ref'] for x in checks
-        if x['kind']=='capability' and x['status']=='passed'
-    }) if status == 'passed' else set()
-    if analysis and analysis['status'] == 'passed':
+                        'reason': 'invalid semantic mapping declaration'}
+    covered = set()
+    if not violations and analysis and analysis['status'] == 'passed':
         covered.add('capability.closed-set')
+    # Existing exact pure-module profiles prove their bounded capability set,
+    # not PI field types, operation semantics, or actual peer correspondence.
+    # No lexical match can yield individual interface/capability coverage.
+    status = 'blocked' if violations else ('passed' if covered else 'inconclusive')
     return {
         'schema': 'cat-typescript-conformance-evidence/v1',
         'status': status,
         'violations': violations,
         'incomplete': incomplete,
         'checks': checks,
+        'diagnostics': diagnostics,
         'detected_capabilities': detected,
         'source_files': [str(x.relative_to(repo)) for x in sources],
         'public_exports': sorted(observed_exports),
