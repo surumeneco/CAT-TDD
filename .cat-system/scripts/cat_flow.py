@@ -997,7 +997,7 @@ def _verified_refactor_baseline(wpath,w):
         require(evidence.get('stage')=='refactor-baseline' and evidence.get('verdict')=='passed',
                 'refactor baseline must be passed')
         cwd=resolve_dir(wpath,w,check['cwd'])
-        require(evidence.get('context_sha256')==context_fingerprint(cwd),
+        require(evidence.get('context_sha256')==check_context_fingerprint(wpath,w,check),
                 'refactor baseline is stale for current source state')
         refs.append({'check_id':check['id'],'evidence':str(path),'context_sha256':evidence['context_sha256']})
     return refs
@@ -1138,7 +1138,7 @@ def junit_report(path, expected_ids):
     return all_outcomes, target
 
 
-def _git_context_fingerprint(cwd):
+def _git_context_fingerprint(cwd, evidence_root):
     probe = subprocess.run(['git', '-C', str(cwd), 'rev-parse', '--show-toplevel'],
                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=False)
     if probe.returncode != 0:
@@ -1153,39 +1153,72 @@ def _git_context_fingerprint(cwd):
     untracked = subprocess.run(['git', '-C', str(root), 'ls-files', '--others', '--exclude-standard', '-z'],
                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
     require(untracked.returncode == 0, 'cannot fingerprint untracked files')
-    h = hashlib.sha256(); h.update(head.stdout); h.update(diff.stdout)
+    h = hashlib.sha256(); h.update(head.stdout); h.update(sha(diff.stdout).encode('ascii'))
     for raw in sorted(x for x in untracked.stdout.split(b'\0') if x):
         rel = raw.decode(errors='surrogateescape'); path = root / rel
-        if '.cat-flow' in Path(rel).parts:
-            continue  # executor-owned evidence must not invalidate itself
+        if path.is_relative_to(evidence_root):
+            continue  # only this Work's executor-owned evidence
+        require(not path.is_symlink(), f'context fingerprint refuses symlink: {rel}')
         h.update(raw); h.update(b'\0')
-        if path.is_file(): h.update(path.read_bytes())
+        if path.is_file(): h.update(sha(path.read_bytes()).encode('ascii'))
         else: h.update(b'<missing>')
     return 'git:' + h.hexdigest()
 
 
-def context_fingerprint(cwd):
-    git = _git_context_fingerprint(cwd)
+def context_fingerprint(cwd, *, evidence_root=None, declared_paths=()):
+    cwd = Path(cwd).resolve()
+    evidence_root = Path(evidence_root).absolute() if evidence_root is not None else cwd / '.cat-flow'
+    require(not evidence_root.is_symlink(), 'context evidence root must not be a symlink')
+    git = _git_context_fingerprint(cwd, evidence_root)
+    h = hashlib.sha256()
     if git is not None:
-        return git
-    # Non-Git checks are fingerprinted recursively. Generated CAT evidence/cache and
-    # common dependency/build caches are excluded; if the tree is too large, refuse
-    # to claim durable evidence instead of silently ignoring dependencies.
-    excluded = {'.cat-flow', '.git', 'node_modules', '.gradle', '.venv', 'venv', '__pycache__', 'dist', 'build', 'target'}
-    h = hashlib.sha256(); count = 0; total = 0
-    for path in sorted(cwd.rglob('*')):
-        rel = path.relative_to(cwd)
-        if any(part in excluded for part in rel.parts):
-            continue
-        if path.is_symlink():
-            raise Blocked(f'context fingerprint refuses symlink: {rel}')
-        if not path.is_file():
-            continue
-        count += 1; total += path.stat().st_size
-        require(count <= 20000 and total <= 256 * 1024 * 1024,
-                'non-Git command context too large to fingerprint; use a Git worktree or narrower cwd')
-        h.update(str(rel).encode('utf-8', errors='surrogateescape')); h.update(b'\0'); h.update(path.read_bytes())
-    return 'tree:' + h.hexdigest()
+        h.update(git.encode('ascii'))
+        prefix = 'git:v2:'
+    else:
+        # Work-selected cwd is the conservative non-Git input boundary. No
+        # language/build/cache directory name implies that a file is irrelevant.
+        # If the bounded scan cannot finish, do not claim current evidence.
+        count = total = 0
+        def scan_error(exc):
+            raise exc
+        for directory, dirs, files in os.walk(cwd, onerror=scan_error, followlinks=False):
+            base = Path(directory)
+            for name in sorted(dirs):
+                path = base / name
+                if path == evidence_root or name == '.git':
+                    dirs.remove(name)
+                    continue
+                require(not path.is_symlink(), f'context fingerprint refuses symlink: {path.relative_to(cwd)}')
+            dirs.sort()
+            for name in sorted(files):
+                path = base / name
+                if path == evidence_root or name == '.git':
+                    continue
+                rel = path.relative_to(cwd)
+                require(not path.is_symlink(), f'context fingerprint refuses symlink: {rel}')
+                require(path.is_file(), f'context fingerprint requires regular file: {rel}')
+                count += 1; total += path.stat().st_size
+                require(count <= 20000 and total <= 256 * 1024 * 1024,
+                        'non-Git command context too large to fingerprint; use a Git worktree or narrower cwd')
+                h.update(rel.as_posix().encode('utf-8', errors='surrogateescape')); h.update(b'\0')
+                h.update(sha(path.read_bytes()).encode('ascii'))
+        prefix = 'tree:v2:'
+    # Explicit Work dependencies are relevant even if ignored by Git or located
+    # under the executor-owned directory. Missing dependencies cannot preserve
+    # a fingerprint from a run where they were present.
+    h.update(b'\0declared-paths\0')
+    for name in sorted(set(declared_paths)):
+        path = cwd / name
+        require(under(path, cwd) and not path.is_symlink(), f'check dependency outside cwd or symlink: {name}')
+        h.update(name.encode('utf-8', errors='surrogateescape')); h.update(b'\0')
+        h.update(sha(path.read_bytes()).encode('ascii') if path.is_file() else b'<missing>')
+    return prefix + h.hexdigest()
+
+
+def check_context_fingerprint(wpath, w, check):
+    return context_fingerprint(resolve_dir(wpath, w, check['cwd']),
+                               evidence_root=wpath.parent / '.cat-flow',
+                               declared_paths=check.get('input_paths', []) + check.get('output_paths', []))
 
 
 def _queue_context(wpath,w):
@@ -1279,7 +1312,7 @@ def command_work(wpath, w, key, execute=False):
         else:
             outcome = 'blocked'
             reason += f'; declared output missing: {name}'
-    context_sha = context_fingerprint(cwd)
+    context_sha = check_context_fingerprint(wpath,w,check)
     queue_context = _queue_context(wpath,w) if check['stage'] in ('red','green') else None
     evidence = {'schema': 'cat-flow-evidence/v1', 'work_id': w['id'],
                 'manifest_sha256': sha(wpath.read_bytes()), 'check_id': key,
@@ -1313,7 +1346,7 @@ def status_work(wpath, w):
             else:
                 try:
                     cwd = resolve_dir(wpath, w, c['cwd'])
-                    if e.get('context_sha256') != context_fingerprint(cwd):
+                    if e.get('context_sha256') != check_context_fingerprint(wpath,w,c):
                         stale_reason = 'command context changed after run'
                     for path_kind in ('input', 'output'):
                         if stale_reason:
