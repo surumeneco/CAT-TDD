@@ -12,6 +12,7 @@ sys.path.insert(0,str(ROOT/'.cat-system'/'scripts'))
 import cat_compile_v2 as compiler
 import cat_spec_test_sync as sync
 from test_cat_compile_readable import fm
+from catlib.common import Blocked as RendererBlocked
 from test_typed_spec_test_sync import prepare,approve_fixture
 
 
@@ -47,7 +48,7 @@ class ProvenRuleSuiteSyncTests(unittest.TestCase):
                 a=sync.render_suite(root/'Work.json',{'technologies':['Vitest']},'tests/generated/')
                 b=sync.render_suite(root/'Work.json',{'technologies':['Vitest']},'tests/generated/')
                 for adopted in ([], ['MadeUpFramework'], ['TypeScript'], ['JUnit']):
-                    with self.subTest(unselected_renderer=adopted), self.assertRaisesRegex(compiler.Blocked,'contradicts'):
+                    with self.subTest(unselected_renderer=adopted), self.assertRaisesRegex(RendererBlocked,'contradicts'):
                         sync.render_suite(root/'Work.json',{'technologies':adopted},'tests/generated/')
             self.assertEqual(a,b)
             desired,rendered,inputs,report_ids=a
