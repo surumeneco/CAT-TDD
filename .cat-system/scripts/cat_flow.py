@@ -1412,7 +1412,10 @@ def handoff_work(wpath,w,stage,conditional=None):
             'current_queue_item':current,'specification':st['specification'],
             'unresolved_decision':w['specification']['status']!='confirmed',
             'evidence_refs':[x['uri'] for x in w['evidence']],
-            'stale_inputs':stale,'next_permitted_action':r['executor'],
+            'stale_inputs':stale,'next_permitted_action':r['executor'] if r['status']=='ready' else None,
+            'skills':r['skills'],'unknown_technologies':r['unknown_technologies'],
+            'missing_skills':r['missing_skills'],'missing_agents':r['missing_agents'],
+            'git':st['git'],
             'work_path':str(wpath.resolve()),
             'repositories':[{**entry,'path':str(resolve_dir(wpath,w,'@repo:'+entry['name'])),
                              'test_paths':entry.get('test_paths',[]),
@@ -1928,6 +1931,8 @@ def main(argv=None):
                 result = status_work(p, w)
         print(json_bytes(result).decode(), end='')
         if args.cmd == 'validate' and result['status'] != 'passed':
+            return 2
+        if args.cmd == 'handoff' and result['route_status'] != 'ready':
             return 2
         if args.cmd in ('route', 'compile', 'obligations', 'conformance', 'guard', 'run') and result['status' if args.cmd != 'run' else 'verdict'] not in ('passed', 'ready', 'inconclusive'):
             return 2
