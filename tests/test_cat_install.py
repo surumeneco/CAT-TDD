@@ -1,10 +1,12 @@
 from __future__ import annotations
 import sys
 import json
+import io
 import shutil
 import subprocess
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 sys.path.insert(0,str(Path(__file__).resolve().parents[1] / '.cat-system' / 'scripts'))
 import cat_install as installer
@@ -175,9 +177,27 @@ class InstallTest(unittest.TestCase):
         self.assertIn(str(target), [str(dest) for _, dest, state in rows if state == 'conflict'])
         self.assertEqual(target.read_text(encoding='utf-8'), 'CUSTOM')
 
-    def test_unknown_technology_blocks(self):
+    def test_unknown_technology_keeps_common_install_and_known_selection(self):
         self.work['technologies']=['MadeUpFramework']
-        with self.assertRaises(flow.Blocked): installer.sources(self.work,None)
+        a,s,e=self.selected()
+        names={p.parent.name for p in s}
+        self.assertIn('cat-tdd-entry',names)
+        self.assertNotIn('tech-typescript',names)
+        self.assertNotIn('tech-vitest',names)
+        self.work['technologies'].append('Vitest')
+        a,s,e=self.selected()
+        names={p.parent.name for p in s}
+        self.assertIn('tech-vitest',names)
+        self.assertNotIn('tech-typescript',names)
+        self.assertEqual(installer.planned_reference_errors(self.project,installer.plan(self.project,a,s,False,e)),[])
+        with mock.patch.object(installer,'work_file',return_value=(self.workpath,self.work)), mock.patch('sys.stdout',new_callable=io.StringIO) as stdout:
+            self.assertEqual(installer.main(['--project-root',str(self.project),'--work',str(self.workpath),'--apply']),0)
+            result=json.loads(stdout.getvalue())
+        self.assertEqual(result['unknown_technologies'],['MadeUpFramework'])
+        self.assertEqual(result['installed_techs'],['Vitest'])
+        for dest in ('.cat-system/skills','.github/skills','.agents/skills','.claude/skills'):
+            self.assertTrue((self.project/dest/'tech-vitest/SKILL.md').is_file())
+            self.assertFalse((self.project/dest/'tech-typescript').exists())
 
     def test_conflicts_are_not_silently_overwritten(self):
         agents,skills,ext=self.selected()

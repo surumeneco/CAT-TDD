@@ -48,12 +48,6 @@
 # tracked under .cat-system/skills/.
 /.github/skills/cat-tdd-entry/
 /.github/skills/tech-*/
-# This published inspector is shipped and checked against the canonical source.
-/.github/skills/tech-typescript/**
-!/.github/skills/tech-typescript/
-!/.github/skills/tech-typescript/SKILL.md
-!/.github/skills/tech-typescript/scripts/
-!/.github/skills/tech-typescript/scripts/cat_typescript_conformance.py
 # Registered external technology Skills whose upstream names do not use tech-*.
 /.github/skills/docker-project-foundations/
 /.github/skills/docker-build-strategies/
