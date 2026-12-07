@@ -82,7 +82,7 @@ Issueの意味的Task/Work分解は`cycle-scope-divider`が行う。graphのcycl
 
 ### refactor
 
-`ref-scoper`が保存意味と変更範囲を決め、production変更前に`refactor-baseline`を実測する。`ref-refactor`のwrite guard開始時にbaseline evidenceと現在source contextを再照合し、staleなら起動を拒否する。`ref-refactor`はproduction sourceだけを書ける。testsと仕様は固定し、behavior change要求は別flowへ返す。
+`ref-scoper`が保存意味と変更範囲を決め、production変更前に`refactor-baseline`を実測する。`ref-refactor`のwrite guard開始時にbaseline evidenceと現在source contextを再照合し、staleなら起動を拒否する。共通Check鮮度検査を再利用し、Work/実行Check・入力/出力・named JUnit reportの同一性を確認する。`ref-refactor`はproduction sourceだけを書ける。testsと仕様は固定し、behavior change要求は別flowへ返す。
 
 ## GateとReviewer
 
