@@ -16,9 +16,8 @@ import subprocess
 from pathlib import Path
 
 PACKAGE = Path(__file__).resolve().parents[3]
-# A distributed .github Skill in the same checkout uses the canonical
-# CAT runtime parser, not a nonexistent .github/scripts copy.
-if PACKAGE.name == '.github':
+# Native harness Skills use the canonical CAT runtime in the same checkout.
+if PACKAGE.name in ('.github', '.agents', '.claude'):
     PACKAGE = PACKAGE.parent / '.cat-system'
 sys.path.insert(0, str(PACKAGE / 'scripts'))
 from cat_compile_v2 import Blocked, read_artifact
