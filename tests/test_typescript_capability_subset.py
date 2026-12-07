@@ -151,7 +151,8 @@ class PrimitiveCapabilityClosureTest(unittest.TestCase):
         open_world = self.observe(code, process=PROCESS.replace('閉世界: 真', '閉世界: 偽'))
         self.assertNotIn('capability.closed-set', open_world['covered_obligation_ids'], open_world)
         legacy = self.observe(code, proof=False)
-        self.assertEqual(set(legacy['covered_obligation_ids']), {'interface.check'})
+        self.assertEqual(legacy['status'],'inconclusive',legacy)
+        self.assertEqual(legacy['covered_obligation_ids'],[])
 
     def test_mapping_to_absent_export_never_passes_interface(self):
         result = self.observe('function check(a:boolean) { return a; }', proof=False)
@@ -165,10 +166,29 @@ class PrimitiveCapabilityClosureTest(unittest.TestCase):
                          proof=False, binding_updates={'source_globs': ['other.ts']},
                          extra_files={'other.ts': 'const x = 1;'})
 
-    def test_known_external_capability_still_blocks(self):
+    def test_actual_external_reference_is_not_covered_by_bounded_pure_proof(self):
         result = self.observe('export function check(a:boolean) { return fetch("https://example.invalid"); }')
-        self.assertEqual(result['status'], 'blocked', result)
-        self.assertNotIn('capability.closed-set', result['covered_obligation_ids'])
+        self.assertEqual(result['status'], 'inconclusive', result)
+        self.assertEqual(result['covered_obligation_ids'],[])
+        self.assertEqual(result['capability_analysis']['status'],'inconclusive')
+
+    def test_api_spelling_comment_is_not_normative_and_pure_proof_remains(self):
+        result=self.observe('// fetch("example")\nexport function check(a:boolean) { return a; }')
+        self.assertEqual(result['status'],'passed',result)
+        self.assertEqual(result['covered_obligation_ids'],['capability.closed-set'])
+        self.assertTrue(any(x['item']=='network' and x['status']=='candidate' for x in result['checks']))
+
+    def test_type_export_local_helper_and_same_named_function_are_only_candidates(self):
+        for code in [
+            'export type Helper = boolean;\nexport function check(a:boolean) { return a; }',
+            'function fetch(a:boolean){return a;}\nexport function check(a:boolean){return fetch(a);}',
+            'export function check(a:boolean) { return a; }\nexport function helper(a:boolean){return a;}',
+        ]:
+            with self.subTest(code=code):
+                result=self.observe(code,proof=False)
+                self.assertEqual(result['status'],'inconclusive',result)
+                self.assertEqual(result['violations'],[])
+                self.assertEqual(result['covered_obligation_ids'],[])
 
 if __name__ == '__main__':
     unittest.main()

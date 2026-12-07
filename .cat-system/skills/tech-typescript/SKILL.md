@@ -12,17 +12,17 @@ description: "Apply TypeScript-specific typing, compile diagnostics and typed bo
 
 ## Implementation conformance
 
-`scripts/cat_typescript_conformance.py`はTypeScript実装のうち、静的に判定可能な公開Interfaceと既知の外部能力使用をCAT仕様へ照合する。AIによるコード読解をGateの通常経路に置かない。
+`scripts/cat_typescript_conformance.py`は限定された純粋関数の能力閉集合を検査し、その他のexport/API名は調査候補として報告する。言語上のexportやAPI名は仕様上有意なInterface・実際の観測元・作用先の証拠ではない。AIによる全コード読解をGateの通常経路に置かない。
 
 Workの`Compilation / Conformance binding`は`cat-typescript-conformance-binding/v1` JSONを参照する。bindingは少なくとも次を宣言する。
 
 - `repository`: Workで宣言済みのrepository名。
 - `source_globs`: 検査対象TypeScript source。
 - `public_entrypoints`: 外部公開境界として扱うentrypoint。
-- `interface_symbols`: export symbol → PI operation ID。
-- `capabilities`: `environment / network / filesystem / clock / random / timer` → Process Observation/Action ID。
+- `interface_symbols`: 既存の候補対応（symbol → PI operation ID）。限定profileの明示対象にも使用するが、単独でPI適合を証明しない。
+- `capabilities`: 既存の候補対応（能力class → Process Observation/Action ID）。単独で実際の観測元・作用先を証明しない。
 
-既知能力の使用に対応bindingがない、binding先のObservation/Actionが仕様に存在しない、公開exportがPI operationへ結び付かない場合は`blocked`とする。wildcard export、実際には観測されないBinding先symbol、必須PI operationの公開symbol対応を機械的に閉じられない場合は`inconclusive`とし、passへ推測補完しない。public entrypointは検査対象source内でなければならない。
+未宣言のPI/Observation/Action IDを明示対応先として指定した不正なbindingは`blocked`。export/API名の有無、未対応の候補、wildcardは診断に限り、それだけで規範違反・合格にしない。`checks`の`candidate`は未確認の抽出結果であり、個別の`interface.*`/`capability.*` coverageを与えない。public entrypointは検査対象source内でなければならない。実境界・由来・意味対応が未証明なら当該義務は`inconclusive`。
 
 このInspectorはTypeScript AST全体や任意ライブラリの副作用を完全証明するものではない。宣言された検査能力の範囲を超える意味はImplementation Conformance Obligationとして`inconclusive`に残す。
 
@@ -32,7 +32,7 @@ Workの`Compilation / Conformance binding`は`cat-typescript-conformance-binding
 
 限定構文は公開関数宣言、primitive型または文字列literal unionの引数、単一return、引数とliteral、否定・短絡論理・厳密等値・条件式、静的キーのobject literal（`as const`可）に限る。全tokenを認識する。未解釈のimport・呼出し・property access・外部変数・初期化・その他の構文は`inconclusive`とし、未検出を閉包と扱わない。`capability_analysis`の証拠には検査scopeと各source SHAを含める。
 
-この証明は指定されたsource module本体の能力使用に限る。呼出元、loader、build transform、任意のTypeScript型検査、PIの型意味の同値、他Processへの伝達や外部Providerは証明しない。既知能力の規範外使用は引き続き`blocked`。この限定検査の未証明は、既存の個別Interface検査結果と分離して報告する。
+この証明は指定されたsource module本体の能力使用に限る。呼出元、loader、build transform、任意のTypeScript型検査、PIの型意味の同値、他Processへの伝達や外部Providerは証明しない。外部参照など限定構文から外れる入力は`inconclusive`。明示された検査範囲の能力閉集合だけを証明し、個別Interface・観測元・作用先の適合性は別の証拠を必要とする。
 
 採用済みstrict型検査は、`Compilation.technology_constraints` の `cat-project-typecheck/v1` を使って独立の実装制約として実行できる。実際のnpm lockfileとコンパイラ、対象ソース包含を検査する。型検査成功はPI・観測/作用能力・実行時挙動の証明ではない。詳細は `docs/機械的変換.md`。
 
