@@ -45,6 +45,8 @@ Agentはroutingで与えられた権限を拡張しない。書込みを持つAg
 
 confirmed promotion、merge、deploy等の高権限操作は通常の設計・実装Agentから分離する。confirmed promotionは明示されたnormative decisionを入力に専用authority executor `cat_promote.py`が行い、Reviewer自身は昇格しない。
 
+採用済み技術に必要な既存Skill・ツール・交換形式を優先する。未登録技術の存在だけで共通工程を止めない。既存手段では不可避な新規技術別Skill/adapter/同梱処理が必要と判明した場合は、対象・不足理由・案・影響を人間に確認し、その応答で他作業も停止する。承認前の作成/導入/後続実行は禁止。通常の製品固有Driver/Binding生成だけを停止理由としない。
+
 ## Evidence
 
 execution evidenceはRunner / Validator / Providerが生成する。AI Agentはevidence本文を書き換えない。意味解釈が必要ならReview / Interpretation Artifactからevidenceを参照する。
@@ -58,6 +60,8 @@ execution evidenceはRunner / Validator / Providerが生成する。AI Agentはe
 confirmed assembled specificationを入口とする。process-closure、model-conformance、implementation-conformanceを独立Gateとして扱う。
 
 TestModelはCompiler所有、具体vectorはdeterministic test-selector所有、TDD Execution QueueはQueue Compiler / State Manager所有、generated testはRenderer所有であり、AIが直接補正しない。normative pathでは`rule-witness/v1`の再生成結果とvectorが一致しなければQueue/test生成を拒否する。機械変換不能な意味をAIでproduction oracleへ補完せずblockedとする。CommonRule / DomainSpecのモデル規範義務は対応するdeterministic mapping / proofが無ければ同様に停止する。明示された `domain-conformance` の規則は元の出典・未検証状態を保持した領域別実装適合義務とし、仕様閉包・テスト同期に実装観測を強制しない（`Artifact記法.md` / `機械的変換.md`参照）。
+
+接続準備が必要な場合のみ、両テスト生成flow共通の `test-preparation` に既存 `tdd-test-generator` を割り当てる。Workの正確なbinding/新規support pathだけをguardで許可し、既存接続の再利用を優先する。詳細は開発フローとAgent定義。準備完了は実テスト合格ではない。
 
 current Queue item 1件ごとの標準TDD cycleで、原則必須のLLM invocationは`tdd-implementer`だけとする。Green evidenceはcurrent item IDとQueue hashへ結び付け、`cat_flow.py queue-state`だけがdone化と次current選択を行う。Red理由が機械判定不能な時だけ`tdd-checker`を起動する。
 

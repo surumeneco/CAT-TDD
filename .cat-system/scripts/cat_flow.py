@@ -145,11 +145,11 @@ def route(w, stage):
     permitted = stage in flows[flow].get('stages', []) or stage in ('git','ci','merge','deployment','real-use','test-review','promotion')
     guard_required = executor.get('type') == 'agent' and bool(s.get('permissions', {}).get('write'))
     on_result = dict(s.get('on_result', {}))
-    if flow == 'spec-test-sync' and stage == 'vectors':
+    if flow == 'spec-test-sync' and stage in ('vectors','test-preparation'):
         on_result['passed'] = 'suite-plan'
     # Normative test regeneration is not executable from observations or Drafts.
     spec = w.get('specification') or {}
-    normative_blocked = (flow == 'spec-test-sync' and
+    normative_blocked = ((flow == 'spec-test-sync' or stage=='test-preparation') and
                          (spec.get('status') != 'confirmed' or not spec.get('decision_ref')))
     return {'stage': stage, 'flow': flow, 'executor': executor, 'guard_required': guard_required,
             'conditional': s.get('conditional', {}), 'permissions': s.get('permissions', {}),
@@ -192,7 +192,7 @@ def workspace_root(wpath):
     return installed if under(resolved, installed) else resolved.parent.resolve()
 
 
-def compilation_path(wpath, w, conf, key, check):
+def compilation_location(wpath, w, conf, key):
     expr = conf[key]
     require(isinstance(expr, str) and expr, f'compilation.{key} path required')
     if expr.startswith('@work/'):
@@ -211,6 +211,11 @@ def compilation_path(wpath, w, conf, key, check):
     require(not Path(rel).is_absolute() and '..' not in Path(rel).parts, f'{key} escapes allowed compilation boundary')
     p = (base / rel).resolve()
     require(under(p, boundary), f'{key} escapes allowed compilation boundary')
+    return p
+
+
+def compilation_path(wpath, w, conf, key, check):
+    p=compilation_location(wpath,w,conf,key)
     require(p.is_file() or (not check and key in ('model', 'vectors', 'queue', 'tests_output', 'obligations')), f'{key} not found: {p}')
     return str(p)
 
@@ -256,6 +261,8 @@ def compile_work(wpath, w, kind, check):
     conf = w.get('compilation')
     require(conf is not None, 'no machine-readable compilation declared')
     require(kind in ('model', 'vectors', 'queue', 'tests'), 'kind must be model, vectors, queue or tests')
+    if kind in ('queue','tests'):
+        require_test_preparation_finished(wpath,w)
     def loc(key):
         return compilation_path(wpath, w, conf, key, check)
     argv = [sys.executable, str(ROOT / 'scripts/cat_compile_v2.py'), kind]
@@ -976,7 +983,7 @@ def _snapshot_files(root, *, ignored_patterns=(), declared=(), excluded_roots=()
     return state
 
 
-def _repo_state(wpath,w, *, for_gate=False):
+def _repo_state(wpath,w, *, for_gate=False, extra_paths=()):
     result = {}
     evidence_root = wpath.parent.resolve() / '.cat-flow'
     # Guard owns only its own baseline; Gate receipts must not invalidate
@@ -987,19 +994,21 @@ def _repo_state(wpath,w, *, for_gate=False):
         patterns = set(repo.get('allowed_paths', []) + repo.get('production_paths', []) +
                        repo.get('test_paths', []))
         result[repo['name']] = _snapshot_files(root, ignored_patterns=patterns,
-                                              declared=_declared_check_files(wpath,w,root),
+                                              declared=_declared_check_files(wpath,w,root) |
+                                                  {p.relative_to(root).as_posix() for p in extra_paths if p.is_relative_to(root)},
                                               excluded_roots=(exclusion,), include_declared=for_gate)
     return result
 
 
-def _workspace_state(wpath, w):
+def _workspace_state(wpath, w, extra_paths=()):
     root = workspace_root(wpath).resolve()
     repo_roots = [resolve_dir(wpath, w, '@repo:' + repo['name']) for repo in w.get('repositories', [])]
     guard_root = wpath.parent.resolve() / '.cat-flow' / 'guards'
     # Lifecycle/Docs/TestModels are existing CAT-owned data scopes, not
     # technology conventions. They may intentionally be ignored by Git.
     return _snapshot_files(root, ignored_patterns=('Lifecycle/**','Docs/**','TestModels/**'),
-                           declared=_declared_check_files(wpath,w,root),
+                           declared=_declared_check_files(wpath,w,root) |
+                               {p.relative_to(root).as_posix() for p in extra_paths if p.is_relative_to(root)},
                            excluded_roots=(*repo_roots, guard_root))
 
 
@@ -1129,6 +1138,96 @@ def _verified_refactor_baseline(wpath,w):
     return refs
 
 
+def require_test_preparation_finished(wpath,w):
+    path=wpath.parent/'.cat-flow'/'guards'/'test-preparation.json'
+    if path.is_file():
+        state=read_json(path)
+        require(state.get('work_id')==w['id'] and state.get('verdict')=='passed',
+                'test preparation guard is pending/blocked')
+
+
+def preparation_paths(wpath,w):
+    """Exact, non-normative support ownership; no test/production wildcard writes."""
+    conf=w.get('compilation') or {}
+    require(w.get('mode')=='implementation' and w['specification']['status']=='confirmed'
+            and w['specification'].get('decision_ref') and not conf.get('allow_draft'),
+            'test preparation requires confirmed non-draft Work')
+    require(conf.get('binding'),'test preparation requires a Work-declared binding destination')
+    roots={r['name']:resolve_dir(wpath,w,'@repo:'+r['name']) for r in w['repositories']}
+    protected={wpath.resolve()}
+    keys=('process','pi','tce','domain_rule','common_rule','domain_spec','model','vectors','queue',
+          'tests_output','obligations','composition_binding',
+          *read_json(CATALOG).get('implementation_profiles',{}))
+    for key in keys:
+        if conf.get(key):
+            protected.add(compilation_location(wpath,w,conf,key))
+    for plural,singular in (('pis','pi'),('tces','tce'),('common_rules','common_rule'),
+                            ('domain_specs','domain_spec'),('composition_models','model')):
+        for raw in conf.get(plural,[]):
+            protected.add(compilation_location(wpath,w,{singular:raw},singular))
+    def exact(root,raw):
+        require(isinstance(raw,str) and raw and not any(c in raw for c in '*?[]\\\\:')
+                and all(x not in ('','.','..','.git','.cat-flow') for x in raw.split('/')),
+                'test support requires an exact relative file path: '+str(raw))
+        path=root/Path(raw)
+        require(path.resolve()==path and (not path.exists() or path.is_file()),
+                'linked or non-file test support path: '+raw)
+        require(path not in protected,'test support overlaps protected Work input/output: '+raw)
+        return path
+    support=set()
+    for repo in w['repositories']:
+        root=roots[repo['name']]
+        for raw in repo.get('test_support_paths',[]):
+            path=exact(root,raw)
+            require(sum(path.is_relative_to(p) for p in roots.values())==1,
+                    'ambiguous test support repository')
+            require(any(fnmatch.fnmatchcase(raw,p) for p in repo.get('allowed_paths',[]))
+                    and any(fnmatch.fnmatchcase(raw,p) for p in repo.get('test_paths',[]))
+                    and not any(fnmatch.fnmatchcase(raw,p) for p in repo.get('production_paths',[])),
+                    'test support not in declared test-only write scope: '+raw)
+            support.add(path)
+    raw=conf['binding']
+    if raw.startswith('@repo:'):
+        name,sep,rel=raw[6:].partition('/')
+        require(sep and name in roots,'invalid binding repository')
+        binding=exact(roots[name],rel)
+    else:
+        require(not raw.startswith('@') or raw.startswith('@work/'),
+                'binding preparation requires Work or scoped repository destination')
+        binding=exact(wpath.parent.resolve(),raw[6:] if raw.startswith('@work/') else raw)
+    require(binding.suffix.lower()=='.json' and binding==compilation_location(wpath,w,conf,'binding'),
+            'binding must be the exact declared JSON destination')
+    if any(binding.is_relative_to(root) for root in roots.values()):
+        require(binding in support,'repository binding must be explicitly scoped as test support')
+    return binding,support
+
+
+def preparation_inputs(wpath,w):
+    for kind in ('process-closure','model-conformance'):
+        gate=conformance_evidence_status(wpath,w,kind)
+        require(gate['status']=='passed','test preparation prerequisite '+kind+': '+gate['status'])
+    result=compile_work(wpath,w,'vectors',True)
+    require(result['status']=='passed','test preparation requires canonical vectors: '+result.get('stderr',''))
+    conf=w['compilation']
+    if conf.get('queue'):
+        path=compilation_location(wpath,w,conf,'queue')
+        if path.is_file():
+            require(not any(x['status']=='done' for x in read_json(path)['items']),
+                    'test preparation cannot rebind accepted Queue history')
+
+
+def validate_prepared_binding(wpath,w,binding,support):
+    preparation_inputs(wpath,w)
+    require(all(p.is_file() for p in support | {binding}), 'declared binding/support file missing')
+    model=work_test_model(wpath,w)
+    vectors=read_json(Path(compilation_path(wpath,w,w['compilation'],'vectors',True)))
+    selected,renderer,_=compiler.resolve_test_renderer(binding,technologies=w['technologies'])
+    require(vectors.get('cases'),'test preparation requires selected vectors')
+    for case in vectors['cases']:
+        compiler.render_selected_tests(model,{**vectors,'cases':[case]},selected,renderer)
+    # Renderability is not proof of a real driver connection or a passed Red/Green.
+
+
 def guard_work(wpath,w,stage,phase,conditional=None):
     if phase=='start':
         _require_conditional_inconclusive(wpath,w,stage,conditional)
@@ -1140,6 +1239,8 @@ def guard_work(wpath,w,stage,phase,conditional=None):
     path=guard_root/(guard_id+'.json')
     require(guard_root.resolve()==guard_root and not path.is_symlink(),
             'guard evidence path must not use symlinks or redirected directories')
+    binding,support=(preparation_paths(wpath,w) if stage=='test-preparation' else (None,set()))
+    extra=support | ({binding} if binding is not None else set())
     if phase=='start':
         if path.is_file():
             previous=read_json(path)
@@ -1148,12 +1249,17 @@ def guard_work(wpath,w,stage,phase,conditional=None):
         pending=_pending_guard(wpath,w,except_stage=stage,except_conditional=conditional)
         require(pending is None, 'previous Agent write guard is not passed: '+str(pending))
         scope=_lifecycle_scope_ready(wpath,w)
+        if binding is not None:
+            preparation_inputs(wpath,w)
+            if binding.is_file():
+                # Only an existing recognized renderer binding can be replaced here.
+                test_renderers.select(ROOT,read_json(binding),technologies=w['technologies'])
         refactor_baseline=_verified_refactor_baseline(wpath,w) if stage=='refactor' else []
         path.parent.mkdir(parents=True,exist_ok=True)
         payload={'schema':'cat-write-guard/v5','work_id':w['id'],'stage':stage,
                  'conditional':conditional,
-                 'manifest_sha256':sha(wpath.read_bytes()),'repo_state':_repo_state(wpath,w),
-                 'workspace_state':_workspace_state(wpath,w),
+                 'manifest_sha256':sha(wpath.read_bytes()),'repo_state':_repo_state(wpath,w,extra_paths=extra),
+                 'workspace_state':_workspace_state(wpath,w,extra_paths=extra),
                  'permissions':r['permissions'],'scope_order':scope,
                  'refactor_baseline':refactor_baseline,'verdict':'pending'}
         path.write_bytes(json_bytes(payload))
@@ -1162,7 +1268,7 @@ def guard_work(wpath,w,stage,phase,conditional=None):
     require(path.is_file(),'guard baseline missing')
     base=read_json(path);require(base.get('manifest_sha256')==sha(wpath.read_bytes()),'Work changed after guard start')
     require(base.get('schema')=='cat-write-guard/v5','guard baseline schema stale; restart guard')
-    after=_repo_state(wpath,w);violations=[]
+    after=_repo_state(wpath,w,extra_paths=extra);violations=[]
     repo_write='repo:production' in r['permissions'].get('write',[])
     for repo in w['repositories']:
         before=base['repo_state'].get(repo['name'],{});now=after.get(repo['name'],{})
@@ -1171,13 +1277,26 @@ def guard_work(wpath,w,stage,phase,conditional=None):
             allowed=repo.get('production_paths') or repo.get('allowed_paths',[])
         else:
             allowed=[]
-        bad=[p for p in changed if not any(fnmatch.fnmatchcase(p,pat) for pat in allowed)]
+        if binding is not None:
+            root=resolve_dir(wpath,w,'@repo:'+repo['name'])
+            bad=[p for p in changed if (root/p)!=binding and
+                 ((root/p) not in support or p in before)]
+        else:
+            bad=[p for p in changed if not any(fnmatch.fnmatchcase(p,pat) for pat in allowed)]
         if bad: violations.append({'repository':repo['name'],'paths':bad})
-    before_ws=base.get('workspace_state',{});now_ws=_workspace_state(wpath,w)
+    before_ws=base.get('workspace_state',{});now_ws=_workspace_state(wpath,w,extra_paths=extra)
     changed_ws=sorted(k for k in set(before_ws)|set(now_ws) if before_ws.get(k)!=now_ws.get(k))
     allowed_ws=_workspace_write_patterns(wpath,w,r['permissions'])
-    bad_ws=[p for p in changed_ws if not any(fnmatch.fnmatchcase(p,pat) for pat in allowed_ws)]
+    if binding is not None:
+        bad_ws=[p for p in changed_ws if workspace_root(wpath)/p!=binding]
+    else:
+        bad_ws=[p for p in changed_ws if not any(fnmatch.fnmatchcase(p,pat) for pat in allowed_ws)]
     if bad_ws: violations.append({'workspace':str(workspace_root(wpath)),'paths':bad_ws})
+    if binding is not None and not violations:
+        try:
+            validate_prepared_binding(wpath,w,binding,support)
+        except (Blocked,ValueError,OSError,KeyError,TypeError) as exc:
+            violations.append({'reason':'test preparation incomplete: '+str(exc)})
     verdict='blocked' if violations else 'passed'
     # A re-check must not erase the previous finish decision or replace the
     # original baseline. Manual correction may change the current verdict,
@@ -1433,6 +1552,7 @@ def current_tdd_generated(wpath,w):
 
 
 def command_work(wpath, w, key, execute=False):
+    require_test_preparation_finished(wpath,w)
     require(execute, 'commands do not run without the explicit --execute switch')
     check = next((c for c in w['checks'] if c['id'] == key), None)
     require(check is not None, f'check id not declared in Work: {key}')
