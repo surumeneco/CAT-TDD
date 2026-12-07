@@ -175,13 +175,15 @@ test('browser',async ()=>{
             root=Path(td).resolve();wpath=root/'work.json';binding=root/'binding.json';test=root/'current.test.ts'
             subprocess.run(['git','init','-q',str(root)],check=True)
             (root/'.gitignore').write_text('node_modules\n.cat-flow/\n')
-            (root/'node_modules').symlink_to(Path(modules).resolve(),target_is_directory=True)
+            shutil.copytree(Path(modules).resolve(),root/'node_modules',symlinks=True)
+            shutil.copyfile(Path(modules).resolve().parent/'package.json',root/'package.json')
+            shutil.copyfile(Path(modules).resolve().parent/'package-lock.json',root/'package-lock.json')
             (root/'driver.ts').write_text('export function createDriver(){let ready=false;return {async prepare(pre){ready=pre["state.ready"]},async trigger(){return {"output.ok":true}},async observeState(){return {"state.ready":ready}}}}\n')
             binding.write_bytes(json_bytes({'schema':compiler.D,'process':'demo.process','driver':'./driver'}))
             model,vectors=spec();m=root/'model.json';v=root/'vectors.json';q=root/'queue.json'
             m.write_bytes(json_bytes(model));v.write_bytes(json_bytes(vectors));q.write_bytes(json_bytes(compiler.make_queue(model,vectors,m.read_bytes(),v.read_bytes())))
             compiler.write(test,compiler.emit_vitest(model,vectors,binding),False)
-            check={'id':'green','stage':'green','runner':'junit','cwd':'@repo:demo','argv':['node','node_modules/vitest/vitest.mjs','run','current.test.ts','--maxWorkers=1','--reporter=junit','--outputFile={report}'],'input_paths':['current.test.ts','binding.json','driver.ts'],'test_ids':['demo.process CAT symbolic contract > case.demo.rule'],'timeout_seconds':60}
+            check={'id':'green','stage':'green','runner':'junit','cwd':'@repo:demo','argv':['node','node_modules/vitest/vitest.mjs','run','current.test.ts','--reporter=junit','--outputFile={report}'],'input_paths':['current.test.ts','binding.json','driver.ts'],'test_ids':['demo.process CAT symbolic contract > case.demo.rule'],'timeout_seconds':60}
             # A second declared repository adopts Playwright but Vitest's
             # repository deliberately has only its own runner installed.
             other=root.parent/(root.name+'-browser')
@@ -194,7 +196,8 @@ test('browser',async ()=>{
             wpath.write_bytes(json_bytes(w));subprocess.run(['git','-C',str(root),'add','.'],check=True);subprocess.run(['git','-C',str(root),'-c','user.name=CAT test','-c','user.email=cat@example.invalid','commit','-qm','fixture'],check=True)
             # This is actual runner execution of the canonical generated test.
             ev=flow.command_work(wpath,w,'green',execute=True)
-            self.assertEqual(ev['verdict'],'passed',ev)
+            report=root/'.cat-flow'/'reports'/'green.xml'
+            self.assertEqual(ev['verdict'],'passed',(ev,report.read_text(encoding='utf-8') if report.exists() else 'no report'))
             ep=Path(ev['evidence'])
             cat_queue.done_from_green(q,ep,expected_work_id=w['id'],allowed_evidence_root=ep.parent)
             cat_queue_evidence.verify(w['id'],q,m,v,ep.parent,binding_path=binding,technologies=w['technologies'])
