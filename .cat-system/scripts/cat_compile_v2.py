@@ -34,6 +34,7 @@ from catlib import decimal_integer
 from catlib import peer_binding
 from catlib import typed_domain_rule
 from catlib import test_renderers
+from catlib.common import Blocked as RuntimeBlocked
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -4661,13 +4662,13 @@ def _check_observation_transport(model, binding, expected):
     return True
 
 
-def resolve_test_renderer(binding_path, framework=None, technologies=()):
+def resolve_test_renderer(binding_path, framework=None, technologies=None):
     require(binding_path is not None, 'test renderer requires explicit driver binding')
     binding=json.loads(Path(binding_path).read_text(encoding='utf-8'))
     try:
         name, row = test_renderers.select(ROOT, binding, framework=framework, technologies=technologies)
         module, path = test_renderers.load(ROOT, name, row)
-    except ValueError as exc:
+    except (RuntimeBlocked, ValueError) as exc:
         raise Blocked(str(exc)) from exc
     return binding, module, path
 
@@ -4679,7 +4680,7 @@ def render_selected_tests(model, vectors, binding, renderer):
         raise Blocked(str(exc)) from exc
 
 
-def emit_tests(model, vectors, binding_path, framework=None, technologies=()):
+def emit_tests(model, vectors, binding_path, framework=None, technologies=None):
     binding, renderer, _ = resolve_test_renderer(binding_path, framework, technologies)
     return render_selected_tests(model, vectors, binding, renderer)
 

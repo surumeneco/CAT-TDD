@@ -39,16 +39,19 @@ def catalogue(root):
     return rows
 
 
-def select(root, binding, *, framework=None, technologies=()):
+def select(root, binding, *, framework=None, technologies=None):
     rows = catalogue(root)
     require(isinstance(binding, dict), 'driver binding must be an object')
     matches = [name for name, row in rows.items() if binding.get('schema') == row['binding_schema']]
     require(len(matches) == 1, 'unsupported test driver binding schema')
     name = matches[0]
     require(framework is None or framework == name, 'test driver binding contradicts selected framework')
-    declared = set(technologies) & {row['technology'] for row in rows.values()}
-    require(not declared or rows[name]['technology'] in declared,
-            'test driver binding contradicts Work test technology')
+    # A standalone compiler call has no Work inventory; its explicit binding
+    # selects the renderer. Work callers must select an adopted technology,
+    # even when the inventory is empty or has only unregistered technologies.
+    if technologies is not None:
+        require(rows[name]['technology'] in technologies,
+                'test driver binding contradicts Work test technology')
     return name, rows[name]
 
 
