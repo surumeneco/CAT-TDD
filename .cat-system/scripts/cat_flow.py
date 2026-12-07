@@ -1165,12 +1165,22 @@ def _verified_refactor_baseline(wpath,w):
     return refs
 
 
+def prepared_connection_hashes(binding,support):
+    paths=support | {binding}
+    require(all(p.is_file() for p in paths), 'prepared binding/support file missing')
+    return {str(p):sha(p.read_bytes()) for p in sorted(paths)}
+
+
 def require_test_preparation_finished(wpath,w):
+    wpath=Path(wpath).resolve()
     path=wpath.parent/'.cat-flow'/'guards'/'test-preparation.json'
     if path.is_file():
         state=read_json(path)
         require(state.get('work_id')==w['id'] and state.get('verdict')=='passed',
                 'test preparation guard is pending/blocked')
+        binding,support=preparation_paths(wpath,w)
+        require(state.get('prepared_connection_sha256')==prepared_connection_hashes(binding,support),
+                'test preparation guard is stale: binding/support changed; repeat authorized preparation')
 
 
 def preparation_paths(wpath,w):
@@ -1319,9 +1329,12 @@ def guard_work(wpath,w,stage,phase,conditional=None):
     else:
         bad_ws=[p for p in changed_ws if not any(fnmatch.fnmatchcase(p,pat) for pat in allowed_ws)]
     if bad_ws: violations.append({'workspace':str(workspace_root(wpath)),'paths':bad_ws})
+    if binding is not None:
+        base.pop('prepared_connection_sha256',None)
     if binding is not None and not violations:
         try:
             validate_prepared_binding(wpath,w,binding,support)
+            base['prepared_connection_sha256']=prepared_connection_hashes(binding,support)
         except (Blocked,ValueError,OSError,KeyError,TypeError) as exc:
             violations.append({'reason':'test preparation incomplete: '+str(exc)})
     verdict='blocked' if violations else 'passed'

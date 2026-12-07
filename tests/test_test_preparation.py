@@ -109,6 +109,44 @@ class TestPreparation(unittest.TestCase):
                     self.assertTrue(desired)
                     self.assertFalse((root/'Queue.json').exists())
 
+    def test_prepared_connection_freshness_at_both_flow_consumers(self):
+        for mode in ('spec-implementation','spec-test-sync'):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as td:
+                root=Path(td).resolve()
+                app,wp,w=self.fixture(root,mode)
+                flow.handoff_work(wp,w,'test-preparation')
+                binding=root/'Binding.json'
+                binding.write_bytes(flow.json_bytes({'schema':compiler.D,'process':'demo.process','driver':'./driver'}))
+                driver=app/'tests/driver.ts'
+                driver.write_text('export function createDriver() {}',encoding='utf-8')
+                result=flow.guard_work(wp,w,'test-preparation','finish')
+                self.assertEqual(result['status'],'passed',result)
+                def consume():
+                    if mode=='spec-implementation':
+                        self.assertEqual(flow.compile_work(wp,w,'queue',False)['status'],'passed')
+                    else:
+                        sync.source_paths(wp,w)
+                consume()
+                for path in (binding,driver):
+                    original=path.read_bytes()
+                    path.write_bytes(original+b' ')
+                    with self.assertRaisesRegex(flow.Blocked,'test preparation guard is stale'):
+                        consume()
+                    path.write_bytes(original)
+                    consume()
+                original=driver.read_bytes()
+                driver.unlink()
+                with self.assertRaisesRegex(flow.Blocked,'prepared binding/support file missing'):
+                    consume()
+                driver.write_bytes(original)
+                # Production changes are not a preparation receipt dependency.
+                (app/'src/main.ts').write_text('export const actual = false;\n',encoding='utf-8')
+                consume()
+                # An unrelated Work change must not invalidate the connection.
+                w['evidence'].append({'uri':'https://example.org/another'})
+                wp.write_bytes(flow.json_bytes(w))
+                consume()
+
     def test_scope_cannot_alias_production_or_generated_test(self):
         with tempfile.TemporaryDirectory() as td:
             root=Path(td).resolve();app,wp,w=self.fixture(root,'spec-implementation')
