@@ -115,7 +115,7 @@ class ConformanceRuntimeTest(unittest.TestCase):
                 (target / (gid + '.json')).write_bytes(flow.json_bytes({
                     'schema': 'cat-conformance-evidence/v1',
                     'work_id': work['id'], 'gate': gid,
-                    'context_sha256': flow.conformance_context_sha(work),
+                    'context_sha256': flow.conformance_context_sha(work,gid),
                     'input_sha256': {},
                 'runtime_sha256': flow.conformance_runtime_fingerprint(),
                     **({'repo_state_sha256': flow._implementation_repository_fingerprint(path, work)}
@@ -285,6 +285,9 @@ class ConformanceRuntimeTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             root=Path(td)
             work=base_work()
+            for name in ('Process.md','PI.md','TCE.md'):
+                (root/name).write_text('fixture '+name,encoding='utf-8')
+            work['compilation']={'process':'Process.md','pi':'PI.md','tce':'TCE.md'}
             # Use existing receipt machinery to isolate the context dependency.
             work['checks']=[{'id':'browser-real','stage':'implementation-conformance',
                             'cwd':'@work','argv':['node','first.mjs'],
