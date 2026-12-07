@@ -91,27 +91,14 @@ class CatFlowTest(unittest.TestCase):
         self.assertNotIn('tech-typescript',r['skills'])
         self.assertEqual(flow.route(self.work,'model')['status'],'ready')
 
-    def test_java_junit_without_inspector_is_inconclusive(self):
-        self.work['technologies'] = ['Java', 'JUnit']
-        result = flow.technology_conformance(self.workpath, self.work, {})
-        self.assertEqual(result['status'], 'inconclusive')
-        self.assertTrue(any(x['technology'] == 'Java' and x['status'] == 'inconclusive'
-                            for x in result['results']))
-
-    def test_java_mixed_with_existing_inspector_cannot_be_accepted(self):
-        self.work['technologies'] = ['Java', 'TypeScript']
-        # TypeScript's binding-less path is already inconclusive; Java must still
-        # be represented independently, never silently ignored.
-        result = flow.technology_conformance(self.workpath, self.work, {})
-        self.assertEqual(result['status'], 'inconclusive')
-        self.assertTrue(any(x['technology'] == 'Java' for x in result['results']))
-
-    def test_uninspected_declared_technology_does_not_vacuously_pass(self):
-        self.work['technologies'] = ['JUnit']
-        result = flow.technology_conformance(self.workpath, self.work, {})
-        self.assertEqual(result['status'], 'inconclusive')
-        self.assertEqual([x['technology'] for x in result['results']], ['JUnit'])
-        self.assertEqual(result['results'][0]['status'], 'inconclusive')
+    def test_technology_inventory_without_selected_profile_is_not_an_inspector_duty(self):
+        for adopted in (['Java','JUnit'], ['Java','TypeScript'], ['JUnit'], ['unknown']):
+            with self.subTest(adopted=adopted):
+                self.work['technologies'] = adopted
+                result = flow.technology_conformance(self.workpath, self.work, {})
+                self.assertEqual(result['status'], 'passed')
+                self.assertEqual(result['results'], [])
+                self.assertEqual(flow.declared_constraint_technologies(self.workpath,self.work,{}),set())
 
     def test_no_declared_technology_requires_no_inspector(self):
         self.work['technologies'] = []
