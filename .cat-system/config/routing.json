@@ -56,6 +56,7 @@
         "implementation",
         "green",
         "queue-state",
+        "regression",
         "implementation-conformance",
         "integration"
       ]
@@ -686,6 +687,7 @@
         "read": [
           "current-queue-item",
           "current-test",
+          "current-regression-failure",
           "confirmed-spec-fragment",
           "technology-skill"
         ],
@@ -709,11 +711,12 @@
         ]
       },
       "on_result": {
-        "passed": "green",
+        "passed": "result.next_stage",
         "decision-required": "normative-authority",
         "failed": "stop",
         "inconclusive": "stop"
       },
+      "result_next_stage": {"allowed": ["green", "regression"], "source": "executor-result.next_stage"},
       "evidence_policy": {
         "execution_evidence_owner": "none",
         "agent_may_edit_execution_evidence": false,
@@ -950,6 +953,17 @@
         "passed": "complete",
         "failed": "refactor",
         "inconclusive": "stop"
+      },
+      "spec_implementation": {
+        "skills": ["tdd-execution"],
+        "permissions": {
+          "read": ["confirmed-spec", "TestModels", "TDD/Queue", "vectors", "binding", "production-source", "generated-test-current"],
+          "write": ["generated-test-current", ".cat-flow/evidence"],
+          "commands": ["compile:regression", "declared-regression-check"],
+          "authority": [],
+          "prohibited": ["confirmed-spec", "test-model", "queue", "handwritten-test", "production-source"]
+        },
+        "on_result": {"passed": "implementation-conformance", "failed": "implementation", "inconclusive": "stop"}
       },
       "evidence_policy": {
         "execution_evidence_owner": "executor",
@@ -1321,6 +1335,7 @@
       "result_next_stage": {
         "allowed": [
           "tests",
+          "regression",
           "implementation-conformance"
         ],
         "source": "executor-result.next_stage"

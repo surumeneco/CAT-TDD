@@ -441,3 +441,7 @@ def suite_name(model):
 def suite_report_id(model, binding, identity):
     # Existing Vitest JUnit reporter full test name.
     return suite_name(model) + ' > ' + identity
+
+
+def selected_report_ids(model, binding, identities):
+    return [suite_report_id(model,binding,identity) for identity in identities]

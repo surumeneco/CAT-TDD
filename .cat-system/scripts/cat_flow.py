@@ -113,6 +113,9 @@ def route(w, stage):
     require(c.get('schema') == 'cat-routing/v2', 'routing schema must be cat-routing/v2')
     s = c.get('stages', {}).get(stage)
     require(isinstance(s, dict), f'no routing for stage: {stage}')
+    flow = infer_flow(w)
+    if flow=='spec-implementation' and stage=='regression':
+        s={**s,**s['spec_implementation']}
     executor = s.get('executor')
     require(isinstance(executor, dict) and executor.get('type') and executor.get('id'),
             f'invalid executor for stage: {stage}')
@@ -139,7 +142,6 @@ def route(w, stage):
         if isinstance(cond, dict) and cond.get('type') == 'agent':
             agents.append(cond.get('id'))
     missing_agents = [a for a in agents if not (ROOT / 'agents' / f'{a}.agent.md').exists()]
-    flow = infer_flow(w)
     flows = c.get('flows', {})
     require(flow in flows, f'unknown Work flow: {flow}')
     permitted = stage in flows[flow].get('stages', []) or stage in ('git','ci','merge','deployment','real-use','test-review','promotion')
@@ -261,12 +263,15 @@ def rule_cli_args(wpath,w,conf,check):
 def compile_work(wpath, w, kind, check):
     conf = w.get('compilation')
     require(conf is not None, 'no machine-readable compilation declared')
-    require(kind in ('model', 'vectors', 'queue', 'tests'), 'kind must be model, vectors, queue or tests')
-    if kind in ('queue','tests'):
+    require(kind in ('model', 'vectors', 'queue', 'tests', 'regression'), 'unknown compilation kind')
+    if kind in ('queue','tests','regression'):
         require_test_preparation_finished(wpath,w)
+    if kind=='regression':
+        require(infer_flow(w)=='spec-implementation' and w['specification']['status']=='confirmed'
+                and not conf.get('allow_draft'), 'regression generation requires confirmed spec-implementation Work')
     def loc(key):
         return compilation_path(wpath, w, conf, key, check)
-    argv = [sys.executable, str(ROOT / 'scripts/cat_compile_v2.py'), kind]
+    argv = [sys.executable, str(ROOT / 'scripts/cat_compile_v2.py'), 'tests' if kind=='regression' else kind]
     if kind == 'model':
         process = loc('process')
         pis = compilation_pi_paths(wpath, w, conf, check)
@@ -280,13 +285,14 @@ def compile_work(wpath, w, kind, check):
         else:
             require(conf.get('vectors'), 'compilation.vectors missing')
             argv += [loc('model'), loc('vectors')]
-            if kind == 'tests':
+            if kind in ('tests','regression'):
                 for key in ('binding', 'queue', 'tests_output'):
                     require(conf.get(key), f'compilation.{key} missing')
                 binding_path = loc('binding')
                 binding = read_json(binding_path)
                 framework, _ = test_renderers.select(ROOT, binding, technologies=w.get('technologies', []))
                 argv += [binding_path, '--queue', loc('queue'), '--framework', framework]
+                if kind=='regression':argv.append('--regression')
         process = loc('process')
         pis = compilation_pi_paths(wpath, w, conf, check)
         tces = compilation_tce_paths(wpath, w, conf, check)
@@ -298,17 +304,23 @@ def compile_work(wpath, w, kind, check):
         argv += ['--domain-rule', loc('domain_rule')]
     argv += rule_cli_args(wpath,w,conf,check)
     if conf.get('allow_partial',True):argv.append('--allow-partial')
-    output_key = {'model':'model','vectors':'vectors','queue':'queue','tests':'tests_output'}[kind]
+    output_key = {'model':'model','vectors':'vectors','queue':'queue','tests':'tests_output','regression':'tests_output'}[kind]
     argv += ['-o', loc(output_key)]
     if conf['allow_draft']:
         argv.append('--allow-draft')
     if check:
         argv.append('--check')
     p = subprocess.run(argv, cwd=ROOT, text=True, capture_output=True, timeout=60, check=False)
-    return {'command': ['python', 'scripts/cat_compile_v2.py', kind, '...'],
+    extra={}
+    if kind=='regression' and p.returncode==0:
+        binding,renderer,_=compiler.resolve_test_renderer(loc('binding'),technologies=w['technologies'])
+        vectors=compiler.decimal_integer.loads(Path(loc('vectors')).read_bytes())
+        extra={'test_ids':regression_report_ids(work_test_model(wpath,w),vectors,binding,renderer),
+               'tests_output':loc('tests_output')}
+    return {'command': ['python', 'scripts/cat_compile_v2.py', 'tests' if kind=='regression' else kind, *(['--regression'] if kind=='regression' else []), '...'],
             'exit_code': p.returncode, 'status': 'passed' if p.returncode == 0 else 'blocked',
             'stdout': p.stdout.strip()[-1000:], 'stderr': p.stderr.strip()[-1800:],
-            'normative': not conf['allow_draft'], 'check_only': check}
+            'normative': not conf['allow_draft'], 'check_only': check,**extra}
 
 def selected_implementation_profiles(wpath,w,conf):
     """Select existing bounded checks by the canonical catalogue and Work.
@@ -359,7 +371,7 @@ def selected_renderer_technology(wpath,w,conf):
     return None
 
 
-def test_execution_conformance(wpath,w,conf,queue):
+def test_execution_conformance(wpath,w,conf,queue,regression_check=None):
     renderer=selected_renderer_technology(wpath,w,conf)
     required=test_technology.required_constraints(w,renderer)
     if not required:
@@ -375,7 +387,7 @@ def test_execution_conformance(wpath,w,conf,queue):
             args=(matches[0],work_test_model(wpath,w),
                   read_json(compilation_path(wpath,w,conf,'vectors',True)),queue,
                   Path(compilation_path(wpath,w,conf,'binding',True)).resolve(),output)
-    return test_technology.inspect(wpath,w,*args,required=required)
+    return test_technology.inspect(wpath,w,*args,required=required,**({'regression_check':regression_check} if regression_check is not None else {}))
 
 
 def obligations_work(wpath, w, check=False):
@@ -491,7 +503,7 @@ def conformance_context_sha(w,kind=None):
         # The final implementation Gate consumes these declared commands.
         # Changing a command is not a change to the normative specification.
         payload['checks']=[c for c in w.get('checks',[])
-                           if c.get('stage') in ('green','implementation-conformance')]
+                           if c.get('stage') in ('green','regression','implementation-conformance')]
     return sha(json_bytes(payload))
 
 
@@ -548,6 +560,20 @@ def conformance_input_hashes(wpath, w, kind):
                             'independent Check evidence must be regular and in the script-owned root')
                     result['check:'+check['id']+':'+role]={'path':str(path.resolve()),'sha256':sha(path.read_bytes())}
     if kind=='implementation-conformance' and conf.get('queue'):
+        for check in w.get('checks',[]):
+            if check['stage']!='regression':continue
+            for role,relative in (('receipt','evidence/'+check['id']+'.json'),('report','reports/'+check['id']+'.xml')):
+                path=wpath.parent/'.cat-flow'/relative
+                if path.is_file():
+                    require(not path.is_symlink() and path.resolve().is_relative_to((wpath.parent/'.cat-flow').resolve()),
+                            'regression evidence must be regular and in the script-owned root')
+                    result['regression:'+check['id']+':'+role]={'path':str(path.resolve()),'sha256':sha(path.read_bytes())}
+        if any(c['stage']=='regression' for c in w.get('checks',[])):
+            result['regression:work']={'path':str(wpath.resolve()),'sha256':sha(wpath.read_bytes())}
+            if conf.get('tests_output'):
+                path=compilation_location(wpath,w,conf,'tests_output')
+                if path.is_file():
+                    result['regression:generated']={'path':str(path),'sha256':sha(path.read_bytes())}
         queue_file=Path(compilation_path(wpath,w,conf,'queue',True))
         queue_data=read_json(queue_file)
         root=(wpath.parent/'.cat-flow'/'evidence').resolve()
@@ -590,7 +616,7 @@ def conformance_input_hashes(wpath, w, kind):
     return result
 
 
-def _implementation_repository_fingerprint(wpath, w):
+def _implementation_repository_snapshot(wpath, w):
     """Pin an implementation Gate to both working-tree bytes and Git HEAD.
 
     Different commits can have the same tracked/untracked file contents. A
@@ -604,7 +630,27 @@ def _implementation_repository_fingerprint(wpath, w):
         root = resolve_dir(wpath, w, '@repo:' + repository['name'])
         heads[repository['name']] = (git_cmd(root, 'rev-parse', 'HEAD')
                                      if (root / '.git').exists() else 'not-available')
-    return sha(json_bytes({'files': state, 'heads': heads}))
+    return {'files': state, 'heads': heads}
+
+
+def _implementation_repository_fingerprint(wpath,w):
+    return sha(json_bytes(_implementation_repository_snapshot(wpath,w)))
+
+
+def _regression_execution_state(wpath,w,check,state):
+    # Preserve legitimate declared output writes without exempting any
+    # production source or declared input from the pre/post comparison.
+    cwd=resolve_dir(wpath,w,check['cwd'])
+    outputs={(cwd/raw).resolve() for raw in check.get('output_paths',[])}
+    files={}
+    for repository in w['repositories']:
+        name=repository['name'];root=resolve_dir(wpath,w,'@repo:'+name)
+        permitted={p.relative_to(root).as_posix() for p in outputs if under(p,root)}
+        require(not any(fnmatch.fnmatchcase(p,pattern) for p in permitted
+                        for pattern in repository.get('production_paths',[])),
+                'regression outputs cannot include production source')
+        files[name]={p:h for p,h in state['files'][name].items() if p not in permitted}
+    return {'files':files,'heads':state['heads']}
 
 
 def conformance_runtime_fingerprint(kind, w):
@@ -879,9 +925,6 @@ def conformance_work(wpath, w, kind):
                 return {'gate':kind,'status':'blocked',
                         'reason':'Queue Green evidence invalid: '+str(exc)}
     required_constraints = declared_constraint_technologies(wpath,w,conf)
-    for result in test_execution_conformance(wpath,w,conf,queue):
-        tech['results']=[x for x in tech['results'] if x['technology']!=result['technology']]+[result]
-    tech['status']='passed' if all(x['status']=='passed' for x in tech['results']) else 'inconclusive'
     model_gate=conformance_evidence_status(wpath,w,'model-conformance')
     runtime=wpath.parent/'.cat-flow'/'cache'
     runtime.mkdir(parents=True,exist_ok=True)
@@ -901,11 +944,19 @@ def conformance_work(wpath, w, kind):
             try:
                 selection_check=compile_work(wpath,w,'vectors',check=True)
                 if selection_check['status']=='passed' and selection_check.get('normative'):
-                    tce_test_evidence.update(status='passed',reason='all canonical selected vectors have verified Green receipts')
+                    regression=final_regression_evidence(wpath,w)
+                    tce_test_evidence.update(history_status='passed',regression=regression,
+                        status='passed' if regression['status']=='passed' else 'blocked' if regression['status']=='blocked' else 'inconclusive',
+                        reason=regression['reason'])
                 else:
                     tce_test_evidence.update(status='blocked',reason=selection_check.get('stderr') or 'canonical normative vector selection check failed')
             except (Blocked,ValueError,KeyError,OSError,TypeError,subprocess.TimeoutExpired) as exc:
                 tce_test_evidence.update(status='blocked',reason='canonical normative vector selection check failed: '+str(exc))
+    regression=tce_test_evidence.get('regression',{})
+    regression_check=next((c for c in w.get('checks',[]) if c['id']==regression.get('check_id')),None) if regression.get('status')=='passed' else None
+    for result in test_execution_conformance(wpath,w,conf,queue,regression_check):
+        tech['results']=[x for x in tech['results'] if x['technology']!=result['technology']]+[result]
+    tech['status']='passed' if all(x['status']=='passed' for x in tech['results']) else 'inconclusive'
     data=obligation_runtime.aggregate(skeleton,queue,tech['results'],model_gate,verified_green=verified_green)
     data['tce_test_evidence']=tce_test_evidence
     evaluated=runtime/'implementation-obligations-evaluated.json'
@@ -1210,6 +1261,43 @@ def _verified_red_failure(wpath,w):
     raise Blocked('current named Red failure evidence required; semantic cause remains a separate review')
 
 
+def _completed_tdd_queue(wpath,w):
+    conf=w.get('compilation') or {}
+    if not (conf.get('queue') and conf.get('binding')):
+        return False
+    _,queue=cat_queue.load(compilation_path(wpath,w,conf,'queue',True))
+    return bool(queue['items']) and all(x['status']=='done' for x in queue['items'])
+
+
+def _verified_regression_failure(wpath,w):
+    # A failed final test may authorize a scoped production correction, but
+    # neither a missing report nor an edited Queue can substitute for Red.
+    checks=[c for c in w['checks'] if c['stage']=='regression']
+    require(len(checks)==1,'one canonical regression Check is required')
+    check=checks[0]
+    require(check_evidence_status(wpath,w,check)['status']=='blocked',
+            'current observed regression failure required for correction')
+    context=canonical_regression(wpath,w,check)
+    inputs=context['inputs'];root=wpath.parent/'.cat-flow'/'evidence'
+    queue_evidence.verify(w['id'],inputs['queue']['path'],inputs['model']['path'],
+                          inputs['vectors']['path'],root,binding_path=inputs['binding']['path'],
+                          technologies=w['technologies'],model=work_test_model(wpath,w))
+    path=root/(check['id']+'.json');receipt=read_json(path)
+    require(receipt.get('regression_context')==context and type(receipt.get('exit_code')) is int
+            and receipt['exit_code']!=0,'current observed regression failure required for correction')
+    report=queue_evidence.report_path(root,receipt)
+    require(report.is_file() and sha(report.read_bytes())==receipt.get('junit_sha256'),
+            'regression failure report missing or changed')
+    all_cases,named=junit_report(report,check['test_ids'])
+    failed=sorted(k for k,v in named.items() if v=='failed')
+    require(failed and named==receipt.get('observed_targets')
+            and all(v in ('passed','failed') for v in named.values())
+            and all(v=='passed' for k,v in all_cases.items() if k not in named),
+            'regression correction requires an actual selected-vector failure, not runner error/skip')
+    return {'check_id':check['id'],'evidence':str(path),'sha256':sha(path.read_bytes()),
+            'failed_test_ids':failed}
+
+
 def _verified_refactor_baseline(wpath,w):
     checks=[x for x in w.get('checks',[]) if x.get('stage')=='refactor-baseline']
     require(checks,'refactor requires at least one declared refactor-baseline check')
@@ -1356,8 +1444,12 @@ def guard_work(wpath,w,stage,phase,conditional=None):
                 # Only an existing recognized renderer binding can be replaced here.
                 test_renderers.select(ROOT,read_json(binding),technologies=w['technologies'])
         refactor_baseline=_verified_refactor_baseline(wpath,w) if stage=='refactor' else []
-        red_baseline=(_verified_red_failure(wpath,w) if stage=='implementation'
-                      and infer_flow(w)=='spec-implementation' and w.get('compilation') else None)
+        red_baseline=regression_baseline=None
+        if stage=='implementation' and infer_flow(w)=='spec-implementation' and w.get('compilation'):
+            if _completed_tdd_queue(wpath,w):
+                regression_baseline=_verified_regression_failure(wpath,w)
+            else:
+                red_baseline=_verified_red_failure(wpath,w)
         path.parent.mkdir(parents=True,exist_ok=True)
         payload={'schema':'cat-write-guard/v5','work_id':w['id'],'stage':stage,
                  'conditional':conditional,
@@ -1365,10 +1457,12 @@ def guard_work(wpath,w,stage,phase,conditional=None):
                  'workspace_state':_workspace_state(wpath,w,extra_paths=extra),
                  'permissions':r['permissions'],'scope_order':scope,
                  'refactor_baseline':refactor_baseline,'verdict':'pending',
-                 **({'red_baseline':red_baseline} if red_baseline is not None else {})}
+                 **({'red_baseline':red_baseline} if red_baseline is not None else {}),
+                 **({'regression_baseline':regression_baseline} if regression_baseline is not None else {})}
         path.write_bytes(json_bytes(payload))
         return {'status':'passed','guard':str(path),'stage':stage,'conditional':conditional,
-                'scope_order':scope}
+                'scope_order':scope,
+                **({'regression_baseline':regression_baseline} if regression_baseline is not None else {})}
     require(path.is_file(),'guard baseline missing')
     base=read_json(path);require(base.get('manifest_sha256')==sha(wpath.read_bytes()),'Work changed after guard start')
     require(base.get('schema')=='cat-write-guard/v5','guard baseline schema stale; restart guard')
@@ -1419,7 +1513,9 @@ def guard_work(wpath,w,stage,phase,conditional=None):
     base['verdict']=verdict;base['violations']=violations;base['finished_manifest_sha256']=sha(wpath.read_bytes())
     path.write_bytes(json_bytes(base))
     return {'status':verdict,'stage':stage,'conditional':conditional,'violations':violations,
-            'workspace_allowed':allowed_ws,'guard':str(path)}
+            'workspace_allowed':allowed_ws,'guard':str(path),
+            **({'next_stage':'regression' if base.get('regression_baseline') else 'green'}
+               if verdict=='passed' and stage=='implementation' and conditional is None else {})}
 
 
 def queue_state_work(wpath,w,evidence_path):
@@ -1440,7 +1536,7 @@ def queue_state_work(wpath,w,evidence_path):
         qpath,Path(evidence_path).resolve(),
         expected_work_id=w['id'],allowed_evidence_root=allowed)
     result.update(queue=str(qpath),
-                  next_stage='tests' if result['outcome']=='next-item' else 'implementation-conformance')
+                  next_stage='tests' if result['outcome']=='next-item' else ('regression' if conf.get('binding') else 'implementation-conformance'))
     return result
 
 
@@ -1494,7 +1590,8 @@ def handoff_work(wpath,w,stage,conditional=None):
             hit=[x for x in q.get('items',[]) if x.get('status')=='current']
             if len(hit)==1: current=hit[0]
         except (Blocked,OSError): pass
-    stale=[{'check':k,**v} for k,v in st['checks'].items() if v['status']=='stale']
+    stale=[{'check':k,**v} for k,v in st['checks'].items()
+           if k in st['applicable_checks'] and v['status']=='stale']
     return {'schema':'cat-handoff/v1','work_id':w['id'],'flow':r['flow'],'stage':stage,
             'executor':r['executor'],'permissions':r['permissions'],'source_state':source,
             'current_queue_item':current,'specification':st['specification'],
@@ -1695,6 +1792,84 @@ def current_tdd_generated(wpath,w):
     return test,identity
 
 
+def regression_inputs(wpath,w):
+    conf=w['compilation']
+    return {key: {'path':str(path),'sha256':sha(path.read_bytes())}
+            for key in ('model','vectors','queue','binding','tests_output')
+            for path in (Path(compilation_path(wpath,w,conf,key,True)),)}
+
+
+def regression_context(wpath,w):
+    return {'inputs':regression_inputs(wpath,w),
+            'runtime_sha256':conformance_runtime_fingerprint('implementation-conformance',w)}
+
+
+def regression_report_ids(model,vectors,binding,renderer):
+    identities=[x['id'] for x in vectors['cases']]
+    targets=getattr(renderer,'selected_report_ids',None)
+    require(callable(targets),'selected renderer does not expose full-selection report identities')
+    targets=targets(model,binding,identities)
+    require(len(targets)==len(identities) and all(isinstance(x,str) and x for x in targets)
+            and len(set(targets))==len(targets),'invalid full-selection report identities')
+    return targets
+
+
+def canonical_regression(wpath,w,check,*,selection_verified=False):
+    # Validate all-vector generation and the exact declared report targets.
+    require(infer_flow(w)=='spec-implementation' and w['specification']['status']=='confirmed'
+            and not w['compilation'].get('allow_draft'),'confirmed implementation regression required')
+    for gate in ('process-closure','model-conformance'):
+        require(conformance_evidence_status(wpath,w,gate)['status']=='passed',
+                'regression requires fresh passed '+gate)
+    context=regression_context(wpath,w)
+    inputs=context['inputs']
+    model=work_test_model(wpath,w)
+    vectors=compiler.decimal_integer.loads(Path(inputs['vectors']['path']).read_bytes())
+    if not selection_verified:
+        require(vectors==compiler.selection_vectors(model),'regression vectors differ from canonical selection')
+    _,queue=cat_queue.load(inputs['queue']['path'])
+    compiler.validate_queue(queue,model,vectors,Path(inputs['model']['path']).read_bytes(),
+                            Path(inputs['vectors']['path']).read_bytes())
+    require(queue['items'] and all(x['status']=='done' for x in queue['items']),
+            'regression requires all Queue items done')
+    binding,renderer,_=compiler.resolve_test_renderer(inputs['binding']['path'],technologies=w['technologies'])
+    targets=regression_report_ids(model,vectors,binding,renderer)
+    require(check['runner']=='junit' and sorted(check.get('test_ids',[]))==sorted(targets),
+            'regression Check must name every canonical selected vector exactly once')
+    expected=compiler.render_selected_tests(model,vectors,binding,renderer).encode('utf-8')
+    test=Path(inputs['tests_output']['path'])
+    require(inputs['tests_output']['sha256']==sha(expected),
+            'regression generated test differs from canonical full selection')
+    cwd=resolve_dir(wpath,w,check['cwd'])
+    require(check['cwd'].startswith('@repo:') and under(test,cwd)
+            and sum((cwd/raw).resolve()==test for raw in check.get('input_paths',[]))==1,
+            'canonical regression test must be a declared input in the target repository')
+    return context
+
+
+def final_regression_evidence(wpath,w):
+    checks=[c for c in w['checks'] if c['stage']=='regression']
+    if not checks:
+        return {'status':'not-run','reason':'declare a full-selection regression Check'}
+    if len(checks)!=1:
+        return {'status':'blocked','reason':'one full-selection regression Check is required'}
+    check=checks[0]
+    state=check_evidence_status(wpath,w,check)
+    if state['status']!='passed':
+        return {**state,'check_id':check['id'],'reason':state.get('reason','full-selection regression has not run')}
+    try:
+        require(_pending_guard(wpath,w) is None,'finish pending Agent guard before final acceptance')
+        context=canonical_regression(wpath,w,check,selection_verified=True)
+        path=wpath.parent/'.cat-flow'/'evidence'/(check['id']+'.json')
+        receipt=read_json(path)
+        require(receipt.get('regression_context')==context,'regression receipt does not identify canonical selection')
+        return {'status':'passed','check_id':check['id'],
+                'reason':'all canonical vectors passed on current implementation',
+                'evidence':str(path)}
+    except (Blocked,ValueError,KeyError,OSError,TypeError) as exc:
+        return {'status':'blocked','check_id':check['id'],'reason':str(exc)}
+
+
 def command_work(wpath, w, key, execute=False):
     # Use the same Work identity as work_file(), including Windows path aliases.
     wpath = Path(wpath).resolve()
@@ -1710,9 +1885,16 @@ def command_work(wpath, w, key, execute=False):
         target=current_tdd_target(wpath,w)
         require(check['runner']=='junit' and check.get('test_ids')==[target],
                 'declared TDD check target differs from canonical Queue vector')
-    if check['stage'] in ('refactor-baseline', 'regression'):
+    tdd_regression=check['stage']=='regression' and infer_flow(w)=='spec-implementation'
+    if check['stage'] in ('refactor-baseline', 'regression') and not tdd_regression:
         require(infer_flow(w) == 'refactor',
                 'independent refactor checks require the refactor flow')
+    regression=None
+    if tdd_regression:
+        require(route(w,'regression')['status']=='ready','regression stage is not ready')
+        require(_pending_guard(wpath,w) is None,'finish pending Agent guard before regression')
+        regression=canonical_regression(wpath,w,check)
+        before_repo=_regression_execution_state(wpath,w,check,_implementation_repository_snapshot(wpath,w))
     cwd = resolve_dir(wpath, w, check['cwd'])
     require(cwd.is_dir(), f'command cwd unavailable: {cwd}')
     runtime = wpath.parent / '.cat-flow'
@@ -1816,6 +1998,19 @@ def command_work(wpath, w, key, execute=False):
                     'canonical TDD inputs changed during execution')
         except (Blocked,ValueError,KeyError,OSError,TypeError) as exc:
             outcome='blocked';reason=str(exc)
+    regression_repo_sha=None
+    if tdd_regression:
+        try:
+            after_repo=_implementation_repository_snapshot(wpath,w)
+            require(before_repo==_regression_execution_state(wpath,w,check,after_repo),
+                    'implementation repository changed during regression')
+            require(regression==regression_context(wpath,w),'canonical regression inputs changed during execution')
+            for gate in ('process-closure','model-conformance'):
+                require(conformance_evidence_status(wpath,w,gate)['status']=='passed',
+                        'predecessor Gate changed during regression: '+gate)
+            regression_repo_sha=sha(json_bytes(after_repo))
+        except (Blocked,ValueError,KeyError,OSError,TypeError) as exc:
+            outcome='blocked';reason=str(exc)
     evidence = {'schema': 'cat-flow-evidence/v1', 'work_id': w['id'],
                 'manifest_sha256': manifest_sha, 'check_id': key,
                 'stage': check['stage'], 'runner': check['runner'],
@@ -1827,6 +2022,8 @@ def command_work(wpath, w, key, execute=False):
                 'observed_targets': named, 'verdict': outcome, 'reason': reason,
                 'queue_context': queue_context, 'semantics_approved': False,
                 'test_technology':runner_observation}
+    if tdd_regression:
+        evidence.update(regression_context=regression,regression_repo_sha256=regression_repo_sha)
     evpath = runtime / 'evidence' / (key + '.json')
     evpath.parent.mkdir(parents=True, exist_ok=True)
     evpath.write_bytes(json_bytes(evidence))
@@ -1881,6 +2078,10 @@ def check_evidence_status(wpath,w,check):
                     stale_reason='JUnit passing receipt does not match named report'
         if not stale_reason and e.get('verdict')=='passed' and e.get('exit_code')!=0:
             stale_reason='passing receipt has nonzero exit'
+        if not stale_reason and check['stage']=='regression' and infer_flow(w)=='spec-implementation':
+            if (e.get('regression_context')!=regression_context(wpath,w)
+                    or e.get('regression_repo_sha256')!=_implementation_repository_fingerprint(wpath,w)):
+                stale_reason='canonical regression input or implementation repository changed after run'
     except (OSError,Blocked,ValueError,KeyError,TypeError,ET.ParseError) as exc:
         stale_reason=f'input check failed: {exc}'
     if stale_reason:
@@ -1928,6 +2129,15 @@ def status_work(wpath, w):
     required_gates = required_machine + required_external
     requires_spec = bool(required_machine) or flow == 'refactor'
     selected = [c for c in w['checks'] if c['stage'] in stages or c['stage']=='review']
+    conf=w.get('compilation') or {}
+    history_complete=False
+    if flow=='spec-implementation' and conf.get('queue') and conf.get('binding'):
+        try:
+            history_complete=_completed_tdd_queue(wpath,w)
+        except (Blocked,ValueError,KeyError,OSError,TypeError):
+            pass
+        if history_complete:
+            selected=[c for c in selected if c['stage'] not in ('red','green')]
     pending = _pending_guard(wpath,w)
     next_actions = []
     if requires_spec and spec['status'] != 'confirmed':
@@ -1972,7 +2182,7 @@ def status_work(wpath, w):
         if not check_ok(c):
             next_actions.append(f"{c['stage']}/{c['id']}: {evidence[c['id']]['status']}; {evidence[c['id']].get('reason', 'execute or review')}")
     missing_check = ('suite-run' if flow=='spec-test-sync' and not any(c['stage']=='suite-run' for c in selected)
-                     else 'regression' if flow=='refactor' and not any(c['stage']=='regression' for c in selected)
+                     else 'regression' if (flow=='refactor' or history_complete) and not any(c['stage']=='regression' for c in selected)
                      else None)
     if missing_check:
         next_actions.append('Declare the required '+missing_check+' Check')
@@ -2037,7 +2247,7 @@ def main(argv=None):
         if key == 'route':
             p.add_argument('--stage', choices=STAGES, required=True)
         if key == 'compile':
-            p.add_argument('--kind', choices=('model', 'vectors', 'queue', 'tests'), required=True)
+            p.add_argument('--kind', choices=('model', 'vectors', 'queue', 'tests','regression'), required=True)
             p.add_argument('--check', action='store_true')
         if key == 'obligations':
             p.add_argument('--check', action='store_true')

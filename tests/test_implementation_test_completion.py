@@ -29,7 +29,7 @@ class ImplementationTestCompletion(unittest.TestCase):
             skeleton['items'].append({'id':category,'category':category,'source_ref':'fixture#'+category,'method':'model-conformance','status':'passed','evidence':'fixture','limitation':'isolated non-test obligations'})
         (root/'Obligations.json').write_bytes(json_bytes(skeleton))
         (root/'Binding.json').write_bytes(json_bytes({'schema':compiler.D,'process':model['process'],'driver':'./driver'}))
-        w={'id':'demo.work','scope':{'process_ids':['demo.process']},'technologies':['Vitest'], 'repositories':[], 'compilation':{'process':p.name,'pi':pi.name,'tce':tce.name,'model':model_path.name,'vectors':'Vectors.json','queue':'Queue.json','binding':'Binding.json','obligations':'Obligations.json','allow_partial':True,'allow_draft':False}}
+        w={'id':'demo.work','scope':{'process_ids':['demo.process']},'technologies':['Vitest'], 'repositories':[], 'checks':[], 'flow':'spec-implementation','mode':'implementation','specification':{'status':'confirmed','decision_ref':'https://example.org/decision'}, 'compilation':{'process':p.name,'pi':pi.name,'tce':tce.name,'model':model_path.name,'vectors':'Vectors.json','queue':'Queue.json','binding':'Binding.json','obligations':'Obligations.json','allow_partial':True,'allow_draft':False}}
         wp=root/'Work.json';wp.write_bytes(json_bytes(w))
         return wp,w,model,vectors
 
@@ -48,6 +48,28 @@ class ImplementationTestCompletion(unittest.TestCase):
             report=reports/f'green-{i}.xml';report.write_text('<testsuite><testcase name="'+target.replace('>','&gt;')+'"/></testsuite>',encoding='utf-8')
             ep.write_bytes(json_bytes({'schema':'cat-flow-evidence/v1','work_id':'demo.work','stage':'green','verdict':'passed','check_id':f'green-{i}','runner':'junit','exit_code':0,'observed_targets':{target:'passed'},'junit_sha256':sha(report.read_bytes()),'input_sha256':{'current.test.ts':identity['test_sha256']},'queue_context':{'current_item_id':current['id'],'sha256':sha(qpath.read_bytes()),'generated_test':{'input':'current.test.ts','binding_sha256':identity['binding_sha256']}}}))
             cat_queue.done_from_green(qpath,ep,expected_work_id='demo.work',allowed_evidence_root=evidence_dir)
+
+    def regression(self,wp,w):
+        # Synthetic named-report transport for these isolated Gate aggregation
+        # tests. Actual generated-code execution is covered by the real Vitest
+        # and JUnit final-regression integration contrasts.
+        repo=wp.parent/'app';repo.mkdir()
+        w['repositories']=[{'name':'app','path':str(repo),'allowed_paths':['current.test.ts'],'test_paths':['current.test.ts']}]
+        w['compilation']['tests_output']='@repo:app/current.test.ts'
+        generated=cat_flow.compile_work(wp,w,'regression',False)
+        self.assertEqual(generated['status'],'passed',generated)
+        targets=generated['test_ids']
+        import xml.etree.ElementTree as ET
+        suite=ET.Element('testsuite')
+        for target in targets: ET.SubElement(suite,'testcase',name=target)
+        xml=ET.tostring(suite,encoding='unicode')
+        w['checks']=[{'id':'regression','stage':'regression','runner':'junit','cwd':'@repo:app',
+                      'argv':[sys.executable,'-c','from pathlib import Path; import sys; Path(sys.argv[1]).write_text(sys.argv[2],encoding="utf-8")','{report}',xml],
+                      'input_paths':['current.test.ts'],'test_ids':targets}]
+        wp.write_bytes(json_bytes(w))
+        with patch.object(cat_flow,'conformance_evidence_status',return_value={'status':'passed','evidence':'fixture'}):
+            receipt=cat_flow.command_work(wp,w,'regression',True)
+        self.assertEqual(receipt['verdict'],'passed',receipt)
 
     def gate(self,wp,w):
         # Isolate the actual test completion/receipt checks from unrelated
@@ -109,6 +131,11 @@ class ImplementationTestCompletion(unittest.TestCase):
             self.assertEqual(cat_flow.current_tdd_target(wp,w),
                              m['process']+' CAT symbolic contract > '+v['cases'][0]['id'])
             self.queue(wp,m,v,len(v['cases']))
+            missing=self.gate(wp,w)
+            self.assertEqual(missing['status'],'inconclusive',missing)
+            self.assertEqual(missing['tce_test_evidence']['history_status'],'passed')
+            self.assertEqual(missing['tce_test_evidence']['regression']['status'],'not-run')
+            self.regression(wp,w)
             result=self.gate(wp,w)
             self.assertEqual(result['status'],'passed',result)
             mp=wp.parent/'Model.md'
@@ -118,6 +145,7 @@ class ImplementationTestCompletion(unittest.TestCase):
     def test_complete_canonical_selection_has_its_own_verdict(self):
         with tempfile.TemporaryDirectory() as td:
             wp,w,m,v=self.prepare(Path(td));self.queue(wp,m,v,len(v['cases']))
+            self.regression(wp,w)
             result=self.gate(wp,w)
             self.assertEqual(result['status'],'passed',result)
             self.assertEqual(result['tce_test_evidence']['status'],'passed')

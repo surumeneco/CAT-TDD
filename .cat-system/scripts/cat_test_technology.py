@@ -190,7 +190,7 @@ def independent_browser_observation(wpath,work,check):
     return actual
 
 
-def inspect(wpath, work, cwd, model, vectors, queue, binding, test_path, *, required=None):
+def inspect(wpath, work, cwd, model, vectors, queue, binding, test_path, *, required=None, regression_check=None):
     """Caller must first verify current Queue receipts with cat_queue_evidence."""
     results=[]
     observations=[]
@@ -203,19 +203,27 @@ def inspect(wpath, work, cwd, model, vectors, queue, binding, test_path, *, requ
         require(queue and queue.get('items') and all(x['status']=='done' for x in queue['items']), 'test technology requires all Queue items complete')
         require(len({x['evidence_ref'] for x in queue['items']})==len(queue['items']), 'test technology receipt reused')
         selected_binding, renderer, _ = compiler.resolve_test_renderer(binding, framework='vitest', technologies=work['technologies'])
-        for item in queue['items']:
-            path=Path(item['evidence_ref'])
-            check=checks.get(read_json(path).get('check_id'))
-            require(check and check['stage']=='green','missing Green check declaration')
+        if regression_check is not None:
+            require(regression_check['stage']=='regression','invalid regression technology check')
+            path=wpath.parent/'.cat-flow'/'evidence'/(regression_check['id']+'.json')
+            targets=renderer.selected_report_ids(model,selected_binding,[v['id'] for v in vectors['cases']])
+            executions=[(path,regression_check,vectors,targets)]
+        else:
+            executions=[]
+            for item in queue['items']:
+                path=Path(item['evidence_ref'])
+                check=checks.get(read_json(path).get('check_id'))
+                require(check and check['stage']=='green','missing Green check declaration')
+                chosen=[x for x in vectors['cases'] if x['id']==item['vector_ref']]
+                require(len(chosen)==1,'test technology vector missing')
+                targets=[renderer.suite_report_id(model,selected_binding,item['vector_ref'])]
+                executions.append((path,check,{**vectors,'cases':chosen},targets))
+        for path,check,subset,targets in executions:
             declared=next((r for r in work['repositories'] if check.get('cwd')=='@repo:'+r['name']),None)
             require(declared is not None and (wpath.parent/Path(declared['path'])).resolve()==cwd,
-                    'Green check repository differs from generated test repository')
-            chosen=[x for x in vectors['cases'] if x['id']==item['vector_ref']]
-            require(len(chosen)==1,'test technology vector missing')
-            subset={**vectors,'cases':chosen}
+                    'test check repository differs from generated test repository')
             text=compiler.render_selected_tests(model,subset,selected_binding,renderer)
-            expected=renderer.suite_report_id(model,selected_binding,item['vector_ref'])
-            require(check['test_ids']==[expected],'generated test technology target differs')
+            require(sorted(check['test_ids'])==sorted(targets),'generated test technology target differs')
             kind,raw=command_kind(check['argv'])
             require(kind=='vitest' and (cwd/raw).resolve()==test_path,'Green command does not execute current generated test')
             inputs={(cwd/p).resolve() for p in check.get('input_paths',[])}

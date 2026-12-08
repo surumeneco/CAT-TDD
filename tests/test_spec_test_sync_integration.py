@@ -379,6 +379,215 @@ public class SyncDriver {
             self.assertEqual(sum(map(len,verified.values())),len(vectors['cases']))
             self.assertTrue(all(item['status']=='done' for item in cat_queue.load(q)[1]['items']))
 
+    def test_confirmed_process_tdd_final_regression_real_vitest(self):
+        self.assert_final_regression('vitest')
+
+    def test_same_confirmed_source_tdd_final_regression_real_junit(self):
+        self.assert_final_regression('junit')
+
+    def assert_final_regression(self,framework):
+        # This is a synthetic Confirmed source and a real application subject.
+        # The thin Driver only delegates; the oracle remains in generated code.
+        with tempfile.TemporaryDirectory() as directory:
+            base=Path(directory).resolve();root=base/'app';root.mkdir()
+            other=base/'other';other.mkdir();dependency=other/'subject.txt'
+            dependency.write_text('dependency',encoding='utf-8')
+            real=real_runner_fixture(root,framework)
+            if not real:
+                self.skipTest('requires the installed real runner fixture')
+            argv,driver,_,_=real
+            (root/'src').mkdir()
+            if framework=='vitest':
+                generated='tests/generated/current.test.ts'
+                production=root/'src/subject.ts'
+                correct="""export class Subject {
+  constructor(private ready: boolean) {}
+  submit(enabled: boolean) { if (enabled) this.ready=true; return enabled; }
+  observe() { return this.ready; }
+}
+"""
+                needle='return enabled;'
+                driver.write_text("""import {Subject} from '../../src/subject';
+export function createDriver() {
+  let subject: Subject;
+  return {
+    async prepare(before: Record<string, unknown>) { subject = new Subject(before['state.ready'] as boolean); },
+    async trigger(_id: string, input: Record<string, unknown>) { return {'output.accepted': subject.submit(input['input.enabled'] as boolean)}; },
+    async observeState() { return {'state.ready': subject.observe()}; },
+  };
+}
+""",encoding='utf-8')
+                binding={'schema':compiler.D,'process':'demo.process','driver':'./driver'}
+                # Exercise the existing bounded Vitest execution inspector too.
+                argv=['node','node_modules/vitest/vitest.mjs','run',generated,'--reporter=junit','--outputFile={report}']
+                runner_inputs=[]
+            else:
+                generated='tests/generated/Current.java'
+                production=root/'src/Subject.java'
+                correct="""package cat.generated;
+public class Subject {
+  private boolean ready;
+  public Subject(boolean ready) { this.ready=ready; }
+  public boolean submit(boolean enabled) { if (enabled) ready=true; return enabled; }
+  public boolean observe() { return ready; }
+}
+"""
+                needle='return enabled;'
+                driver.write_text("""package cat.generated;
+import java.util.*;
+public class SyncDriver {
+  private Subject subject;
+  public void prepare(Map<String,Object> before,Map<String,Object> input) { subject=new Subject((Boolean)before.get("state.ready")); }
+  public Map<String,Object> trigger(String id,Map<String,Object> input) { return Map.of("output.accepted",subject.submit((Boolean)input.get("input.enabled"))); }
+  public Map<String,Object> observeState() { return Map.of("state.ready",subject.observe()); }
+}
+""",encoding='utf-8')
+                binding={'schema':'cat-junit-driver-binding/v1','process':'demo.process',
+                         'test_package':'cat.generated','test_class':'CurrentTest','driver_class':'cat.generated.SyncDriver'}
+                runner=root/'run_junit_fixture.py'
+                old="sources = sorted((root/'tests/generated').glob('*.java'))"
+                self.assertEqual(runner.read_text(encoding='utf-8').count(old),1)
+                runner.write_text(runner.read_text(encoding='utf-8').replace(old,old+" + sorted((root/'src').glob('*.java'))"),encoding='utf-8')
+                runner_inputs=[runner.name]
+            production.write_text(correct.replace(needle,'return false;'),encoding='utf-8')
+            process,pi,tce=write_v2(root,False)
+            for source in (process,pi,tce):
+                source.write_text(source.read_text(encoding='utf-8').replace('status: draft','status: confirmed').replace(
+                    "decision_ref: ''",'decision_ref: https://example.org/synthetic-test-only'),encoding='utf-8')
+            bp=root/'binding.json';bp.write_bytes(cat_flow.json_bytes(binding))
+            wp=root/'Work.json'
+            work={'schema':'cat-work/v1','id':'demo.regression','entry':'confirmed-spec','mode':'implementation',
+                  'flow':'spec-implementation','work_kind':'implementation','issue_ref':'issue:synthetic-test-only',
+                  'project_entry_ref':'https://example.org/fixture','normative':[{'uri':'https://example.org/synthetic-test-only'}],
+                  'evidence':[{'uri':'https://example.org/fixture'}],
+                  'specification':{'status':'confirmed','decision_ref':'https://example.org/synthetic-test-only','artifact_refs':[]},
+                  'scope':{'process_ids':['demo.process'],'changed_ids':[],'preserved_ids':[]},
+                  'technologies':['Vitest' if framework=='vitest' else 'JUnit'],
+                  'repositories':[{'name':'app','path':str(root),'allowed_paths':['src/**','tests/**','Queue.json','.cat-flow/*'],
+                                   'production_paths':['src/**'],'test_paths':['tests/**']},
+                                  {'name':'other','path':str(other),'allowed_paths':['subject.txt'],'production_paths':['subject.txt']}],
+                  'checks':[],'gates':[],
+                  'compilation':{'schema':'cat-compile/v2','process':process.name,'pi':pi.name,'tce':tce.name,
+                                 'model':'Model.json','vectors':'Vectors.json','queue':'Queue.json','binding':bp.name,
+                                 'tests_output':generated,'obligations':'Obligations.json','allow_draft':False}}
+            wp.write_bytes(cat_flow.json_bytes(work))
+            def gate(kind):
+                return cat_flow.record_conformance_evidence(wp,work,kind,cat_flow.conformance_work(wp,work,kind))
+            for phase in ('process-closure','model','model-conformance','vectors','queue','obligations'):
+                result=(gate(phase) if phase in ('process-closure','model-conformance') else
+                        cat_flow.obligations_work(wp,work) if phase=='obligations' else
+                        cat_flow.compile_work(wp,work,phase,False))
+                self.assertEqual(result['status'],'passed',result)
+            model=compiler.decimal_integer.loads((root/'Model.json').read_bytes())
+            vectors=compiler.decimal_integer.loads((root/'Vectors.json').read_bytes())
+            self.assertEqual(len(vectors['cases']),2)
+            self.assertEqual([c['input']['input.enabled'] for c in vectors['cases']],[True,False])
+            _,renderer,_=compiler.resolve_test_renderer(bp,technologies=work['technologies'])
+            inputs=[generated,bp.name,driver.relative_to(root).as_posix(),production.relative_to(root).as_posix(),*runner_inputs]
+            def check(key,stage,ids):
+                return {'id':key,'stage':stage,'runner':'junit','cwd':'@repo:app','argv':argv,'test_ids':ids,
+                        'input_paths':inputs,'timeout_seconds':120}
+            for index,vector in enumerate(vectors['cases']):
+                for stage in ('red','green'):
+                    work['checks'].append(check(f'{stage}-{index}',stage,[renderer.suite_report_id(model,binding,vector['id'])]))
+            targets=renderer.selected_report_ids(model,binding,[v['id'] for v in vectors['cases']])
+            regression=check('final-regression','regression',targets)
+            work['checks'].append(regression)
+            wp.write_bytes(cat_flow.json_bytes(work));self.assertEqual(cat_flow.validate(work),[])
+            for repo in (root,other):
+                for command in (('init','-q'),('config','user.name','CAT test'),('config','user.email','cat@example.invalid'),('add','.'),('commit','-qm','fixture')):
+                    subprocess.run(['git','-C',str(repo),*command],check=True,capture_output=True)
+            q=root/'Queue.json'
+            for index,vector in enumerate(vectors['cases']):
+                result=cat_flow.compile_work(wp,work,'tests',False)
+                self.assertEqual(result['status'],'passed',result)
+                if index==0:
+                    current=(root/generated).read_bytes()
+                    self.assertEqual(cat_flow.compile_work(wp,work,'regression',False)['status'],'blocked')
+                    self.assertEqual((root/generated).read_bytes(),current)
+                    with self.assertRaisesRegex((cat_flow.Blocked,compiler.Blocked),'Queue items done'):
+                        cat_flow.command_work(wp,work,'final-regression',True)
+                red=cat_flow.command_work(wp,work,f'red-{index}',True)
+                self.assertEqual(list(red['observed_targets'].values()),['failed'],red)
+                self.assertEqual(red['verdict'],'inconclusive',red)
+                handoff=cat_flow.handoff_work(wp,work,'implementation')
+                self.assertEqual(handoff['guard']['status'],'passed',handoff)
+                production.write_text(correct.replace(needle,'return '+('true' if index==0 else 'false')+';'),encoding='utf-8')
+                self.assertEqual(cat_flow.guard_work(wp,work,'implementation','finish')['status'],'passed')
+                green=cat_flow.command_work(wp,work,f'green-{index}',True)
+                self.assertEqual(green['verdict'],'passed',green)
+                moved=cat_flow.queue_state_work(wp,work,green['evidence'])
+                self.assertEqual(moved['next_stage'],'tests' if index==0 else 'regression')
+            history={p:p.read_bytes() for p in [q,*sorted((root/'.cat-flow/evidence').glob('green-*.json')),
+                                                *sorted((root/'.cat-flow/reports').glob('green-*.xml'))]}
+            missing=gate('implementation-conformance')
+            self.assertEqual(missing['tce_test_evidence']['history_status'],'passed',missing)
+            self.assertEqual(missing['tce_test_evidence']['regression']['status'],'not-run',missing)
+            self.assertEqual(missing['tce_test_evidence']['status'],'inconclusive',missing)
+            out=cat_flow.compile_work(wp,work,'regression',False)
+            self.assertEqual(out['status'],'passed',out);self.assertEqual(out['test_ids'],targets)
+            canonical=(root/generated).read_bytes()
+            regression['test_ids']=targets[:1]
+            with self.assertRaisesRegex(cat_flow.Blocked,'every canonical selected vector'):
+                cat_flow.command_work(wp,work,'final-regression',True)
+            regression['test_ids']=targets
+            (root/generated).write_bytes(canonical+b' ')
+            with self.assertRaisesRegex(cat_flow.Blocked,'differs from canonical full selection'):
+                cat_flow.command_work(wp,work,'final-regression',True)
+            (root/generated).write_bytes(canonical)
+            bad=cat_flow.command_work(wp,work,'final-regression',True)
+            self.assertEqual(bad['verdict'],'blocked',bad)
+            self.assertEqual(bad['observed_targets'],{targets[0]:'failed',targets[1]:'passed'},bad)
+            failed=gate('implementation-conformance')
+            self.assertEqual(failed['tce_test_evidence']['status'],'blocked',failed)
+            self.assertEqual(failed['tce_test_evidence']['history_status'],'passed',failed)
+            self.assertEqual(failed['status'],'blocked',failed)
+            # Repair the actual selected-vector failure with the existing
+            # production-only Agent guard. The completed Queue is not reset.
+            self.assertEqual(cat_flow.route(work,'regression')['on_result']['failed'],'implementation')
+            handoff=cat_flow.handoff_work(wp,work,'implementation')
+            self.assertIsNone(handoff['current_queue_item'])
+            self.assertEqual(handoff['guard']['regression_baseline']['failed_test_ids'],[targets[0]])
+            self.assertEqual(handoff['stale_inputs'],[])
+            with self.assertRaisesRegex(cat_flow.Blocked,'finish pending Agent guard'):
+                cat_flow.command_work(wp,work,'final-regression',True)
+            production.write_text(correct,encoding='utf-8')
+            finished=cat_flow.guard_work(wp,work,'implementation','finish')
+            self.assertEqual(finished['status'],'passed',finished)
+            self.assertEqual(finished['next_stage'],'regression')
+            self.assertEqual(cat_flow.check_evidence_status(wp,work,regression)['status'],'stale')
+            with self.assertRaisesRegex(cat_flow.Blocked,'current observed regression failure required'):
+                cat_flow.handoff_work(wp,work,'implementation')
+            good=cat_flow.command_work(wp,work,'final-regression',True)
+            self.assertEqual(good['verdict'],'passed',good)
+            self.assertEqual(good['observed_targets'],{t:'passed' for t in targets},good)
+            result=gate('implementation-conformance')
+            self.assertEqual(result['tce_test_evidence']['status'],'passed',result)
+            self.assertEqual(result['tce_test_evidence']['verified'],2,result)
+            self.assertEqual(result['status'],'inconclusive',result)  # no semantic boundary inspector
+            if framework=='vitest':
+                tech=next(x for x in result['technology_results'] if x['technology']=='Vitest')
+                self.assertEqual(tech['status'],'passed',tech)
+            self.assertEqual(history,{p:p.read_bytes() for p in history})
+            status=cat_flow.status_work(wp,work)
+            self.assertEqual(status['applicable_checks'],['final-regression'])
+            self.assertEqual(cat_flow.check_evidence_status(wp,work,regression)['status'],'passed')
+            # The regression must be fresh across declared repositories, even
+            # when the test command runs in only one repository.
+            dependency.write_text('modified',encoding='utf-8')
+            self.assertEqual(cat_flow.check_evidence_status(wp,work,regression)['status'],'stale')
+            self.assertEqual(gate('implementation-conformance')['tce_test_evidence']['status'],'inconclusive')
+            dependency.write_text('dependency',encoding='utf-8')
+            self.assertEqual(cat_flow.check_evidence_status(wp,work,regression)['status'],'passed')
+            result=gate('implementation-conformance')
+            receipt=root/'.cat-flow/evidence/final-regression.json'
+            report=root/'.cat-flow/reports/final-regression.xml'
+            for path in (receipt,report):
+                original=path.read_bytes();path.write_bytes(original+b' ')
+                self.assertEqual(cat_flow.conformance_evidence_status(wp,work,'implementation-conformance')['status'],'stale')
+                path.write_bytes(original)
+            self.assertEqual(history,{p:p.read_bytes() for p in history})
+
     def assert_suite(self, framework):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
