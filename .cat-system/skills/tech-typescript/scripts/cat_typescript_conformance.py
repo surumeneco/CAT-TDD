@@ -293,6 +293,26 @@ def primitive_capability_analysis(repo, binding, sources, entrypoints, process):
     return report
 
 
+def compiler_source_analysis(repo, sources, *, discovery_only=False):
+    """Run the existing installed TypeScript compiler; candidates never pass a CAT obligation."""
+    checker = Path(__file__).resolve().with_name('cat_typed_data_capabilities.mjs')
+    argv = ['node', str(checker), str(repo), *(['--discover'] if discovery_only else []), *map(str, sources)]
+    result = subprocess.run(argv, cwd=repo, capture_output=True, encoding='utf-8', timeout=45, check=False)
+    payload = json.loads(result.stdout)
+    discovery = payload.get('source_discovery')
+    if discovery is not None:
+        hashes = discovery.get('source_sha256', {})
+        actual = {p.relative_to(repo).as_posix() for p in sources}
+        if (discovery.get('status') != 'candidate'
+                or set(discovery.get('source_files', [])) != actual
+                or not actual.issubset(hashes)
+                or any(not (repo / name).resolve().is_relative_to(repo)
+                       or hashlib.sha256((repo / name).read_bytes()).hexdigest() != value
+                       for name,value in hashes.items())):
+            raise UnsupportedPureSource('TypeScript discovery source evidence missing or changed')
+    return result.returncode, payload
+
+
 def typed_data_capability_analysis(repo, binding, sources, entrypoints, process):
     report = {'contract': TYPED_DATA_CONTRACT, 'status': 'inconclusive',
               'scope': 'typed data arguments and standard intrinsics; excludes callers and build transforms'}
@@ -303,11 +323,10 @@ def typed_data_capability_analysis(repo, binding, sources, entrypoints, process)
         actual = {p.relative_to(repo).as_posix() for p in sources}
         if len(paths) != len(set(paths)) or set(paths) != actual or {Path(p).as_posix() for p in entrypoints} != actual:
             raise UnsupportedPureSource('requires exact source files equal to public entrypoints')
-        checker = Path(__file__).resolve().with_name('cat_typed_data_capabilities.mjs')
-        result = subprocess.run(['node', str(checker), str(repo), *map(str, sources)],
-                                cwd=repo, capture_output=True, encoding="utf-8", timeout=45, check=False)
-        payload = json.loads(result.stdout)
-        if result.returncode != 0 or payload.get('status') != 'passed':
+        code, payload = compiler_source_analysis(repo, sources)
+        if payload.get('source_discovery') is not None:
+            report['source_discovery'] = payload['source_discovery']
+        if code != 0 or payload.get('status') != 'passed':
             raise UnsupportedPureSource(payload.get('reason', 'typed data inspector did not pass'))
         hashes = payload.get('source_sha256', {})
         analyzed = set(payload.get('analyzed_source_files', []))
@@ -420,6 +439,22 @@ def inspect(repo, binding_path, process_path, pi_path, pi_extras=()):
         else:
             analysis = {'contract': binding['capability_analysis'], 'status': 'inconclusive',
                         'reason': 'invalid semantic mapping declaration'}
+    # Selected TypeScript Inspector only. Do not impose an installed compiler,
+    # npm lock or new binding on other flows or technologies. For existing
+    # npm-backed TS projects, reuse the same compiler for general candidates
+    # even when the narrow pure-function proof is not selected/applicable.
+    discovery = (analysis or {}).pop('source_discovery', None)
+    if (discovery is None and not violations
+            and (binding.get('capability_analysis') != TYPED_DATA_CONTRACT
+                 or (process.get('observations') or process.get('actions') or binding.get('capabilities')))
+            and (repo/'node_modules/typescript/package.json').is_file()
+            and (repo/'package-lock.json').is_file()):
+        try:
+            _, payload = compiler_source_analysis(repo, sources, discovery_only=True)
+            discovery = payload.get('source_discovery') or {
+                'status':'inconclusive','reason':payload.get('reason','source discovery unavailable')}
+        except (UnsupportedPureSource,OSError,ValueError,KeyError,TypeError,subprocess.SubprocessError) as exc:
+            discovery = {'status':'inconclusive','reason':str(exc)}
     covered = set()
     if not violations and analysis and analysis['status'] == 'passed':
         covered.add('capability.closed-set')
@@ -439,6 +474,7 @@ def inspect(repo, binding_path, process_path, pi_path, pi_extras=()):
         'public_exports': sorted(observed_exports),
         'covered_obligation_ids': sorted(covered),
         **({'capability_analysis': analysis} if analysis is not None else {}),
+        **({'source_discovery': discovery} if discovery is not None else {}),
     }
 
 

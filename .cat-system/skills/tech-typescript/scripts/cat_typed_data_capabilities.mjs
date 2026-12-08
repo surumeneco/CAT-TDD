@@ -10,7 +10,9 @@ const digest = name => crypto.createHash('sha256').update(fs.readFileSync(name))
 const read = name => JSON.parse(fs.readFileSync(name, 'utf8'));
 const inside = (root, name) => { const p = path.relative(root, name); return p !== '..' && !p.startsWith('..'+path.sep) && !path.isAbsolute(p); };
 const repo = fs.realpathSync(process.argv[2]);
-const files = process.argv.slice(3).map(p => fs.realpathSync(p));
+const discoveryOnly = process.argv[3] === '--discover';
+const files = process.argv.slice(discoveryOnly ? 4 : 3).map(p => fs.realpathSync(p));
+let source_discovery;
 const scope = 'typed data arguments and unmodified standard intrinsics; explicit locale for collation; excludes callers, accessor/proxy behavior, loader and build transforms';
 try {
   requireThat(files.length && files.every(p => inside(repo,p) && p.endsWith('.ts')), 'exact TypeScript source files required');
@@ -30,6 +32,122 @@ try {
   requireThat(sources.every(Boolean), 'source not loaded');
   const diagnostics = ts.getPreEmitDiagnostics(program).filter(d => d.category === ts.DiagnosticCategory.Error);
   requireThat(!diagnostics.length, diagnostics.length ? ts.flattenDiagnosticMessageText(diagnostics[0].messageText,' ') : 'compiler diagnostics');
+  // Non-normative source evidence from the same compiler. Keep this separate
+  // from the stricter closed-set proof below, including when that proof fails.
+  // Resolved call signatures and language exports are not semantic PI IDs.
+  const relative = name => path.relative(repo,name).split(path.sep).join('/');
+  const localSource = sf => inside(repo,sf.fileName) &&
+      !relative(sf.fileName).split('/').includes('node_modules') &&
+      !program.isSourceFileDefaultLibrary(sf);
+  const location = node => {
+    const sf=node.getSourceFile(), at=sf.getLineAndCharacterOfPosition(node.getStart(sf));
+    return {path:program.isSourceFileDefaultLibrary(sf) ? 'typescript/lib/'+path.basename(sf.fileName)
+                    : inside(repo,sf.fileName) ? relative(sf.fileName) : sf.fileName,
+            line:at.line+1,column:at.character+1};
+  };
+  const key = n => {const l=location(n);return l.path+':'+l.line+':'+l.column;};
+  const alias = s => s && (s.flags & ts.SymbolFlags.Alias) ? checker.getAliasedSymbol(s) : s;
+  const symbolAt = n => alias(checker.getSymbolAtLocation(n));
+  const lib = s => !!s?.declarations?.length &&
+    s.declarations.every(d=>program.isSourceFileDefaultLibrary(d.getSourceFile()));
+  const typeText = (t,n) => checker.typeToString(t,n,ts.TypeFormatFlags.NoTruncation);
+  const selected = new Set(sources);
+  const hashes = {};
+  for(const sf of program.getSourceFiles()){
+    if(localSource(sf)) hashes[relative(sf.fileName)] = digest(sf.fileName);
+  }
+  const exports=[], calls=[], edges=new Map();
+  function addEdge(from,to){
+    if(!edges.has(from)) edges.set(from,new Set());
+    edges.get(from).add(to);
+  }
+  function declaredBody(s){
+    const bodies=(s?.declarations??[]).filter(d=>ts.isFunctionDeclaration(d)&&d.body);
+    return bodies.length===1 ? bodies[0] : undefined;
+  }
+  // Checker export inventory includes aliases and re-exports, excludes type-only
+  // symbols, and keeps signatures as facts about TypeScript, not CAT types.
+  for(const sf of sources){
+    const mod=checker.getSymbolAtLocation(sf);
+    if(mod) for(const exp of checker.getExportsOfModule(mod)){
+      const target=alias(exp);
+      if(!target || !(target.flags & ts.SymbolFlags.Value) || checker.getTypeOnlyAliasDeclaration(exp)) continue;
+      const decl=target.valueDeclaration??target.declarations?.[0];
+      if(!decl) continue;
+      const value=checker.getTypeOfSymbolAtLocation(target,decl);
+      const signatures=value.getCallSignatures().map(sig=>({
+        parameters:sig.getParameters().map(p=>({
+          name:p.getName(),type:typeText(checker.getTypeOfSymbolAtLocation(p,p.valueDeclaration??decl),decl),
+          optional:!!(p.flags&ts.SymbolFlags.Optional)})),
+        returns:typeText(checker.getReturnTypeOfSignature(sig),decl)
+      }));
+      const body=declaredBody(target);
+      exports.push({module:relative(sf.fileName),symbol:exp.getName(),declaration:location(decl),
+        type:typeText(value,decl),signatures,
+        ...(body&&selected.has(body.getSourceFile())?{function_id:key(body)}:{})});
+    }
+  }
+  function visit(n,caller){
+    // Do not treat lexical nesting as a call edge. A nested function/callback
+    // may not execute; it has its own identity until resolved by a call.
+    if(ts.isFunctionLike(n)&&n.body) caller=key(n);
+    if(ts.isCallExpression(n)||ts.isNewExpression(n)){
+      const expr=n.expression;
+      const sig=checker.getResolvedSignature(n), decl=sig?.getDeclaration();
+      const callee=symbolAt(ts.isPropertyAccessExpression(expr)?expr.name:expr);
+      const body=declaredBody(callee);
+      const direct=ts.isIdentifier(expr)&&body&&selected.has(body.getSourceFile());
+      const call={site:location(n),caller,callee:callee?.getName()??null,
+        origin:decl?(program.isSourceFileDefaultLibrary(decl.getSourceFile())?'standard-library':
+          localSource(decl.getSourceFile())?'project-source':'dependency'):'unresolved',
+        declaration:decl?location(decl):null,
+        result_usage:ts.isExpressionStatement(n.parent)?'discarded-expression':'expression',
+        resolution:direct?'direct-local-function':decl?'signature-only':'unresolved'};
+      if(direct){call.target_function=key(body);addEdge(caller,call.target_function);}
+      // Identify real standard declarations, never lexical spelling alone.
+      // These are potential observations/effects, not a proof that a given
+      // branch executes, that the value influences behavior or that PI matches.
+      if(ts.isPropertyAccessExpression(expr)&&lib(callee)&&lib(symbolAt(expr.expression))){
+        const base=symbolAt(expr.expression)?.getName(), member=callee?.getName();
+        if(base==='Date'&&member==='now') call.capability_candidate='clock';
+        if(base==='Math'&&member==='random') call.capability_candidate='random';
+      }
+      if(ts.isNewExpression(n)&&lib(callee)&&callee?.getName()==='Date'&&
+         (n.arguments?.length??0)===0) call.capability_candidate='clock';
+      if(ts.isCallExpression(n)&&lib(callee)&&callee?.getName()==='fetch') call.capability_candidate='network';
+      if(ts.isCallExpression(n)&&lib(callee)&&callee?.getName()==='Date') call.capability_candidate='clock';
+      calls.push(call);
+    }
+    ts.forEachChild(n,child=>visit(child,caller));
+  }
+  for(const sf of sources) visit(sf,'module:'+relative(sf.fileName));
+  // A static direct-call path is not a dynamic reachability/feasibility proof.
+  // Keep separate roots for each export and module initialization.
+  const roots=[...exports.filter(e=>e.function_id).map(e=>({id:e.function_id,root:e.module+'#'+e.symbol})),
+               ...sources.map(sf=>({id:'module:'+relative(sf.fileName),root:'module:'+relative(sf.fileName)}))];
+  const reach=new Map();
+  for(const {id,root} of roots){
+    const seen=new Set(), pending=[id];
+    while(pending.length){
+      const item=pending.pop();
+      if(seen.has(item)) continue;
+      seen.add(item);
+      if(!reach.has(item)) reach.set(item,[]);
+      reach.get(item).push(root);
+      for(const target of edges.get(item)??[]) pending.push(target);
+    }
+  }
+  for(const call of calls) call.direct_path_roots=reach.get(call.caller)??[];
+  source_discovery={status:'candidate',scope:'compiler-resolved exports and calls in explicit source files; direct function paths only',
+    source_files:files.map(relative),source_sha256:hashes,exports,calls,
+    compiler:{version:ts.version,sha256:digest(compiler)},
+    limitations:['language exports are not semantic Interfaces','signature resolution is not dynamic dispatch proof',
+      'direct paths do not prove feasible execution or dataflow relevance','unresolved and indirect paths are not covered',
+      'type strings are not CAT state-space conformance','no closure or individual obligation coverage']};
+  if(discoveryOnly){
+    console.log(JSON.stringify({status:'candidate',source_discovery}));
+    process.exit(0);
+  }
   const funcs = new Map(), publicNames = new Set(), graph = new Map();
   const typeFiles = new Set(program.getSourceFiles().filter(f=>!program.isSourceFileDefaultLibrary(f)).map(f=>{const file=fs.realpathSync(f.fileName); requireThat(inside(repo,file) && !file.includes(path.sep+'node_modules'+path.sep), 'nonlocal data type dependency'); requireThat(!/@ts-(?:nocheck|ignore|expect-error)\b/.test(f.text),'typecheck suppression in dependency'); return file;}));
   const symbol = node => checker.getSymbolAtLocation(node);
@@ -65,12 +183,15 @@ try {
         requireThat(statement.importClause?.isTypeOnly && ts.isStringLiteral(statement.moduleSpecifier) && statement.moduleSpecifier.text.startsWith('.'), 'runtime or external import unsupported');
         continue;
       }
-      // Only actual exported function implementations: no module initialization.
+      // The same proof works for local helpers: they need not be exported.
+      // Still exclude runtime initialization and unsupported declarations.
+      const mods=modifiers(statement), exported=mods.length===1&&mods[0]===ts.SyntaxKind.ExportKeyword;
       requireThat(ts.isFunctionDeclaration(statement)&&statement.name&&statement.body&&!statement.asteriskToken&&
-        modifiers(statement).length===1&&modifiers(statement)[0]===ts.SyntaxKind.ExportKeyword,'unsupported top-level declaration');
+        (mods.length===0||exported),'unsupported top-level declaration');
       const id=symbol(statement.name), name=statement.name.text;
-      requireThat(id&&!publicNames.has(name),'duplicate public function');
-      publicNames.add(name);funcs.set(id,statement);graph.set(id,new Set());
+      requireThat(id&&!funcs.has(id)&&(!exported||!publicNames.has(name)),'duplicate function declaration');
+      if(exported) publicNames.add(name);
+      funcs.set(id,statement);graph.set(id,new Set());
     }
   }
   requireThat(funcs.size>0 && funcs.size<=32,'empty or excessive function scope');
@@ -172,7 +293,7 @@ try {
   const source_sha256=Object.fromEntries([...new Set([...files,...typeFiles])].sort().map(f=>[path.relative(repo,f).split(path.sep).join('/'),digest(f)]));
   // Reuse the existing compiler-resolved declarations for non-normative
   // boundary discovery. A language export is not a Process Interface.
-  const export_candidates = [...funcs.values()].map(fn => {
+  const export_candidates = [...funcs.values()].filter(fn=>modifiers(fn).includes(K.ExportKeyword)).map(fn => {
     const sf=fn.getSourceFile();
     const at=sf.getLineAndCharacterOfPosition(fn.name.getStart(sf));
     return {symbol:fn.name.text,path:path.relative(repo,sf.fileName).split(path.sep).join('/'),
@@ -192,5 +313,5 @@ try {
   }
   const analyzed_source_files=[...analyzed].map(f=>path.relative(repo,f).split(path.sep).join('/')).sort();
   console.log(JSON.stringify({status:'passed',scope,source_sha256,public_symbols:[...publicNames].sort(),
-    export_candidates,analyzed_source_files,compiler:{version:ts.version,sha256:digest(compiler)}}));
-}catch(e){console.log(JSON.stringify({status:'inconclusive',scope,reason:String(e.message??e)}));process.exitCode=3;}
+    export_candidates,analyzed_source_files,compiler:{version:ts.version,sha256:digest(compiler)},source_discovery}));
+}catch(e){console.log(JSON.stringify({status:'inconclusive',scope,reason:String(e.message??e),...(source_discovery?{source_discovery}:{})}));process.exitCode=3;}

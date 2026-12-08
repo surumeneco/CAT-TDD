@@ -85,6 +85,51 @@ class TypedDataCapabilityTest(unittest.TestCase):
         ]:
             with self.subTest(code=code):
                 r=self.observe(code);self.assertNotIn('capability.closed-set',r['covered_obligation_ids'],r)
+    def test_actual_resolution_distinguishes_local_helper_and_standard_clock(self):
+        pure='function fetch(a:boolean):boolean{return a;}\nexport function check(a:boolean){return fetch(a);}'
+        r=self.observe(pure)
+        self.assertEqual(r['covered_obligation_ids'],['capability.closed-set'],r)
+        data=r['source_discovery']
+        self.assertEqual([e['symbol'] for e in data['exports']],['check'])
+        self.assertEqual(data['exports'][0]['signatures'][0]['parameters'][0]['type'],'boolean')
+        self.assertEqual(data['exports'][0]['signatures'][0]['returns'],'boolean')
+        call=next(c for c in data['calls'] if c['callee']=='fetch')
+        self.assertEqual(call['resolution'],'direct-local-function')
+        self.assertNotIn('capability_candidate',call)
+        self.assertEqual(call['direct_path_roots'],['api.ts#check'])
+        effect='function helper(a:boolean):boolean{return a?true:Date.now()>0;}\nexport function check(a:boolean){return helper(a);}'
+        r=self.observe(effect)
+        self.assertNotIn('capability.closed-set',r['covered_obligation_ids'],r)
+        data=r['source_discovery']
+        clock=next(c for c in data['calls'] if c.get('capability_candidate')=='clock')
+        self.assertEqual(clock['origin'],'standard-library')
+        self.assertEqual(clock['direct_path_roots'],['api.ts#check'])
+        self.assertTrue(clock['declaration']['path'].startswith('typescript/lib/'))
+        self.assertEqual(data['status'],'candidate')
+
+    def test_discovery_distinguishes_type_exports_and_deterministic_conversion(self):
+        code='export type Shape={value:number};\nclass C {}\nexport type {C};\nfunction hidden(a:boolean){return a;}\nexport {hidden as check};\nexport function stamp(value:number){return new Date(value);}'
+        r=self.observe(code)
+        self.assertNotIn('capability.closed-set',r['covered_obligation_ids'],r)
+        data=r['source_discovery']
+        self.assertEqual({e['symbol'] for e in data['exports']},{'check','stamp'})
+        self.assertFalse(any(c.get('capability_candidate')=='clock' for c in data['calls']))
+        self.assertEqual(data['source_files'],['api.ts'])
+        self.assertEqual(data['compiler']['version'],self.version)
+        # The same extraction is usable with no Confirmed semantics or binding.
+        code,payload=inspector.compiler_source_analysis(self.repo,[self.repo/'api.ts'],discovery_only=True)
+        self.assertEqual(code,0)
+        self.assertEqual(payload['source_discovery'],data)
+
+    def test_selected_inspector_reuses_discovery_without_pure_proof(self):
+        r=self.observe('export function check(a:boolean){return a?true:Math.random()>0.5;}')
+        binding=self.root/'binding.json'
+        raw=json.loads(binding.read_bytes());raw.pop('capability_analysis');binding.write_text(json.dumps(raw))
+        r=inspector.inspect(self.repo,binding,self.root/'Process.md',self.root/'PI.md')
+        self.assertEqual(r['status'],'inconclusive')
+        self.assertEqual(r['covered_obligation_ids'],[])
+        self.assertTrue(any(c.get('capability_candidate')=='random' for c in r['source_discovery']['calls']))
+
     def test_lock_mismatch(self):
         r=self.observe('export function check(a:boolean){return a;}','0.0.0')
         self.assertNotIn('capability.closed-set',r['covered_obligation_ids'],r)
