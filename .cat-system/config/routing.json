@@ -305,7 +305,14 @@
       "conditional": {
         "inconclusive": {
           "type": "agent",
-          "id": "cat-reviewer"
+          "id": "cat-reviewer",
+          "permissions": {
+            "read": ["assembled-confirmed-spec", "decision-evidence", "execution-evidence"],
+            "write": ["Review"],
+            "commands": [],
+            "authority": ["review"],
+            "prohibited": ["confirmed-spec", "test-model", "queue", "test-code", "production-source", "evidence"]
+          }
         }
       },
       "evidence_policy": {
@@ -400,7 +407,14 @@
       "conditional": {
         "inconclusive": {
           "type": "agent",
-          "id": "cat-model-reviewer"
+          "id": "cat-model-reviewer",
+          "permissions": {
+            "read": ["confirmed-spec", "TestModels", "execution-evidence"],
+            "write": ["Review"],
+            "commands": [],
+            "authority": ["review"],
+            "prohibited": ["confirmed-spec", "test-model", "queue", "test-code", "production-source", "evidence"]
+          }
         }
       },
       "evidence_policy": {
@@ -811,7 +825,14 @@
       "conditional": {
         "inconclusive": {
           "type": "agent",
-          "id": "cat-implementation-reviewer"
+          "id": "cat-implementation-reviewer",
+          "permissions": {
+            "read": ["confirmed-spec", "implementation-obligations", "production-source", "execution-evidence", "conformance-binding"],
+            "write": ["Review"],
+            "commands": [],
+            "authority": ["review"],
+            "prohibited": ["confirmed-spec", "test-model", "queue", "test-code", "production-source", "evidence"]
+          }
         }
       },
       "evidence_policy": {
@@ -1241,7 +1262,14 @@
       "conditional": {
         "inconclusive": {
           "type": "agent",
-          "id": "cat-reviewer"
+          "id": "cat-reviewer",
+          "permissions": {
+            "read": ["assembled-confirmed-spec", "decision-evidence", "execution-evidence"],
+            "write": ["Review"],
+            "commands": [],
+            "authority": ["review"],
+            "prohibited": ["confirmed-spec", "test-model", "queue", "test-code", "production-source", "evidence"]
+          }
         }
       },
       "evidence_policy": {
