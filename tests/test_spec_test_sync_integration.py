@@ -379,10 +379,10 @@ public class SyncDriver {
             self.assertEqual(sum(map(len,verified.values())),len(vectors['cases']))
             self.assertTrue(all(item['status']=='done' for item in cat_queue.load(q)[1]['items']))
 
-    def test_tdd_final_regression_real_vitest(self):
+    def test_confirmed_process_tdd_final_regression_real_vitest(self):
         self.assert_final_regression('vitest')
 
-    def test_tdd_final_regression_real_junit(self):
+    def test_same_confirmed_source_tdd_final_regression_real_junit(self):
         self.assert_final_regression('junit')
 
     def assert_final_regression(self,framework):
