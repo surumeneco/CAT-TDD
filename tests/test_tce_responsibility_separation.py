@@ -46,6 +46,7 @@ class TceResponsibilitySeparation(unittest.TestCase):
             doc['items']=[i for i in doc['items'] if i['category'] not in ('behavior','invariant')]
             path.write_bytes(json_bytes(doc))
             helper.queue(wp,m,v,len(v['cases']))
+            helper.regression(wp,w)
             result=helper.gate(wp,w)
             self.assertEqual(result['status'],'passed',result)
             self.assertEqual(result['tce_test_evidence']['status'],'passed')
