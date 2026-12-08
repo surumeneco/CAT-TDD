@@ -195,6 +195,30 @@ class TypedDataCapabilityTest(unittest.TestCase):
         finally:
             for file in (config,base,clock): file.unlink(missing_ok=True)
 
+    def test_discovery_resolves_import_namespace_calls_not_object_dispatch(self):
+        api=self.repo/'api.ts';helper=self.repo/'namespace-helper.ts'
+        try:
+            helper.write_text('export function readClock(){return Date.now();}',encoding='utf-8')
+            api.write_text("import * as helper from './namespace-helper.js';\n"
+                           'export function check(enabled:boolean){return enabled&&helper.readClock()>0;}\n'
+                           'const other={readClock(){return Date.now();}};\n'
+                           'export function alternate(enabled:boolean){return enabled&&other.readClock()>0;}\n',encoding='utf-8')
+            (self.repo/'package-lock.json').write_text(json.dumps({'packages':{'node_modules/typescript':{'version':self.version}}}))
+            code,raw=inspector.compiler_source_analysis(self.repo,[api,helper],discovery_only=True)
+            self.assertEqual(code,0,raw)
+            data=raw['source_discovery'];self.assertEqual(data['status'],'candidate')
+            calls={c['site']['line']:c for c in data['calls'] if c['site']['path']=='api.ts' and c['callee']=='readClock'}
+            self.assertEqual(calls[2]['resolution'],'direct-local-function')
+            self.assertEqual(calls[4]['resolution'],'signature-only')
+            clock=next(c for c in data['calls'] if c.get('capability_candidate')=='clock' and c['site']['path']==helper.name)
+            self.assertIn('api.ts#check',clock['direct_path_roots'])
+            self.assertNotIn('api.ts#alternate',clock['direct_path_roots'])
+            unknown=next(c for c in data['calls'] if c.get('capability_candidate')=='clock' and c['site']['path']=='api.ts')
+            self.assertEqual(unknown['direct_path_roots'],[])
+            self.assertNotIn('covered_obligation_ids',data)
+        finally:
+            helper.unlink(missing_ok=True)
+
     def test_lock_mismatch(self):
         r=self.observe('export function check(a:boolean){return a;}','0.0.0')
         self.assertNotIn('capability.closed-set',r['covered_obligation_ids'],r)

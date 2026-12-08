@@ -154,7 +154,12 @@ try {
       const sig=checker.getResolvedSignature(n), decl=sig?.getDeclaration();
       const callee=symbolAt(ts.isPropertyAccessExpression(expr)?expr.name:expr);
       const body=declaredBody(callee);
-      const direct=ts.isIdentifier(expr)&&body&&selected.has(body.getSourceFile());
+      // A namespace import is a compiler-resolved module binding, unlike
+      // an arbitrary object member or mutable property dispatch. Follow only
+      // the explicit import namespace and a known body in the selected scope.
+      const namespace=ts.isPropertyAccessExpression(expr)&&ts.isIdentifier(expr.expression)&&
+        checker.getSymbolAtLocation(expr.expression)?.declarations?.some(ts.isNamespaceImport);
+      const direct=(ts.isIdentifier(expr)||namespace)&&body&&selected.has(body.getSourceFile());
       const call={site:location(n),caller,callee:callee?.getName()??null,
         origin:decl?(program.isSourceFileDefaultLibrary(decl.getSourceFile())?'standard-library':
           localSource(decl.getSourceFile())?'project-source':'dependency'):'unresolved',
