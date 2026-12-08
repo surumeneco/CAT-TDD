@@ -164,6 +164,23 @@ export function provideResult() { return false; }
             self.assertEqual(next(x for x in evaluated['items'] if x['id']=='capability.closed-set')['status'],'inconclusive')
             self.assertEqual(flow.conformance_work(wp,w,'implementation-conformance')['status'],'inconclusive')
 
+    def test_unadopted_typescript_profile_is_not_loaded_or_required(self):
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td);repo=root/'app';self.write_api(repo)
+            process,pi,tce=self.confirmed_sources(root)
+            binding=self.binding(root);obs=root/'obligations.json'
+            w=self.work(root,process,pi,tce,binding,obs)
+            wp=root/'Work.json'
+            w['technologies']=['Java','JUnit']
+            w['compilation'].pop('conformance_binding')
+            wp.write_bytes(flow.json_bytes(w))
+            with patch.object(flow,'load_implementation_profile',side_effect=AssertionError('unadopted Inspector loaded')):
+                self.assertEqual(flow.technology_conformance(wp,w,w['compilation'])['results'],[])
+                self.assertEqual(flow.obligations_work(wp,w)['status'],'passed')
+                w['compilation']['conformance_binding']=binding.name
+                with self.assertRaisesRegex(flow.Blocked,'no matching adopted technology'):
+                    flow.technology_conformance(wp,w,w['compilation'])
+
     def test_explicit_constraint_profile_retains_duty_and_missing_evidence(self):
         with tempfile.TemporaryDirectory() as td:
             root=Path(td);repo=root/'app';self.write_api(repo)
