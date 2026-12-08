@@ -107,6 +107,34 @@ class TypedDataCapabilityTest(unittest.TestCase):
         self.assertTrue(clock['declaration']['path'].startswith('typescript/lib/'))
         self.assertEqual(data['status'],'candidate')
 
+    def test_discovery_resolves_direct_const_functions_without_claiming_semantic_coverage(self):
+        code = '\n'.join([
+            'const readClock=()=>Date.now();',
+            'const readRandom=function(){return Math.random();};',
+            'const unused=()=>Date.now();',
+            'let mutable=()=>Date.now();',
+            'export const check=(enabled:boolean)=>enabled?readClock():readRandom();',
+            'export function other(){return mutable();}',
+            'export const direct=()=>Date.now();',
+        ])
+        r=self.observe(code)
+        self.assertEqual(r['covered_obligation_ids'],[],r)
+        discovery=r['source_discovery']
+        self.assertEqual(discovery['status'],'candidate')
+        exports={e['symbol']:e for e in discovery['exports']}
+        self.assertIn('function_id',exports['check'])
+        self.assertIn('function_id',exports['direct'])
+        capabilities={c['site']['line']:c for c in discovery['calls'] if c.get('capability_candidate')}
+        for line,roots in [(1,['api.ts#check']),(2,['api.ts#check']),(3,[]),(4,[]),(7,['api.ts#direct'])]:
+            with self.subTest(line=line):
+                self.assertEqual(capabilities[line]['direct_path_roots'],roots)
+        for name,resolution in [('readClock','direct-local-function'),('readRandom','direct-local-function'),('mutable','signature-only')]:
+            call=next(c for c in discovery['calls'] if c['callee']==name)
+            self.assertEqual(call['resolution'],resolution)
+        code,payload=inspector.compiler_source_analysis(self.repo,[self.repo/'api.ts'],discovery_only=True)
+        self.assertEqual(code,0)
+        self.assertEqual(payload['source_discovery'],discovery)
+
     def test_discovery_distinguishes_type_exports_and_deterministic_conversion(self):
         code='export type Shape={value:number};\nclass C {}\nexport type {C};\nfunction hidden(a:boolean){return a;}\nexport {hidden as check};\nexport function stamp(value:number){return new Date(value);}'
         r=self.observe(code)

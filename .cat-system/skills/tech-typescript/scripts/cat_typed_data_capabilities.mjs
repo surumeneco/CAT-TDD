@@ -113,7 +113,15 @@ try {
   }
   function declaredBody(s){
     const bodies=(s?.declarations??[]).filter(d=>ts.isFunctionDeclaration(d)&&d.body);
-    return bodies.length===1 ? bodies[0] : undefined;
+    if(bodies.length) return bodies.length===1 ? bodies[0] : undefined;
+    // A directly initialized const has one statically resolved function body.
+    // Mutable bindings and indirect/constructed values remain unresolved.
+    const d=s?.valueDeclaration;
+    if(s?.declarations?.length===1&&d&&ts.isVariableDeclaration(d)&&ts.isIdentifier(d.name)&&
+        ts.isVariableDeclarationList(d.parent)&&(d.parent.flags&ts.NodeFlags.Const)&&
+        d.initializer&&(ts.isArrowFunction(d.initializer)||ts.isFunctionExpression(d.initializer)))
+      return d.initializer;
+    return undefined;
   }
   // Checker export inventory includes aliases and re-exports, excludes type-only
   // symbols, and keeps signatures as facts about TypeScript, not CAT types.
