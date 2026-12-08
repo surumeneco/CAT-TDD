@@ -108,7 +108,7 @@ class TypedDataCapabilityTest(unittest.TestCase):
         self.assertEqual(data['status'],'candidate')
 
     def test_discovery_distinguishes_type_exports_and_deterministic_conversion(self):
-        code='export type Shape={value:number};\nfunction hidden(a:boolean){return a;}\nexport {hidden as check};\nexport function stamp(value:number){return new Date(value);}'
+        code='export type Shape={value:number};\nclass C {}\nexport type {C};\nfunction hidden(a:boolean){return a;}\nexport {hidden as check};\nexport function stamp(value:number){return new Date(value);}'
         r=self.observe(code)
         self.assertNotIn('capability.closed-set',r['covered_obligation_ids'],r)
         data=r['source_discovery']

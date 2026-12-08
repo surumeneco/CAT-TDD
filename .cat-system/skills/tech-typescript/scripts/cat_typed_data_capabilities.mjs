@@ -71,7 +71,7 @@ try {
     const mod=checker.getSymbolAtLocation(sf);
     if(mod) for(const exp of checker.getExportsOfModule(mod)){
       const target=alias(exp);
-      if(!target || !(target.flags & ts.SymbolFlags.Value)) continue;
+      if(!target || !(target.flags & ts.SymbolFlags.Value) || checker.getTypeOnlyAliasDeclaration(exp)) continue;
       const decl=target.valueDeclaration??target.declarations?.[0];
       if(!decl) continue;
       const value=checker.getTypeOfSymbolAtLocation(target,decl);

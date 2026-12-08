@@ -443,7 +443,7 @@ def inspect(repo, binding_path, process_path, pi_path, pi_extras=()):
     # npm lock or new binding on other flows or technologies. For existing
     # npm-backed TS projects, reuse the same compiler for general candidates
     # even when the narrow pure-function proof is not selected/applicable.
-    discovery = (analysis or {}).get('source_discovery')
+    discovery = (analysis or {}).pop('source_discovery', None)
     if (discovery is None and not violations
             and (binding.get('capability_analysis') != TYPED_DATA_CONTRACT
                  or (process.get('observations') or process.get('actions') or binding.get('capabilities')))
