@@ -53,6 +53,14 @@ def generate(process_path, pi_path, tce_paths, domain_path=None, technologies=()
                 pif['id'], 'technology-inspector:public-interface',
             ))
 
+    # Individual interface obligations establish required boundaries, not
+    # the absence of undeclared ones. This Process-wide obligation is not
+    # a language export inventory or an independent connection test.
+    obligations.append(item(
+        'interface-set.closed', 'interface', pf['id'],
+        'technology-inspector:interface-closed-set',
+    ))
+
     capabilities = list(process.get('observations', [])) + list(process.get('actions', []))
     for cap in capabilities:
         obligations.append(item(
