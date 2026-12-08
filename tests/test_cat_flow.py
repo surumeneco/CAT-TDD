@@ -442,14 +442,48 @@ class CatFlowTest(unittest.TestCase):
         with self.assertRaisesRegex(flow.Blocked,'escapes allowed compilation boundary'):
             flow.compilation_path(wp,self.work,conf,'process',False)
 
-    def test_external_gates_can_close_reported_work_without_claiming_verification(self):
+    def test_external_claims_alone_do_not_close_issue_work(self):
         self.confirmed()
         self.work['checks']=[{'id':'lint','stage':'review','runner':'exit-zero','cwd':'@work','argv':[sys.executable,'-c','pass']}]
         self.work['gates']=[{'id':g,'status':'passed','evidence':'evidence:'+g} for g in flow.EXTERNAL_GATES]
         self.save(); flow.command_work(self.workpath,self.work,'lint',True)
         st=flow.status_work(self.workpath,self.work)
-        self.assertEqual(st['overall'],'reported-complete/unverified-external-evidence')
+        self.assertEqual(st['overall'],'endpoint-required')
+        self.assertEqual(st['endpoint'],'scoped-acceptance')
         self.assertEqual(st['external_evidence_verification'],'required')
+        self.assertEqual(st['independent_unverified_gates'],[])
+
+    def test_independent_flow_status_uses_only_applicable_gate_prerequisites(self):
+        self.confirmed()
+        self.work['checks']=[{'id':'lint','stage':'review','runner':'exit-zero','cwd':'@work',
+                             'argv':[sys.executable,'-c','pass']}]
+        for flow_name,kind,required,endpoint in (
+                ('spec-implementation','implementation',list(flow.CONFORMANCE_GATES)+list(flow.EXTERNAL_GATES),'integration'),
+                ('spec-test-sync','test-maintenance',['process-closure','model-conformance'],'suite-result'),
+                ('issue-work','specification',['process-closure'],'normative-decision'),
+                ('code-to-spec','specification',['process-closure'],'normative-decision'),
+                ('issue-work','analysis',[],'scoped-acceptance'),
+                ('issue-work','test-maintenance',[],'spec-test-sync'),
+                ('refactor','refactor',[],'regression')):
+            with self.subTest(flow=flow_name,kind=kind):
+                self.work.update(flow=flow_name,work_kind=kind)
+                self.save()
+                result=flow.status_work(self.workpath,self.work)
+                self.assertEqual(result['applicable_gates'],required)
+                self.assertEqual(result['endpoint'],endpoint)
+                self.assertEqual(set(result['independent_unverified_gates']),set(required))
+                self.assertEqual(set(result['gates']),set(flow.ALL_GATES))
+                if flow_name!='spec-implementation':
+                    self.assertFalse(any('real-use:' in a or 'red-review:' in a
+                                         for a in result['next_actions']))
+                self.assertEqual(result['overall'],'not-complete')
+        # Analysis does not need confirmed product semantics or a test.
+        self.work.update(flow='issue-work',work_kind='analysis',checks=[])
+        self.work['specification']['status']='candidate'
+        self.save()
+        result=flow.status_work(self.workpath,self.work)
+        self.assertEqual(result['overall'],'endpoint-required')
+        self.assertFalse(any('Red/Green' in a or 'oracle' in a for a in result['next_actions']))
 
     def test_explicit_lint_files_exclude_notes(self):
         script = flow.ROOT/'skills/cat-specification-gate/scripts/cat_artifact_lint.py'
@@ -462,7 +496,8 @@ class CatFlowTest(unittest.TestCase):
     def test_status_never_says_all_done_in_shadow(self):
         st = flow.status_work(self.workpath,self.work)
         self.assertEqual(st['overall'],'not-complete')
-        self.assertIn('real-use',st['independent_unverified_gates'])
+        self.assertEqual(st['independent_unverified_gates'],[])
+        self.assertEqual(st['endpoint'],'scoped-acceptance')
 
 
     def test_scaffold_init_round_trips_and_validate_reports_placeholders(self):

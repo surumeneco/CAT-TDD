@@ -25,7 +25,7 @@ def real_runner_fixture(root, framework):
     if not (jar or entry):
         return None
     target.mkdir(parents=True,exist_ok=True)
-    (root/'.gitignore').write_text('node_modules\n.cat-flow/\n',encoding='utf-8')
+    (root/'.gitignore').write_text('node_modules\n.cat-flow/\n'+('.vite/\n' if entry else ''),encoding='utf-8')
     if jar:
         driver = target/'SyncDriver.java'
         driver.write_text("package cat.generated;\nimport java.util.*;\npublic class SyncDriver {\n  private Map<String,Object> state;\n  public void prepare(Map<String,Object> before,Map<String,Object> input) { state=new HashMap<>(before); }\n  public Map<String,Object> observeState() { return new HashMap<>(state); }\n  public Map<String,Object> trigger(String id,Map<String,Object> input) {\n    boolean enabled=Boolean.TRUE.equals(input.get(\"input.enabled\"));\n    if(enabled) state.put(\"state.ready\",Boolean.TRUE);\n    return Map.of(\"output.accepted\", enabled);\n  }\n}\n",encoding='utf-8')
@@ -428,7 +428,17 @@ public class SyncDriver {
             self.assertEqual(sync_main(["report", *args]), 0)
             execution = json.loads((root / ".cat-flow/evidence/test-suite-execution.json").read_text())
             self.assertEqual(execution["test_execution"]["status"], "test-execution-passed")
-            self.assertEqual(cat_flow.status_work(workpath, work)["checks"]["suite"]["status"], "passed")
+            scoped=cat_flow.status_work(workpath, work)
+            self.assertEqual(scoped['checks']['suite']['status'],'passed')
+            self.assertEqual(scoped['applicable_gates'],['process-closure','model-conformance'])
+            self.assertEqual(scoped['overall'],'endpoint-required',scoped)
+            self.assertEqual(scoped['endpoint'],'suite-result')
+            self.assertFalse(scoped['independent_unverified_gates'])
+            # A real out-of-scope change remains visible and blocks scoped readiness.
+            extra=root/'unscoped.txt'
+            extra.write_text('unexpected',encoding='utf-8')
+            self.assertEqual(cat_flow.status_work(workpath,work)['overall'],'not-complete')
+            extra.unlink()
             self.assertEqual(execution['vector_report_ids'],report_ids)
             self.assertEqual(set(execution['test_execution']['observed_targets']),set(report_ids.values()))
             # A stale/forged summary must not override the actual named receipt.
