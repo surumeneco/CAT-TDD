@@ -706,7 +706,29 @@ def conformance_runtime_fingerprint(kind, w):
                            'gate':kind,'files': inventory}))
 
 
-def record_conformance_evidence(wpath, w, kind, result):
+def conformance_evidence_identity(wpath, w, kind):
+    """Identity of the exact inputs to the selected Gate, not its outputs."""
+    identity = {
+        'context_sha256': conformance_context_sha(w,kind),
+        'input_sha256': conformance_input_hashes(wpath, w, kind),
+        'runtime_sha256': conformance_runtime_fingerprint(kind,w),
+    }
+    if kind == 'implementation-conformance':
+        identity['repo_state_sha256'] = _implementation_repository_fingerprint(wpath, w)
+    return identity
+
+
+def record_conformance_evidence(wpath, w, kind, result, *, expected_identity=None):
+    # Re-read Work after execution, rather than hashing its original parsed
+    # object again. Compare only this Gate's existing dependency inventory.
+    if expected_identity is not None:
+        _, current_work = work_file(str(wpath))
+        identity = conformance_evidence_identity(wpath, current_work, kind)
+        if identity != expected_identity:
+            return {'gate':kind,'status':'blocked',
+                    'reason':'conformance inputs, context, runtime or repository changed during execution; no new receipt saved'}
+    else:
+        identity = conformance_evidence_identity(wpath, w, kind)
     runtime = wpath.parent / '.cat-flow' / 'conformance'
     runtime.mkdir(parents=True, exist_ok=True)
     supporting = result.get('evidence')
@@ -714,9 +736,7 @@ def record_conformance_evidence(wpath, w, kind, result):
         'schema': 'cat-conformance-evidence/v1',
         'work_id': w['id'],
         'gate': kind,
-        'context_sha256': conformance_context_sha(w,kind),
-        'input_sha256': conformance_input_hashes(wpath, w, kind),
-        'runtime_sha256': conformance_runtime_fingerprint(kind,w),
+        **identity,
         'verdict': result['status'],
         'reason': result.get('reason', ''),
         'supporting_evidence': supporting,
@@ -726,7 +746,6 @@ def record_conformance_evidence(wpath, w, kind, result):
         'composition_evidence':result.get('composition_evidence'),
     }
     if kind == 'implementation-conformance':
-        payload['repo_state_sha256'] = _implementation_repository_fingerprint(wpath, w)
         payload['technology_results'] = result.get('technology_results', [])
         if 'tce_test_evidence' in result:
             payload['tce_test_evidence']=result['tce_test_evidence']
@@ -2306,7 +2325,9 @@ def main(argv=None):
             elif args.cmd == 'obligations':
                 result = obligations_work(p, w, args.check)
             elif args.cmd == 'conformance':
-                result = record_conformance_evidence(p, w, args.kind, conformance_work(p, w, args.kind))
+                before = conformance_evidence_identity(p, w, args.kind)
+                result = record_conformance_evidence(p, w, args.kind,
+                    conformance_work(p, w, args.kind), expected_identity=before)
             elif args.cmd == 'guard':
                 result = guard_work(p, w, args.stage, args.phase, args.conditional)
             elif args.cmd == 'queue-state':
