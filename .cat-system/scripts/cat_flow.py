@@ -1415,17 +1415,38 @@ def handoff_work(wpath,w,stage,conditional=None):
         guard=guard_work(wpath,w,stage,'start',conditional)
     conf=w.get('compilation') or {}
     source=[]
-    for key in ('process','pi','tce','domain_rule','model','vectors','queue','binding','tests_output','obligations'):
-        if not conf.get(key): continue
+    # Use the same plural-over-singular inventory as the compiler. A Work may
+    # contain multiple PIs, TCEs and Rules, including no singular alias at all.
+    # Preserve each declared reference even when its file cannot be resolved.
+    def describe(key,ref):
+        entry={**conf,key:ref}
+        row={'kind':key,'ref':ref}
         try:
-            p=Path(compilation_path(wpath,w,conf,key,True))
-            source.append({'kind':key,'path':str(p),'sha256':sha(p.read_bytes())})
+            p=compilation_location(wpath,w,entry,key)
+            row['path']=str(p)
+            row['sha256']=sha(p.read_bytes())
         except (Blocked,OSError):
-            try:
-                source.append({'kind':key,'path':str(compilation_location(wpath,w,conf,key)),
-                               'status':'missing-or-unresolved'})
-            except (Blocked,OSError):
-                source.append({'kind':key,'status':'missing-or-unresolved'})
+            row['status']='missing-or-unresolved'
+        source.append(row)
+    if conf.get('process'):
+        describe('process',conf['process'])
+    for plural,singular in (('pis','pi'),('tces','tce'),('common_rules','common_rule'),('domain_specs','domain_spec')):
+        refs=conf.get(plural) or ([conf[singular]] if conf.get(singular) else [])
+        require(isinstance(refs,list) and all(isinstance(x,str) and x for x in refs),
+                'compilation.'+plural+' must contain paths')
+        for ref in refs:
+            describe(singular,ref)
+    for key in ('domain_rule','model','vectors','queue','binding','tests_output','obligations','composition_binding'):
+        if conf.get(key):
+            describe(key,conf[key])
+    for ref in conf.get('composition_models',[]):
+        describe('model',ref)
+    # Only the declared profiles for adopted technologies may contribute
+    # Inspector inputs. Do not require their existence during test preparation.
+    adopted=set(w.get('technologies',[]))
+    for field,row in read_json(CATALOG).get('implementation_profiles',{}).items():
+        if conf.get(field) and adopted.intersection(row['technologies']):
+            describe(field,conf[field])
     current=None
     if conf.get('queue'):
         try:
@@ -1449,7 +1470,9 @@ def handoff_work(wpath,w,stage,conditional=None):
                              'test_support_paths':entry.get('test_support_paths',[])}
                             for entry in w['repositories']],
             'checks':[{'id':c['id'],'stage':c['stage'],'cwd':str(resolve_dir(wpath,w,c['cwd'])),
-                       'argv':c['argv'],'input_paths':c.get('input_paths',[])} for c in w['checks']],
+                       'argv':c['argv'],'runner':c['runner'],'test_ids':c.get('test_ids',[]),
+                       'input_paths':c.get('input_paths',[]),'output_paths':c.get('output_paths',[]),
+                       'timeout_seconds':c.get('timeout_seconds',120)} for c in w['checks']],
             'route_status':r['status'],'conditional_key':conditional,'guard':guard}
 # Compatibility name for the shared JUnit XML evidence reader.
 junit_report = junit_evidence.report

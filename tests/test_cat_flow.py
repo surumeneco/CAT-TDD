@@ -85,6 +85,64 @@ class CatFlowTest(unittest.TestCase):
         self.assertEqual(p.returncode,2,p.stderr)
         self.assertIsNone(json.loads(p.stdout)['next_permitted_action'])
 
+    def test_handoff_preserves_all_compiler_inputs_and_exact_runner_scope(self):
+        root=self.workpath.parent.resolve()
+        repo=root/'app';repo.mkdir()
+        files=['p.md','pi1.md','pi2.md','tce1.md','common1.md','domain1.md','domain2.md','binding.json']
+        for name in files:
+            (root/name).write_text(name,encoding='utf-8')
+        (repo/'tce2.md').write_text('second TCE',encoding='utf-8')
+        self.work.update(flow='spec-implementation',technologies=['TypeScript','JUnit'],
+            repositories=[{'name':'app','path':str(repo),'allowed_paths':['**']}],
+            compilation={'schema':'cat-compile/v2','process':'p.md',
+                'pi':'obsolete.md','pis':['pi1.md','pi2.md'],'tces':['tce1.md','@repo:app/tce2.md','missing.md'],
+                'common_rules':['common1.md'],'domain_specs':['domain1.md','domain2.md'],
+                'binding':'binding.json','conformance_binding':'missing-inspector.json'},
+            checks=[{'id':'suite','stage':'green','cwd':'@repo:app','runner':'junit',
+                'argv':['runner','{report}'],'test_ids':['case.actual'],'input_paths':['input'],
+                'output_paths':['output'],'timeout_seconds':90}])
+        self.save()
+        out=flow.handoff_work(self.workpath,self.work,'tests')
+        inventory={(row['kind'],row['ref']):row for row in out['source_state']}
+        self.assertNotIn(('pi','obsolete.md'),inventory)
+        expected={'process':['p.md'],'pi':['pi1.md','pi2.md'],'tce':['tce1.md','@repo:app/tce2.md','missing.md'],
+                  'common_rule':['common1.md'],'domain_spec':['domain1.md','domain2.md'],
+                  'binding':['binding.json'],'conformance_binding':['missing-inspector.json']}
+        self.assertEqual(set(inventory),{(kind,ref) for kind,refs in expected.items() for ref in refs})
+        for (kind,ref),row in inventory.items():
+            if ref.startswith('missing'):
+                self.assertEqual(row['status'],'missing-or-unresolved')
+                self.assertNotIn('sha256',row)
+            else:
+                self.assertEqual(row['sha256'],flow.sha(Path(row['path']).read_bytes()))
+        self.assertEqual(inventory[('tce','@repo:app/tce2.md')]['path'],str((repo/'tce2.md').resolve()))
+        self.assertEqual(out['checks'][0]['runner'],'junit')
+        self.assertEqual(out['checks'][0]['test_ids'],['case.actual'])
+        self.assertEqual(out['checks'][0]['output_paths'],['output'])
+        self.assertEqual(out['checks'][0]['timeout_seconds'],90)
+        self.work['technologies']=['JUnit']
+        out=flow.handoff_work(self.workpath,self.work,'tests')
+        self.assertFalse(any(row['kind']=='conformance_binding' for row in out['source_state']))
+
+    def test_readonly_discovery_is_only_for_observation_and_connection_preparation(self):
+        self.work['technologies']=['TypeScript']
+        self.work['flow']='code-to-spec'
+        reverse=flow.route(self.work,'reverse')
+        self.assertIn('technology-inspector:discovery',reverse['permissions']['commands'])
+        self.assertIn('tech-typescript',reverse['skills'])
+        self.assertIn('production-source',reverse['permissions']['prohibited'])
+        self.work['flow']='spec-implementation'
+        prepare=flow.route(self.work,'test-preparation')
+        self.assertIn('technology-inspector:discovery',prepare['permissions']['commands'])
+        self.assertIn('tech-typescript',prepare['skills'])
+        self.assertIn('production-source',prepare['permissions']['prohibited'])
+        for stage in ('process-closure','model','model-conformance'):
+            route=flow.route(self.work,stage)
+            self.assertNotIn('technology-inspector:discovery',route['permissions']['commands'])
+            self.assertNotIn('tech-typescript',route['skills'])
+        self.work['technologies']=['Java']
+        self.assertNotIn('tech-typescript',flow.route(self.work,'test-preparation')['skills'])
+
     def test_handoff_preserves_observed_git_worktree_identity(self):
         root=self.workpath.parent.resolve()
         def git(path,*args):

@@ -60,7 +60,7 @@ class TestPreparation(unittest.TestCase):
                 self.assertEqual(handoff['work_path'],str(wp))
                 self.assertEqual(handoff['repositories'][0]['path'],str(app))
                 self.assertEqual(handoff['repositories'][0]['test_support_paths'],['tests/driver.ts'])
-                self.assertIn({'kind':'binding','path':str(root/'Binding.json'),'status':'missing-or-unresolved'},
+                self.assertIn({'kind':'binding','ref':'Binding.json','path':str(root/'Binding.json'),'status':'missing-or-unresolved'},
                               handoff['source_state'])
                 if mode=='spec-implementation':
                     with self.assertRaisesRegex(flow.Blocked,'test preparation guard'):
