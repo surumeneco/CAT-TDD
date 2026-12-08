@@ -191,7 +191,7 @@
         "commands": [
           "search",
           "git-read"
-        ],
+        , "technology-inspector:discovery"],
         "authority": [
           "candidate"
         ],
@@ -484,7 +484,7 @@
           "search",
           "git-read",
           "renderer-inspection"
-        ],
+        , "technology-inspector:discovery"],
         "authority": [
           "test-connection"
         ],
