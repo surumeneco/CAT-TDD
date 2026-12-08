@@ -11,11 +11,13 @@ const read = name => JSON.parse(fs.readFileSync(name, 'utf8'));
 const inside = (root, name) => { const p = path.relative(root, name); return p !== '..' && !p.startsWith('..'+path.sep) && !path.isAbsolute(p); };
 const repo = fs.realpathSync(process.argv[2]);
 const discoveryOnly = process.argv[3] === '--discover';
-const files = process.argv.slice(discoveryOnly ? 4 : 3).map(p => fs.realpathSync(p));
+const explicitProject = discoveryOnly && process.argv[4] === '--project';
+const files = process.argv.slice(explicitProject ? 6 : discoveryOnly ? 4 : 3).map(p => fs.realpathSync(p));
 let source_discovery;
 const scope = 'typed data arguments and unmodified standard intrinsics; explicit locale for collation; excludes callers, accessor/proxy behavior, loader and build transforms';
 try {
-  requireThat(files.length && files.every(p => inside(repo,p) && p.endsWith('.ts')), 'exact TypeScript source files required');
+  requireThat(files.length && files.every(p => inside(repo,p) &&
+    (discoveryOnly ? /\.(?:ts|tsx|mts|cts)$/.test(p) : p.endsWith('.ts'))), 'exact TypeScript source files required');
   const pkg = fs.realpathSync(path.join(repo, 'node_modules/typescript'));
   requireThat(inside(repo,pkg), 'compiler outside repository');
   const meta = read(path.join(pkg,'package.json'));
@@ -24,13 +26,61 @@ try {
   const compiler = path.join(pkg,'lib/typescript.js');
   const ts = createRequire(import.meta.url)(compiler);
   requireThat(ts.version === meta.version, 'compiler version mismatch');
-  const program = ts.createProgram(files, {target:ts.ScriptTarget.ES2022, module:ts.ModuleKind.NodeNext,
+  const boundedOptions={target:ts.ScriptTarget.ES2022, module:ts.ModuleKind.NodeNext,
     moduleResolution:ts.ModuleResolutionKind.NodeNext, strict:true, noUncheckedIndexedAccess:true,
-    noEmit:true, skipLibCheck:true, types:[]});
+    noEmit:true, skipLibCheck:true, types:[]};
+  // General discovery follows the real project configuration, not the
+  // intentionally restrictive pure-data proof's synthetic compiler options.
+  // An explicit config also supports projects with non-default config names.
+  const configHashes={};
+  let configuration={kind:'bounded-default'};
+  function nearestConfig(file){
+    let dir=path.dirname(file);
+    while(inside(repo,dir)){
+      const candidate=path.join(dir,'tsconfig.json');
+      if(ts.sys.fileExists(candidate)) return fs.realpathSync(candidate);
+      if(dir===repo) break;
+      dir=path.dirname(dir);
+    }
+    return null;
+  }
+  let program;
+  if(discoveryOnly){
+    const configs=explicitProject ? [fs.realpathSync(path.resolve(repo,process.argv[5]))] :
+      [...new Set(files.map(nearestConfig))];
+    requireThat(configs.length===1,'selected sources have different nearest tsconfigs; discover per actual project');
+    const config=configs[0];
+    if(config){
+      requireThat(inside(repo,config),'project config outside repository');
+      const host={...ts.sys,
+        readFile(name){
+          const content=ts.sys.readFile(name);
+          if(content!==undefined){
+            const actual=fs.realpathSync(name);
+            requireThat(inside(repo,actual),'project configuration dependency outside repository');
+            configHashes[path.relative(repo,actual).split(path.sep).join('/')]=digest(actual);
+          }
+          return content;
+        },
+        onUnRecoverableConfigFileDiagnostic(d){fail(ts.flattenDiagnosticMessageText(d.messageText,' '));}};
+      const parsed=ts.getParsedCommandLineOfConfigFile(config,{},host);
+      requireThat(parsed && !parsed.errors.length,parsed?.errors.length ?
+        ts.flattenDiagnosticMessageText(parsed.errors[0].messageText,' ') : 'cannot read project configuration');
+      program=ts.createProgram({rootNames:parsed.fileNames,options:{...parsed.options,noEmit:true},
+        projectReferences:parsed.projectReferences});
+      configuration={kind:'project',path:path.relative(repo,config).split(path.sep).join('/')};
+    }
+  }
+  if(!program) program=ts.createProgram(files,boundedOptions);
   const checker = program.getTypeChecker();
   const sources = files.map(file => program.getSourceFile(file));
-  requireThat(sources.every(Boolean), 'source not loaded');
-  const diagnostics = ts.getPreEmitDiagnostics(program).filter(d => d.category === ts.DiagnosticCategory.Error);
+  requireThat(sources.every(Boolean), 'selected source not loaded by compiler project');
+  // Project-wide type correctness is a different, explicitly selected
+  // implementation constraint. Do not turn discovery into that constraint.
+  const diagnostics=(configuration.kind==='project' ?
+      [...program.getOptionsDiagnostics(),...program.getGlobalDiagnostics(),
+       ...sources.flatMap(sf=>[...program.getSyntacticDiagnostics(sf),...program.getSemanticDiagnostics(sf)])] :
+      ts.getPreEmitDiagnostics(program)).filter(d=>d.category===ts.DiagnosticCategory.Error);
   requireThat(!diagnostics.length, diagnostics.length ? ts.flattenDiagnosticMessageText(diagnostics[0].messageText,' ') : 'compiler diagnostics');
   // Non-normative source evidence from the same compiler. Keep this separate
   // from the stricter closed-set proof below, including when that proof fails.
@@ -52,7 +102,7 @@ try {
     s.declarations.every(d=>program.isSourceFileDefaultLibrary(d.getSourceFile()));
   const typeText = (t,n) => checker.typeToString(t,n,ts.TypeFormatFlags.NoTruncation);
   const selected = new Set(sources);
-  const hashes = {};
+  const hashes = {...configHashes};
   for(const sf of program.getSourceFiles()){
     if(localSource(sf)) hashes[relative(sf.fileName)] = digest(sf.fileName);
   }
@@ -139,7 +189,7 @@ try {
   }
   for(const call of calls) call.direct_path_roots=reach.get(call.caller)??[];
   source_discovery={status:'candidate',scope:'compiler-resolved exports and calls in explicit source files; direct function paths only',
-    source_files:files.map(relative),source_sha256:hashes,exports,calls,
+    source_files:files.map(relative),source_sha256:hashes,exports,calls,configuration,
     compiler:{version:ts.version,sha256:digest(compiler)},
     limitations:['language exports are not semantic Interfaces','signature resolution is not dynamic dispatch proof',
       'direct paths do not prove feasible execution or dataflow relevance','unresolved and indirect paths are not covered',
