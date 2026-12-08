@@ -220,6 +220,8 @@ public class SyncDriver {
                         result=cat_flow.compile_work(wp,work,phase,False)
                         self.assertEqual(result['status'],'passed',result)
                     self.assertEqual(production.read_text(encoding='utf-8'),baseline)
+                    with self.assertRaisesRegex(cat_flow.Blocked,'current named Red failure evidence required'):
+                        cat_flow.handoff_work(wp,work,'implementation')
                     red=cat_flow.command_work(wp,work,'red',True)
                     self.assertEqual(red['observed_targets'],{ids[0]:'failed'},red)
                     self.assertEqual(red['verdict'],'inconclusive',red)
@@ -232,6 +234,13 @@ public class SyncDriver {
                                   else 'Observed state/output not in CAT allowed outcome set',failure_text)
                     self.assertIsNone(cases[0].find('error'))
                     self.assertIsNone(cases[0].find('skipped'))
+                    # The observed failure belongs to the actual pre-change source.
+                    # A stale receipt cannot open implementation or cause review.
+                    production.write_text(baseline+'\n',encoding='utf-8')
+                    for stage,conditional in (('implementation',None),('red','inconclusive')):
+                        with self.assertRaisesRegex(cat_flow.Blocked,'current named Red failure evidence required'):
+                            cat_flow.handoff_work(wp,work,stage,conditional)
+                    production.write_text(baseline,encoding='utf-8')
                     cat_flow.handoff_work(wp,work,'implementation')
                     production.write_text(correct,encoding='utf-8')
                     self.assertEqual(cat_flow.guard_work(wp,work,'implementation','finish')['status'],'passed')

@@ -168,9 +168,10 @@ def execution_route(w, stage, conditional=None):
             f'no conditional Agent for {stage}:{conditional}')
     result=dict(r)
     result['base_executor']=r['executor']
-    result['executor']=executor
+    result['executor']={k:v for k,v in executor.items() if k!='permissions'}
     result['conditional_key']=conditional
-    result['guard_required']=bool(r.get('permissions',{}).get('write'))
+    result['permissions']=executor.get('permissions',r['permissions'])
+    result['guard_required']=bool(result['permissions'].get('write'))
     result['evidence_policy']={
         'execution_evidence_owner':'none',
         'agent_may_edit_execution_evidence':False,
@@ -1149,20 +1150,7 @@ def _require_conditional_inconclusive(wpath,w,stage,conditional):
                 f'{stage} conditional reviewer requires current deterministic inconclusive evidence')
         return
     if stage=='red':
-        current_manifest=sha(wpath.read_bytes())
-        found=False
-        for check in w.get('checks',[]):
-            if check.get('stage')!='red':
-                continue
-            path=wpath.parent/'.cat-flow'/'evidence'/(check['id']+'.json')
-            if not path.is_file():
-                continue
-            evidence=read_json(path)
-            if (evidence.get('work_id')==w['id'] and evidence.get('check_id')==check['id']
-                    and evidence.get('manifest_sha256')==current_manifest
-                    and evidence.get('verdict')=='inconclusive'):
-                found=True;break
-        require(found,'red conditional reviewer requires current inconclusive Red evidence')
+        _verified_red_failure(wpath,w)
         return
     if stage=='git':
         require(any(x.get('status')=='inconclusive' for x in git_snapshot(wpath,w)),
@@ -1171,6 +1159,55 @@ def _require_conditional_inconclusive(wpath,w,stage,conditional):
     # Non-normative legacy test-review remains an explicitly selected review path;
     # primary CAT-TDD flows do not include it.
     require(stage=='test-review','conditional reviewer lacks an inconclusive evidence contract for this stage')
+
+
+def _verified_red_failure(wpath,w):
+    """Verify the observed failure, not the semantic judgment of its cause."""
+    wpath=Path(wpath).resolve()
+    conf=w.get('compilation') or {}
+    canonical=None;target=None;context=None
+    if conf:
+        require(w.get('mode')=='implementation' and w['specification']['status']=='confirmed'
+                and w['specification'].get('decision_ref') and not conf.get('allow_draft'),
+                'canonical Red requires confirmed non-draft Work')
+        for key in ('queue','model','vectors','binding','tests_output'):
+            require(conf.get(key),'canonical Red requires compilation.'+key)
+        require_test_preparation_finished(wpath,w)
+        for kind in ('process-closure','model-conformance'):
+            require(conformance_evidence_status(wpath,w,kind)['status']=='passed',
+                    'Red requires current '+kind+' evidence')
+        target=current_tdd_target(wpath,w)
+        _,canonical=current_tdd_generated(wpath,w)
+        context=_queue_context(wpath,w)
+    evidence_root=wpath.parent/'.cat-flow'/'evidence'
+    for check in w.get('checks',[]):
+        if check.get('stage')!='red' or check.get('runner')!='junit':
+            continue
+        if target is not None and check.get('test_ids')!=[target]:
+            continue
+        if check_evidence_status(wpath,w,check)['status']!='inconclusive':
+            continue
+        path=evidence_root/(check['id']+'.json')
+        try:
+            receipt=read_json(path)
+            if type(receipt.get('exit_code')) is not int or receipt['exit_code']==0:
+                continue
+            report=queue_evidence.report_path(evidence_root,receipt)
+            if not report.is_file() or sha(report.read_bytes())!=receipt.get('junit_sha256'):
+                continue
+            all_cases,named=junit_report(report,check['test_ids'])
+            if (named!=receipt.get('observed_targets') or not named
+                    or any(v!='failed' for v in named.values())
+                    or any(v!='passed' for k,v in all_cases.items() if k not in named)):
+                continue
+            if canonical is not None:
+                if any((receipt.get('queue_context') or {}).get(k)!=v for k,v in context.items()):
+                    continue
+                queue_evidence.verify_generated(receipt,canonical)
+            return {'check_id':check['id'],'evidence':str(path),'sha256':sha(path.read_bytes())}
+        except (Blocked,OSError,ValueError,KeyError,TypeError,ET.ParseError):
+            continue
+    raise Blocked('current named Red failure evidence required; semantic cause remains a separate review')
 
 
 def _verified_refactor_baseline(wpath,w):
@@ -1319,13 +1356,16 @@ def guard_work(wpath,w,stage,phase,conditional=None):
                 # Only an existing recognized renderer binding can be replaced here.
                 test_renderers.select(ROOT,read_json(binding),technologies=w['technologies'])
         refactor_baseline=_verified_refactor_baseline(wpath,w) if stage=='refactor' else []
+        red_baseline=(_verified_red_failure(wpath,w) if stage=='implementation'
+                      and infer_flow(w)=='spec-implementation' and w.get('compilation') else None)
         path.parent.mkdir(parents=True,exist_ok=True)
         payload={'schema':'cat-write-guard/v5','work_id':w['id'],'stage':stage,
                  'conditional':conditional,
                  'manifest_sha256':sha(wpath.read_bytes()),'repo_state':_repo_state(wpath,w,extra_paths=extra),
                  'workspace_state':_workspace_state(wpath,w,extra_paths=extra),
                  'permissions':r['permissions'],'scope_order':scope,
-                 'refactor_baseline':refactor_baseline,'verdict':'pending'}
+                 'refactor_baseline':refactor_baseline,'verdict':'pending',
+                 **({'red_baseline':red_baseline} if red_baseline is not None else {})}
         path.write_bytes(json_bytes(payload))
         return {'status':'passed','guard':str(path),'stage':stage,'conditional':conditional,
                 'scope_order':scope}

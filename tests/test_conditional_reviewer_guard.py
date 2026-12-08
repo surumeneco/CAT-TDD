@@ -59,6 +59,35 @@ class ConditionalReviewerGuardTest(unittest.TestCase):
             self.assertIn('Lifecycle/CAT/Draft/spec.md',paths)
             self.assertIn('.cat-flow/evidence/forged.json',paths)
 
+    def test_red_reviewer_requires_named_failure_and_cannot_write_runner_evidence(self):
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td).resolve();w=work();wp=root/'work.json'
+            reviews=root/'Lifecycle'/'CAT'/'Reviews';reviews.mkdir(parents=True)
+            check={'id':'red','stage':'red','runner':'junit','cwd':'@work',
+                   'argv':[sys.executable,'-c','pass','{report}'],'test_ids':['target']}
+            w['checks']=[check];wp.write_bytes(flow.json_bytes(w))
+            # Synthetic XML tests the runner transport/guard, not product semantics.
+            missing=flow.command_work(wp,w,'red',True)
+            self.assertEqual(missing['verdict'],'inconclusive')
+            with self.assertRaisesRegex(flow.Blocked,'current named Red failure evidence required'):
+                flow.handoff_work(wp,w,'red','inconclusive')
+            xml='<testsuites><testsuite><testcase name="target"><failure/></testcase></testsuite></testsuites>'
+            check['argv']=[sys.executable,'-c',
+                'from pathlib import Path;import sys;Path(sys.argv[1]).write_text('+repr(xml)+');sys.exit(1)',
+                '{report}']
+            wp.write_bytes(flow.json_bytes(w));observed=flow.command_work(wp,w,'red',True)
+            self.assertEqual(observed['observed_targets'],{'target':'failed'})
+            handoff=flow.handoff_work(wp,w,'red','inconclusive')
+            self.assertEqual(handoff['permissions']['write'],['Review'])
+            self.assertFalse(observed['semantics_approved'])
+            receipt=Path(observed['evidence']);original=receipt.read_bytes()
+            (reviews/'red.md').write_text('interpretation only',encoding='utf-8')
+            receipt.write_bytes(original+b' ')
+            blocked=flow.guard_work(wp,w,'red','finish','inconclusive')
+            self.assertEqual(blocked['status'],'blocked')
+            receipt.write_bytes(original)
+            self.assertEqual(flow.guard_work(wp,w,'red','finish','inconclusive')['status'],'passed')
+
     def test_conditional_reviewer_may_write_only_review_area(self):
         with tempfile.TemporaryDirectory() as td:
             root=Path(td);w=work();wp=root/'work.json';wp.write_bytes(flow.json_bytes(w))
