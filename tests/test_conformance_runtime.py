@@ -66,7 +66,7 @@ class ConformanceRuntimeTest(unittest.TestCase):
                 'gate': 'process-closure',
                 'context_sha256': flow.conformance_context_sha(work,'process-closure'),
                 'input_sha256': {},
-                'runtime_sha256': flow.conformance_runtime_fingerprint(),
+                'runtime_sha256': flow.conformance_runtime_fingerprint('process-closure',work),
                 'verdict': 'blocked',
                 'reason': 'deterministic failure',
                 'supporting_evidence': None,
@@ -88,7 +88,7 @@ class ConformanceRuntimeTest(unittest.TestCase):
                 'gate': 'process-closure',
                 'context_sha256': flow.conformance_context_sha(work,'process-closure'),
                 'input_sha256': {},
-                'runtime_sha256': flow.conformance_runtime_fingerprint(),
+                'runtime_sha256': flow.conformance_runtime_fingerprint('process-closure',work),
                 'verdict': 'inconclusive',
                 'reason': 'composition requires semantic review',
                 'supporting_evidence': None,
@@ -117,7 +117,7 @@ class ConformanceRuntimeTest(unittest.TestCase):
                     'work_id': work['id'], 'gate': gid,
                     'context_sha256': flow.conformance_context_sha(work,gid),
                     'input_sha256': {},
-                'runtime_sha256': flow.conformance_runtime_fingerprint(),
+                'runtime_sha256': flow.conformance_runtime_fingerprint(gid,work),
                     **({'repo_state_sha256': flow._implementation_repository_fingerprint(path, work)}
                        if gid == 'implementation-conformance' else {}),
                     'verdict': 'inconclusive', 'reason': 'unproved meaning',
@@ -144,7 +144,7 @@ class ConformanceRuntimeTest(unittest.TestCase):
                 'gate': 'model-conformance',
                 'context_sha256': flow.conformance_context_sha(work,'model-conformance'),
                 'input_sha256': {},
-                'runtime_sha256': flow.conformance_runtime_fingerprint(), 'verdict': 'inconclusive',
+                'runtime_sha256': flow.conformance_runtime_fingerprint('model-conformance',work), 'verdict': 'inconclusive',
             }))
             report = flow.status_work(path, work)
             self.assertEqual(report['gates']['model-conformance']['status'], 'stale')
@@ -165,7 +165,7 @@ class ConformanceRuntimeTest(unittest.TestCase):
                 'work_id': work['id'], 'gate': 'model-conformance',
                 'context_sha256': flow.conformance_context_sha(work,'model-conformance'),
                 'input_sha256': {},
-                'runtime_sha256': flow.conformance_runtime_fingerprint(), 'verdict': 'passed',
+                'runtime_sha256': flow.conformance_runtime_fingerprint('model-conformance',work), 'verdict': 'passed',
             }))
             report = flow.status_work(path, work)
             self.assertEqual(report['gates']['model-conformance']['status'], 'passed')
@@ -412,38 +412,48 @@ class ConformanceRuntimeTest(unittest.TestCase):
                 self.assertEqual(verdict['status'], 'stale', verdict)
                 self.assertIn('runtime', verdict['reason'])
 
-    def test_gate_receipt_stales_on_routing_or_technology_inspector_change(self):
-        for changed in ('routing','inspector'):
-            with self.subTest(changed=changed), tempfile.TemporaryDirectory() as td:
-                root=Path(td)
-                installed=root/'installed'
-                scripts=installed/'scripts'
-                scripts.mkdir(parents=True)
-                (scripts/'cat_flow.py').write_bytes(b'# fixed CAT gate\n')
-                config=installed/'config'
-                config.mkdir()
-                routing=config/'routing.json'
-                routing.write_bytes(b'{"schema":"cat-routing/v2"}\n')
-                tech=installed/'skills'/'tech-typescript'/'scripts'
-                tech.mkdir(parents=True)
-                inspector=tech/'cat_typescript_conformance.py'
-                inspector.write_bytes(b'# inspector v1\n')
-                for name in ('Process.md','PI.md','TCE.md'):
-                    (root/name).write_text('fixture '+name,encoding='utf-8')
-                work=base_work()
-                work['compilation']={'process':'Process.md','pi':'PI.md','tce':'TCE.md'}
-                wp=self.write_work(root,work)
-                with patch.object(flow,'ROOT',installed):
-                    flow.record_conformance_evidence(wp,work,'implementation-conformance',
-                        {'status':'inconclusive','reason':'bounded evidence'})
-                    self.assertEqual(flow.conformance_evidence_status(
-                        wp,work,'implementation-conformance')['status'],'inconclusive')
-                    candidate=routing if changed=='routing' else inspector
-                    candidate.write_bytes(candidate.read_bytes()+b'# new semantics\n')
-                    verdict=flow.conformance_evidence_status(
-                        wp,work,'implementation-conformance')
-                self.assertEqual(verdict['status'],'stale',verdict)
-                self.assertIn('runtime',verdict['reason'])
+    def test_runtime_freshness_tracks_adopted_technology_only_after_model(self):
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td);installed=root/'installed'
+            scripts=installed/'scripts';scripts.mkdir(parents=True)
+            (scripts/'cat_flow.py').write_bytes(b'# fixed CAT gate\n')
+            config=installed/'config';config.mkdir()
+            routing=config/'routing.json'
+            catalogue={'schema':'cat-routing/v2','technology_skills':{'TypeScript':'tech-typescript','Java':'tech-java'},
+                       'implementation_profiles':{'conformance_binding':{'technologies':['TypeScript'],
+                           'script':'skills/tech-typescript/scripts/cat_typescript_conformance.py','constraint':False}}}
+            routing.write_bytes(flow.json_bytes(catalogue))
+            tech=installed/'skills'/'tech-typescript'/'scripts';tech.mkdir(parents=True)
+            inspector=tech/'cat_typescript_conformance.py';inspector.write_bytes(b'# inspector v1\n')
+            ast=tech/'cat_typed_data_capabilities.mjs';ast.write_bytes(b'// AST v1\n')
+            other=installed/'skills'/'tech-java'/'scripts';other.mkdir(parents=True)
+            java=other/'inspect.py';java.write_bytes(b'# Java\n')
+            for name in ('Process.md','PI.md','TCE.md','binding.json'):
+                (root/name).write_text('fixture '+name,encoding='utf-8')
+            with patch.object(flow,'ROOT',installed),patch.object(flow,'CATALOG',routing):
+                for adopted in (['Java'],['TypeScript'],['Java','TypeScript']):
+                    work=base_work();work['technologies']=adopted
+                    work['compilation']={'process':'Process.md','pi':'PI.md','tce':'TCE.md'}
+                    if 'TypeScript' in adopted:work['compilation']['conformance_binding']='binding.json'
+                    wp=self.write_work(root,work)
+                    def record():
+                        for gate in flow.CONFORMANCE_GATES:
+                            flow.record_conformance_evidence(wp,work,gate,{'status':'inconclusive','reason':'bounded evidence'})
+                    def statuses():
+                        return {g:flow.conformance_evidence_status(wp,work,g)['status'] for g in flow.CONFORMANCE_GATES}
+                    record()
+                    self.assertEqual(set(statuses().values()),{'inconclusive'})
+                    for target in (inspector,ast):
+                        target.write_bytes(target.read_bytes()+b'\n')
+                        states=statuses()
+                        self.assertEqual(states['process-closure'],'inconclusive',states)
+                        self.assertEqual(states['model-conformance'],'inconclusive',states)
+                        self.assertEqual(states['implementation-conformance'],
+                            'stale' if 'TypeScript' in adopted else 'inconclusive',states)
+                        record()
+                    routing.write_bytes(routing.read_bytes()+b'\n')
+                    self.assertEqual(set(statuses().values()),{'stale'})
+                    record()
 
     def test_gate_receipt_cannot_drop_or_rebind_its_runtime_fingerprint(self):
         with tempfile.TemporaryDirectory() as td:

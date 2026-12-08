@@ -11,6 +11,8 @@ on:
       - 'tests/test_compile_cli_replay.py'
       - '.cat-system/scripts/cat_model_conformance.py'
       - '.cat-system/skills/tech-vitest/scripts/**'
+      - '.cat-system/skills/tech-typescript/scripts/**'
+      - 'tests/test_typed_data_capability_subset.py'
       - 'tests/test_spec_test_sync_integration.py'
       - 'tests/test_multi_owner_output_presence.py'
       - 'tests/test_observed_transport.py'
@@ -43,6 +45,13 @@ jobs:
           # Pin the smoke runner's transitive Rollup release, not product dependencies.
           printf '{"private":true,"type":"module","devDependencies":{"vitest":"2.1.9","typescript":"5.8.3"},"overrides":{"rollup":"4.69.0"}}\n' > package.json
           npm install --no-audit --no-fund
+      - name: Verify TypeScript inspector against installed compiler
+        env:
+          CAT_TEST_TYPESCRIPT_PACKAGE: ${{ github.workspace }}/.cat-vitest-smoke/node_modules/typescript
+        run: |
+          test -f "$CAT_TEST_TYPESCRIPT_PACKAGE/lib/typescript.js"
+          node --version
+          python -m unittest discover -s tests -p test_typed_data_capability_subset.py -v
       - name: Verify ordinary generated Vitest in a mixed-technology multi-repository Work
         env:
           CAT_TEST_VITEST_MODULES: ${{ github.workspace }}/.cat-vitest-smoke/node_modules
