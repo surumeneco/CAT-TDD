@@ -444,9 +444,12 @@ def inspect(repo, binding_path, process_path, pi_path, pi_extras=()):
     # npm-backed TS projects, reuse the same compiler for general candidates
     # even when the narrow pure-function proof is not selected/applicable.
     discovery = (analysis or {}).pop('source_discovery', None)
-    if (discovery is None and not violations
-            and (binding.get('capability_analysis') != TYPED_DATA_CONTRACT
-                 or (process.get('observations') or process.get('actions') or binding.get('capabilities')))
+    # When an actual project config exists, bounded proof discovery used
+    # different compiler options and cannot stand in for project resolution.
+    has_project_config=any((parent/'tsconfig.json').is_file()
+                           for source in sources for parent in source.parents
+                           if parent.is_relative_to(repo))
+    if ((discovery is None or has_project_config) and not violations
             and (repo/'node_modules/typescript/package.json').is_file()
             and (repo/'package-lock.json').is_file()):
         try:
