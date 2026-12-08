@@ -62,8 +62,11 @@ class ConfirmedSyncIntegration(unittest.TestCase):
         self.assert_prepared_connection('junit')
 
     def assert_prepared_connection(self,framework):
-        # A thin driver delegates to a product method; never embeds the
-        # expected behavior. The two flows share the real existing runner.
+        # A thin driver delegates to the actual application dispatch boundary.
+        # Before new TDD, that application has an existing ping operation but
+        # no submit implementation. Missing submit output is a real semantic
+        # failure, not a deliberately inverted answer or a broken import.
+        # The two flows share the real existing runner.
         import xml.etree.ElementTree as ET
         for mode in ('spec-implementation','spec-test-sync'):
             with self.subTest(mode=mode), tempfile.TemporaryDirectory() as directory:
@@ -76,19 +79,28 @@ class ConfirmedSyncIntegration(unittest.TestCase):
                 (root/'src').mkdir()
                 if framework=='vitest':
                     production=root/'src/subject.ts'
-                    correct="""export class Subject {
+                    baseline="""export class Subject {
   constructor(private ready: boolean) {}
-  submit(enabled: boolean) { if (enabled) this.ready = true; return enabled; }
+  dispatch(id: string, _enabled: boolean): boolean | undefined {
+    if (id === 'ping') return true;
+    return undefined;
+  }
   observe() { return this.ready; }
 }
 """
+                    correct=baseline.replace('_enabled: boolean','enabled: boolean').replace(
+                        '    return undefined;',
+                        "    if (id === 'submit') { if (enabled) this.ready = true; return enabled; }\n    return undefined;")
+                    alternative=correct.replace('if (enabled) this.ready = true;', 'this.ready = this.ready || enabled;')
+                    incorrect=correct.replace('return enabled;', 'return !enabled;')
                     adapter="""import {Subject} from '../../src/subject';
 export function createDriver() {
   let subject: Subject;
   return {
     async prepare(before: Record<string, unknown>) { subject = new Subject(before['state.ready'] as boolean); },
-    async trigger(_id: string, input: Record<string, unknown>) {
-      return {'output.accepted': subject.submit(input['input.enabled'] as boolean)};
+    async trigger(id: string, input: Record<string, unknown>) {
+      const result = subject.dispatch(id, input['input.enabled'] as boolean);
+      return result === undefined ? {} : {'output.accepted': result};
     },
     async observeState() { return {'state.ready': subject.observe()}; }
   };
@@ -99,14 +111,22 @@ export function createDriver() {
                     runner_inputs=[]
                 else:
                     production=root/'src/Subject.java'
-                    correct="""package cat.generated;
+                    baseline="""package cat.generated;
+import java.util.Optional;
 public class Subject {
   private boolean ready;
   public Subject(boolean before) { ready=before; }
-  public boolean submit(boolean enabled) { if (enabled) ready=true; return enabled; }
+  public Optional<Boolean> dispatch(String id, boolean enabled) {
+    if ("ping".equals(id)) return Optional.of(true);
+    return Optional.empty();
+  }
   public boolean observe() { return ready; }
 }
 """
+                    correct=baseline.replace('    return Optional.empty();',
+                        '    if ("submit".equals(id)) { if (enabled) ready=true; return Optional.of(enabled); }\n    return Optional.empty();')
+                    alternative=correct.replace('if (enabled) ready=true;', 'ready=ready || enabled;')
+                    incorrect=correct.replace('return Optional.of(enabled);','return Optional.of(!enabled);')
                     adapter="""package cat.generated;
 import java.util.*;
 public class SyncDriver {
@@ -116,7 +136,8 @@ public class SyncDriver {
   }
   public Map<String,Object> observeState() { return Map.of("state.ready",subject.observe()); }
   public Map<String,Object> trigger(String id,Map<String,Object> input) {
-    return Map.of("output.accepted",subject.submit((Boolean)input.get("input.enabled")));
+    Optional<Boolean> result=subject.dispatch(id,(Boolean)input.get("input.enabled"));
+    return result.isPresent() ? Map.of("output.accepted",result.get()) : Map.of();
   }
 }
 """
@@ -129,9 +150,10 @@ public class SyncDriver {
                     self.assertEqual(data.count(old),1)
                     runner.write_text(data.replace(old,old+" + sorted((root/'src').glob('*.java'))"),encoding='utf-8')
                     runner_inputs=[runner.name]
-                incorrect=correct.replace('return enabled;','return !enabled;')
                 self.assertNotEqual(incorrect,correct)
-                production.write_text(incorrect if mode=='spec-implementation' else correct,encoding='utf-8')
+                self.assertNotEqual(alternative,correct)
+                self.assertNotIn('submit',baseline)
+                production.write_text(baseline if mode=='spec-implementation' else correct,encoding='utf-8')
                 process,pi,tce=write_v2(root,False)
                 for source in (process,pi,tce):
                     source.write_text(source.read_text(encoding='utf-8').replace(
@@ -197,12 +219,17 @@ public class SyncDriver {
                     for phase in ('queue','tests'):
                         result=cat_flow.compile_work(wp,work,phase,False)
                         self.assertEqual(result['status'],'passed',result)
+                    self.assertEqual(production.read_text(encoding='utf-8'),baseline)
                     red=cat_flow.command_work(wp,work,'red',True)
                     self.assertEqual(red['observed_targets'],{ids[0]:'failed'},red)
                     self.assertEqual(red['verdict'],'inconclusive',red)
                     cases=ET.parse(root/'.cat-flow/reports/red.xml').getroot().findall('.//testcase')
                     self.assertEqual(len(cases),1)
-                    self.assertIsNotNone(cases[0].find('failure'))
+                    failure=cases[0].find('failure')
+                    self.assertIsNotNone(failure)
+                    failure_text=failure.get('message','')+(failure.text or '')
+                    self.assertIn('expected false to be true' if framework=='vitest'
+                                  else 'Observed state/output not in CAT allowed outcome set',failure_text)
                     self.assertIsNone(cases[0].find('error'))
                     self.assertIsNone(cases[0].find('skipped'))
                     cat_flow.handoff_work(wp,work,'implementation')
@@ -218,6 +245,13 @@ public class SyncDriver {
                     for phase in ('plan','sync','verify'):
                         self.assertEqual(sync_main([phase,*args]),0,phase)
                     self.assertEqual(sync_main(['run',*args,'--check-id','suite']),0)
+                    # Preserve the canonical suite, binding, Model and vectors
+                    # when a different implementation realizes the same behavior.
+                    generated_before={p:sha(p.read_bytes()) for p in (root/'tests/generated').glob('*')
+                                      if p.is_file() and p != driver}
+                    production.write_text(alternative,encoding='utf-8')
+                    self.assertEqual(sync_main(['run',*args,'--check-id','suite']),0)
+                    self.assertEqual(generated_before,{p:sha(p.read_bytes()) for p in generated_before})
                     production.write_text(incorrect,encoding='utf-8')
                     self.assertEqual(sync_main(['run',*args,'--check-id','suite']),2)
                     self.assertFalse((root/'Queue.json').exists())
