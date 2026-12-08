@@ -357,6 +357,83 @@ class ConformanceRuntimeTest(unittest.TestCase):
             tce.write_bytes(tce.read_bytes()+b'\n')
             self.assertEqual(set(gates().values()),{'stale'})
 
+    def test_cli_conformance_never_stamps_changed_source_with_old_result(self):
+        from contextlib import redirect_stdout
+        from io import StringIO
+        from test_cat_compile_readable import write_v2
+        for kind in ('process-closure', 'model-conformance'):
+            with self.subTest(gate=kind), tempfile.TemporaryDirectory() as td:
+                root=Path(td).resolve();work=base_work()
+                process,pi,tce=write_v2(root,False)
+                for source in (process,pi,tce):
+                    source.write_text(source.read_text(encoding='utf-8').replace(
+                        'status: draft','status: confirmed').replace(
+                        "decision_ref: ''",'decision_ref: https://example.org/approved'),encoding='utf-8')
+                work['compilation']={'schema':'cat-compile/v2','process':process.name,
+                                     'pi':pi.name,'tce':tce.name,'model':'Model.json',
+                                     'allow_draft':False}
+                wp=self.write_work(root,work)
+                if kind=='model-conformance':
+                    self.assertEqual(flow.compile_work(wp,work,'model',False)['status'],'passed')
+                args=['conformance','--work',str(wp),'--kind',kind]
+                with redirect_stdout(StringIO()) as out:
+                    self.assertEqual(flow.main(args),0)
+                result=json.loads(out.getvalue())
+                self.assertEqual(result['status'],'passed',result)
+                receipt=Path(result['evidence']);original=receipt.read_bytes()
+                real=flow.conformance_work
+                def change_after_evaluation(p,w,k):
+                    result=real(p,w,k)
+                    self.assertEqual(result['status'],'passed',result)
+                    tce.write_text(tce.read_text(encoding='utf-8').replace(
+                        'not input.enabled','input.enabled'),encoding='utf-8')
+                    return result
+                with patch.object(flow,'conformance_work',side_effect=change_after_evaluation):
+                    with redirect_stdout(StringIO()) as out:
+                        self.assertEqual(flow.main(args),2)
+                result=json.loads(out.getvalue())
+                self.assertEqual(result['status'],'blocked',result)
+                self.assertIn('changed during execution',result['reason'])
+                self.assertEqual(receipt.read_bytes(),original)
+                self.assertEqual(flow.conformance_evidence_status(wp,work,kind)['status'],'stale')
+                self.assertNotEqual(real(wp,work,kind)['status'],'passed')
+
+    def test_cli_conformance_compares_reloaded_work_at_the_selected_gate_scope(self):
+        from contextlib import redirect_stdout
+        from io import StringIO
+        from test_cat_compile_readable import write_v2
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td).resolve();work=base_work()
+            process,pi,tce=write_v2(root,False)
+            for source in (process,pi,tce):
+                source.write_text(source.read_text(encoding='utf-8').replace(
+                    'status: draft','status: confirmed').replace(
+                    "decision_ref: ''",'decision_ref: https://example.org/approved'),encoding='utf-8')
+            work['compilation']={'schema':'cat-compile/v2','process':process.name,
+                                 'pi':pi.name,'tce':tce.name,'model':'Model.json',
+                                 'allow_draft':False}
+            wp=self.write_work(root,work)
+            args=['conformance','--work',str(wp),'--kind','process-closure']
+            real=flow.conformance_work
+            for field,value,expected in [('technologies',['JUnit'],'passed'),
+                                          ('decision_ref','different-authority','blocked')]:
+                def change_after_evaluation(p,w,k):
+                    result=real(p,w,k)
+                    self.assertEqual(result['status'],'passed',result)
+                    current=json.loads(wp.read_bytes())
+                    if field=='technologies':current[field]=value
+                    else:current['specification'][field]=value
+                    wp.write_bytes(flow.json_bytes(current))
+                    return result
+                with patch.object(flow,'conformance_work',side_effect=change_after_evaluation):
+                    with redirect_stdout(StringIO()) as out:
+                        self.assertEqual(flow.main(args),0 if expected=='passed' else 2)
+                result=json.loads(out.getvalue())
+                self.assertEqual(result['status'],expected,result)
+                _,current=flow.work_file(str(wp))
+                self.assertEqual(flow.conformance_evidence_status(wp,current,'process-closure')['status'],
+                                 'passed' if expected=='passed' else 'stale')
+
     def test_final_gate_freshness_binds_independent_predecessor_verdicts(self):
         # Receipt lifecycle fixture, not a real product pass.
         with tempfile.TemporaryDirectory() as td:
