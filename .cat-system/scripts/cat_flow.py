@@ -465,7 +465,11 @@ def technology_conformance(wpath, w, conf):
         require(isinstance(observed,list) and all(isinstance(x,dict) and x.get('technology') in technologies
                                                   for x in observed),
                 'implementation profile returned evidence outside its selected technology scope')
-        results.extend(observed)
+        for result in observed:
+            if 'observed_input_sha256' in result:
+                # The selected binding owns the repository, not the returned report.
+                result={**result,'observed_input_repository':repo_name}
+            results.append(result)
     # Empty result inventory means no selected independent inspector ran.
     # It is not implementation conformance; actual obligations are checked below.
     if not results:
@@ -726,6 +730,31 @@ def evaluated_obligation_identity(wpath, digest):
     return {'path':str(path),'sha256':digest}
 
 
+def require_current_observed_inputs(wpath, w, results):
+    """Revalidate actual hashed profile inputs, including ignored dependencies.
+
+    Profiles supply existing observations only; the common Gate neither
+    discovers technology dependencies nor treats their hashes as coverage.
+    """
+    require(isinstance(results,list),'invalid implementation technology results')
+    for result in results:
+        require(isinstance(result,dict),'invalid implementation technology result')
+        if 'observed_input_sha256' not in result:
+            continue
+        name=result.get('observed_input_repository')
+        require(isinstance(name,str) and name,'observed input repository missing')
+        root=resolve_dir(wpath,w,'@repo:'+name)
+        inputs=result['observed_input_sha256']
+        require(isinstance(inputs,dict) and inputs,'invalid observed input inventory')
+        for relative,digest in inputs.items():
+            require(isinstance(relative,str) and relative and isinstance(digest,str)
+                    and len(digest)==64,'invalid observed input identity')
+            raw=Path(relative);path=root/raw
+            require(not raw.is_absolute() and '..' not in raw.parts and under(path,root)
+                    and path.is_file() and sha(path.read_bytes())==digest,
+                    'observed implementation input missing or changed: '+name+':'+relative)
+
+
 def record_conformance_evidence(wpath, w, kind, result, *, expected_identity=None):
     # Re-read Work after execution, rather than hashing its original parsed
     # object again. Compare only this Gate's existing dependency inventory.
@@ -737,6 +766,8 @@ def record_conformance_evidence(wpath, w, kind, result, *, expected_identity=Non
                     'reason':'conformance inputs, context, runtime or repository changed during execution; no new receipt saved'}
     else:
         identity = conformance_evidence_identity(wpath, w, kind)
+    if kind == 'implementation-conformance':
+        require_current_observed_inputs(wpath,w,result.get('technology_results',[]))
     runtime = wpath.parent / '.cat-flow' / 'conformance'
     runtime.mkdir(parents=True, exist_ok=True)
     supporting = result.get('evidence')
@@ -803,6 +834,10 @@ def conformance_evidence_status(wpath, w, kind):
         if kind == 'implementation-conformance':
             if e.get('repo_state_sha256') != _implementation_repository_fingerprint(wpath, w):
                 return {'status': 'stale', 'evidence': str(path), 'reason': 'implementation repository state changed'}
+            try:
+                require_current_observed_inputs(wpath,w,e.get('technology_results',[]))
+            except (Blocked,OSError) as exc:
+                return {'status':'stale','evidence':str(path),'reason':str(exc)}
             if 'evaluated_obligations' in e or 'tce_test_evidence' in e:
                 evaluated=e.get('evaluated_obligations')
                 if (not isinstance(evaluated,dict) or
