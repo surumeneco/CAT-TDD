@@ -45,6 +45,37 @@ class RefactorBaselineGuardTest(unittest.TestCase):
                 flow.handoff_work(wp,w,'refactor')
 
 
+    def test_refactor_status_does_not_require_repeating_prechange_baseline(self):
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td).resolve();w=work();wp=root/'work.json'
+            w['checks'].append({'id':'regression','stage':'regression','runner':'junit','cwd':'@work',
+                'argv':[sys.executable,'-c','from pathlib import Path;import sys;Path(sys.argv[1]).write_text('+repr('<testsuite><testcase name="preserved"/></testsuite>')+')','{report}'],
+                'test_ids':['preserved']})
+            repo=root/'product';repo.mkdir()
+            w['repositories']=[{'name':'product','path':str(repo),'allowed_paths':['source.txt'],'production_paths':['source.txt']}]
+            # Use actual Git and a normal guarded production edit.
+            import subprocess
+            def git(*args):
+                return subprocess.check_output(['git','-C',str(repo),*args],text=True)
+            git('init','-q');git('config','user.name','Test');git('config','user.email','test@example.invalid')
+            (repo/'source.txt').write_text('before',encoding='utf-8')
+            git('add','source.txt');git('commit','-qm','baseline')
+            for c in w['checks']: c['cwd']='@repo:product'
+            wp.write_bytes(flow.json_bytes(w))
+            self.assertEqual(flow.command_work(wp,w,'baseline',True)['verdict'],'passed')
+            flow.handoff_work(wp,w,'refactor')
+            (repo/'source.txt').write_text('after',encoding='utf-8')
+            self.assertEqual(flow.guard_work(wp,w,'refactor','finish')['status'],'passed')
+            regression=flow.command_work(wp,w,'regression',True)
+            self.assertEqual(regression['verdict'],'passed',regression)
+            status=flow.status_work(wp,w)
+            self.assertEqual(status['checks']['baseline']['status'],'stale')
+            self.assertEqual(status['applicable_checks'],['regression'])
+            self.assertEqual(status['overall'],'endpoint-required')
+            self.assertFalse(any('baseline:' in a or 'baseline/' in a for a in status['next_actions']))
+            (repo/'source.txt').write_text('changed again',encoding='utf-8')
+            self.assertEqual(flow.status_work(wp,w)['overall'],'not-complete')
+
     def test_refactor_baseline_rejects_changed_report_and_declared_target(self):
         with tempfile.TemporaryDirectory() as td:
             root=Path(td).resolve();w=work();wp=root/'work.json'
