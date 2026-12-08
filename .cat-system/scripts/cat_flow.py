@@ -606,30 +606,57 @@ def _implementation_repository_fingerprint(wpath, w):
     return sha(json_bytes({'files': state, 'heads': heads}))
 
 
-def conformance_runtime_fingerprint():
-    """Content identity of the installed CAT Gate code and routing policy.
+def conformance_runtime_fingerprint(kind, w):
+    """Content identity of common Gate code and applicable technology runtime.
 
-    A Source/Work/implementation HEAD may be unchanged while a new compiler,
-    verifier, inspector, or Gate implementation would reach another result.
-    Pin the complete shipped Python and JavaScript runtime (including Technology Skills) and
-    routing config; the conservative inventory may invalidate evidence after
-    unrelated runtime changes, but cannot silently retain an old Gate result.
-    This is *not* an authenticity attestation or proof of Provider execution.
+    The catalogue owns technology selection. A technology Skill is not a
+    dependency of specification/Model closure; nor is an unadopted technology
+    a dependency of implementation acceptance. Retain the common runtime and
+    routing conservatively, and include adopted Skills / selected profile
+    scripts only for the implementation Gate.
     """
+    require(kind in CONFORMANCE_GATES, 'unknown conformance gate')
     scripts = ROOT / 'scripts'
     routing = ROOT / 'config' / 'routing.json'
     require((scripts / 'cat_flow.py').is_file() and routing.is_file(),
             'CAT Gate runtime scripts/routing missing')
+    catalogue = read_json(routing)
+    by_technology = catalogue.get('technology_skills', {})
+    profiles = catalogue.get('implementation_profiles', {})
+    adopted = set(w.get('technologies', [])) if kind == 'implementation-conformance' else set()
+    all_skills, selected_skills = set(), set()
+    for technology, raw in by_technology.items():
+        skills = {raw} if isinstance(raw,str) else set(raw)
+        all_skills.update(skills)
+        if technology in adopted:
+            selected_skills.update(skills)
+    profile_scripts = set()
+    selected_scripts = set()
+    conf = w.get('compilation') or {}
+    for field, row in profiles.items():
+        relative = Path(row['script'])
+        profile_scripts.add(relative.as_posix())
+        if conf.get(field) and adopted.intersection(row['technologies']):
+            selected_scripts.add(relative.as_posix())
     files = [*scripts.rglob('*.py'), *((ROOT / 'skills').rglob('*.py')),
              *scripts.rglob('*.mjs'), *((ROOT / 'skills').rglob('*.mjs')), routing]
     inventory = []
     for path in sorted(files, key=lambda x: x.relative_to(ROOT).as_posix()):
+        relative = path.relative_to(ROOT)
+        name = relative.as_posix()
+        # Existing shared scripts remain conservative dependencies. Only the
+        # catalogue's technology-specific profiles/Skills are selected here.
+        if name in profile_scripts and name not in selected_scripts:
+            continue
+        if (len(relative.parts)>2 and relative.parts[0]=='skills'
+                and relative.parts[1] in all_skills
+                and relative.parts[1] not in selected_skills):
+            continue
         require(path.is_file() and not path.is_symlink(),
                 'CAT Gate runtime file must be regular: ' + str(path))
-        inventory.append({'path': path.relative_to(ROOT).as_posix(),
-                          'sha256': sha(path.read_bytes())})
-    return sha(json_bytes({'schema': 'cat-gate-runtime-inventory/v1',
-                           'files': inventory}))
+        inventory.append({'path': name, 'sha256': sha(path.read_bytes())})
+    return sha(json_bytes({'schema': 'cat-gate-runtime-inventory/v2',
+                           'gate':kind,'files': inventory}))
 
 
 def record_conformance_evidence(wpath, w, kind, result):
@@ -642,7 +669,7 @@ def record_conformance_evidence(wpath, w, kind, result):
         'gate': kind,
         'context_sha256': conformance_context_sha(w,kind),
         'input_sha256': conformance_input_hashes(wpath, w, kind),
-        'runtime_sha256': conformance_runtime_fingerprint(),
+        'runtime_sha256': conformance_runtime_fingerprint(kind,w),
         'verdict': result['status'],
         'reason': result.get('reason', ''),
         'supporting_evidence': supporting,
@@ -674,7 +701,7 @@ def conformance_evidence_status(wpath, w, kind):
             return {'status': 'stale', 'evidence': str(path), 'reason': 'conformance evidence identity mismatch'}
         if e.get('context_sha256') != conformance_context_sha(w,kind):
             return {'status': 'stale', 'evidence': str(path), 'reason': 'conformance context changed'}
-        if e.get('runtime_sha256') != conformance_runtime_fingerprint():
+        if e.get('runtime_sha256') != conformance_runtime_fingerprint(kind,w):
             return {'status': 'stale', 'evidence': str(path), 'reason': 'CAT Gate runtime code/routing changed'}
         # A recorded subset is not sufficient: deleting the TCE
         # or any other required inputs must not preserve an old 'passed' verdict.
