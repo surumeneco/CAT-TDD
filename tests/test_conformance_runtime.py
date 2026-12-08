@@ -434,6 +434,57 @@ class ConformanceRuntimeTest(unittest.TestCase):
                 self.assertEqual(flow.conformance_evidence_status(wp,current,'process-closure')['status'],
                                  'passed' if expected=='passed' else 'stale')
 
+    def test_cli_implementation_gate_rejects_repository_change_during_execution(self):
+        from contextlib import redirect_stdout
+        from io import StringIO
+        from test_cat_compile_readable import write_v2
+        for mutation in ('head','file'):
+            with self.subTest(mutation=mutation), tempfile.TemporaryDirectory() as td:
+                root=Path(td).resolve();work=base_work()
+                process,pi,tce=write_v2(root,False)
+                for source in (process,pi,tce):
+                    source.write_text(source.read_text(encoding='utf-8').replace(
+                        'status: draft','status: confirmed').replace(
+                        "decision_ref: ''",'decision_ref: https://example.org/approved'),encoding='utf-8')
+                repo=root/'repo';repo.mkdir()
+                source=repo/'service.py';source.write_text('SERVICE = 1\n',encoding='utf-8')
+                def git(*args):
+                    return subprocess.run(['git','-C',str(repo),*args],check=True,
+                                          capture_output=True,text=True).stdout.strip()
+                author=('-c','user.email=cat@example.test','-c','user.name=CAT Test')
+                git('init','-q');git('add','service.py');git(*author,'commit','-qm','first')
+                work['repositories']=[{'name':'source','path':'repo',
+                                       'allowed_paths':['**'],'production_paths':['service.py']}]
+                work['compilation']={'schema':'cat-compile/v2','process':process.name,
+                                     'pi':pi.name,'tce':tce.name,'model':'Model.json',
+                                     'obligations':'Obligations.json','allow_draft':False}
+                wp=self.write_work(root,work)
+                self.assertEqual(flow.compile_work(wp,work,'model',False)['status'],'passed')
+                self.assertEqual(flow.obligations_work(wp,work)['status'],'passed')
+                args=['conformance','--work',str(wp),'--kind','implementation-conformance']
+                with redirect_stdout(StringIO()) as out:
+                    self.assertEqual(flow.main(args),0)
+                initial=json.loads(out.getvalue())
+                # No actual Interface/Queue evidence: this genuine Gate is
+                # inconclusive, never a fabricated implementation pass.
+                self.assertEqual(initial['status'],'inconclusive',initial)
+                receipt=Path(initial['evidence']);original=receipt.read_bytes()
+                real=flow.conformance_work
+                def change_after_evaluation(p,w,k):
+                    result=real(p,w,k)
+                    self.assertEqual(result['status'],'inconclusive',result)
+                    if mutation=='head':git(*author,'commit','--allow-empty','-qm','new head')
+                    else:source.write_text('SERVICE = 2\n',encoding='utf-8')
+                    return result
+                with patch.object(flow,'conformance_work',side_effect=change_after_evaluation):
+                    with redirect_stdout(StringIO()) as out:
+                        self.assertEqual(flow.main(args),2)
+                result=json.loads(out.getvalue())
+                self.assertEqual(result['status'],'blocked',result)
+                self.assertIn('changed during execution',result['reason'])
+                self.assertEqual(receipt.read_bytes(),original)
+                self.assertEqual(flow.conformance_evidence_status(wp,work,'implementation-conformance')['status'],'stale')
+
     def test_final_gate_freshness_binds_independent_predecessor_verdicts(self):
         # Receipt lifecycle fixture, not a real product pass.
         with tempfile.TemporaryDirectory() as td:
