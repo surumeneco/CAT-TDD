@@ -1239,8 +1239,11 @@ def _require_conditional_inconclusive(wpath,w,stage,conditional):
         state=conformance_evidence_status(wpath,w,gate)
         require(state.get('status')=='inconclusive',
                 f'{stage} conditional reviewer requires current deterministic inconclusive evidence')
-        receipt=Path(state['evidence'])
-        require(receipt.is_file() and receipt.resolve()==receipt,
+        # Normalize the Work directory (including Windows short-name aliases)
+        # before checking the canonical receipt, but reject redirected evidence.
+        receipt=wpath.parent.resolve()/'.cat-flow'/'conformance'/(gate+'.json')
+        require(receipt.is_file() and receipt.resolve()==receipt
+                and Path(state['evidence']).resolve()==receipt,
                 'conformance receipt missing or redirected')
         context={'receipt':{'path':str(receipt),'sha256':sha(receipt.read_bytes())}}
         if stage=='implementation-conformance':

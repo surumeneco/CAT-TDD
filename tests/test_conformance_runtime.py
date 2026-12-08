@@ -575,7 +575,8 @@ class ConformanceRuntimeTest(unittest.TestCase):
             result=flow.record_conformance_evidence(wp,work,'process-closure',
                     flow.conformance_work(wp,work,'process-closure'))
             self.assertEqual(result['status'],'inconclusive',result)
-            handoff=flow.handoff_work(wp,work,'spec-closure','inconclusive')
+            alias=root/'..'/root.name/wp.name
+            handoff=flow.handoff_work(alias,work,'spec-closure','inconclusive')
             self.assertEqual(handoff['route_status'],'ready',handoff)
             self.assertEqual(handoff['review_context']['receipt']['path'],result['evidence'])
             self.assertEqual(flow.guard_work(wp,work,'spec-closure','finish','inconclusive')['status'],'passed')
