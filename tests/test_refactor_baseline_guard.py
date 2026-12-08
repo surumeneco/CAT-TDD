@@ -49,7 +49,7 @@ class RefactorBaselineGuardTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             root=Path(td).resolve();w=work();wp=root/'work.json'
             w['checks'].append({'id':'regression','stage':'regression','runner':'junit','cwd':'@work',
-                'argv':[sys.executable,'-c','from pathlib import Path;import sys;Path(sys.argv[1]).write_text('+repr('<testsuite><testcase name="preserved"/></testsuite>'),'{report}'],
+                'argv':[sys.executable,'-c','from pathlib import Path;import sys;Path(sys.argv[1]).write_text('+repr('<testsuite><testcase name="preserved"/></testsuite>')+')','{report}'],
                 'test_ids':['preserved']})
             repo=root/'product';repo.mkdir()
             w['repositories']=[{'name':'product','path':str(repo),'allowed_paths':['source.txt'],'production_paths':['source.txt']}]
@@ -66,7 +66,8 @@ class RefactorBaselineGuardTest(unittest.TestCase):
             flow.handoff_work(wp,w,'refactor')
             (repo/'source.txt').write_text('after',encoding='utf-8')
             self.assertEqual(flow.guard_work(wp,w,'refactor','finish')['status'],'passed')
-            self.assertEqual(flow.command_work(wp,w,'regression',True)['verdict'],'passed')
+            regression=flow.command_work(wp,w,'regression',True)
+            self.assertEqual(regression['verdict'],'passed',regression)
             status=flow.status_work(wp,w)
             self.assertEqual(status['checks']['baseline']['status'],'stale')
             self.assertEqual(status['applicable_checks'],['regression'])
