@@ -528,6 +528,22 @@ def inspect_work(wpath, work, repo, binding_path, *, repository, technologies, s
             payload['status']='inconclusive'
             payload.setdefault('incomplete',[]).append(
                 'bounded capability proof does not cover the declared Work production scope')
+    # Export already measured dependency hashes to the common Gate. Both
+    # bounded proof and actual-project discovery may contribute; disagreement
+    # is an input change, not an invitation to replace the older digest.
+    observed={}
+    for evidence in (payload.get('capability_analysis'),payload.get('source_discovery')):
+        if not isinstance(evidence,dict):
+            continue
+        inputs=dict(evidence.get('source_sha256',{}))
+        if evidence.get('compiler',{}).get('sha256'):
+            inputs['node_modules/typescript/lib/typescript.js']=evidence['compiler']['sha256']
+        for path,digest in inputs.items():
+            work_require(path not in observed or observed[path]==digest,
+                         'TypeScript observed input changed between analyses: '+path)
+            observed[path]=digest
+    if observed:
+        payload['observed_input_sha256']=observed
     return [{'technology':'TypeScript',**payload}]
 
 

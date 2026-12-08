@@ -52,6 +52,7 @@ jobs:
           test -f "$CAT_TEST_TYPESCRIPT_PACKAGE/lib/typescript.js"
           node --version
           python -m unittest discover -s tests -p test_typed_data_capability_subset.py -v
+          python -m unittest discover -s tests -p test_conformance_runtime.py -k test_real_typescript_observed_ignored_dependency_freshness -v
       - name: Verify ordinary generated Vitest in a mixed-technology multi-repository Work
         env:
           CAT_TEST_VITEST_MODULES: ${{ github.workspace }}/.cat-vitest-smoke/node_modules

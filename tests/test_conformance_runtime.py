@@ -704,6 +704,112 @@ class ConformanceRuntimeTest(unittest.TestCase):
             self.assertEqual(flow.conformance_evidence_status(path, work,
                              'model-conformance')['status'], 'stale')
 
+    def test_observed_input_inventory_is_repo_scoped_and_technology_independent(self):
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td).resolve();repo=root/'app';repo.mkdir()
+            work=base_work();work['repositories']=[{'name':'app','path':'app','allowed_paths':[]}]
+            source=repo/'actual';source.write_bytes(b'actual dependency')
+            outside=root/'outside';outside.write_bytes(source.read_bytes())
+            base={'technology':'fixture','status':'inconclusive','observed_input_repository':'app'}
+            def verify(paths,**updates):
+                flow.require_current_observed_inputs(root/'Work.json',work,[{
+                    **base,'observed_input_sha256':paths,**updates}])
+            digest=flow.sha(source.read_bytes())
+            verify({'actual':digest})
+            for paths,updates in [({'../outside':digest},{}),({str(outside):digest},{}),
+                                  ({'actual':'0'*64},{}),({'missing':digest},{}),
+                                  ({'actual':digest},{'observed_input_repository':'other'})]:
+                with self.subTest(paths=paths,updates=updates),self.assertRaises(flow.Blocked):
+                    verify(paths,**updates)
+
+    def test_real_typescript_observed_ignored_dependency_freshness(self):
+        import os
+        import shutil
+        from contextlib import redirect_stdout, redirect_stderr
+        from io import StringIO
+        from test_cat_compile_readable import write_v2
+        package=os.environ.get('CAT_TEST_TYPESCRIPT_PACKAGE')
+        if not package or not (Path(package)/'lib/typescript.js').is_file() or not shutil.which('node'):
+            self.skipTest('actual locked TypeScript compiler required')
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td).resolve();repo=root/'app';repo.mkdir()
+            installed=repo/'node_modules'/'typescript'
+            shutil.copytree(package,installed)
+            version=json.loads((installed/'package.json').read_bytes())['version']
+            (repo/'package-lock.json').write_bytes(flow.json_bytes({
+                'packages':{'node_modules/typescript':{'version':version}}}))
+            (repo/'package.json').write_text('{"private":true}',encoding='utf-8')
+            (repo/'.gitignore').write_text('node_modules/\nignored/\n',encoding='utf-8')
+            (repo/'api.ts').write_text('export function submit(enabled:boolean,ready:boolean) { return {accepted:enabled,ready:ready||enabled}; }\n',encoding='utf-8')
+            (repo/'tsconfig.json').write_bytes(flow.json_bytes({'extends':'./ignored/base.json','files':['api.ts']}))
+            ignored=repo/'ignored';ignored.mkdir()
+            config=ignored/'base.json';original=flow.json_bytes({'compilerOptions':{'target':'ES2020','strict':True}})
+            changed=flow.json_bytes({'compilerOptions':{'target':'ES2022','strict':True}})
+            config.write_bytes(original)
+            def git(*args):
+                return subprocess.run(['git','-C',str(repo),*args],check=True,capture_output=True,text=True).stdout.strip()
+            git('init','-q');git('add','.');git('-c','user.name=CAT Test','-c','user.email=cat@example.test','commit','-qm','fixture')
+            self.assertNotIn('ignored/base.json',git('ls-files'))
+            process,pi,tce=write_v2(root,False)
+            for source in (process,pi,tce):
+                source.write_text(source.read_text(encoding='utf-8').replace('status: draft','status: confirmed').replace("decision_ref: ''",'decision_ref: https://example.org/approved'),encoding='utf-8')
+            binding=root/'Binding.json';binding.write_bytes(flow.json_bytes({
+                'schema':'cat-typescript-conformance-binding/v1','repository':'app',
+                'source_globs':['api.ts'],'public_entrypoints':['api.ts'],
+                'interface_symbols':{'submit':'submit_op'},'capabilities':{},
+                'capability_analysis':'primitive-pure-functions/v1'}))
+            work=base_work();work['technologies']=['TypeScript'];work['repositories']=[{
+                'name':'app','path':'app','allowed_paths':['api.ts'],'production_paths':['api.ts'],'test_paths':[]}]
+            work['compilation']={'schema':'cat-compile/v2','process':process.name,'pi':pi.name,'tce':tce.name,
+                'model':'Model.json','obligations':'Obligations.json','conformance_binding':binding.name,'allow_draft':False}
+            wp=self.write_work(root,work)
+            def cli(*args,exit_code=0):
+                with redirect_stdout(StringIO()) as out,redirect_stderr(StringIO()) as err:
+                    code=flow.main([*args,'--work',str(wp)])
+                result=json.loads(out.getvalue() or err.getvalue())
+                self.assertEqual(code,exit_code,result)
+                return result
+            for args in [('conformance','--kind','process-closure'),('compile','--kind','model'),
+                         ('conformance','--kind','model-conformance'),('obligations',)]:
+                self.assertEqual(cli(*args)['status'],'passed')
+            gate='implementation-conformance';args=('conformance','--kind',gate)
+            result=cli(*args);self.assertEqual(result['status'],'inconclusive',result)
+            discovery=result['technology_results'][0]['source_discovery']
+            self.assertEqual(discovery['status'],'candidate',discovery)
+            self.assertEqual(discovery['source_sha256']['ignored/base.json'],flow.sha(original))
+            receipt=Path(result['evidence']);saved=receipt.read_bytes()
+            state=lambda:flow.conformance_evidence_status(wp,work,gate)['status']
+            self.assertEqual(state(),'inconclusive')
+            (ignored/'unrelated-cache').write_text('arbitrary',encoding='utf-8')
+            self.assertEqual(state(),'inconclusive')
+            compiler=installed/'lib/typescript.js';compiler_bytes=compiler.read_bytes()
+            compiler.write_bytes(compiler_bytes+b'\n// changed after inspection\n')
+            self.assertEqual(state(),'stale')
+            compiler.write_bytes(compiler_bytes);self.assertEqual(state(),'inconclusive')
+            config.write_bytes(changed)
+            self.assertEqual(state(),'stale')
+            self.assertIn('ignored/base.json',flow.conformance_evidence_status(wp,work,gate)['reason'])
+            self.assertEqual(cli('handoff','--stage',gate,'--conditional','inconclusive',exit_code=2)['status'],'blocked')
+            config.unlink();self.assertEqual(state(),'stale')
+            config.write_bytes(original);self.assertEqual(state(),'inconclusive')
+            self.assertEqual(cli('handoff','--stage',gate,'--conditional','inconclusive')['route_status'],'ready')
+            config.write_bytes(changed)
+            self.assertEqual(cli('guard','--stage',gate,'--phase','finish','--conditional','inconclusive',exit_code=2)['status'],'blocked')
+            config.write_bytes(original)
+            real=flow.conformance_work
+            def mutate_after_inspection(p,w,k):
+                result=real(p,w,k)
+                config.write_bytes(changed)
+                return result
+            with patch.object(flow,'conformance_work',side_effect=mutate_after_inspection):
+                self.assertEqual(cli(*args,exit_code=2)['status'],'blocked')
+            self.assertEqual(receipt.read_bytes(),saved)
+            self.assertEqual(state(),'stale')
+            self.assertEqual(cli(*args)['status'],'inconclusive')
+            self.assertEqual(state(),'inconclusive')
+            self.assertEqual(flow.conformance_evidence_status(wp,work,'process-closure')['status'],'passed')
+            self.assertEqual(flow.conformance_evidence_status(wp,work,'model-conformance')['status'],'passed')
+
     def test_implementation_gate_receipt_stales_when_git_head_changes_without_file_changes(self):
         """U06: identical checkout files at a different HEAD cannot reuse a Gate."""
         with tempfile.TemporaryDirectory() as td:
