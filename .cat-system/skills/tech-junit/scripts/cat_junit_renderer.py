@@ -290,7 +290,11 @@ def _method_name(index):
     return 'catCase' + str(index).zfill(4)
 
 
+def selected_report_ids(model, binding, identities):
+    # The same class and method names used by render_junit, for any selection.
+    prefix = binding['test_package'] + '.' + _class_name(binding['test_class'], identities) + '#'
+    return [prefix + _method_name(i) + '()' for i in range(1,len(identities)+1)]
+
+
 def suite_report_id(model, binding, identity):
-    # Existing JUnit Platform legacy XML uses the class and Java method name.
-    # spec-test-sync writes one selected case per generated class.
-    return binding['test_package'] + '.' + _class_name(binding['test_class'], [identity]) + '#' + _method_name(1) + '()'
+    return selected_report_ids(model,binding,[identity])[0]

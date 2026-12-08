@@ -33,4 +33,4 @@ Red対象が失敗した事実は機械判定し、失敗理由の意味だけ�
 
 標準cycleで通常起動するLLM Agentは`tdd-implementer`だけとする。current itemと固定oracleを満たす最小production変更だけを許可し、spec / TestModel / Queue / test / evidenceを変更させない。
 
-Green後は`cat_flow.py queue-state --evidence <green-evidence>`がcurrentをdoneにし、次のpendingをcurrentにする。Green時点からQueueが変わっていればstaleとして拒否する。Refactorはこのcycleの必須後段ではない。
+Green後は`cat_flow.py queue-state --evidence <green-evidence>`がcurrentをdoneにし、次のpendingをcurrentにする。Green時点からQueueが変わっていればstaleとして拒否する。全Queue完了時は`cat_flow.py compile --work <Work.md> --kind regression`で全正規Vectorのテストとreport IDsを取得し、宣言済みregression Checkを実行する。現在の全Vector合格が最終実装適合の前提。正規の回帰failureなら実装guardで失敗対象だけを修正し、finish後に回帰を再実行する。Queue・履歴は変更しない。詳細は`docs/機械的変換.md`。Refactorはこのcycleの必須後段ではない。
