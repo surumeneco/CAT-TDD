@@ -94,6 +94,9 @@ Closed world: true
    ids={x['id'] for x in result['items']}
    self.assertIn('interface.op.first',ids)
    self.assertIn('interface.op.second',ids)
+   self.assertIn('interface-set.closed',ids)
+   closure=next(x for x in result['items'] if x['id']=='interface-set.closed')
+   self.assertEqual((closure['source_ref'],closure['category'],closure['status']),('demo.process.spec','interface','not-run'))
    self.assertIn('normative-rule.demo.common.one',ids)
    self.assertIn('normative-rule.demo.domain.two',ids)
    self.assertFalse(any(x.startswith('cross-process.boundary') for x in ids))
@@ -187,6 +190,33 @@ Closed world: true
    lookup={x['id']:x for x in focused['items']}
    self.assertEqual(lookup['interface.op.first']['status'],'passed')
    self.assertEqual(lookup['interface.op.second']['status'],'inconclusive')
+
+ def test_interface_closure_is_independent_of_presence_and_behavior(self):
+  with tempfile.TemporaryDirectory() as tmp:
+   root=Path(tmp);p,a,b,t,_,_=self.setup(root)
+   # The canonical source parser owns the obligation inventory. These
+   # deliberately synthetic inputs test aggregation only, not a product Gate.
+   doc=impl.generate(p,[a,b],[t])
+   required=['interface.op.first','interface.op.second','capability.closed-set']
+   presence={'technology':'fixture','status':'passed','covered_obligation_ids':required}
+   def result(evidence,green=None):
+    out=impl.aggregate(doc,technology_results=evidence,
+                       model_conformance={'status':'passed'},verified_green=green)
+    return {x['id']:x['status'] for x in out['items']}
+   complete_behavior={'demo.yes':['observed-green-1'],'demo.no':['observed-green-2']}
+   missing=result([presence],complete_behavior)
+   self.assertEqual({k for k,v in missing.items() if v!='passed'},{'interface-set.closed'})
+   self.assertEqual(missing,result([presence]))
+   for candidate in ({'technology':'fixture','status':'passed','source_discovery':{'status':'candidate','exports':[]}},
+                     {'technology':'fixture','status':'inconclusive','covered_obligation_ids':['interface-set.closed']}):
+    self.assertEqual(result([presence,candidate])['interface-set.closed'],'inconclusive')
+   proven={'technology':'fixture','status':'passed','covered_obligation_ids':['interface-set.closed']}
+   self.assertTrue(all(v=='passed' for v in result([presence,proven]).values()))
+   closed_only=result([proven])
+   self.assertEqual(closed_only['interface-set.closed'],'passed')
+   self.assertEqual(closed_only['interface.op.first'],'inconclusive')
+   self.assertEqual(closed_only['interface.op.second'],'inconclusive')
+   self.assertEqual(closed_only['capability.closed-set'],'inconclusive')
 
  def test_technology_constraint_needs_its_own_inspection_coverage(self):
   with tempfile.TemporaryDirectory() as tmp:

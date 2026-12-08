@@ -92,7 +92,7 @@ class BoundaryRetirementTest(unittest.TestCase):
             wp=fixture(Path(td))['producer'];ob=wp.parent/'Obligations.json'
             data=json.loads(ob.read_text(encoding='utf-8'))
             self.assertEqual({i['category'] for i in data['items']},{'interface','capability','domain'})
-            self.assertEqual({i['id'] for i in data['items'] if i['category']=='interface'},{'interface.receive','interface.emit'})
+            self.assertEqual({i['id'] for i in data['items'] if i['category']=='interface'},{'interface.receive','interface.emit','interface-set.closed'})
             _,result=flow(wp,'conformance','--kind','implementation-conformance')
             self.assertEqual(result['status'],'inconclusive',result)
             self.assertEqual(result['missing_categories'],[])
