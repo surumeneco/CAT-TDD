@@ -78,7 +78,7 @@ Issueの意味的Task/Work分解は`cycle-scope-divider`が行う。graphのcycl
 
 ### code-to-spec
 
-`cat-reverser`はCandidateと証拠だけを書く。confirmed昇格・production変更を行わない。
+`cat-reverser`はCandidateとReviewだけを書く。confirmed昇格・production変更を行わない。`reverse` / `test-preparation` では採用技術Skillに既に存在する読取り専用抽出（`technology-inspector:discovery`）を、候補・出典の取得に限って再利用できる。規範決定・正式Gate evidenceの生成/編集・未採用技術の起動は許可しない。
 
 ### refactor
 
@@ -102,7 +102,7 @@ CI / merge / deployの状態はproviderから再取得する。AIが「成功し
 
 ## Handoff / context
 
-Agent切替時は全資料を毎回再読させない。`handoff`が少なくともWork/scope ID、flow/stage、normative ref + revision/hash、current Queue item、permissions、unresolved decision、必要なevidence ref、stale/changed input、next permitted actionを返す。選択Skill・未登録技術・不足Skill/Agentは現在stageのroute結果をそのまま渡し、他Workで配布済みのSkillを選択根拠にしない。route blocked時はnext permitted actionを返さずCLIも非成功とする。repository/worktreeの確定パスと実Git branch/HEADは既存Git検査結果を再利用し、取得不能なら未確認として保持する。受領側は対象が変わっていないことを実Gitで確認する。
+Agent切替時は全資料を毎回再読させない。`handoff`が少なくともWork/scope ID、flow/stage、normative ref + revision/hash、current Queue item、permissions、unresolved decision、必要なevidence ref、stale/changed input、next permitted actionを返す。選択Skill・未登録技術・不足Skill/Agentは現在stageのroute結果をそのまま渡し、他Workで配布済みのSkillを選択根拠にしない。route blocked時はnext permitted actionを返さずCLIも非成功とする。全PI/TCE/CommonRule/DomainSpecはCompilerと同じplural優先の入力集合をpath/hash付きで渡し、欠落参照は消さず未確認とする。採用技術に対応した宣言済みprofile binding、実行Checkのrunner/対象ID/入力/出力/timeoutも渡す。repository/worktreeの確定パスと実Git branch/HEADは既存Git検査結果を再利用し、取得不能なら未確認として保持する。受領側は対象が変わっていないことを実Gitで確認する。
 
 仕様Gateの鮮度は当該Workの決定・Process scope・規範Source/Modelの実pathとhash・関連policy・runtime版に拘束する。採用テスト技術、Binding/Queue/生成テスト宛先、実装write scopeや実行Checkだけの変更では再閉包を要求しない。最終implementation-conformanceは前段の独立Gate receiptも入力とし、その変更・失効で総合証拠を失効させる。
 

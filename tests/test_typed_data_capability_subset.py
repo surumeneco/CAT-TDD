@@ -130,6 +130,43 @@ class TypedDataCapabilityTest(unittest.TestCase):
         self.assertEqual(r['covered_obligation_ids'],[])
         self.assertTrue(any(c.get('capability_candidate')=='random' for c in r['source_discovery']['calls']))
 
+    def test_discovery_uses_actual_project_aliases_and_config_identity(self):
+        # A project resolution alias is not a new implementation requirement.
+        # It must be resolved from the selected actual compiler configuration.
+        config=self.repo/'tsconfig.json';base=self.repo/'tsconfig.base.json';clock=self.repo/'clock.ts'
+        try:
+            base.write_text(json.dumps({'compilerOptions':{'target':'ES2022','module':'ESNext',
+                'moduleResolution':'Bundler','strict':True,'baseUrl':'.','paths':{'@clock':['clock.ts']}}}))
+            config.write_text(json.dumps({'extends':'./tsconfig.base.json','files':['api.ts','clock.ts']}))
+            clock.write_text('export function readClock(){return Date.now();}',encoding='utf-8')
+            self.observe('import {readClock} from "@clock"; export function check(a:boolean){return a?true:readClock()>0;}')
+            binding=self.root/'binding.json';raw=json.loads(binding.read_bytes())
+            raw.update(source_globs=['api.ts','clock.ts'],public_entrypoints=['api.ts','clock.ts'])
+            binding.write_text(json.dumps(raw))
+            r=inspector.inspect(self.repo,binding,self.root/'Process.md',self.root/'PI.md')
+            self.assertNotIn('capability.closed-set',r['covered_obligation_ids'],r)
+            discovery=r['source_discovery']
+            self.assertEqual(discovery['configuration'],{'kind':'project','path':'tsconfig.json'},r)
+            self.assertIn('tsconfig.base.json',discovery['source_sha256'])
+            self.assertIn('tsconfig.json',discovery['source_sha256'])
+            call=next(c for c in discovery['calls'] if c['callee']=='readClock')
+            self.assertEqual(call['origin'],'project-source')
+            self.assertEqual(call['declaration']['path'],'clock.ts')
+            effect=next(c for c in discovery['calls'] if c.get('capability_candidate')=='clock')
+            self.assertIn('api.ts#check',effect['direct_path_roots'])
+            code,raw=inspector.compiler_source_analysis(self.repo,[self.repo/'api.ts',clock],discovery_only=True)
+            self.assertEqual(code,0)
+            self.assertEqual(raw['source_discovery'],discovery)
+            # Config changes are actual discovery inputs, not merely comments
+            # in an unrelated file. An unresolvable alias cannot yield facts.
+            base.write_text(json.dumps({'compilerOptions':{'target':'ES2022','module':'ESNext',
+                'moduleResolution':'Bundler','strict':True,'baseUrl':'.'}}))
+            r=inspector.inspect(self.repo,binding,self.root/'Process.md',self.root/'PI.md')
+            self.assertEqual(r['source_discovery']['status'],'inconclusive',r)
+            self.assertEqual(r['covered_obligation_ids'],[])
+        finally:
+            for file in (config,base,clock): file.unlink(missing_ok=True)
+
     def test_lock_mismatch(self):
         r=self.observe('export function check(a:boolean){return a;}','0.0.0')
         self.assertNotIn('capability.closed-set',r['covered_obligation_ids'],r)
