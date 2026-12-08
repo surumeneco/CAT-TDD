@@ -651,7 +651,14 @@
       "conditional": {
         "inconclusive": {
           "type": "agent",
-          "id": "tdd-checker"
+          "id": "tdd-checker",
+          "permissions": {
+            "read": ["current-test", "production-source", "execution-evidence"],
+            "write": ["Review"],
+            "commands": [],
+            "authority": ["review"],
+            "prohibited": ["confirmed-spec", "test-model", "queue", "test-code", "production-source", "evidence"]
+          }
         }
       },
       "evidence_policy": {

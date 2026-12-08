@@ -63,7 +63,7 @@ TestModelはCompiler所有、具体vectorはdeterministic test-selector所有、
 
 接続準備が必要な場合のみ、両テスト生成flow共通の `test-preparation` に既存 `tdd-test-generator` を割り当てる。Workの正確なbinding/新規support pathだけをguardで許可し、既存接続の再利用を優先する。詳細は開発フローとAgent定義。準備完了は実テスト合格ではない。
 
-current Queue item 1件ごとの標準TDD cycleで、原則必須のLLM invocationは`tdd-implementer`だけとする。Green evidenceはcurrent item IDとQueue hashへ結び付け、`cat_flow.py queue-state`だけがdone化と次current選択を行う。Red理由が機械判定不能な時だけ`tdd-checker`を起動する。
+current Queue item 1件ごとの標準TDD cycleで、原則必須のLLM invocationは`tdd-implementer`だけとする。Green evidenceはcurrent item IDとQueue hashへ結び付け、`cat_flow.py queue-state`だけがdone化と次current選択を行う。Red理由が機械判定不能な時だけ`tdd-checker`を起動する。`red` conditional AgentはRunnerのwrite権限を継承せずReviewのみを書ける。正規TDDでの実装guard開始とRed conditional handoffには、現current itemの正規生成テスト・Binding・Queue・前段Gate・入力と一致する実際のnamed JUnit failureが必要である。未実行・報告欠落・error/skip・対象外失敗・失効Redでは起動しない。実装guardは開始時のRed receiptの所在とSHAを保存する。この機械検査は失敗事実の確認に限り、失敗理由の意味的判断を代替せず、`semantics_approved`を自動的にtrueにしない。
 
 
 ### spec-test-sync
