@@ -718,6 +718,14 @@ def conformance_evidence_identity(wpath, w, kind):
     return identity
 
 
+def evaluated_obligation_identity(wpath, digest):
+    # Only the canonical Aggregator output, not an arbitrary submitted report.
+    path = wpath.parent.resolve()/'.cat-flow'/'cache'/'implementation-obligations-evaluated.json'
+    require(path.is_file() and path.resolve()==path and sha(path.read_bytes())==digest,
+            'evaluated implementation obligations missing or changed')
+    return {'path':str(path),'sha256':digest}
+
+
 def record_conformance_evidence(wpath, w, kind, result, *, expected_identity=None):
     # Re-read Work after execution, rather than hashing its original parsed
     # object again. Compare only this Gate's existing dependency inventory.
@@ -747,6 +755,11 @@ def record_conformance_evidence(wpath, w, kind, result, *, expected_identity=Non
     }
     if kind == 'implementation-conformance':
         payload['technology_results'] = result.get('technology_results', [])
+        if 'evaluated_obligations' in result:
+            evaluated=evaluated_obligation_identity(wpath,result.get('evaluated_obligations_sha256'))
+            require(evaluated['path']==str(Path(result['evaluated_obligations']).resolve()),
+                    'evaluated implementation obligations path mismatch')
+            payload['evaluated_obligations']=evaluated
         if 'tce_test_evidence' in result:
             payload['tce_test_evidence']=result['tce_test_evidence']
     path = runtime / (kind + '.json')
@@ -790,6 +803,11 @@ def conformance_evidence_status(wpath, w, kind):
         if kind == 'implementation-conformance':
             if e.get('repo_state_sha256') != _implementation_repository_fingerprint(wpath, w):
                 return {'status': 'stale', 'evidence': str(path), 'reason': 'implementation repository state changed'}
+            if 'evaluated_obligations' in e or 'tce_test_evidence' in e:
+                evaluated=e.get('evaluated_obligations')
+                if (not isinstance(evaluated,dict) or
+                        evaluated!=evaluated_obligation_identity(wpath,evaluated.get('sha256'))):
+                    return {'status':'stale','evidence':str(path),'reason':'evaluated implementation obligations identity changed'}
             if e.get('effect_correlation_evidence') is not None:
                 return {'status':'stale','evidence':str(path),'reason':'retired Effect diagnostic attachment requires regeneration'}
             if 'runtime_boundary_evidence' in e:
@@ -979,7 +997,8 @@ def conformance_work(wpath, w, kind):
     data=obligation_runtime.aggregate(skeleton,queue,tech['results'],model_gate,verified_green=verified_green)
     data['tce_test_evidence']=tce_test_evidence
     evaluated=runtime/'implementation-obligations-evaluated.json'
-    evaluated.write_bytes(json_bytes(data))
+    evaluated_bytes=json_bytes(data)
+    evaluated.write_bytes(evaluated_bytes)
     items=data.get('items')
     require(isinstance(items,list) and items,'implementation obligations required')
     allowed_categories={'interface','capability','domain','implementation-constraint'}
@@ -1001,7 +1020,8 @@ def conformance_work(wpath, w, kind):
         categories.add(item['category'])
     missing=sorted(required-categories)
     base={'missing_categories':missing,'technology_results':tech['results'],
-          'evaluated_obligations':str(evaluated),'tce_test_evidence':tce_test_evidence}
+          'evaluated_obligations':str(evaluated),'evaluated_obligations_sha256':sha(evaluated_bytes),
+          'tce_test_evidence':tce_test_evidence}
     if any(x['status']=='failed' for x in items):
         return {'gate':kind,'status':'blocked','reason':'one or more implementation obligations failed',**base}
     if tce_test_evidence['status']=='blocked':
@@ -1214,11 +1234,27 @@ def _require_conditional_inconclusive(wpath,w,stage,conditional):
     if conditional is None:
         return
     require(conditional=='inconclusive','conditional Agent invocation is limited to inconclusive results')
-    if stage in CONFORMANCE_GATES:
-        state=conformance_evidence_status(wpath,w,stage)
+    gate='process-closure' if stage=='spec-closure' else stage
+    if gate in CONFORMANCE_GATES:
+        state=conformance_evidence_status(wpath,w,gate)
         require(state.get('status')=='inconclusive',
                 f'{stage} conditional reviewer requires current deterministic inconclusive evidence')
-        return
+        receipt=Path(state['evidence'])
+        require(receipt.is_file() and receipt.resolve()==receipt,
+                'conformance receipt missing or redirected')
+        context={'receipt':{'path':str(receipt),'sha256':sha(receipt.read_bytes())}}
+        if stage=='implementation-conformance':
+            evidence=read_json(receipt)
+            evaluated=evidence.get('evaluated_obligations')
+            require(isinstance(evaluated,dict) and
+                    evaluated==evaluated_obligation_identity(wpath,evaluated.get('sha256')),
+                    'implementation reviewer requires current evaluated obligations')
+            report=read_json(evaluated['path'])
+            items=[item for item in report['items'] if item['status']=='inconclusive']
+            require(items,'no inconclusive implementation obligations for reviewer')
+            context.update(evaluated_obligations=evaluated,obligations=items,
+                           tce_test_evidence=evidence.get('tce_test_evidence'))
+        return context
     if stage=='red':
         _verified_red_failure(wpath,w)
         return
@@ -1437,8 +1473,9 @@ def validate_prepared_binding(wpath,w,binding,support):
 
 
 def guard_work(wpath,w,stage,phase,conditional=None):
+    review_context=None
     if phase=='start':
-        _require_conditional_inconclusive(wpath,w,stage,conditional)
+        review_context=_require_conditional_inconclusive(wpath,w,stage,conditional)
     r=execution_route(w,stage,conditional)
     require(r['status']=='ready', 'cannot guard blocked route')
     require(r.get('guard_required'), 'write guard is only required for writing Agent stages')
@@ -1476,16 +1513,24 @@ def guard_work(wpath,w,stage,phase,conditional=None):
                  'workspace_state':_workspace_state(wpath,w,extra_paths=extra),
                  'permissions':r['permissions'],'scope_order':scope,
                  'refactor_baseline':refactor_baseline,'verdict':'pending',
+                 **({'review_context':review_context} if review_context is not None else {}),
                  **({'red_baseline':red_baseline} if red_baseline is not None else {}),
                  **({'regression_baseline':regression_baseline} if regression_baseline is not None else {})}
         path.write_bytes(json_bytes(payload))
         return {'status':'passed','guard':str(path),'stage':stage,'conditional':conditional,
                 'scope_order':scope,
+                **({'review_context':review_context} if review_context is not None else {}),
                 **({'regression_baseline':regression_baseline} if regression_baseline is not None else {})}
     require(path.is_file(),'guard baseline missing')
     base=read_json(path);require(base.get('manifest_sha256')==sha(wpath.read_bytes()),'Work changed after guard start')
     require(base.get('schema')=='cat-write-guard/v5','guard baseline schema stale; restart guard')
     after=_repo_state(wpath,w,extra_paths=extra);violations=[]
+    if conditional is not None and (stage in CONFORMANCE_GATES or stage=='spec-closure'):
+        try:
+            require(base.get('review_context')==_require_conditional_inconclusive(wpath,w,stage,conditional),
+                    'conformance review evidence changed')
+        except (Blocked,OSError,ValueError,KeyError,TypeError) as exc:
+            violations.append({'reason':'conformance review evidence changed: '+str(exc)})
     repo_write='repo:production' in r['permissions'].get('write',[])
     for repo in w['repositories']:
         before=base['repo_state'].get(repo['name'],{});now=after.get(repo['name'],{})
@@ -1560,7 +1605,7 @@ def queue_state_work(wpath,w,evidence_path):
 
 
 def handoff_work(wpath,w,stage,conditional=None):
-    _require_conditional_inconclusive(wpath,w,stage,conditional)
+    review_context=_require_conditional_inconclusive(wpath,w,stage,conditional)
     pending=_pending_guard(wpath,w,except_stage=stage,except_conditional=conditional)
     require(pending is None,'cannot hand off while prior Agent guard is pending/blocked: '+str(pending))
     r=execution_route(w,stage,conditional)
@@ -1568,6 +1613,7 @@ def handoff_work(wpath,w,stage,conditional=None):
     guard=None
     if r.get('guard_required') and r.get('status')=='ready':
         guard=guard_work(wpath,w,stage,'start',conditional)
+        review_context=guard.get('review_context',review_context)
     conf=w.get('compilation') or {}
     source=[]
     # Use the same plural-over-singular inventory as the compiler. A Work may
@@ -1629,7 +1675,8 @@ def handoff_work(wpath,w,stage,conditional=None):
                        'argv':c['argv'],'runner':c['runner'],'test_ids':c.get('test_ids',[]),
                        'input_paths':c.get('input_paths',[]),'output_paths':c.get('output_paths',[]),
                        'timeout_seconds':c.get('timeout_seconds',120)} for c in w['checks']],
-            'route_status':r['status'],'conditional_key':conditional,'guard':guard}
+            'route_status':r['status'],'conditional_key':conditional,'guard':guard,
+            **({'review_context':review_context} if review_context is not None else {})}
 # Compatibility name for the shared JUnit XML evidence reader.
 junit_report = junit_evidence.report
 

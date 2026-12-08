@@ -485,6 +485,101 @@ class ConformanceRuntimeTest(unittest.TestCase):
                 self.assertEqual(receipt.read_bytes(),original)
                 self.assertEqual(flow.conformance_evidence_status(wp,work,'implementation-conformance')['status'],'stale')
 
+    def test_implementation_review_handoff_uses_only_current_unproved_obligations(self):
+        from test_cat_compile_readable import write_v2
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td).resolve();work=base_work()
+            subprocess.run(['git','init','-q',str(root)],check=True,capture_output=True)
+            (root/'.gitignore').write_text('.cat-flow/\n',encoding='utf-8')
+            process,pi,tce=write_v2(root,False)
+            for source in (process,pi,tce):
+                source.write_text(source.read_text(encoding='utf-8').replace(
+                    'status: draft','status: confirmed').replace(
+                    "decision_ref: ''",'decision_ref: https://example.org/synthetic-test-only'),encoding='utf-8')
+            work['compilation']={'schema':'cat-compile/v2','process':process.name,
+                                 'pi':pi.name,'tce':tce.name,'model':'Model.json',
+                                 'obligations':'Obligations.json','allow_draft':False}
+            wp=self.write_work(root,work)
+            def cli(*args):
+                from contextlib import redirect_stdout,redirect_stderr
+                from io import StringIO
+                with redirect_stdout(StringIO()) as out,redirect_stderr(StringIO()) as err:
+                    code=flow.main([*args,'--work',str(wp)])
+                return code,json.loads(out.getvalue() or err.getvalue())
+            for args in [('conformance','--kind','process-closure'),('compile','--kind','model'),
+                         ('conformance','--kind','model-conformance'),('obligations',)]:
+                code,result=cli(*args);self.assertEqual(code,0,result);self.assertEqual(result['status'],'passed',result)
+            code,result=cli('conformance','--kind','implementation-conformance')
+            self.assertEqual(code,0,result);self.assertEqual(result['status'],'inconclusive',result)
+            receipt=Path(result['evidence']);receipt_bytes=receipt.read_bytes()
+            evaluated=Path(result['evaluated_obligations']);original=evaluated.read_bytes()
+            report=json.loads(original);expected=[item for item in report['items'] if item['status']=='inconclusive']
+            self.assertTrue(expected);self.assertTrue(any(item['status']=='passed' for item in report['items']))
+            handoff_args=('handoff','--stage','implementation-conformance','--conditional','inconclusive')
+            finish_args=('guard','--stage','implementation-conformance','--phase','finish','--conditional','inconclusive')
+            for changed in (None,original+b' '):
+                if changed is None:evaluated.unlink()
+                else:evaluated.write_bytes(changed)
+                self.assertEqual(cli('status')[1]['gates']['implementation-conformance']['status'],'stale')
+                self.assertEqual(cli(*handoff_args)[0],2)
+                evaluated.write_bytes(original)
+            # Removing the output identity cannot retain a current aggregate receipt.
+            missing=json.loads(receipt_bytes);del missing['evaluated_obligations']
+            receipt.write_bytes(flow.json_bytes(missing))
+            self.assertEqual(cli('status')[1]['gates']['implementation-conformance']['status'],'stale')
+            self.assertEqual(cli(*handoff_args)[0],2)
+            receipt.write_bytes(receipt_bytes)
+            code,handoff=cli(*handoff_args);self.assertEqual(code,0,handoff)
+            self.assertEqual(handoff['permissions']['commands'],[])
+            self.assertEqual(handoff['permissions']['write'],['Review'])
+            context=handoff['review_context']
+            self.assertEqual(context['receipt'],{'path':str(receipt),'sha256':flow.sha(receipt_bytes)})
+            self.assertEqual(context['evaluated_obligations'],{'path':str(evaluated),'sha256':flow.sha(original)})
+            self.assertEqual(context['obligations'],expected)
+            self.assertEqual(context['tce_test_evidence']['status'],'not-run')
+            review=root/'Lifecycle/CAT/Reviews/implementation.md';review.parent.mkdir(parents=True)
+            review.write_text('Independent interpretation, no Gate promotion.',encoding='utf-8')
+            code,finish=cli(*finish_args);self.assertEqual(code,0,finish);self.assertEqual(finish['status'],'passed')
+            self.assertEqual(receipt.read_bytes(),receipt_bytes);self.assertEqual(evaluated.read_bytes(),original)
+            self.assertEqual(cli('status')[1]['gates']['implementation-conformance']['status'],'inconclusive')
+            # Even a changed evidence file in a Git-ignored cache cannot be
+            # handed back as the same reviewed evidence.
+            code,handoff=cli(*handoff_args);self.assertEqual(code,0,handoff)
+            evaluated.write_bytes(original+b' ')
+            code,finish=cli(*finish_args);self.assertEqual(code,2,finish)
+            self.assertEqual(finish['status'],'blocked')
+            self.assertTrue(any('conformance review evidence changed' in x.get('reason','') for x in finish['violations']))
+
+    def test_spec_closure_alias_uses_existing_closure_receipt_and_review_only_permissions(self):
+        from test_cat_compile_readable import write_v2
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td).resolve();work=base_work()
+            process,pi,tce=write_v2(root,False)
+            for source in (process,pi,tce):
+                source.write_text(source.read_text(encoding='utf-8').replace(
+                    'status: draft','status: confirmed').replace(
+                    "decision_ref: ''",'decision_ref: https://example.org/synthetic-test-only'),encoding='utf-8')
+            partial=tce.read_text(encoding='utf-8').replace('Coverage requirement: closed','Coverage requirement: partial')
+            tce.write_text('\n'.join(line for line in partial.splitlines() if not line.startswith('| demo.reject |'))+'\n',encoding='utf-8')
+            work.update(flow='code-to-spec',entry='existing-code',work_kind='specification')
+            work['compilation']={'schema':'cat-compile/v2','process':process.name,
+                                 'pi':pi.name,'tce':tce.name,'model':'Model.json','allow_draft':False}
+            wp=self.write_work(root,work)
+            for stage in ('process-closure','model-conformance','implementation-conformance','spec-closure'):
+                permissions=flow.execution_route(work,stage,'inconclusive')['permissions']
+                self.assertEqual(permissions['commands'],[])
+                self.assertEqual(permissions['write'],['Review'])
+                self.assertIn('execution-evidence',permissions['read'])
+            with self.assertRaises(flow.Blocked):
+                flow.handoff_work(wp,work,'spec-closure','inconclusive')
+            result=flow.record_conformance_evidence(wp,work,'process-closure',
+                    flow.conformance_work(wp,work,'process-closure'))
+            self.assertEqual(result['status'],'inconclusive',result)
+            handoff=flow.handoff_work(wp,work,'spec-closure','inconclusive')
+            self.assertEqual(handoff['route_status'],'ready',handoff)
+            self.assertEqual(handoff['review_context']['receipt']['path'],result['evidence'])
+            self.assertEqual(flow.guard_work(wp,work,'spec-closure','finish','inconclusive')['status'],'passed')
+
     def test_final_gate_freshness_binds_independent_predecessor_verdicts(self):
         # Receipt lifecycle fixture, not a real product pass.
         with tempfile.TemporaryDirectory() as td:
