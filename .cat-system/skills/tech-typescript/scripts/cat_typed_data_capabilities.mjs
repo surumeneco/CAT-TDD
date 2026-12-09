@@ -32,7 +32,30 @@ try {
   // General discovery follows the real project configuration, not the
   // intentionally restrictive pure-data proof's synthetic compiler options.
   // An explicit config also supports projects with non-default config names.
-  const configHashes={};
+  // Freshness concerns every file actually read by the compiler, including
+  // ignored dependency declarations and module-resolution metadata. This is
+  // an input inventory, not an expansion of the analyzed runtime scope.
+  const hashes={};
+  function observeInput(name){
+    const absolute=path.resolve(name), actual=fs.realpathSync(absolute);
+    requireThat(inside(repo,absolute)&&inside(repo,actual),'compiler input outside repository');
+    const relative=path.relative(repo,absolute).split(path.sep).join('/');
+    const value=digest(actual);
+    requireThat(!(relative in hashes)||hashes[relative]===value,'compiler input changed: '+relative);
+    hashes[relative]=value;
+  }
+  function readObserved(name){
+    const content=ts.sys.readFile(name);
+    if(content!==undefined) observeInput(name);
+    return content;
+  }
+  function compilerProgram(options,rootNames,projectReferences){
+    const host=ts.createCompilerHost(options);
+    host.readFile=readObserved;
+    return ts.createProgram({rootNames,options,projectReferences,host});
+  }
+  observeInput(path.join(pkg,'package.json'));
+  observeInput(path.join(repo,'package-lock.json'));
   let configuration={kind:'bounded-default'};
   function nearestConfig(file){
     let dir=path.dirname(file);
@@ -53,25 +76,16 @@ try {
     if(config){
       requireThat(inside(repo,config),'project config outside repository');
       const host={...ts.sys,
-        readFile(name){
-          const content=ts.sys.readFile(name);
-          if(content!==undefined){
-            const actual=fs.realpathSync(name);
-            requireThat(inside(repo,actual),'project configuration dependency outside repository');
-            configHashes[path.relative(repo,actual).split(path.sep).join('/')]=digest(actual);
-          }
-          return content;
-        },
+        readFile:readObserved,
         onUnRecoverableConfigFileDiagnostic(d){fail(ts.flattenDiagnosticMessageText(d.messageText,' '));}};
       const parsed=ts.getParsedCommandLineOfConfigFile(config,{},host);
       requireThat(parsed && !parsed.errors.length,parsed?.errors.length ?
         ts.flattenDiagnosticMessageText(parsed.errors[0].messageText,' ') : 'cannot read project configuration');
-      program=ts.createProgram({rootNames:parsed.fileNames,options:{...parsed.options,noEmit:true},
-        projectReferences:parsed.projectReferences});
+      program=compilerProgram({...parsed.options,noEmit:true},parsed.fileNames,parsed.projectReferences);
       configuration={kind:'project',path:path.relative(repo,config).split(path.sep).join('/')};
     }
   }
-  if(!program) program=ts.createProgram(files,boundedOptions);
+  if(!program) program=compilerProgram(boundedOptions,files);
   const checker = program.getTypeChecker();
   const sources = files.map(file => program.getSourceFile(file));
   requireThat(sources.every(Boolean), 'selected source not loaded by compiler project');
@@ -102,10 +116,7 @@ try {
     s.declarations.every(d=>program.isSourceFileDefaultLibrary(d.getSourceFile()));
   const typeText = (t,n) => checker.typeToString(t,n,ts.TypeFormatFlags.NoTruncation);
   const selected = new Set(sources);
-  const hashes = {...configHashes};
-  for(const sf of program.getSourceFiles()){
-    if(localSource(sf)) hashes[relative(sf.fileName)] = digest(sf.fileName);
-  }
+  for(const sf of program.getSourceFiles()) observeInput(sf.fileName);
   const exports=[], calls=[], edges=new Map();
   function addEdge(from,to){
     if(!edges.has(from)) edges.set(from,new Set());
@@ -353,7 +364,8 @@ try {
   const visiting=new Set(), visited=new Set();
   function walk(id){requireThat(!visiting.has(id),'recursive call graph unsupported');if(visited.has(id))return;visiting.add(id);graph.get(id).forEach(walk);visiting.delete(id);visited.add(id);}
   funcs.forEach((_,id)=>walk(id));
-  const source_sha256=Object.fromEntries([...new Set([...files,...typeFiles])].sort().map(f=>[path.relative(repo,f).split(path.sep).join('/'),digest(f)]));
+  for(const file of typeFiles) observeInput(file);
+  const source_sha256=hashes;
   // Reuse the existing compiler-resolved declarations for non-normative
   // boundary discovery. A language export is not a Process Interface.
   const export_candidates = [...funcs.values()].filter(fn=>modifiers(fn).includes(K.ExportKeyword)).map(fn => {
