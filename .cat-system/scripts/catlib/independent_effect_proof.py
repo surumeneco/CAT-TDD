@@ -717,6 +717,15 @@ def _index_predicate(expr,fields,guard):
             premise={'op':'and','args':[premise,assumption]}
         return True
     if op in ('eq','ne','lt','le','gt','ge') and len(args)==2:
+        if op in ('eq','ne'):
+            for original,added in (args,args[::-1]):
+                if set(original)!={'ref'} or added.get('op')!='set-add':continue
+                parts=added.get('args',[])
+                if len(parts)!=2 or parts[0]!=original or set(parts[1])!={'ref'}:continue
+                collection=fields.get(original['ref'],{}); item=fields.get(parts[1]['ref'],{})
+                if any(f.get('presence','required')!='required' or f.get('role') not in ('input','state','observation') for f in (collection,item)):continue
+                d=collection.get('domain',{}); e=d.get('element',{}); v=item.get('domain',{})
+                if d.get('type')=='set' and e.get('type') in ('integer','string') and e.get('type')==v.get('type') and subtyping.subset(v,e) is True:return True
         def numeric(term):return _integer_term(term,fields,guard) or _exact_arithmetic(term,fields,guard) in ({'type':'integer'},{'type':'rational'})
         def scalar_literal(a,b):
             if set(b)!={'literal'} or type(b['literal']) not in (str,int,float,bool,type(None)):return False

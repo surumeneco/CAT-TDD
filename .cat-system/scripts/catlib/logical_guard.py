@@ -43,6 +43,8 @@ def candidates(domain, clauses):
             raw = [Fraction(n) for n in [0, 1, -1, *constants[:32]]]
         elif t == 'real':
             raw = [0, 1, -1, d.get('min'), d.get('max'), *constants[:32]]
+        elif t == 'set' and d['element'].get('type') in ('integer','string'):
+            raw = [[], *([v] for v in palette(d['element'],depth+1))]
         elif t == 'sequence':
             elements = palette(d['element'], depth+1)[:12]
             raw = [[]]
@@ -191,7 +193,7 @@ def prove(fields, constraints, rules, definitions, total, evaluate, blocked):
     """
     clauses = [*constraints, *(r['when'] for r in rules)]
     from catlib import typed_domain_rule
-    if not any(n.get('op') in ('all-indices', 'any-indices', 'sum-indices', 'min-indices', 'max-indices', 'bytes-equal', 'radix-match')
+    if not any(n.get('op') in ('all-indices', 'any-indices', 'sum-indices', 'min-indices', 'max-indices', 'bytes-equal', 'radix-match', 'set-add')
                or (n.get('op')=='call' and typed_domain_rule.is_typed(definitions.get(n.get('name'),{})))
                for c in clauses for n in nodes(c)):
         return None
@@ -214,6 +216,11 @@ def prove(fields, constraints, rules, definitions, total, evaluate, blocked):
             if set(node)=={'literal'} and type(node['literal']) is bool:
                 return ('constant',node['literal'])
             op,args=node.get('op'),node.get('args',[])
+            # The same required integer operands have complementary order
+            # comparisons. No relation between different coordinates is assumed.
+            if (op in ('ge','gt') and len(args)==2 and all(set(a)=={'ref'}
+                    and fields.get(a['ref'],{}).get('domain',{}).get('type')=='integer' for a in args)):
+                return ('not',(formula({'op':'lt' if op=='ge' else 'le','args':args}),))
             key=identity(node)
             if op in ('not','and','or'):
                 if mode=='legacy':

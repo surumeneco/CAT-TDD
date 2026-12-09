@@ -1496,6 +1496,14 @@ def eval_expr(expr, env, definitions, params=None):
                 return result
             if op=='div':return Fraction(xs[0])/Fraction(xs[1])
             # floor, abs and ordered comparisons use exact Fraction operators below.
+        if op in ('eq','ne'):
+            for added,original in (expr['args'],expr['args'][::-1]):
+                if (added.get('op')=='set-add' and len(added.get('args',[]))==2
+                        and set(original)=={'ref'} and added['args'][0]==original
+                        and set(added['args'][1])=={'ref'} and all(type(x) is list for x in xs)
+                        and any(all(type(v) is kind for x in xs for v in x) for kind in (str,int))):
+                    equal=set(xs[0])==set(xs[1])
+                    return equal if op=='eq' else not equal
         if op=='eq':return same_value(xs[0],xs[1])
         if op=='ne':return not same_value(xs[0],xs[1])
         if op=='lt':return xs[0]<xs[1]
@@ -2213,6 +2221,16 @@ def _total_index_predicate(expr,fields,guard):
             premise={'op':'and','args':[premise,assumption]}
         return True
     if op in ('eq','ne','lt','le','gt','ge') and len(args)==2:
+        if op in ('eq','ne'):
+            for added,original in (args,args[::-1]):
+                parts=added.get('args',[])
+                if (added.get('op')=='set-add' and len(parts)==2 and parts[0]==original
+                        and all(set(a)=={'ref'} for a in parts)):
+                    collection,item=(fields.get(a['ref'],{}) for a in parts)
+                    if all(f.get('role') in ('input','state','observation') and f.get('presence','required')=='required' for f in (collection,item)):
+                        domain=collection.get('domain',{}); element=domain.get('element',{}); value=item.get('domain',{})
+                        if (domain.get('type')=='set' and element.get('type') in ('integer','string')
+                                and element.get('type')==value.get('type') and semantic_subtyping.subset(value,element) is True):return True
         def exact_numeric(term):
             return (_integer_term_total(term,fields,guard) or
                     _rational_expression_domain(term,fields,guard) in ({'type':'integer'},{'type':'rational'}))
