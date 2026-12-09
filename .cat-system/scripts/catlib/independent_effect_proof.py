@@ -561,9 +561,22 @@ def _record_projection(expr,fields,guard):
     else:return None
     if shape is None:return None
     while shape.get('type')=='reference' and shape.get('resolved'):shape=shape['of']
-    if shape.get('type')!='record' or not shape.get('resolved'):return None
-    selected=[f for f in shape['fields'] if f['id']==args[1]['literal']]
-    if len(selected)!=1:return None
+    if shape.get('type')=='union':
+        projected=[]
+        for alternative in shape['variants']:
+            while alternative.get('type')=='reference' and alternative.get('resolved'):alternative=alternative['of']
+            if alternative.get('type')!='record' or not alternative.get('resolved'):return None
+            required=[f['domain'] for f in alternative['fields'] if f['id']==args[1]['literal'] and f['presence']=='required']
+            if len(required)!=1:return None
+            d=required[0]
+            while d.get('type')=='reference' and d.get('resolved'):d=d['of']
+            projected.append(d)
+        if not projected or any(d!=projected[0] for d in projected):return None
+        selected=[{'domain':projected[0],'presence':'required'}]
+    else:
+        if shape.get('type')!='record' or not shape.get('resolved'):return None
+        selected=[f for f in shape['fields'] if f['id']==args[1]['literal']]
+        if len(selected)!=1:return None
     if selected[0]['presence']!='required':
         if selected[0]['presence']!='optional' or _independent_presence_member(expr,fields) is None:return None
         if not _member_value_on_true(expr,guard or {}):return None
@@ -727,8 +740,20 @@ def _index_predicate(expr,fields,guard):
             else:return False
             return d.get('type')=='string' or (d.get('type')=='enum' and
                    all(type(v) in (str,int,float,bool,type(None)) for v in d['values']))
+        def total_string(term):
+            if set(term)=={'literal'}:return type(term['literal']) is str
+            if term.get('op')=='record-get':d=_record_projection(term,fields,guard)
+            elif set(term)=={'ref'}:
+                f=fields.get(term['ref'],{})
+                if f.get('role') not in ('input','state','observation') or f.get('presence','required')!='required':return False
+                d=f.get('domain')
+            else:return False
+            if d is None:return False
+            while d.get('type')=='reference' and d.get('resolved'):d=d['of']
+            return d.get('type')=='string'
         return all(numeric(a) for a in args) or op in ('eq','ne') and (
             all(_index_predicate(a,fields,guard) for a in args)
+            or all(total_string(a) for a in args)
             or any(scalar_literal(a,b) for a,b in (args,args[::-1])))
     return False
 
