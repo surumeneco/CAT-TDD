@@ -556,12 +556,13 @@ def conformance_input_hashes(wpath, w, kind):
                         require(not path.is_symlink() and path.resolve().is_relative_to((wpath.parent/'.cat-flow').resolve()),'runtime check evidence must be regular and in the script-owned root')
                         result[prefix+':'+role]={'path':str(path.resolve()),'sha256':sha(path.read_bytes())}
     if kind=='implementation-conformance':
-        for check in test_technology.independent_checks(w):
+        for check in w.get('checks',[]):
+            if check['stage']!='implementation-conformance':continue
             for role,relative in (('receipt','evidence/'+check['id']+'.json'),('report','reports/'+check['id']+'.xml')):
                 path=wpath.parent/'.cat-flow'/relative
                 if path.is_file():
                     require(not path.is_symlink() and path.resolve().is_relative_to((wpath.parent/'.cat-flow').resolve()),
-                            'independent Check evidence must be regular and in the script-owned root')
+                            'implementation Check evidence must be regular and in the script-owned root')
                     result['check:'+check['id']+':'+role]={'path':str(path.resolve()),'sha256':sha(path.read_bytes())}
     if kind=='implementation-conformance' and conf.get('queue'):
         for check in w.get('checks',[]):
@@ -770,6 +771,10 @@ def record_conformance_evidence(wpath, w, kind, result, *, expected_identity=Non
         identity = conformance_evidence_identity(wpath, w, kind)
     if kind == 'implementation-conformance':
         require_current_observed_inputs(wpath,w,result.get('technology_results',[]))
+        if ('implementation_checks' in result and
+                result['implementation_checks']!=implementation_check_results(wpath,w)):
+            return {'gate':kind,'status':'blocked',
+                    'reason':'implementation Check evidence changed during evaluation; no new receipt saved'}
     runtime = wpath.parent / '.cat-flow' / 'conformance'
     runtime.mkdir(parents=True, exist_ok=True)
     supporting = result.get('evidence')
@@ -795,6 +800,8 @@ def record_conformance_evidence(wpath, w, kind, result, *, expected_identity=Non
             payload['evaluated_obligations']=evaluated
         if 'tce_test_evidence' in result:
             payload['tce_test_evidence']=result['tce_test_evidence']
+        if 'implementation_checks' in result:
+            payload['implementation_checks']=result['implementation_checks']
     path = runtime / (kind + '.json')
     path.write_bytes(json_bytes(payload))
     output = dict(result)
@@ -845,6 +852,13 @@ def conformance_evidence_status(wpath, w, kind):
                 if (not isinstance(evaluated,dict) or
                         evaluated!=evaluated_obligation_identity(wpath,evaluated.get('sha256'))):
                     return {'status':'stale','evidence':str(path),'reason':'evaluated implementation obligations identity changed'}
+            # A Check can run under @work, outside the declared product repo.
+            # Revalidate its own context, not just the Gate's file inventory.
+            if ('implementation_checks' in e or
+                    (e.get('verdict')=='passed' and any(c['stage']=='implementation-conformance'
+                                                        for c in w.get('checks',[])))):
+                if e.get('implementation_checks')!=implementation_check_results(wpath,w):
+                    return {'status':'stale','evidence':str(path),'reason':'implementation Check evidence changed'}
             if e.get('effect_correlation_evidence') is not None:
                 return {'status':'stale','evidence':str(path),'reason':'retired Effect diagnostic attachment requires regeneration'}
             if 'runtime_boundary_evidence' in e:
@@ -1056,13 +1070,21 @@ def conformance_work(wpath, w, kind):
             require(isinstance(item.get('reason'),str) and item['reason'],item['status']+' obligation needs reason')
         categories.add(item['category'])
     missing=sorted(required-categories)
+    # Declared stage Checks are independently required by this Work, just
+    # as status_work reports. A successful Check is not by itself a proof
+    # of a particular Interface/Capability/Domain obligation.
+    checks=implementation_check_results(wpath,w)
     base={'missing_categories':missing,'technology_results':tech['results'],
           'evaluated_obligations':str(evaluated),'evaluated_obligations_sha256':sha(evaluated_bytes),
-          'tce_test_evidence':tce_test_evidence}
+          'tce_test_evidence':tce_test_evidence,'implementation_checks':checks}
     if any(x['status']=='failed' for x in items):
         return {'gate':kind,'status':'blocked','reason':'one or more implementation obligations failed',**base}
     if tce_test_evidence['status']=='blocked':
         return {'gate':kind,'status':'blocked','reason':tce_test_evidence['reason'],**base}
+    if any(x['status'] in ('blocked','failed') for x in checks.values()):
+        return {'gate':kind,'status':'blocked','reason':'declared implementation-conformance Check failed',**base}
+    if any(x['status']!='passed' for x in checks.values()):
+        return {'gate':kind,'status':'inconclusive','reason':'current declared implementation-conformance Check evidence required',**base}
     if missing or any(x['status'] in ('inconclusive','not-run') for x in items):
         return {'gate':kind,'status':'inconclusive','reason':'obligations are incomplete or not machine-decidable',**base}
     predecessor=conformance_evidence_status(wpath,w,'process-closure')
@@ -2013,6 +2035,16 @@ def final_regression_evidence(wpath,w):
         return {'status':'blocked','check_id':check['id'],'reason':str(exc)}
 
 
+def implementation_check_source_context(wpath,w):
+    # Work identity and cwd freshness alone cannot bind normative inputs
+    # stored outside the Check's cwd. Reuse the Model Gate input inventory,
+    # without requiring another Gate execution or importing its verdict.
+    if not w.get('compilation'):
+        return None
+    return {'context_sha256':conformance_context_sha(w,'model-conformance'),
+            'input_sha256':conformance_input_hashes(wpath,w,'model-conformance')}
+
+
 def command_work(wpath, w, key, execute=False):
     # Use the same Work identity as work_file(), including Windows path aliases.
     wpath = Path(wpath).resolve()
@@ -2063,6 +2095,8 @@ def command_work(wpath, w, key, execute=False):
         require(any('{report}' in x for x in check['argv']), 'JUnit command must include {report}')
     # Hash the Work and explicitly declared inputs before execution.
     manifest_sha = sha(wpath.read_bytes())
+    implementation_context=(implementation_check_source_context(wpath,w)
+                            if check['stage']=='implementation-conformance' else None)
     inputs = {}
     for name in check.get('input_paths', []):
         source = (cwd / name).resolve()
@@ -2136,6 +2170,12 @@ def command_work(wpath, w, key, execute=False):
         else:
             outcome = 'blocked'
             reason += f'; declared output missing: {name}'
+    if check['stage']=='implementation-conformance':
+        try:
+            require(implementation_context==implementation_check_source_context(wpath,w),
+                    'implementation Check Source or Model changed during execution')
+        except (Blocked,OSError,ValueError,KeyError,TypeError) as exc:
+            outcome='blocked';reason=str(exc)
     context_sha = check_context_fingerprint(wpath,w,check)
     if canonical is not None:
         try:
@@ -2174,6 +2214,8 @@ def command_work(wpath, w, key, execute=False):
                 'observed_targets': named, 'verdict': outcome, 'reason': reason,
                 'queue_context': queue_context, 'semantics_approved': False,
                 'test_technology':runner_observation}
+    if check['stage']=='implementation-conformance':
+        evidence['implementation_source_context']=implementation_context
     if tdd_regression:
         evidence.update(regression_context=regression,regression_repo_sha256=regression_repo_sha)
     evpath = runtime / 'evidence' / (key + '.json')
@@ -2217,6 +2259,9 @@ def check_evidence_status(wpath,w,check):
                 if not (under(source,cwd) and source.is_file() and sha(source.read_bytes())==digest):
                     stale_reason=f'{path_kind} changed after run: {name}'
                     break
+        if not stale_reason and check['stage']=='implementation-conformance':
+            if e.get('implementation_source_context')!=implementation_check_source_context(wpath,w):
+                stale_reason='implementation Check Source or Model changed after run'
         if not stale_reason and check['runner']=='junit':
             digest=e.get('junit_sha256')
             if digest is None and e.get('verdict')=='passed':
@@ -2239,6 +2284,11 @@ def check_evidence_status(wpath,w,check):
     if stale_reason:
         return {**result,'status':'stale','reason':stale_reason}
     return {**result,'status':e['verdict'],'reason':e['reason']}
+
+
+def implementation_check_results(wpath,w):
+    return {c['id']:check_evidence_status(wpath,w,c) for c in w.get('checks',[])
+            if c['stage']=='implementation-conformance'}
 
 
 def status_work(wpath, w):
