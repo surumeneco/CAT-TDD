@@ -1410,6 +1410,44 @@ def _verified_refactor_baseline(wpath,w):
     return refs
 
 
+def _verified_refactor_guard(wpath,w):
+    """Consume the finished baseline without accepting a replaced test oracle."""
+    guard=read_json(wpath.parent/'.cat-flow/guards/refactor.json')
+    manifest=sha(wpath.read_bytes())
+    baseline_ids={c['id'] for c in w['checks'] if c['stage']=='refactor-baseline'}
+    require(guard.get('schema')=='cat-write-guard/v5'
+            and guard.get('work_id')==w['id'] and guard.get('stage')=='refactor'
+            and guard.get('conditional') is None and guard.get('verdict')=='passed'
+            and guard.get('manifest_sha256')==manifest
+            and guard.get('finished_manifest_sha256')==manifest
+            and bool(baseline_ids)
+            and {b['check_id'] for b in guard.get('refactor_baseline',[])}==baseline_ids,
+            'current passed baseline and finished refactor guard required')
+    inputs={(resolve_dir(wpath,w,c['cwd'])/raw).resolve()
+            for c in w['checks'] if c['stage'] in ('refactor-baseline','regression')
+            for raw in c.get('input_paths',[])}
+    current=_repo_state(wpath,w,for_gate=True)
+    for repo in w['repositories']:
+        name=repo['name']; root=resolve_dir(wpath,w,'@repo:'+name)
+        before=guard['repo_state'][name]; after=current[name]
+        production=repo.get('production_paths') or repo.get('allowed_paths',[])
+        tests=repo.get('test_paths',[])+repo.get('test_support_paths',[])
+        for path in sorted(set(before)|set(after)):
+            explicit=(root/path) in inputs
+            protected=(any(fnmatch.fnmatchcase(path,p) for p in tests)
+                       or (explicit and not any(fnmatch.fnmatchcase(path,p) for p in production)))
+            require(not protected or before.get(path)==after.get(path),
+                    'refactor oracle changed after baseline: '+name+'/'+path)
+        inputs={p for p in inputs if not under(p,root)}
+    workspace=workspace_root(wpath)
+    for path in sorted(inputs):
+        if under(path,workspace):
+            relative=path.relative_to(workspace).as_posix()
+            require(path.is_file() and guard['workspace_state'].get(relative)==sha(path.read_bytes()),
+                    'refactor oracle changed after baseline: '+relative)
+    return guard
+
+
 def prepared_connection_hashes(binding,support):
     paths=support | {binding}
     require(all(p.is_file() for p in paths), 'prepared binding/support file missing')
@@ -1993,6 +2031,10 @@ def command_work(wpath, w, key, execute=False):
     if check['stage'] in ('refactor-baseline', 'regression') and not tdd_regression:
         require(infer_flow(w) == 'refactor',
                 'independent refactor checks require the refactor flow')
+    refactor_regression=(check['stage']=='regression' and infer_flow(w)=='refactor'
+                         and w['specification']['status']=='confirmed')
+    if refactor_regression:
+        _verified_refactor_guard(wpath,w)
     regression=None
     if tdd_regression:
         require(route(w,'regression')['status']=='ready','regression stage is not ready')
@@ -2100,6 +2142,11 @@ def command_work(wpath, w, key, execute=False):
             live=_queue_context(wpath,w)
             require(after==canonical and all(queue_context[k]==live[k] for k in ('path','sha256','current_item_id')),
                     'canonical TDD inputs changed during execution')
+        except (Blocked,ValueError,KeyError,OSError,TypeError) as exc:
+            outcome='blocked';reason=str(exc)
+    if refactor_regression:
+        try:
+            _verified_refactor_guard(wpath,w)
         except (Blocked,ValueError,KeyError,OSError,TypeError) as exc:
             outcome='blocked';reason=str(exc)
     regression_repo_sha=None
@@ -2261,22 +2308,14 @@ def status_work(wpath, w):
     refactor_guard = False
     if flow == 'refactor':
         try:
-            guard=read_json(wpath.parent/'.cat-flow/guards/refactor.json')
-            manifest=sha(wpath.read_bytes())
-            baseline_ids={c['id'] for c in selected if c['stage']=='refactor-baseline'}
-            refactor_guard=(guard.get('schema')=='cat-write-guard/v5'
-                            and guard.get('work_id')==w['id'] and guard.get('stage')=='refactor'
-                            and guard.get('conditional') is None and guard.get('verdict')=='passed'
-                            and guard.get('manifest_sha256')==manifest
-                            and guard.get('finished_manifest_sha256')==manifest
-                            and bool(baseline_ids)
-                            and {b['check_id'] for b in guard.get('refactor_baseline',[])}==baseline_ids)
-        except (OSError,Blocked,ValueError,KeyError,TypeError):
-            pass
+            _verified_refactor_guard(wpath,w)
+            refactor_guard=True
+        except (OSError,Blocked,ValueError,KeyError,TypeError) as exc:
+            refactor_reason=str(exc)
         if refactor_guard:
             selected=[c for c in selected if c['stage']!='refactor-baseline']
         else:
-            next_actions.append('refactor: current passed baseline and finished write guard required')
+            next_actions.append('refactor: current passed baseline, finished write guard and unchanged oracle required; '+refactor_reason)
 
     def check_ok(c):
         st=evidence[c['id']]['status']
