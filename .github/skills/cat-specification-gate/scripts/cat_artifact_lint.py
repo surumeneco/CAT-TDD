@@ -11,6 +11,8 @@ import sys
 from pathlib import Path
 
 PACKAGE_ROOT = Path(__file__).resolve().parents[3]
+if PACKAGE_ROOT.name in (".github", ".agents", ".claude"):
+    PACKAGE_ROOT = PACKAGE_ROOT.parent / ".cat-system"
 sys.path.insert(0, str(PACKAGE_ROOT / "scripts"))
 from catlib.markdown import parse_frontmatter
 
