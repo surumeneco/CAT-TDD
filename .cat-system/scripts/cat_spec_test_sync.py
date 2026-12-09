@@ -184,7 +184,7 @@ def execute(args):
     owned_paths += [args.manifest]
     if args.phase in ("run", "report"):
         owned_paths += [args.report_path]
-    allowed = declared[0].get("allowed_paths", [])
+    allowed = cat_flow.scope_patterns(root, declared[0].get("allowed_paths", []), owned_paths)
     if not allowed or any(not any(fnmatch.fnmatchcase(name, pattern)
                                    for pattern in allowed)
                           for name in owned_paths):

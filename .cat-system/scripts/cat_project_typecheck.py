@@ -12,7 +12,7 @@ import json
 import subprocess
 from pathlib import Path
 
-from catlib.common import Blocked, require
+from catlib.common import Blocked, require, scope_file_sets
 
 SCHEMA = 'cat-project-typecheck/v1'
 TS_SUFFIXES = {'.ts', '.tsx', '.mts', '.cts'}
@@ -54,15 +54,8 @@ def load_binding(repo, path):
 def production_sources(repo, production_paths):
     """Derive scope from Work, not a conveniently smaller binding file list."""
     found = set()
-    for raw in production_paths:
-        require(isinstance(raw, str) and raw, 'invalid production path')
-        path = Path(raw)
-        require(not path.is_absolute() and '..' not in path.parts, 'production path escapes repository')
-        # Vue/Nuxt routes contain literal brackets; check exact paths first.
-        exact = repo / path
-        matches = [exact] if exact.is_file() else list(repo.glob(raw))
-        files = [p for p in matches if p.is_file()]
-        if path.suffix in TS_SUFFIXES | {'.vue'} and not files:
+    for raw, files in scope_file_sets(repo, production_paths).items():
+        if Path(raw).suffix in TS_SUFFIXES | {'.vue'} and not files:
             raise Blocked('scoped production source missing: '+raw)
         for p in files:
             if p.suffix in TS_SUFFIXES | {'.vue'}:

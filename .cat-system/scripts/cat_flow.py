@@ -18,7 +18,7 @@ import sys
 import xml.etree.ElementTree as ET
 from pathlib import Path, PurePath
 
-from catlib.common import Blocked, json_bytes, read_json, require, sha
+from catlib.common import Blocked, json_bytes, read_json, require, sha, scope_patterns, git_file_names
 from catlib.markdown import parse_frontmatter
 from catlib import test_renderers, junit_evidence
 from catlib.work import RETIRED_EFFECT_FIELDS, ALL_GATES, CONFORMANCE_GATES, EXTERNAL_GATES, ID, STAGES, read_work_markdown, render_work_markdown, validate, work_file
@@ -86,7 +86,7 @@ def git_snapshot(wpath, w):
             else:
                 changed.update(filter(None, git_cmd(repo, 'diff', '--name-only', 'HEAD').splitlines()))
             changed.update(filter(None, git_cmd(repo, 'ls-files', '--others', '--exclude-standard').splitlines()))
-            allowed = r.get('allowed_paths', [])
+            allowed = scope_patterns(repo, r.get('allowed_paths', []), changed)
             disallowed = sorted(p for p in changed if not any(fnmatch.fnmatchcase(p, pattern) for pattern in allowed))
             branch_ok = not r.get('branch_pattern') or fnmatch.fnmatchcase(branch, r['branch_pattern'])
             item.update(status='passed' if not disallowed and branch_ok else 'blocked',
@@ -650,8 +650,10 @@ def _regression_execution_state(wpath,w,check,state):
     for repository in w['repositories']:
         name=repository['name'];root=resolve_dir(wpath,w,'@repo:'+name)
         permitted={p.relative_to(root).as_posix() for p in outputs if under(p,root)}
+        production = scope_patterns(root, repository.get('production_paths',[]),
+                                    set(state['files'][name]) | permitted)
         require(not any(fnmatch.fnmatchcase(p,pattern) for p in permitted
-                        for pattern in repository.get('production_paths',[])),
+                        for pattern in production),
                 'regression outputs cannot include production source')
         files[name]={p:h for p,h in state['files'][name].items() if p not in permitted}
     return {'files':files,'heads':state['heads']}
@@ -1110,16 +1112,10 @@ def _snapshot_files(root, *, ignored_patterns=(), declared=(), excluded_roots=()
     def outside_inventory(path):
         return any(path.is_relative_to(p) for p in excluded)
 
-    def git_names(*args):
-        p = subprocess.run(['git', '-C', str(root), 'ls-files', *args, '-z'],
-                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
-        require(p.returncode == 0, 'cannot snapshot repository files')
-        return {raw.decode(errors='surrogateescape') for raw in p.stdout.split(b'\0') if raw}
-
     if (root / '.git').exists():
-        names = git_names('-co', '--exclude-standard')
+        names = git_file_names(root, '-co', '--exclude-standard')
         if ignored_patterns:
-            names.update(name for name in git_names('--others', '--ignored', '--exclude-standard')
+            names.update(name for name in git_file_names(root, '--others', '--ignored', '--exclude-standard')
                          if any(fnmatch.fnmatchcase(name, pat) for pat in ignored_patterns))
     else:
         names = set()
@@ -1158,7 +1154,7 @@ def _snapshot_files(root, *, ignored_patterns=(), declared=(), excluded_roots=()
     return state
 
 
-def _repo_state(wpath,w, *, for_gate=False, extra_paths=()):
+def _repo_state(wpath,w, *, for_gate=False, extra_paths=(), baseline=None):
     result = {}
     evidence_root = wpath.parent.resolve() / '.cat-flow'
     # Guard owns only its own baseline; Gate receipts must not invalidate
@@ -1170,6 +1166,7 @@ def _repo_state(wpath,w, *, for_gate=False, extra_paths=()):
                        repo.get('test_paths', []))
         if extra_paths and evidence_root.is_relative_to(root):
             patterns.add(evidence_root.relative_to(root).as_posix()+'/**')
+        patterns = scope_patterns(root, patterns, (baseline or {}).get(repo['name'], {}))
         result[repo['name']] = _snapshot_files(root, ignored_patterns=patterns,
                                               declared=_declared_check_files(wpath,w,root) |
                                                   {p.relative_to(root).as_posix() for p in extra_paths if p.is_relative_to(root)},
@@ -1430,9 +1427,10 @@ def _verified_refactor_guard(wpath,w):
     for repo in w['repositories']:
         name=repo['name']; root=resolve_dir(wpath,w,'@repo:'+name)
         before=guard['repo_state'][name]; after=current[name]
-        production=repo.get('production_paths') or repo.get('allowed_paths',[])
-        tests=repo.get('test_paths',[])+repo.get('test_support_paths',[])
-        for path in sorted(set(before)|set(after)):
+        known=set(before)|set(after)
+        production=scope_patterns(root, repo.get('production_paths') or repo.get('allowed_paths',[]), known)
+        tests=scope_patterns(root, repo.get('test_paths',[])+repo.get('test_support_paths',[]), known)
+        for path in sorted(known):
             explicit=(root/path) in inputs
             protected=(any(fnmatch.fnmatchcase(path,p) for p in tests)
                        or (explicit and not any(fnmatch.fnmatchcase(path,p) for p in production)))
@@ -1501,9 +1499,9 @@ def preparation_paths(wpath,w):
             path=exact(root,raw)
             require(sum(path.is_relative_to(p) for p in roots.values())==1,
                     'ambiguous test support repository')
-            require(any(fnmatch.fnmatchcase(raw,p) for p in repo.get('allowed_paths',[]))
-                    and any(fnmatch.fnmatchcase(raw,p) for p in repo.get('test_paths',[]))
-                    and not any(fnmatch.fnmatchcase(raw,p) for p in repo.get('production_paths',[])),
+            require(any(fnmatch.fnmatchcase(raw,p) for p in scope_patterns(root,repo.get('allowed_paths',[]),[raw]))
+                    and any(fnmatch.fnmatchcase(raw,p) for p in scope_patterns(root,repo.get('test_paths',[]),[raw]))
+                    and not any(fnmatch.fnmatchcase(raw,p) for p in scope_patterns(root,repo.get('production_paths',[]),[raw])),
                     'test support not in declared test-only write scope: '+raw)
             support.add(path)
     raw=conf['binding']
@@ -1600,7 +1598,7 @@ def guard_work(wpath,w,stage,phase,conditional=None):
     require(path.is_file(),'guard baseline missing')
     base=read_json(path);require(base.get('manifest_sha256')==sha(wpath.read_bytes()),'Work changed after guard start')
     require(base.get('schema')=='cat-write-guard/v5','guard baseline schema stale; restart guard')
-    after=_repo_state(wpath,w,extra_paths=extra);violations=[]
+    after=_repo_state(wpath,w,extra_paths=extra,baseline=base['repo_state']);violations=[]
     if conditional is not None and (stage in CONFORMANCE_GATES or stage=='spec-closure'):
         try:
             require(base.get('review_context')==_require_conditional_inconclusive(wpath,w,stage,conditional),
@@ -1612,7 +1610,9 @@ def guard_work(wpath,w,stage,phase,conditional=None):
         before=base['repo_state'].get(repo['name'],{});now=after.get(repo['name'],{})
         changed=sorted(k for k in set(before)|set(now) if before.get(k)!=now.get(k))
         if repo_write:
-            allowed=repo.get('production_paths') or repo.get('allowed_paths',[])
+            root=resolve_dir(wpath,w,'@repo:'+repo['name'])
+            allowed=scope_patterns(root, repo.get('production_paths') or repo.get('allowed_paths',[]),
+                                   set(before)|set(now))
         else:
             allowed=[]
         if binding is not None:
@@ -1866,7 +1866,8 @@ def check_context_fingerprint(wpath, w, check):
     patterns = ()
     if check['cwd'].startswith('@repo:'):
         repo = next(r for r in w['repositories'] if r['name'] == check['cwd'][6:])
-        patterns = tuple(repo.get('production_paths', []) + repo.get('test_paths', []))
+        patterns = scope_patterns(resolve_dir(wpath,w,check['cwd']),
+                                  repo.get('production_paths', []) + repo.get('test_paths', []))
     return context_fingerprint(resolve_dir(wpath, w, check['cwd']),
                                evidence_root=wpath.parent / '.cat-flow',
                                declared_paths=check.get('input_paths', []) + check.get('output_paths', []),
