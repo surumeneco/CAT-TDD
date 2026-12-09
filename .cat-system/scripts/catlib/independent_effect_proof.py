@@ -217,6 +217,41 @@ def _independent_numeric_domain(expr,fields,guard,target=None):
             return key(a)==key(x) and key(b)==key(y)
         if not proves(guard or {}):return None
         return nr.ordered_integer_difference(derive(x),derive(y),scale)
+    def quotient(children):
+        if len(children)!=2:return None
+        numerator,denominator=children
+        factor=1
+        if numerator.get('op')=='mul':
+            parts=numerator.get('args',[])
+            if len(parts)!=2:return None
+            constants=[i for i,n in enumerate(parts) if set(n)=={'literal'} and type(n['literal']) is int]
+            if len(constants)!=1:return None
+            factor=parts[constants[0]]['literal'];numerator=parts[1-constants[0]]
+        if numerator.get('op')!='sub' or len(numerator.get('args',[]))!=2:return None
+        n=numerator['args'];d=denominator.get('args',[]) if denominator.get('op')=='sub' else [denominator,{'literal':0}]
+        if len(d)!=2:return None
+        coordinates={}
+        for term in n+d:
+            if set(term)=={'ref'}:
+                if fields.get(term['ref'],{}).get('presence','required')!='required':return None
+            elif set(term)=={'literal'}:
+                if type(term['literal']) is not int:return None
+            elif term.get('op')!='member':return None
+            v=derive(term)
+            if v is None or v[0]!='integer':return None
+            coordinates[key(term)]=v
+        facts=[]
+        def visit(clause):
+            op=clause.get('op');args=clause.get('args',[])
+            if op=='and':
+                for child in args:visit(child)
+            elif op in ('eq','lt','le','gt','ge') and len(args)==2:
+                a,b=map(key,args)
+                if a not in coordinates or b not in coordinates:return
+                if op in ('lt','le','eq'):facts.append((a,b,op=='lt'))
+                if op in ('gt','ge','eq'):facts.append((b,a,op=='gt'))
+        visit(guard or {})
+        return nr.ordered_integer_quotient(coordinates,facts,tuple(map(key,n)),tuple(map(key,d)),factor)
     def derive(node):
         if set(node)=={'literal'}:
             v=node['literal'];return nr.interval('integer' if type(v) is int else 'real',v,v)
@@ -249,6 +284,9 @@ def _independent_numeric_domain(expr,fields,guard,target=None):
         if op=='sub':
             ordered=ordered_difference(args)
             if ordered is not None:return ordered
+        if op=='div':
+            proven=quotient(args)
+            if proven is not None:return proven
         result=nr.combine(op,[derive(a) for a in args])
         # Narrow only an already total native product with identical AST.
         if op=='mul' and result is not None:
