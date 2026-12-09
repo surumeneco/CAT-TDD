@@ -131,10 +131,31 @@ def run_project(repo, config, name, required, lock):
     # Do not use the config's claimed `include` patterns as proof of inclusion.
     # Only exact real filenames printed by the successful compiler are admitted.
     observed = set()
+    inputs = {config.relative_to(repo).as_posix(): config_hash, **source_hashes}
+    if compiler:
+        inputs[compiler['entrypoint']] = compiler['entrypoint_sha256']
+        inputs['node_modules/'+compiler['package']+'/package.json'] = compiler['package_json_sha256']
     for line in run.stdout.splitlines():
         candidate = Path(line.strip())
         if candidate.is_absolute() and candidate.is_file():
-            observed.add(candidate.resolve())
+            actual = candidate.resolve()
+            # The compiler may report the same repository through an equivalent
+            # root spelling (e.g. a Windows short path). Preserve the relative
+            # entry, including any in-repository symlink, for freshness checks.
+            root = repo if candidate.is_relative_to(repo) else next(
+                (parent for parent in candidate.parents if parent.resolve() == repo), None)
+            require(root is not None and actual.is_relative_to(repo),
+                    'compiler-listed input outside bound repository')
+            observed.add(actual)
+            relative = candidate.relative_to(root).as_posix()
+            value = digest(candidate)
+            require(relative not in inputs or inputs[relative] == value,
+                    'typecheck input changed during compiler execution: '+relative)
+            inputs[relative] = value
+    # Reuse the common Gate's observed-input freshness contract. Listing a
+    # file is not evidence of runtime/semantic coverage, nor an inventory of
+    # every unreported compiler input (e.g. inherited configuration).
+    result['observed_input_sha256'] = inputs
     missing = required-observed
     require(config_hash == digest(config) and source_hashes == {p.relative_to(repo).as_posix(): digest(p) for p in sorted(required)},
             'typecheck inputs changed during compiler execution')
@@ -164,7 +185,9 @@ def inspect(repo, binding_path, production_paths, technologies):
     try:
         _, configs = load_binding(repo, Path(binding_path))
         lock_path = relative_file(repo, 'package-lock.json')
-        lock = json.loads(lock_path.read_text(encoding='utf-8'))
+        lock_bytes = lock_path.read_bytes()
+        lock = json.loads(lock_bytes)
+        inputs = {'package-lock.json': hashlib.sha256(lock_bytes).hexdigest()}
         scope = production_sources(repo, production_paths)
         required = {'TypeScript': scope, 'Vue': {p for p in scope if p.suffix == '.vue'}}
         for config, name in configs:
@@ -174,6 +197,10 @@ def inspect(repo, binding_path, production_paths, technologies):
                 continue
             report, observed = run_project(repo, config, name, selected, lock)
             reports.append(report)
+            for relative, value in report.get('observed_input_sha256', {}).items():
+                require(relative not in inputs or inputs[relative] == value,
+                        'typecheck input changed between project checks: '+relative)
+                inputs[relative] = value
             if report['status'] != 'blocked':
                 if 'TypeScript' in declared:
                     by_tech['TypeScript'].update(observed)
@@ -185,7 +212,8 @@ def inspect(repo, binding_path, production_paths, technologies):
             bad = any(x['status']=='blocked' for x in reports)
             ok = bool(required[tech]) and not missing and not bad
             results.append({'technology': tech, 'status': 'blocked' if bad else ('passed' if ok else 'inconclusive'),
-                            'constraint_contract': SCHEMA, 'package_lock_sha256': digest(lock_path),
+                            'constraint_contract': SCHEMA, 'package_lock_sha256': inputs['package-lock.json'],
+                            'observed_input_sha256': inputs,
                             'reason': 'adopted strict compiler and scoped source coverage verified' if ok else
                                       'compiler rejected project' if bad else 'scoped sources not fully checked',
                             'missing_sources': sorted(p.relative_to(repo).as_posix() for p in missing),

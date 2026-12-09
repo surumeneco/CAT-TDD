@@ -43,6 +43,37 @@ class ProjectTypecheckTest(unittest.TestCase):
                 self.assertEqual(result['missing_sources'],['src/other.ts'])
                 self.assertEqual(result['covered_obligation_ids'],[])
 
+    def test_compiler_inventory_accepts_equivalent_repository_root_only(self):
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td).resolve();repo=root/'repo';repo.mkdir();self.setup_repo(repo)
+            (repo/'package-lock.json').write_text('{}',encoding='utf-8')
+            source=repo/'src/api.ts';alias=root/'alias'
+            try:
+                alias.symlink_to(repo,target_is_directory=True)
+            except OSError:
+                self.skipTest('directory aliases unavailable on this host')
+            external=root/'external.ts';external.write_text('export const external = true;',encoding='utf-8')
+            outside=root/'outside';outside.mkdir();(outside/'api.ts').symlink_to(source)
+            (repo/'src/link.ts').symlink_to(source)
+            (repo/'src/escape.ts').symlink_to(external)
+            def inspect(lines):
+                with patch.object(checker,'compiler_command',return_value=(['node','tsc'],{})), patch.object(checker.subprocess,'run',side_effect=[
+                    SimpleNamespace(returncode=0,stdout='{"compilerOptions":{"strict":true,"noEmit":true}}',stderr=''),
+                    SimpleNamespace(returncode=0,stdout='\n'.join(map(str,lines))+'\n',stderr='')]):
+                    return self.result(repo,['src/api.ts'])[0]
+            result=inspect([alias/'src/api.ts'])
+            self.assertEqual(result['status'],'passed',result)
+            self.assertEqual(result['observed_input_sha256']['src/api.ts'],checker.digest(source))
+            result=inspect([alias/'src/link.ts'])
+            self.assertEqual(result['status'],'passed',result)
+            self.assertEqual(result['observed_input_sha256']['src/link.ts'],checker.digest(source))
+            for invalid in (external,outside/'api.ts',alias/'src/escape.ts'):
+                with self.subTest(path=invalid):
+                    result=inspect([alias/'src/api.ts',invalid])
+                    self.assertEqual(result['status'],'inconclusive',result)
+                    self.assertIn('outside bound repository',result['reason'])
+                    self.assertEqual(result['covered_obligation_ids'],[])
+
     def test_compiler_diagnostic_and_non_strict_configuration_are_not_passed(self):
         with tempfile.TemporaryDirectory() as td:
             repo=self.setup_repo(td)

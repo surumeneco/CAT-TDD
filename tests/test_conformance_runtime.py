@@ -869,6 +869,72 @@ class ConformanceRuntimeTest(unittest.TestCase):
             self.assertEqual(flow.conformance_evidence_status(wp,work,'process-closure')['status'],'passed')
             self.assertEqual(flow.conformance_evidence_status(wp,work,'model-conformance')['status'],'passed')
 
+    def test_real_typecheck_listed_dependencies_are_freshness_bound(self):
+        import os
+        import shutil
+        from contextlib import redirect_stdout, redirect_stderr
+        from io import StringIO
+        from test_cat_compile_readable import write_v2
+        package=os.environ.get('CAT_TEST_TYPESCRIPT_PACKAGE')
+        if not package or not (Path(package)/'lib/typescript.js').is_file() or not shutil.which('node'):
+            self.skipTest('actual locked TypeScript compiler required')
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td).resolve();repo=root/'app';repo.mkdir()
+            installed=repo/'node_modules'/'typescript';shutil.copytree(package,installed)
+            version=json.loads((installed/'package.json').read_bytes())['version']
+            (repo/'package-lock.json').write_bytes(flow.json_bytes({'packages':{'node_modules/typescript':{'version':version}}}))
+            (repo/'package.json').write_text('{"type":"module"}',encoding='utf-8')
+            (repo/'.gitignore').write_text('node_modules/\nignored/\n',encoding='utf-8')
+            (repo/'tsconfig.json').write_bytes(flow.json_bytes({'compilerOptions':{'target':'ES2022','module':'NodeNext','moduleResolution':'NodeNext','strict':True},'files':['api.ts']}))
+            dep=repo/'node_modules'/'dep';dep.mkdir()
+            (dep/'package.json').write_text('{"name":"dep","type":"module","types":"./index.d.ts"}',encoding='utf-8')
+            declaration=dep/'index.d.ts';original=b'export declare function observe(): boolean;\n';declaration.write_bytes(original)
+            (repo/'api.ts').write_text("import {observe} from 'dep';\nexport function submit(enabled:boolean,ready:boolean){const result:boolean=observe();return {accepted:enabled,ready:ready||enabled};}\n",encoding='utf-8')
+            def git(*args):
+                return subprocess.run(['git','-C',str(repo),*args],check=True,capture_output=True,text=True).stdout.strip()
+            git('init','-q');git('add','.');git('-c','user.name=CAT Test','-c','user.email=cat@example.test','commit','-qm','fixture')
+            self.assertNotIn('node_modules/dep/index.d.ts',git('ls-files'))
+            process,pi,tce=write_v2(root,False)
+            for source in (process,pi,tce):
+                source.write_text(source.read_text(encoding='utf-8').replace('status: draft','status: confirmed').replace("decision_ref: ''",'decision_ref: https://example.org/approved'),encoding='utf-8')
+            binding=root/'Typecheck.json';binding.write_bytes(flow.json_bytes({'schema':'cat-project-typecheck/v1','repository':'app','projects':[{'config':'tsconfig.json','compiler':'tsc'}]}))
+            work=base_work();work['technologies']=['TypeScript','UnknownTool'];work['repositories']=[{'name':'app','path':'app','allowed_paths':['api.ts'],'production_paths':['api.ts'],'test_paths':[]}]
+            work['compilation']={'schema':'cat-compile/v2','process':process.name,'pi':pi.name,'tce':tce.name,'model':'Model.json','obligations':'Obligations.json','technology_constraints':binding.name,'allow_draft':False}
+            wp=self.write_work(root,work)
+            def cli(*args,exit_code=0):
+                with redirect_stdout(StringIO()) as out,redirect_stderr(StringIO()) as err:
+                    code=flow.main([*args,'--work',str(wp)])
+                result=json.loads(out.getvalue() or err.getvalue());self.assertEqual(code,exit_code,result);return result
+            for args in [('conformance','--kind','process-closure'),('compile','--kind','model'),('conformance','--kind','model-conformance'),('obligations',)]:
+                self.assertEqual(cli(*args)['status'],'passed')
+            gate='implementation-conformance';args=('conformance','--kind',gate)
+            result=cli(*args);self.assertEqual(result['status'],'inconclusive',result)
+            technology,=result['technology_results'];self.assertEqual(technology['status'],'passed')
+            self.assertEqual(technology['covered_obligation_ids'],['implementation-constraint.typescript'])
+            items=json.loads(Path(result['evaluated_obligations']).read_bytes())['items']
+            self.assertTrue(all(i['status']=='inconclusive' for i in items if i['category'] in ('interface','capability')))
+            state=lambda:flow.conformance_evidence_status(wp,work,gate)['status']
+            receipt=Path(result['evidence']);saved=receipt.read_bytes()
+            self.assertEqual(state(),'inconclusive')
+            declaration.write_bytes(b'export declare function observe(): string;\n')
+            self.assertEqual(state(),'stale')
+            self.assertEqual(receipt.read_bytes(),saved)
+            rejected=cli(*args,exit_code=2);self.assertEqual(rejected['status'],'blocked')
+            self.assertEqual(rejected['technology_results'][0]['status'],'blocked')
+            declaration.write_bytes(original)
+            result=cli(*args);self.assertEqual(result['status'],'inconclusive')
+            hashes=result['technology_results'][0]['observed_input_sha256']
+            for target in (declaration,installed/'lib/lib.es5.d.ts'):
+                content=target.read_bytes();relative=target.relative_to(repo).as_posix()
+                self.assertEqual(hashes[relative],flow.sha(content))
+                target.write_bytes(content+b'\n');self.assertEqual(state(),'stale',relative)
+                target.unlink();self.assertEqual(state(),'stale',relative)
+                target.write_bytes(content);self.assertEqual(state(),'inconclusive',relative)
+            (dep/'unused.d.ts').write_text('export type Unused = string;',encoding='utf-8')
+            self.assertNotIn('node_modules/dep/unused.d.ts',hashes);self.assertEqual(state(),'inconclusive')
+            self.assertEqual(flow.conformance_evidence_status(wp,work,'process-closure')['status'],'passed')
+            self.assertEqual(flow.conformance_evidence_status(wp,work,'model-conformance')['status'],'passed')
+
     def test_implementation_gate_receipt_stales_when_git_head_changes_without_file_changes(self):
         """U06: identical checkout files at a different HEAD cannot reuse a Gate."""
         with tempfile.TemporaryDirectory() as td:
