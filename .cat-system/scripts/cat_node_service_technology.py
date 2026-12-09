@@ -13,7 +13,7 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 from urllib.parse import urlsplit, unquote
 
-from catlib.common import Blocked, require, read_json, sha
+from catlib.common import Blocked, require, read_json, sha, scope_file_sets
 import cat_test_technology as test_technology
 
 SCHEMA='cat-node-service-technology/v1'
@@ -119,7 +119,9 @@ def _bound_check(wpath, work, repo, binding_path, binding):
             'runtime check must execute scoped supported test')
     paths={(repo/p).resolve() for p in check.get('input_paths',[])}
     required={binding_path.resolve()}
-    required.update(file(repo,raw) for raw in declared.get('production_paths',[]))
+    for raw, files in scope_file_sets(repo, declared.get('production_paths',[])).items():
+        require(files, 'scoped production file missing: '+raw)
+        required.update(p.resolve() for p in files)
     require(required<=paths,'runtime check does not bind all scoped production inputs')
     receipt=wpath.parent/'.cat-flow'/'evidence'/(check['id']+'.json')
     observed=test_technology.checked_receipt(wpath,work,repo,check,receipt)
