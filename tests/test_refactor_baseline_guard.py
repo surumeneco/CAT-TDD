@@ -76,6 +76,56 @@ class RefactorBaselineGuardTest(unittest.TestCase):
             (repo/'source.txt').write_text('changed again',encoding='utf-8')
             self.assertEqual(flow.status_work(wp,w)['overall'],'not-complete')
 
+    def test_refactor_regression_reuses_guarded_oracle(self):
+        import subprocess
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td).resolve();w=work();wp=root/'work.json'
+            repo=root/'product';repo.mkdir();(repo/'support').mkdir()
+            w['repositories']=[{'name':'product','path':str(repo),
+                'allowed_paths':['source.txt','test.py','support/**','fixture.txt'],
+                'production_paths':['source.txt'],'test_paths':['test.py'],
+                'test_support_paths':['support/**']}]
+            paths={'source.txt':'before','test.py':'original test','support/helper.py':'helper','fixture.txt':'input'}
+            for name,content in paths.items():
+                (repo/name).write_text(content,encoding='utf-8')
+            def git(*args):
+                return subprocess.check_output(['git','-C',str(repo),*args],text=True)
+            git('init','-q');git('config','user.name','Test');git('config','user.email','test@example.invalid')
+            git('add','.');git('commit','-qm','baseline')
+            w['repositories'][0]['base_ref']=git('rev-parse','HEAD').strip()
+            xml='<testsuite><testcase name="preserved"/></testsuite>'
+            check={'runner':'junit','cwd':'@repo:product',
+                   'argv':[sys.executable,'-c','from pathlib import Path;import sys;Path(sys.argv[1]).write_text('+repr(xml)+')','{report}'],
+                   'test_ids':['preserved'],'input_paths':['source.txt','fixture.txt']}
+            w['checks']=[{**check,'id':'baseline','stage':'refactor-baseline'},
+                         {**check,'id':'regression','stage':'regression'}]
+            wp.write_bytes(flow.json_bytes(w))
+            self.assertEqual(flow.validate(w),[])
+            self.assertEqual(flow.command_work(wp,w,'baseline',True)['verdict'],'passed')
+            flow.handoff_work(wp,w,'refactor')
+            (repo/'source.txt').write_text('after',encoding='utf-8')
+            self.assertEqual(flow.guard_work(wp,w,'refactor','finish')['status'],'passed')
+            self.assertEqual(flow.command_work(wp,w,'regression',True)['verdict'],'passed')
+            receipt=root/'.cat-flow/evidence/regression.json';original=receipt.read_bytes()
+            self.assertEqual(flow.status_work(wp,w)['overall'],'endpoint-required')
+            for name in ('test.py','support/helper.py','fixture.txt'):
+                target=repo/name;old=target.read_bytes()
+                for replacement in (b'changed',None):
+                    with self.subTest(path=name,replacement=replacement):
+                        if replacement is None:target.unlink()
+                        else:target.write_bytes(replacement)
+                        self.assertEqual(flow.status_work(wp,w)['overall'],'not-complete')
+                        with self.assertRaisesRegex(flow.Blocked,'refactor oracle changed after baseline'):
+                            flow.command_work(wp,w,'regression',True)
+                        self.assertEqual(receipt.read_bytes(),original)
+                        target.write_bytes(old)
+                        self.assertEqual(flow.status_work(wp,w)['overall'],'endpoint-required')
+            extra=repo/'support/extra.py';extra.write_text('new test support',encoding='utf-8')
+            with self.assertRaisesRegex(flow.Blocked,'refactor oracle changed after baseline'):
+                flow.command_work(wp,w,'regression',True)
+            extra.unlink()
+            self.assertEqual(flow.status_work(wp,w)['overall'],'endpoint-required')
+
     def test_refactor_baseline_rejects_changed_report_and_declared_target(self):
         with tempfile.TemporaryDirectory() as td:
             root=Path(td).resolve();w=work();wp=root/'work.json'
