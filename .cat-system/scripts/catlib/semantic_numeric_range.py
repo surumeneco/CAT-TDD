@@ -156,3 +156,35 @@ def ordered_integer_difference(left,right,divisor=None):
     lower=min(max(al,b+1)/divisor-b/divisor for b in range(bl,bh+1))
     upper=ah/divisor-bl/divisor
     return interval('real',lower,upper)
+
+
+def ordered_integer_quotient(bounds, orders, numerator, denominator, scale):
+    """Bound k*(x-y)/(a-b) given b<=x,y<=a and a>b.
+
+    Inputs are independently validated bounded integer coordinates, and
+    (lower, upper, strict) order facts. This primitive knows no Source AST.
+    Integer differences and scaling are exact; the only rounding is division.
+    """
+    if type(scale) is not int or not 1<=scale<=SAFE:return None
+    keys=tuple(bounds)
+    if any(v is None or v[0]!='integer' or max(abs(v[1]),abs(v[2]))>SAFE for v in bounds.values()):return None
+    x,y=numerator;a,b=denominator
+    # -1: unknown, 0: <=, 1: <. Composition preserves strictness.
+    relation={(i,j):(1 if bounds[i][2]<bounds[j][1] else 0 if i==j or bounds[i][2]<=bounds[j][1] else -1) for i in keys for j in keys}
+    for i,j,strict in orders:
+        if i in bounds and j in bounds:relation[i,j]=max(relation[i,j],int(strict))
+    for k in keys:
+        for i in keys:
+            for j in keys:
+                if relation[i,k]>=0 and relation[k,j]>=0:
+                    relation[i,j]=max(relation[i,j],relation[i,k],relation[k,j])
+    if any(relation[k,k]>0 for k in keys):return None
+    if relation[b,a]!=1 or any(relation[i,j]<0 for i,j in ((b,x),(b,y),(x,a),(y,a))):return None
+    dmax=bounds[a][2]-bounds[b][1]
+    if dmax<1 or dmax*scale>SAFE:return None
+    # Strict integer inequality implies a gap of at least one; bound the
+    # closest-to-zero result using the largest possible positive divisor.
+    lo=Fraction(scale,dmax) if relation[y,x]==1 else Fraction(0) if relation[y,x]==0 else Fraction(-scale)
+    hi=-Fraction(scale,dmax) if relation[x,y]==1 else Fraction(0) if relation[x,y]==0 else Fraction(scale)
+    if lo>hi:return None
+    return 'real',min(lo,Fraction(float(lo))),max(hi,Fraction(float(hi)))
