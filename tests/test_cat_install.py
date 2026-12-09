@@ -14,6 +14,28 @@ import cat_flow as flow
 from catlib import test_renderers
 
 
+class CheckedInNativeCopiesTest(unittest.TestCase):
+    def test_checked_in_native_copies_match_bootstrap_plan(self):
+        repo = installer.ROOT.parent
+        checkout = subprocess.run(['git', 'rev-parse', '--show-toplevel'], cwd=repo,
+                                  capture_output=True, text=True)
+        if checkout.returncode or Path(checkout.stdout.strip()).resolve() != repo.resolve():
+            self.skipTest('requires the upstream Git checkout')
+        tracked = subprocess.check_output([
+            'git', 'ls-files', '-z', '--', '.github/agents', '.github/skills',
+            '.github/copilot-instructions.md'], cwd=repo).decode('utf-8').split('\0')
+        agents, skills, extension = installer.sources({}, None)
+        with tempfile.TemporaryDirectory() as td:
+            target = Path(td)
+            expected = {dst.relative_to(target).as_posix(): src for src, dst, _ in
+                        installer.plan(target, agents, skills, False, extension, 'copilot')}
+            for relative in filter(None, tracked):
+                with self.subTest(path=relative):
+                    self.assertIn(relative, expected)
+                    self.assertEqual((repo / relative).read_bytes(), expected[relative].read_bytes(),
+                                     f'{relative} differs from canonical bootstrap source')
+
+
 class InstallTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(); self.addCleanup(self.tmp.cleanup)
