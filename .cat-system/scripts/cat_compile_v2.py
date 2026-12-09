@@ -2273,6 +2273,17 @@ def _symbolic_effect_containment(expr, target_domain, fields, guard=None):
     if op in ('bytes-equal','bytes-octets','octets-bytes','sequence-slice','sequence-concat','partition-offsets','sequence-flatten'):
         d=_bytes_expression_domain(expr,fields,guard,prove=True)
         return d is not None and semantic_subtyping.subset(d,target_domain) is True
+    if op=='concat':
+        def total_string(node):
+            if set(node)=={'literal'}:return type(node['literal']) is str
+            if set(node)=={'ref'}:
+                field=fields.get(node['ref'],{})
+                return (field.get('role') in ('input','state','observation')
+                        and field.get('presence','required')=='required'
+                        and field.get('domain',{}).get('type')=='string')
+            return (set(node)=={'op','args'} and node['op']=='concat'
+                    and len(node['args'])>=2 and all(total_string(x) for x in node['args']))
+        return total_string(expr) and semantic_subtyping.subset({'type':'string'},target_domain) is True
     if op=='filter-map-indices':return _filter_map_contains(expr,target_domain,fields,guard)
     if op in ('all-indices','any-indices'):
         d=_quantifier_domain(expr,fields,guard)
@@ -2340,6 +2351,7 @@ def _symbolic_effect_containment(expr, target_domain, fields, guard=None):
         if node.get('op') in ('bytes-equal','bytes-octets','octets-bytes','sequence-slice','sequence-concat','partition-offsets','sequence-flatten'):
             d=_bytes_expression_domain(node,fields,guard,prove=True)
             return d is not None and semantic_subtyping.subset(d,domain) is True
+        if node.get('op')=='concat':return _symbolic_effect_containment(node,domain,fields,guard) is True
         if node.get('op')=='filter-map-indices':return _filter_map_contains(node,domain,fields,guard)
         if node.get('op') in ('all-indices','any-indices'):
             d=_quantifier_domain(node,fields,guard)
