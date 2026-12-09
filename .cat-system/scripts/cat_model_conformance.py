@@ -258,7 +258,14 @@ def source_semantics(process_path, pi_path, tce_path, domain_path=None, common_r
                 require(len(overrides)<=1 and (overrides or [presence[parent]])==['required'],
                         'Source record input not required on Operation')
         for _,fm,pi in pi_docs:
+            own_fields={f['id']:{**source_fields[f['id']],'source_pi':fm['id']} for f in pi['fields']}
+            operations=[{**op,'source_pi':fm['id']} for op in pi.get('operations',[])]
+            overrides=[{**ov,'source_pi':fm['id']} for ov in pi.get('operation_presence',[])]
+            from cat_compile_v2 import _inspect_tagged_pi_result_constraint
             for expr in pi.get('constraints',[]):
+                # Reconstruct the local type scope from Source declarations;
+                # the separate obligation inventory below remains unproved.
+                if _inspect_tagged_pi_result_constraint(expr,own_fields,operations,overrides,defs):continue
                 parents=bound(expr)
                 require(all(field_owners[p]==fm['id'] for p in parents),'Source record constraint crosses PI owner')
                 for op in pi.get('operations',[]):
