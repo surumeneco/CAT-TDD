@@ -826,6 +826,22 @@ def _symbolic(expr, target, fields, guard=None):
     if op in ('bytes-equal','bytes-octets','octets-bytes','sequence-slice','sequence-concat','partition-offsets','sequence-flatten'):
         d=_octet_expression(expr,fields,guard)
         return d is not None and subtyping.subset(d,target) is True
+    if op=='concat':
+        if subtyping.subset({'type':'string'},target) is not True:return False
+        pending=[expr]
+        while pending:
+            node=pending.pop()
+            if set(node)=={'literal'}:
+                if type(node['literal']) is not str:return False
+            elif set(node)=={'ref'}:
+                field=fields.get(node['ref'],{})
+                if (field.get('role') not in ('input','state','observation')
+                        or field.get('presence','required')!='required'
+                        or field.get('domain',{}).get('type')!='string'):return False
+            elif set(node)=={'op','args'} and node['op']=='concat' and len(node['args'])>=2:
+                pending.extend(node['args'])
+            else:return False
+        return True
     if op=='filter-map-indices':return _filter_map_proof(expr,target,fields,guard)
     if op in ('all-indices','any-indices'):
         d=_quantified_domain(expr,fields,guard)
@@ -882,6 +898,7 @@ def _symbolic(expr, target, fields, guard=None):
         if node.get('op') in ('bytes-equal','bytes-octets','octets-bytes','sequence-slice','sequence-concat','partition-offsets','sequence-flatten'):
             d=_octet_expression(node,fields,guard)
             return d is not None and subtyping.subset(d,domain) is True
+        if node.get('op')=='concat':return _symbolic(node,domain,fields,guard)
         if node.get('op')=='filter-map-indices':return _filter_map_proof(node,domain,fields,guard)
         if node.get('op') in ('all-indices','any-indices'):
             d=_quantified_domain(node,fields,guard)
