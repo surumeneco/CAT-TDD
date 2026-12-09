@@ -1830,6 +1830,36 @@ def _bounded_numeric_domain(expr,fields,guard,target=None):
                    or (p.get('op')=='lt' and key(p.get('args'))==key([b,a]))
                    for p in conjuncts):return None
         return nr.ordered_integer_difference(derive(a),derive(b),divisor)
+    def ordered_quotient(args):
+        if len(args)!=2:return None
+        top,bottom=args;scale=1
+        if top.get('op')=='mul' and len(top.get('args',[]))==2:
+            left,right=top['args']
+            if set(right)=={'literal'}:left,right=right,left
+            if set(left)!={'literal'} or type(left['literal']) is not int:return None
+            scale=left['literal'];top=right
+        if top.get('op')!='sub' or len(top.get('args',[]))!=2:return None
+        numerator=top['args']
+        denominator=bottom['args'] if bottom.get('op')=='sub' and len(bottom.get('args',[]))==2 else [bottom,{'literal':0}]
+        bounds={}
+        for node in numerator+denominator:
+            if set(node)=={'ref'}:
+                f=fields.get(node['ref'],{})
+                if f.get('presence','required')!='required':return None
+            elif node.get('op')!='member' and not (set(node)=={'literal'} and type(node['literal']) is int):return None
+            d=derive(node)
+            if d is None or d[0]!='integer':return None
+            bounds[key(node)]=d
+        orders=[]
+        for part in conjuncts:
+            op,p=part.get('op'),part.get('args',[])
+            if op not in ('eq','lt','le','gt','ge') or len(p)!=2:continue
+            a,b=map(key,p)
+            if op in ('gt','ge'):a,b=b,a
+            if a in bounds and b in bounds:
+                orders.append((a,b,op in ('lt','gt')))
+                if op=='eq':orders.append((b,a,False))
+        return nr.ordered_integer_quotient(bounds,orders,tuple(map(key,numerator)),tuple(map(key,denominator)),scale)
     def derive(node):
         if set(node)=={'literal'}:
             x=node['literal']
@@ -1853,6 +1883,9 @@ def _bounded_numeric_domain(expr,fields,guard,target=None):
             return remember(node,d) if d else None
         if op=='sub':
             ordered=ordered_difference(args)
+            if ordered is not None:return ordered
+        if op=='div':
+            ordered=ordered_quotient(args)
             if ordered is not None:return ordered
         # combine checks a bounded nonzero divisor and finite result.
         result=nr.combine(op,[derive(a) for a in args])
