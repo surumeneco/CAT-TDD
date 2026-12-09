@@ -139,10 +139,15 @@ def run_project(repo, config, name, required, lock):
         candidate = Path(line.strip())
         if candidate.is_absolute() and candidate.is_file():
             actual = candidate.resolve()
-            require(candidate.is_relative_to(repo) and actual.is_relative_to(repo),
+            # The compiler may report the same repository through an equivalent
+            # root spelling (e.g. a Windows short path). Preserve the relative
+            # entry, including any in-repository symlink, for freshness checks.
+            root = repo if candidate.is_relative_to(repo) else next(
+                (parent for parent in candidate.parents if parent.resolve() == repo), None)
+            require(root is not None and actual.is_relative_to(repo),
                     'compiler-listed input outside bound repository')
             observed.add(actual)
-            relative = candidate.relative_to(repo).as_posix()
+            relative = candidate.relative_to(root).as_posix()
             value = digest(candidate)
             require(relative not in inputs or inputs[relative] == value,
                     'typecheck input changed during compiler execution: '+relative)
