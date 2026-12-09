@@ -1180,7 +1180,12 @@ def inspect_expr(expr, fields, definitions, params=(), stack=()):
         return 'boolean'
     if op in ('lt','le','gt','ge'):
         types_are({'integer','rational'} if 'rational' in types else {'integer','real'})
-        if any(_member_parents(a) for a in args):require(types[0]==types[1] or set(types)=={'integer','rational'},'member comparison type mismatch')
+        parents=set().union(*(_member_parents(a) for a in args))
+        if parents:
+            result_literal_bound=(all(fields.get(parent,{}).get('_pi_result_type_scope') is True for parent in parents)
+                                  and set(types)=={'integer','real'}
+                                  and set(args[types.index('integer')])=={'literal'})
+            require(types[0]==types[1] or set(types)=={'integer','rational'} or result_literal_bound,'member comparison type mismatch')
         return 'boolean'
     if op in ('and','or','not'):types_are({'boolean'});return 'boolean'
     if op=='rational':
@@ -2144,7 +2149,7 @@ def _record_get_domain(expr,fields,guard=None,*,prove=False):
     if set(key)!={'literal'} or type(key['literal']) is not str:return None
     if set(base)=={'ref'}:
         field=fields.get(base['ref'],{})
-        if field.get('role')!='input' or field.get('presence','required')!='required':return None
+        if (field.get('role')!='input' and not (field.get('role')=='output' and field.get('_pi_result_type_scope') is True)) or field.get('presence','required')!='required':return None
         domain=field['domain']
     elif base.get('op')=='record-get':domain=_record_get_domain(base,fields,guard,prove=prove)
     elif base.get('op')=='sequence-at':
@@ -2965,6 +2970,53 @@ def _proved_guard_invariants(documents, fields, process, rules, checks, confirme
     return proved
 
 
+def _inspect_tagged_pi_result_constraint(expr, fields, operations, overrides, definitions):
+    """Type-check a provided Union predicate, not a Guard or result proof.
+
+    The admitted short-circuit form is tag != literal OR predicate. Every
+    variant must declare a distinct required singleton string enum tag. Only
+    the selected variant reads the right operand. Keep the original AST and
+    all result obligations; a typed predicate does not prove every Effect.
+    """
+    if expr.get('op')!='or' or len(expr.get('args',[]))!=2:return False
+    selector,body=expr['args']
+    if selector.get('op')!='ne' or len(selector.get('args',[]))!=2:return False
+    tag,literal=selector['args']
+    if set(tag)=={'literal'}:tag,literal=literal,tag
+    if tag.get('op')!='record-get' or len(tag.get('args',[]))!=2:return False
+    ref,key=tag['args']
+    if set(ref)!={'ref'} or set(key)!={'literal'} or type(key['literal']) is not str:return False
+    if set(literal)!={'literal'} or type(literal['literal']) is not str:return False
+    field=fields.get(ref['ref'],{})
+    if field.get('role')!='output':return False
+    domain=field.get('domain',{})
+    while domain.get('type')=='reference' and domain.get('resolved'):domain=domain['of']
+    if domain.get('type')!='union':return False
+    require(used_refs(expr,definitions)=={ref['ref']},'tagged PI result constraint must reference its own output only')
+    require(len(operations)==1 and operations[0]['direction']=='provide' and operations[0].get('trigger'),
+            'tagged PI result constraint requires one explicit provide Operation')
+    require(_presence_for_field(field,operations[0],overrides)=='required',
+            'tagged PI result constraint requires result Presence required')
+    tags={}
+    for variant in domain['variants']:
+        shape=_record_shape(variant)
+        require(shape is not None,'tagged PI result constraint requires resolved record variants')
+        members=[m for m in shape['fields'] if m['id']==key['literal']]
+        require(len(members)==1 and members[0]['presence']=='required','tagged PI result constraint requires required tag in all variants')
+        d=members[0]['domain']
+        while d.get('type')=='reference' and d.get('resolved'):d=d['of']
+        values=d.get('values',[])
+        require(d.get('type')=='enum' and len(values)==1 and type(values[0]) is str and values[0] not in tags,
+                'tagged PI result constraint requires distinct singleton string enum tags')
+        tags[values[0]]=shape
+    require(literal['literal'] in tags,'tagged PI result constraint selects undeclared variant')
+    # Only the type inspection uses this scope. No output is available to a
+    # TCE Guard, no original field or Domain is narrowed, and no proof is made.
+    scope={ref['ref']:{**field,'domain':tags[literal['literal']],'presence':'required','_pi_result_type_scope':True}}
+    require(inspect_expr(body,scope,definitions)=='boolean','tagged PI result constraint body must be boolean')
+    return True
+
+
 def _active_pi_constraints(model, trigger):
     """Constraints on a PI are obligations only at that PI's accepted operation.
 
@@ -3381,8 +3433,12 @@ def load(process_path,pi_path,tce_path,domain_path=None,allow_draft=False,common
             if typed_domain_rule.is_typed(d):continue
             require(not _member_parents(d['body']),'record member projections must be bound directly in PI/TCE, not hidden in DomainRule')
             inspect_expr(d['body'],fields,definitions,d['params'])
-    for predicate in constraints:
-        if contract=='markdown-v2':_bind_member_refs(predicate,pi_fields)
+    for owner, predicate in pi_constraint_sources:
+        if contract=='markdown-v2':
+            owned={key:field for key,field in pi_fields.items() if field['source_pi']==owner}
+            operations=[op for op in pi_operations if op['source_pi']==owner]
+            if _inspect_tagged_pi_result_constraint(predicate,owned,operations,operation_presence,definitions):continue
+            _bind_member_refs(predicate,pi_fields)
         else:require(not _member_parents(predicate),'record projection requires markdown-v2 Source')
         require(inspect_expr(predicate,pi_fields,definitions)=='boolean','PI constraint must be boolean')
 
