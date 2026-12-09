@@ -2142,10 +2142,26 @@ def _record_get_domain(expr,fields,guard=None,*,prove=False):
     elif base.get('op')=='sequence-at':
         domain=(_sequence_at_proved_domain(base,fields,guard) if prove else _sequence_at_element_domain(base,fields))
     else:return None
-    shape=_record_shape(domain) if domain is not None else None
-    if shape is None:return None
-    member=next((m for m in shape['fields'] if m['id']==key['literal']),None)
-    if member is None:return None
+    while domain is not None and domain.get('type')=='reference' and domain.get('resolved'):domain=domain['of']
+    if domain is None:return None
+    if domain.get('type')=='union':
+        # A common required member has the same projection in every alternative.
+        members=[]
+        for variant in domain['variants']:
+            shape=_record_shape(variant)
+            if shape is None:return None
+            member=next((m for m in shape['fields'] if m['id']==key['literal'] and m['presence']=='required'),None)
+            if member is None:return None
+            d=member['domain']
+            while d.get('type')=='reference' and d.get('resolved'):d=d['of']
+            members.append(d)
+        if not members or any(d!=members[0] for d in members):return None
+        member={'presence':'required','domain':members[0]}
+    else:
+        shape=_record_shape(domain)
+        if shape is None:return None
+        member=next((m for m in shape['fields'] if m['id']==key['literal']),None)
+        if member is None:return None
     if member['presence']!='required':
         # Only a declared optional member of a required direct PI record.
         # Nested optional/sequence-index presence is deliberately outside
@@ -2213,8 +2229,19 @@ def _total_index_predicate(expr,fields,guard):
             while d.get('type')=='reference' and d.get('resolved'):d=d['of']
             return d.get('type')=='string' or (d.get('type')=='enum' and
                     all(type(v) in (str,int,float,bool,type(None)) for v in d['values']))
+        def string_value(term):
+            if set(term)=={'literal'}:return type(term['literal']) is str
+            if set(term)=={'ref'}:
+                field=fields.get(term['ref'],{})
+                if field.get('role') not in ('input','state','observation') or field.get('presence','required')!='required':return False
+                domain=field.get('domain',{})
+            elif term.get('op')=='record-get':domain=_record_get_domain(term,fields,guard,prove=True) or {}
+            else:return False
+            while domain.get('type')=='reference' and domain.get('resolved'):domain=domain['of']
+            return domain.get('type')=='string'
         return (all(exact_numeric(a) for a in args) or op in ('eq','ne') and
                 (all(_total_index_predicate(a,fields,guard) for a in args)
+                 or all(string_value(a) for a in args)
                  or any(scalar_equality(a,b) for a,b in (args,args[::-1]))))
     return False
 
