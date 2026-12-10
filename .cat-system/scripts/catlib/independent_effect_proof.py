@@ -599,7 +599,7 @@ def _record_projection(expr,fields,guard):
     base=args[0]
     if set(base)=={'ref'}:
         field=fields.get(base['ref'],{})
-        if field.get('role')!='input' or field.get('presence','required')!='required':return None
+        if field.get('role') not in ('input','observation') or field.get('presence','required')!='required':return None
         shape=field['domain']
     elif base.get('op')=='sequence-at':shape=_indexed_element(base,fields,guard)
     elif base.get('op')=='record-get':shape=_record_projection(base,fields,guard)
