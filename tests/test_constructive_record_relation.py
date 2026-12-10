@@ -90,6 +90,54 @@ class ConstructiveRecordRelation(unittest.TestCase):
         with self.assertRaisesRegex(compiler.Blocked,'record relation vector transport unsupported'):
             compiler._constructive_result_descriptor(write,self.fields,{'input.values':[1,2,3]}, {})
 
+    def concrete(self, sequence, predicate=None, witness=None, limit=4096):
+        write={'target':'output.result','expr':self.expr(predicate,witness)}
+        return compiler._constructive_record_values(write,self.fields,{'input.values':sequence}, {},self.guard,limit)
+
+    def test_concrete_rotation_vector_preserves_all_offsets(self):
+        for sequence in ([1,2,3],[1,2,1,2],[1],[1,1,1]):
+            with self.subTest(sequence=sequence):
+                values=self.concrete(sequence)
+                expected={tuple(sequence[i:]+sequence[:i]) for i in range(len(sequence))}
+                self.assertEqual({tuple(v['value']) for v in values},expected)
+                self.assertEqual(len(values),len(expected))
+                for v in values:self.assertTrue(compiler.eval_expr(self.predicate,{'input.values':sequence,'local.r':v},{}))
+        with self.assertRaisesRegex(compiler.Blocked,'capacity'):
+            self.concrete([1,2,3],limit=2)
+        with self.assertRaisesRegex(compiler.Blocked,'Guard'):
+            self.concrete([])
+
+    def test_unconstrained_finite_members_are_not_fixed_to_witness(self):
+        self.carrier='record<value:sequence<integer>,flag:boolean>'
+        self.fields['output.result']['domain']=compiler.typed.parse(self.carrier)
+        witness=op('record-value',lit('value'),self.source,lit('flag'),lit(False))
+        self.prove(True,witness=witness)
+        actual=self.concrete([1,2],witness=witness)
+        self.assertEqual({(tuple(v['value']),v['flag']) for v in actual},{((1,2),False),((1,2),True),((2,1),False),((2,1),True)})
+        self.carrier='record<value:sequence<integer>,tag:string>'
+        self.fields['output.result']['domain']=compiler.typed.parse(self.carrier)
+        witness=op('record-value',lit('value'),self.source,lit('tag'),lit('witness'))
+        self.prove(True,witness=witness)
+        with self.assertRaisesRegex(compiler.Blocked,'no witness substitution'):
+            self.concrete([1,2],witness=witness)
+
+    def test_complete_member_projection_and_partial_projection_refusal(self):
+        self.carrier='record<kind:enum{"ok"},value:sequence<record<a:integer,b:integer>>>'
+        self.fields['input.values']['domain']=compiler.typed.parse('sequence<record<a:integer,b:integer>>')
+        self.fields['output.result']['domain']=compiler.typed.parse(self.carrier)
+        self.witness=op('record-value',lit('kind'),lit('ok'),lit('value'),self.source)
+        p=copy.deepcopy(self.predicate)
+        body=p['args'][1]['args'][2]['args'][1]['args'][2]
+        left,right=body['args'][1]['args']
+        body['args'][1:]=[op('eq',op('record-get',left,lit(k)),op('record-get',right,lit(k))) for k in ('a','b')]
+        sequence=[{'a':1,'b':2},{'a':3,'b':4}]
+        self.prove(True,predicate=p)
+        self.assertEqual(self.concrete(sequence,predicate=p),[{'kind':'ok','value':sequence},{'kind':'ok','value':sequence[::-1]}])
+        body['args'].pop()
+        self.prove(True,predicate=p)
+        with self.assertRaisesRegex(compiler.Blocked,'no witness substitution'):
+            self.concrete(sequence,predicate=p)
+
     def test_record_members_and_union_target(self):
         self.carrier='record<kind:enum{"ok"},value:sequence<record<a:integer,b:integer>>>'
         self.domain=compiler.typed.parse(self.carrier)
@@ -122,6 +170,17 @@ class ConstructiveRecordRelation(unittest.TestCase):
             for name,content in [('Model.json',json.dumps(model)),('Model.md',compiler.render_model_markdown(model))]:
                 dest=root/name;dest.write_text(content,encoding="utf-8");self.assertEqual(conformance.validate(p,pi,tce,dest)['status'],'passed')
             self.assertEqual(closure(paths)['status'],'passed')
+            vectors=compiler.selection_vectors(model)
+            positive=next(c for c in vectors['cases'] if c['input']['input.enabled'])
+            positive['input']['input.values']=[1,2,3]
+            cases=compiler.expand_cases(model,vectors)
+            accepted=next(c for c in cases if c['input']['input.enabled'])
+            self.assertEqual({tuple(a['output']['output.result']['value']) for a in accepted['allowed']},{(1,2,3),(2,3,1),(3,1,2)})
+            self.assertTrue(all(a['state']['state.ready'] and a['output']['output.accepted'] and not a.get('relations') for a in accepted['allowed']))
+            from catlib import test_renderers
+            renderer,_=test_renderers.load(compiler.ROOT,'vitest',test_renderers.catalogue(compiler.ROOT)['vitest'])
+            rendered=compiler.render_selected_tests(model,vectors,{'schema':'cat-test-driver/v2','process':model['process'],'driver':'./driver'},renderer)
+            self.assertIn('output.result',rendered)
             # A changed source relation must not be accepted with the old Model.
             tce.write_text(body.replace('local.k + local.i','local.k + local.i + 1'),encoding='utf-8')
             self.assertNotEqual(conformance.validate(p,pi,tce,root/'Model.json')['status'],'passed')

@@ -888,7 +888,7 @@ def _filter_map_contains(expr,target,fields,guard):
     except (Blocked,typed.DomainError,KeyError,TypeError,ValueError):return False
 
 
-def _result_relation_scope(expr,fields,definitions):
+def _result_relation_scope(expr,fields,definitions,rule_symbolic=None):
     """Typed candidate carrier, distinct from the receiving output Domain."""
     require(set(expr)=={'op','args'} and expr['op']=='result-where'
             and len(expr['args']) in (3,4),'result_where requires carrier, local name, predicate and optional witness')
@@ -904,15 +904,39 @@ def _result_relation_scope(expr,fields,definitions):
     except typed.DomainError as exc:raise Blocked('invalid result_where carrier Domain') from exc
     require(not _unresolved_domain(domain),'unresolved result_where carrier Domain')
     record_relation=len(expr['args'])==4 and domain.get('type')=='record'
-    forbidden={'call','result-where','sum-indices','min-indices','max-indices'}
+    finite_relation=len(expr['args'])==3
+    forbidden={'result-where','sum-indices','min-indices','max-indices'}
+    if not finite_relation:forbidden.add('call')
     if not record_relation:forbidden.update(('all-indices','any-indices','filter-map-indices'))
+    def check_names(node):
+        if node.get('op')=='call':
+            require(node.get('name') in definitions,'unknown DomainRule '+str(node.get('name')))
+        for arg in node.get('args',[]):check_names(arg)
+    check_names(predicate)
     def safe(node):
+        if node.get('op')=='call' and not typed_domain_rule.is_typed(definitions[node['name']]):return False
         return node.get('op') not in forbidden and all(safe(a) for a in node.get('args',[]))
     require(safe(predicate),'unsupported nested binder or call in result_where')
     # The synthetic record is a lexical result coordinate, not a PI field.
     # Use the same required-record projection checks as for a readable PI.
     scoped={**fields,key:{'id':key,'role':'input' if record_relation else 'state','domain':domain,'presence':'required'}}
-    require(inspect_expr(predicate,scoped,definitions)=='boolean','result_where predicate must be boolean')
+    if typed_domain_rule.has_call(predicate,definitions):
+        # Only the existing pure, typed predicate fragment is admitted.
+        # Symbolic result coordinates establish totality, never allowed values;
+        # the finite relation proof evaluates the original definition for every candidate.
+        proof_fields=dict(fields)
+        coordinate=typed_domain_rule._fresh(proof_fields,domain)
+        def replace_local(node):
+            if node=={'ref':key}:return {'ref':coordinate}
+            if 'args' in node:return {**node,'args':[replace_local(a) for a in node['args']]}
+            return node
+        # The finite fragment has no nested binders; renaming this one local
+        # into a fresh proof coordinate cannot capture any other binding.
+        try:proved=typed_domain_rule.prove_predicate(replace_local(predicate),proof_fields,definitions,
+                    rule_symbolic or _typed_rule_symbolic,inspect_expr)
+        except (ValueError,typed.DomainError,KeyError,TypeError) as exc:raise Blocked(str(exc)) from exc
+        require(proved,'result_where typed DomainRule predicate totality or Boolean Domain unproved')
+    else:require(inspect_expr(predicate,scoped,definitions)=='boolean','result_where predicate must be boolean')
     require(all(fields.get(r,{}).get('role') in ('input','state','observation')
                 for r in used_refs(predicate,definitions)-{key}), 'result_where reads unavailable field')
     if len(expr['args'])==4:
@@ -920,6 +944,7 @@ def _result_relation_scope(expr,fields,definitions):
         witness=expr['args'][3]
         require(inspect_expr(witness,fields,definitions)==domain['type'], 'constructive witness must have the declared carrier type')
         if record_relation:
+            check_names(witness)
             require(safe(witness),'unsupported nested binder or call in constructive record witness')
             require(all(fields.get(r,{}).get('role') in ('input','state','observation') for r in used_refs(witness,definitions)),
                     'constructive witness reads unavailable field')
@@ -1042,6 +1067,27 @@ def _constructive_result_descriptor(write,fields,env,definitions):
         if 'args' in node:return {**node,'args':[bind(a) for a in node['args']]}
         return deepcopy(node)
     return {'carrier':carrier,'local':key,'predicate':bind(predicate)}
+
+
+def _constructive_record_values(write,fields,env,definitions,guard,limit=4096):
+    """Expand a proved, fully determining cyclic relation for one concrete input."""
+    from catlib.semantic_rotation_witness import rotation_pattern, concrete_values
+    expr=write['expr']
+    require(fields[write['target']]['role'] in ('output','action'),'constructive relation requires output or action target')
+    scope={k:{**v,'presence':'required'} if k in env else v for k,v in fields.items()}
+    carrier,key,predicate,witness=_constructive_relation(expr,scope,definitions,guard)
+    require(carrier.get('type')=='record' and semantic_subtyping.subset(carrier,fields[write['target']]['domain']) is True,
+            'constructive record carrier is outside target Domain')
+    require(eval_expr(guard,env,definitions) is True,'constructive record vector Guard is not active')
+    chosen=eval_expr(witness,env,definitions)
+    require(typed.contains(carrier,chosen) and eval_expr(predicate,{**env,key:chosen},definitions) is True,
+            'constructive record witness invalid for selected context')
+    pattern=rotation_pattern(predicate,key,witness)
+    require(pattern is not None,'constructive record vector relation not proved')
+    source=eval_expr(pattern[0],env,definitions)
+    values=concrete_values(carrier,pattern,source,limit)
+    require(bool(values),'constructive record vector transport unsupported or exceeds capacity; no witness substitution')
+    return values
 
 
 def result_values(expr,env,definitions,limit=4096):
@@ -2581,6 +2627,9 @@ def _effect_totality_checks(rules, fields, definitions, max_combinations=4096,
                 if _unresolved_domain(domain):
                     checks[ident]={'result':'unproven','reason':'Effect target Domain unresolved'}
                     continue
+                if expr.get('op')=='result-where':
+                    checks[ident]=_finite_result_relation_check(rule,write,fields,definitions,max_combinations)
+                    continue
                 if typed_domain_rule.has_call(expr,definitions):
                     try:
                         proved=typed_domain_rule.prove_effect(expr,domain,fields,definitions,
@@ -2589,9 +2638,6 @@ def _effect_totality_checks(rules, fields, definitions, max_combinations=4096,
                         proved=False
                     checks[ident]=({'result':'proved','proof_method':'typed-domain-rule-structural/v1'} if proved else
                                    {'result':'unproven','reason':'typed DomainRule Effect totality or Domain inclusion unproved'})
-                    continue
-                if expr.get('op')=='result-where':
-                    checks[ident]=_finite_result_relation_check(rule,write,fields,definitions,max_combinations)
                     continue
                 if 'literal' in expr:
                     checks[ident]={'result':'proved'}  # checked against full Domain during parsing
@@ -4543,8 +4589,17 @@ def expand_cases(model, vectors):
             if explicit:output_frames=alternative_frames[index]
             constructive=[w for w in out['write'] if w['expr'].get('op')=='result-where' and len(w['expr'].get('args',[]))==4]
             require(len(constructive)<=1,'only one constructive relation per Outcome')
-            relations={w['target']:_constructive_result_descriptor(w,fields,env,defs) for w in constructive}
-            for assignments in effect_assignments(out,env,defs,{w['target'] for w in out['write'] if w['target'] not in relations}):
+            relations={};record_results=None
+            for w in constructive:
+                carrier=typed.parse(w['expr']['args'][0]['literal'])
+                if carrier.get('type')=='record':
+                    record_results=(w['target'],_constructive_record_values(w,fields,env,defs,rule['when']))
+                else:relations[w['target']]=_constructive_result_descriptor(w,fields,env,defs)
+            common=effect_assignments(out,env,defs,{w['target'] for w in out['write'] if w not in constructive})
+            if record_results is not None:
+                target,values=record_results
+                common=[{**assignment,target:value} for assignment in common for value in values]
+            for assignments in common:
                 after={key:deepcopy(env[key]) for key in states}; emitted={}
                 for target,val in assignments.items():
                     require(in_domain(fields[target]['domain'],val),f'{test["id"]}: output {target} out of declared domain')

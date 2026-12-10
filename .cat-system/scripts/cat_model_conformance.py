@@ -239,8 +239,8 @@ def source_semantics(process_path, pi_path, tce_path, domain_path=None, common_r
         def bound(expr,target=None,guard=False):
             typed_call=typed_domain_rule.has_call(expr,defs)
             if typed_call:
-                require(guard or (target is not None and expr.get('op')=='call'
-                        and typed_domain_rule.is_typed(defs.get(expr.get('name'),{}))),
+                require(guard or (target is not None and (expr.get('op')=='result-where' or (expr.get('op')=='call'
+                        and typed_domain_rule.is_typed(defs.get(expr.get('name'),{}))))),
                         'typed DomainRule requires TCE Guard or direct Effect invocation')
             parents=_source_bind_member_refs(expr,fields,domains,presence)
             if typed_call and guard:
@@ -253,7 +253,7 @@ def source_semantics(process_path, pi_path, tce_path, domain_path=None, common_r
             if has_relation(expr):
                 require(expr.get('op')=='result-where' and fields.get(target) in ('output','action'),'result_where requires an output or action Effect')
                 from cat_compile_v2 import _result_relation_scope
-                _result_relation_scope(expr,source_fields,defs)
+                _result_relation_scope(expr,source_fields,defs,independent_effect_proof._typed_rule_symbolic)
             elif parents or has_binder(expr):inspect_expr(expr,source_fields,defs)
             return parents
         def require_active(parents,trigger):
