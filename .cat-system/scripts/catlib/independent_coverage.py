@@ -697,6 +697,10 @@ def _independent_record_cells(names,domains,roles,inputs,current_presence,clause
                 raise ValueError('invalid direct member Presence')
             key=(term[0]['ref'],term[1]['literal'])
             pairs.add(key);presence_pairs.add(key)
+        elif node.get('op')=='record-get':
+            if len(args)!=2 or set(args[0])!={'ref'} or set(args[1])!={'literal'} or type(args[1]['literal']) is not str:
+                raise ValueError('not a direct member projection')
+            pairs.add((args[0]['ref'],args[1]['literal']))
         else:
             for child in args:collect(child)
     try:
@@ -737,7 +741,7 @@ def _independent_record_cells(names,domains,roles,inputs,current_presence,clause
             a,b=args[0]['args'];key=(a['ref'],b['literal'])
             if key not in presence_pairs:raise ValueError('unresolved member Presence')
             return {**node,'args':[{'ref':mapping[key]}]}
-        if node.get('op')=='member':return {'ref':mapping[node['args'][0]['ref'],node['args'][1]['literal']]}
+        if node.get('op') in ('member','record-get'):return {'ref':mapping[node['args'][0]['ref'],node['args'][1]['literal']]}
         if node.get('ref') in parents or node.get('op')=='call':raise ValueError('opaque record relation')
         if 'args' in node:return dict(node,args=[normalize(x) for x in node['args']])
         return node
@@ -812,6 +816,44 @@ def _independent_record_cells(names,domains,roles,inputs,current_presence,clause
                 exact_indices={k:scalar_domains[k] for k in referenced if statuses.get(k,'required')=='required'
                                and k not in pair and k not in ranges}
                 v=_independent_sequence_index_lengths(d,n,predicates,exact_indices)
+        if v is None and pr=='optional' and n in {mapping[key] for key in presence_pairs}:
+            def on_present(node):
+                op,args=node.get('op'),node.get('args',[])
+                if op in ('is-present','is-missing','is-undefined') and args==[{'ref':n}]:
+                    return {'literal':op=='is-present'}
+                return dict(node,args=[on_present(c) for c in args]) if 'args' in node else node
+            present_predicates=[on_present(c) for c in predicates]
+            present=_independent_real_cells(d,n,present_predicates)
+            if present is not None:
+                # Reconstruct the actual unary comparisons before removing
+                # redundant boundary representatives from the exact cells.
+                comparisons=[]
+                def collect_atoms(node):
+                    if node.get('op') in ('and','or','not'):
+                        for child in node['args']:collect_atoms(child)
+                    elif n in used_refs(node,definitions):comparisons.append(node)
+                for clause in present_predicates:collect_atoms(clause)
+                seen=set();compact=[]
+                for value in present:
+                    signature=tuple(eval_expr(atom,{n:value},definitions) for atom in comparisons)
+                    if signature not in seen:seen.add(signature);compact.append(value)
+                present=compact
+            if present is None and d=={'type':'string'}:
+                from catlib import semantic_radix as radix
+                grammars=[]
+                def lexical(node):
+                    if node.get('op')=='call':return False
+                    if not _reads_value(node,n):return True
+                    op,args=node.get('op'),node.get('args',[])
+                    if op in ('and','or','not'):return all(lexical(c) for c in args)
+                    if op=='radix-match' and args and args[0]=={'ref':n}:
+                        profile=radix.profile(op,args)
+                        if profile is not None:grammars.append(profile);return True
+                    return False
+                if (all(lexical(c) for c in present_predicates) and grammars
+                        and all(g==grammars[0] for g in grammars)):
+                    present=['',radix.encode(grammars[0],0)]
+            if present is not None:v=[types.MISSING,*present]
         if v is None and pr=='required':
             for derive in (_independent_integer_cells,_independent_string_cells,_independent_real_cells,_independent_rational_cells):
                 v=derive(d,n,predicates)
