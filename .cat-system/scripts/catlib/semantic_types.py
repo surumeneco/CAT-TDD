@@ -586,3 +586,42 @@ def bind_in_domain(domain,value,*,instant_decoder=None):
     else:result=value
     if not contains(domain,result):raise DomainError('bound value is outside declared Domain')
     return result
+
+
+def resolved_domain(domain):
+    while domain.get('type')=='reference' and domain.get('resolved'):domain=domain['of']
+    return domain
+
+
+def tagged_record_discriminators(domain):
+    """Only disjoint required singleton string enum tags, in closed records."""
+    domain=resolved_domain(domain)
+    if domain.get('type')!='union':return {}
+    arms=[resolved_domain(d) for d in domain['variants']]
+    if not arms or not all(d.get('type')=='record' and d.get('resolved') for d in arms):return {}
+    maps=[]
+    for arm in arms:
+        tags={}
+        for f in arm['fields']:
+            d=resolved_domain(f['domain'])
+            if f['presence']=='required' and d.get('type')=='enum' and len(d['values'])==1 and type(d['values'][0]) is str:
+                tags[f['id']]=d['values'][0]
+        maps.append(tags)
+    return {k:{tags[k]:arm for tags,arm in zip(maps,arms)} for k in sorted(maps[0])
+            if all(k in tags for tags in maps) and len({tags[k] for tags in maps})==len(arms)}
+
+
+def direct_record_tag_domain(term, fields):
+    if set(term)!={'op','args'} or term['op']!='record-get' or len(term['args'])!=2:return None
+    base,key=term['args']
+    if set(base)!={'ref'} or set(key)!={'literal'} or type(key['literal']) is not str:return None
+    f=fields.get(base['ref'],{})
+    if f.get('role') not in ('input','observation') or f.get('presence','required')!='required':return None
+    tags=tagged_record_discriminators(f.get('domain',{})).get(key['literal'])
+    return {'type':'enum','values':sorted(tags)} if tags else None
+
+
+def direct_record_tag_comparison(expr,fields):
+    return (expr.get('op') in ('eq','ne') and len(expr.get('args',[]))==2 and any(
+        direct_record_tag_domain(a,fields) is not None and set(b)=={'literal'} and type(b['literal']) is str
+        for a,b in (expr['args'],expr['args'][::-1])))

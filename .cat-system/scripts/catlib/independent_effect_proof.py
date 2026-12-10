@@ -607,16 +607,29 @@ def _record_projection(expr,fields,guard):
     if shape is None:return None
     while shape.get('type')=='reference' and shape.get('resolved'):shape=shape['of']
     if shape.get('type')=='union':
-        projected=[]
+        discriminator=types.direct_record_tag_domain(expr,fields)
+        if discriminator is not None:return discriminator
+        projected=[];complete=True
         for alternative in shape['variants']:
-            while alternative.get('type')=='reference' and alternative.get('resolved'):alternative=alternative['of']
+            alternative=types.resolved_domain(alternative)
             if alternative.get('type')!='record' or not alternative.get('resolved'):return None
             required=[f['domain'] for f in alternative['fields'] if f['id']==args[1]['literal'] and f['presence']=='required']
-            if len(required)!=1:return None
-            d=required[0]
-            while d.get('type')=='reference' and d.get('resolved'):d=d['of']
-            projected.append(d)
+            if len(required)!=1:complete=False;continue
+            projected.append(types.resolved_domain(required[0]))
         if not projected or any(d!=projected[0] for d in projected):return None
+        if not complete:
+            if set(base)!={'ref'}:return None
+            def entails(node, coordinate, tag):
+                op=node.get('op');children=node.get('args',[])
+                if op=='and':return any(entails(c,coordinate,tag) for c in children)
+                if op=='or':return bool(children) and all(entails(c,coordinate,tag) for c in children)
+                negated=op=='not' and len(children)==1 and children[0].get('op')=='ne'
+                if negated:children=children[0].get('args',[])
+                return (op=='eq' or negated) and len(children)==2 and any(
+                    a==coordinate and b=={'literal':tag} for a,b in (children,children[::-1]))
+            if not any(entails(guard or {},{'op':'record-get','args':[base,{'literal':key}]},tag)
+                       and any(m['id']==args[1]['literal'] and m['presence']=='required' for m in arm['fields'])
+                       for key,arms in types.tagged_record_discriminators(shape).items() for tag,arm in arms.items()):return None
         selected=[{'domain':projected[0],'presence':'required'}]
     else:
         if shape.get('type')!='record' or not shape.get('resolved'):return None
@@ -726,7 +739,7 @@ def _quantified_domain(expr,fields,guard):
 
 
 def _index_predicate(expr,fields,guard):
-    if types.direct_json_shape(expr,fields) or types.direct_utf16_all_in(expr,fields) or types.direct_utf16_length_order(expr,fields):return True
+    if types.direct_json_shape(expr,fields) or types.direct_utf16_all_in(expr,fields) or types.direct_utf16_length_order(expr,fields) or types.direct_record_tag_comparison(expr,fields):return True
     if set(expr)=={'literal'}:return type(expr['literal']) is bool
     if set(expr)=={'ref'}:
         f=fields.get(expr['ref'],{})

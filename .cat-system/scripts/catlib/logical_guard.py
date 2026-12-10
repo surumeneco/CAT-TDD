@@ -208,6 +208,8 @@ def _finite_atom_profiles(atoms,fields):
             f=fields.get(term['ref'],{})
             if f.get('presence','required')!='required':return None
             return resolve(f.get('domain',{}))
+        tag=types.direct_record_tag_domain(term,fields)
+        if tag is not None:return tag
         if term.get('op')!='member':return None
         args=term.get('args',[])
         if len(args)!=2 or set(args[0])!={'ref'} or set(args[1])!={'literal'}:return None
@@ -280,7 +282,7 @@ def prove(fields, constraints, rules, definitions, total, evaluate, blocked):
     clauses = [*constraints, *(r['when'] for r in rules)]
     from catlib import typed_domain_rule
     if not any(n.get('op') in ('all-indices', 'any-indices', 'sum-indices', 'min-indices', 'max-indices', 'bytes-equal', 'radix-match', 'set-add')
-               or types.direct_instant_order(n,fields) or types.direct_json_shape(n,fields) or types.direct_utf16_all_in(n,fields)
+               or types.direct_instant_order(n,fields) or types.direct_json_shape(n,fields) or types.direct_utf16_all_in(n,fields) or types.direct_record_tag_comparison(n,fields)
                or (n.get('op')=='call' and typed_domain_rule.is_typed(definitions.get(n.get('name'),{})))
                for c in clauses for n in nodes(c)):
         return None

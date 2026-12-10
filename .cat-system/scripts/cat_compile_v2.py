@@ -748,12 +748,12 @@ def _member_parents(expr):
     return set().union(*(_member_parents(a) for a in expr.get('args',[]))) if expr.get('args') else set()
 
 
-def _comparison_value_refs(expr, definitions):
+def _comparison_value_refs(expr, definitions, fields):
     # A validated scalar member reads its own Domain, not the parent record's
     # sibling values. Keep used_refs unchanged for provenance and ownership.
-    if expr.get('op')=='member':return set()
+    if expr.get('op')=='member' or typed.direct_record_tag_domain(expr,fields):return set()
     if 'ref' in expr or expr.get('op')=='call':return used_refs(expr,definitions)
-    return set().union(*(_comparison_value_refs(a,definitions) for a in expr.get('args',[])))
+    return set().union(*(_comparison_value_refs(a,definitions,fields) for a in expr.get('args',[])))
 
 
 def _index_scope(expr,fields):
@@ -1253,7 +1253,7 @@ def inspect_expr(expr, fields, definitions, params=(), stack=()):
         if 'rational' in types:types_are({'integer','rational'})
         if any(_member_parents(a) for a in args):
             def comparable(a,t):
-                d=_member_domain(a,fields) if a.get('op')=='member' else fields.get(a.get('ref'),{}).get('domain',{})
+                d=(_member_domain(a,fields) if a.get('op')=='member' else _record_get_domain(a,fields) if a.get('op')=='record-get' else fields.get(a.get('ref'),{}).get('domain',{}))
                 if d and d.get('type')=='enum':
                     kinds={literal_type(x) for x in d['values']}
                     require(len(kinds)==1,'heterogeneous enum member comparison unsupported')
@@ -1261,7 +1261,7 @@ def inspect_expr(expr, fields, definitions, params=(), stack=()):
                 return t
             require(comparable(args[0],types[0])==comparable(args[1],types[1]) or set(types)=={'integer','rational'},'member comparison type mismatch')
         require(not any(ref in fields and typed.has_semantic_domain(fields[ref]['domain'])
-                        for ref in _comparison_value_refs(expr,definitions)),
+                        for ref in _comparison_value_refs(expr,definitions,fields)),
                 'typed JSON/instant expression requires explicit domain binding')
         return 'boolean'
     if op in ('lt','le','gt','ge'):
@@ -2279,6 +2279,15 @@ def _bytes_expression_domain(expr,fields,guard=None,*,prove=False):
     return None
 
 
+def _guard_selects_tag(guard, term, tag):
+    op=guard.get('op');args=guard.get('args',[])
+    if op=='and':return any(_guard_selects_tag(a,term,tag) for a in args)
+    if op=='or':return bool(args) and all(_guard_selects_tag(a,term,tag) for a in args)
+    if op=='not' and len(args)==1 and args[0].get('op')=='ne':
+        op='eq';args=args[0]['args']
+    return op=='eq' and args in ([term,{'literal':tag}],[{'literal':tag},term])
+
+
 def _record_get_domain(expr,fields,guard=None,*,prove=False):
     """Type projection, or proof of total projection on the current Guard."""
     args=expr.get('args',[])
@@ -2296,17 +2305,28 @@ def _record_get_domain(expr,fields,guard=None,*,prove=False):
     while domain is not None and domain.get('type')=='reference' and domain.get('resolved'):domain=domain['of']
     if domain is None:return None
     if domain.get('type')=='union':
+        # A direct discriminator is total even when its singleton enum differs.
+        tag_domain=typed.direct_record_tag_domain(expr,fields)
+        if tag_domain is not None:return tag_domain
         # A common required member has the same projection in every alternative.
-        members=[]
+        members=[];complete=True
         for variant in domain['variants']:
             shape=_record_shape(variant)
             if shape is None:return None
             member=next((m for m in shape['fields'] if m['id']==key['literal'] and m['presence']=='required'),None)
-            if member is None:return None
-            d=member['domain']
-            while d.get('type')=='reference' and d.get('resolved'):d=d['of']
-            members.append(d)
+            if member is None:complete=False;continue
+            members.append(typed.resolved_domain(member['domain']))
         if not members or any(d!=members[0] for d in members):return None
+        if not complete:
+            # A partial projection is typed from the declared member; it is
+            # total only when the same direct record's discriminator selects
+            # an arm on which that member is required.
+            if set(base)!={'ref'} or fields[base['ref']].get('role') not in ('input','observation'):return None
+            discriminators=typed.tagged_record_discriminators(domain)
+            if not discriminators:return None
+            if prove and not any(_guard_selects_tag(guard or {},{'op':'record-get','args':[base,{'literal':k}]},tag)
+                                 and any(m['id']==key['literal'] and m['presence']=='required' for m in arm['fields'])
+                                 for k,arms in discriminators.items() for tag,arm in arms.items()):return None
         member={'presence':'required','domain':members[0]}
     else:
         shape=_record_shape(domain)
@@ -2337,7 +2357,7 @@ def _quantifier_domain(expr,fields,guard):
 
 
 def _total_index_predicate(expr,fields,guard):
-    if typed.direct_json_shape(expr,fields) or typed.direct_utf16_all_in(expr,fields) or typed.direct_utf16_length_order(expr,fields):return True
+    if typed.direct_json_shape(expr,fields) or typed.direct_utf16_all_in(expr,fields) or typed.direct_utf16_length_order(expr,fields) or typed.direct_record_tag_comparison(expr,fields):return True
     if set(expr)=={'literal'}:return type(expr['literal']) is bool
     if set(expr)=={'ref'}:
         f=fields.get(expr['ref'],{})
