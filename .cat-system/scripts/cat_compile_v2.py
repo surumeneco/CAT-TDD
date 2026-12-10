@@ -2269,7 +2269,7 @@ def _record_get_domain(expr,fields,guard=None,*,prove=False):
     if set(key)!={'literal'} or type(key['literal']) is not str:return None
     if set(base)=={'ref'}:
         field=fields.get(base['ref'],{})
-        if (field.get('role')!='input' and not (field.get('role')=='output' and field.get('_pi_result_type_scope') is True)) or field.get('presence','required')!='required':return None
+        if (field.get('role') not in ('input','observation') and not (field.get('role')=='output' and field.get('_pi_result_type_scope') is True)) or field.get('presence','required')!='required':return None
         domain=field['domain']
     elif base.get('op')=='record-get':domain=_record_get_domain(base,fields,guard,prove=prove)
     elif base.get('op')=='sequence-at':
@@ -3818,6 +3818,7 @@ def load(process_path,pi_path,tce_path,domain_path=None,allow_draft=False,common
                 continue  # The existing ambiguous-Operation audit fails closed.
             input_owners=_input_operation_bindings(pi_operations,rule['trigger'])
             for parent in member_parents:
+                if fields[parent]['role']=='observation':continue
                 require(len(accepted)==1 and accepted[0]['source_pi']==fields[parent].get('source_pi') and
                         _trigger_input_presence(fields[parent],input_owners,operation_presence)=='required',
                         'member projection parent unavailable or nonrequired on this Operation')

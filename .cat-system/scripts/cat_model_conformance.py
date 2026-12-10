@@ -133,7 +133,7 @@ def _source_bind_member_refs(expr,roles,domains,presences,result_local=None):
     if expr.get('op')=='record-get' and len(expr.get('args',[]))==2 and set(expr['args'][0])=={'ref'}:
         root=expr['args'][0]['ref']
         if root!=result_local:
-            require(roles.get(root)=='input' and presences.get(root)=='required','Source record-get parent must be required PI input')
+            require(roles.get(root) in ('input','observation') and presences.get(root,'required')=='required','Source record-get parent must be required PI input or Observation')
             result.add(root)
     for arg in expr.get('args',[]):result.update(_source_bind_member_refs(arg,roles,domains,presences,result_local))
     return result
@@ -261,6 +261,7 @@ def source_semantics(process_path, pi_path, tce_path, domain_path=None, common_r
                      if op['direction']=='accept' and op.get('trigger')==trigger]
             require(not parents or len(accepts)<=1,'ambiguous Source record input Operation')
             for parent in parents:
+                if fields[parent]=='observation':continue
                 owner=field_owners[parent]
                 selected=[op for o,op in accepts if o==owner]
                 require(len(selected)==1,'Source record input not active at Trigger')
@@ -278,7 +279,7 @@ def source_semantics(process_path, pi_path, tce_path, domain_path=None, common_r
                 # the separate obligation inventory below remains unproved.
                 if _inspect_tagged_pi_result_constraint(expr,own_fields,operations,overrides,defs):continue
                 parents=bound(expr)
-                require(all(field_owners[p]==fm['id'] for p in parents),'Source record constraint crosses PI owner')
+                require(all(field_owners.get(p)==fm['id'] for p in parents),'Source record constraint crosses PI owner')
                 for op in pi.get('operations',[]):
                     if op['direction']=='accept':require_active(parents,op['trigger'])
         for _,_,tce in tces:
