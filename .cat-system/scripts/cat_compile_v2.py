@@ -1187,7 +1187,7 @@ def inspect_expr(expr, fields, definitions, params=(), stack=()):
         require(typed.direct_utf16_all_in(expr,fields),'utf16_all_in requires a required direct string and literal UTF-16 unit list')
         return 'boolean'
     if op in json_time.JSON_SHAPE_OPERATORS:
-        require(typed.direct_json_shape(expr,fields),'JSON shape predicate requires a required direct JSON reference and literal key/kind')
+        require(typed.direct_json_shape(expr,fields),'JSON shape predicate requires a required direct JSON reference or declared JSON member of a JSON-compatible record and literal key/kind')
         return 'boolean'
     if op=='member':return _member_domain(expr,fields)['type']
     if op=='record-get':

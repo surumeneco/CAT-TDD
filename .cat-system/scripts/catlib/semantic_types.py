@@ -485,7 +485,7 @@ def direct_utf16_length_order(expr, fields):
 
 
 def direct_json_shape(expr, fields):
-    """Only required direct declared JSON coordinates and literal keys/kinds."""
+    """Required JSON coordinates or declared JSON members of closed JSON-compatible records."""
     if set(expr) != {'op', 'args'} or expr['op'] not in json_time.JSON_SHAPE_OPERATORS:
         return False
     op, args = expr['op'], expr['args']
@@ -495,9 +495,19 @@ def direct_json_shape(expr, fields):
             or any(set(a) != {'literal'} for a in args[2:])):
         return False
     f = fields.get(args[0]['ref'], {})
+    domain = f.get('domain', {})
+    carrier = domain.get('type') == 'json'
+    if domain.get('type') == 'record' and domain.get('resolved') and op != 'json-kind-is':
+        # The existing JSON predicate is total on the original record only
+        # if every legal carrier is a JSON object. Do not erase its Domain,
+        # coerce sibling values or read an undeclared/undefined member.
+        from catlib import semantic_subtyping
+        carrier = (any(m['id'] == args[1]['literal'] and m['presence'] in ('required', 'optional')
+                       and m['domain'].get('type') == 'json' for m in domain['fields'])
+                   and semantic_subtyping.subset(domain, {'type':'json','root':'object'}) is True)
     return (f.get('role') in ('input', 'state', 'observation')
             and f.get('presence', 'required') == 'required'
-            and f.get('domain', {}).get('type') == 'json'
+            and carrier
             and (op == 'json-has-member'
                  or (op == 'json-member-equals' and type(args[-1]['literal']) in (type(None),bool,int,str))
                  or (op in ('json-kind-is','json-member-kind-is') and args[-1]['literal'] in json_time.JSON_KINDS)))

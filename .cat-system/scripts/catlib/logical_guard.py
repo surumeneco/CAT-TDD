@@ -58,6 +58,19 @@ def candidates(domain, clauses):
             if n.get('op')=='radix-match':
                 p=radix.profile('radix-match',n.get('args',[]))
                 if p is not None:lexical.extend((radix.encode(p,0),radix.encode(p,radix.maximum(p))))
+    def record_member_palette(f, depth):
+        values=palette(f['domain'],depth)
+        if f['domain'].get('type')=='json':
+            predicates=[n for c in clauses for n in nodes(c)
+                        if n.get('op') in ('json-member-kind-is','json-member-equals')
+                        and len(n.get('args',[]))==3 and n['args'][1].get('literal')==f['id']]
+            # Literal values are witnesses only, and membership is checked.
+            if predicates:
+                examples=_json_member_examples(predicates)
+                literals=[n['args'][2]['literal'] for n in predicates if n['op']=='json-member-equals']
+                values=[v for v in [*literals,*examples,*values] if types.contains(f['domain'],v)]
+        return values
+
     def palette(d, depth=0):
         if depth > 8:
             return []
@@ -124,7 +137,7 @@ def candidates(domain, clauses):
             def child_limit(domain):
                 while domain.get('type')=='reference' and domain.get('resolved'):domain=domain['of']
                 return 16 if domain.get('type')=='sequence' else 8
-            parts = [palette(f['domain'], depth+1)[:child_limit(f['domain'])] for f in required]
+            parts = [record_member_palette(f, depth+1)[:child_limit(f['domain'])] for f in required]
             raw = []
             if all(parts):
                 base = [part[0] for part in parts]
@@ -155,7 +168,7 @@ def candidates(domain, clauses):
             for f in d['fields']:
                 if f['presence']=='optional':
                     for row in base_rows[:16]:
-                        for value in palette(f['domain'],depth+1)[:4]:
+                        for value in record_member_palette(f,depth+1)[:16 if f['domain'].get('type')=='json' else 4]:
                             raw.append({**row,f['id']:value})
         elif t == 'union':
             raw = [v for child in d['variants'] for v in palette(child, depth+1)]
@@ -264,7 +277,10 @@ def _json_atom_profiles(atoms, fields):
         for i,n in entries:
             if n['op']!='json-kind-is':by_key.setdefault(n['args'][1]['literal'],[]).append((i,n))
         for key,members in (by_key.items() if by_key else [(None,[])]):
-            cells=_json_kind_examples() if fields[ref]['domain']['root']=='value' else [{}]
+            # Closed JSON-compatible record carriers are objects. The JSON
+            # object quotient overapproximates their declared member domains
+            # and Presence; never narrow it using an unproved correlation.
+            cells=_json_kind_examples() if fields[ref]['domain'].get('root')=='value' else [{}]
             if key is not None:cells.extend({key:v} for v in _json_member_examples([n for _,n in members]))
             selected=roots+members
             possible={tuple(json_time.json_shape_predicate(n['op'],[v,*[a['literal'] for a in n['args'][1:]]])
