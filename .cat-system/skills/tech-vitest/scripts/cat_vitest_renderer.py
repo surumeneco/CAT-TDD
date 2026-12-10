@@ -332,7 +332,7 @@ function accept(after: Record<string,unknown>, output: Record<string,unknown>, a
                 '    expect(typeof (driver as {prepareObservations?: unknown}).prepareObservations).toBe("function")',
                 '    expect(typeof (driver as {triggerObserved?: unknown}).triggerObserved).toBe("function")',
                 '    const expectedObservations = ' + _ts(c['observations']) + ' as Record<string,unknown>',
-                '    await (driver as {prepareObservations:(scope: Record<string,unknown>, values: Record<string,unknown>) => Promise<void>}).prepareObservations(' + _ts(scope) + ', {...expectedObservations})',
+                '    await (driver as {prepareObservations:(scope: Record<string,unknown>, values: Record<string,unknown>) => Promise<void>}).prepareObservations(' + _ts(scope) + ', structuredClone(expectedObservations))',
             ]
             if framed_case:
                 observation_lines.insert(0,'    expect((driver as {outputOperationTransport?: string}).outputOperationTransport).toBe("js-driver-provides/v1")')
