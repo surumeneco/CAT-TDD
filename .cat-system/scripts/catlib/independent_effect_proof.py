@@ -1149,6 +1149,22 @@ def _finite_result_relation_certifies(rule,write,fields,definitions,presence_map
     if len(expr.get('args',[]))==4:
         carrier,_,_=_result_relation_scope(expr,fields,definitions)
         if carrier=={'type':'bytes'}:return _constructive_bytes_certifies(write,fields,definitions,presence_map)
+        if carrier.get('type')=='record':
+            from catlib.semantic_rotation_witness import zero_offset_source, nonempty
+            if subtyping.subset(carrier,target['domain']) is not True:return False
+            scoped={ref:{**field,'presence':presence_map.get(ref,field.get('presence','required'))}
+                    for ref,field in fields.items()}
+            if any(scoped.get(ref,{}).get('presence','required')!='required' for ref in used_refs(expr,definitions)):return False
+            carrier,key,predicate=_result_relation_scope(expr,scoped,definitions)
+            witness=expr['args'][3]
+            if not _symbolic(witness,carrier,scoped,rule['when']):return False
+            result_scope={**scoped,key:{'id':key,'role':'input','presence':'required','domain':carrier}}
+            if not _index_predicate(predicate,result_scope,rule['when']):return False
+            source=zero_offset_source(predicate,key,witness)
+            if source is None:return False
+            domain=_octet_expression(source,scoped,rule['when'])
+            return (domain is not None and domain.get('type')=='sequence' and nonempty(source,lambda seq:
+                    _indexed_element({'op':'sequence-at','args':[seq,{'literal':0}]},scoped,rule['when']) is not None))
         return _constructive_string_certifies(write,fields,definitions,presence_map)
     carrier,key,predicate=_result_relation_scope(expr,fields,definitions)
     candidates=types.finite_values(carrier,limit)

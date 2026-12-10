@@ -737,6 +737,10 @@ def _bind_member_refs(expr,fields):
 
 
 def _member_parents(expr):
+    if expr.get('op')=='result-where' and len(expr.get('args',[]))==4:
+        _,name,predicate,witness=expr['args']
+        if set(name)=={'literal'} and type(name['literal']) is str:
+            return (_member_parents(predicate)-{'local.'+name['literal']})|_member_parents(witness)
     if expr.get('op')=='member':return {expr['args'][0]['ref']}
     if expr.get('op')=='record-get' and len(expr.get('args',[]))==2 and set(expr['args'][0])=={'ref'}:
         return {expr['args'][0]['ref']}
@@ -899,17 +903,26 @@ def _result_relation_scope(expr,fields,definitions):
         domain=typed.parse(carrier['literal']);typed.validate(domain)
     except typed.DomainError as exc:raise Blocked('invalid result_where carrier Domain') from exc
     require(not _unresolved_domain(domain),'unresolved result_where carrier Domain')
+    record_relation=len(expr['args'])==4 and domain.get('type')=='record'
+    forbidden={'call','result-where','sum-indices','min-indices','max-indices'}
+    if not record_relation:forbidden.update(('all-indices','any-indices','filter-map-indices'))
     def safe(node):
-        return (node.get('op') not in ('call','result-where','sum-indices','all-indices','any-indices','min-indices','max-indices','filter-map-indices')
-                and all(safe(a) for a in node.get('args',[])))
+        return node.get('op') not in forbidden and all(safe(a) for a in node.get('args',[]))
     require(safe(predicate),'unsupported nested binder or call in result_where')
-    scoped={**fields,key:{'id':key,'role':'state','domain':domain,'presence':'required'}}
+    # The synthetic record is a lexical result coordinate, not a PI field.
+    # Use the same required-record projection checks as for a readable PI.
+    scoped={**fields,key:{'id':key,'role':'input' if record_relation else 'state','domain':domain,'presence':'required'}}
     require(inspect_expr(predicate,scoped,definitions)=='boolean','result_where predicate must be boolean')
     require(all(fields.get(r,{}).get('role') in ('input','state','observation')
                 for r in used_refs(predicate,definitions)-{key}), 'result_where reads unavailable field')
     if len(expr['args'])==4:
-        require(domain in ({'type':'string'},{'type':'bytes'}),'constructive result_where requires an unformatted string or bytes carrier')
-        require(inspect_expr(expr['args'][3],fields,definitions)==domain['type'], 'constructive witness must have the declared carrier type')
+        require(record_relation or domain in ({'type':'string'},{'type':'bytes'}),'constructive result_where requires a supported string, bytes or record carrier')
+        witness=expr['args'][3]
+        require(inspect_expr(witness,fields,definitions)==domain['type'], 'constructive witness must have the declared carrier type')
+        if record_relation:
+            require(safe(witness),'unsupported nested binder or call in constructive record witness')
+            require(all(fields.get(r,{}).get('role') in ('input','state','observation') for r in used_refs(witness,definitions)),
+                    'constructive witness reads unavailable field')
     return domain,key,predicate
 
 
@@ -985,8 +998,26 @@ def _constructive_bytes_relation(expr,fields,definitions):
     return carrier,key,predicate,witness
 
 
-def _constructive_relation(expr,fields,definitions):
-    carrier,_,_=_result_relation_scope(expr,fields,definitions)
+def _constructive_relation(expr,fields,definitions,guard=None):
+    carrier,key,predicate=_result_relation_scope(expr,fields,definitions)
+    if carrier['type']=='record':
+        from catlib.semantic_rotation_witness import zero_offset_source, nonempty
+        witness=expr['args'][3]
+        require(all(fields.get(ref,{}).get('presence','required')=='required'
+                    for ref in used_refs(expr,definitions)), 'constructive record relation reads nonrequired field')
+        require(_symbolic_effect_containment(witness,carrier,fields,guard) is True,
+                'constructive record witness totality or carrier inclusion unproved')
+        scoped={**fields,key:{'id':key,'role':'input','domain':carrier,'presence':'required'}}
+        require(_total_index_predicate(predicate,scoped,guard),'constructive record predicate totality unproved')
+        source=zero_offset_source(predicate,key,witness)
+        require(source is not None,'unsupported constructive record existence proof')
+        # A strict singleton slice has length one only after its own bounds
+        # and source totality have been proved (not from AST shape alone).
+        domain=_bytes_expression_domain(source,fields,guard,prove=True)
+        require(domain is not None and domain.get('type')=='sequence' and nonempty(source,lambda seq:
+                _sequence_at_proved_domain({'op':'sequence-at','args':[seq,{'literal':0}]},fields,guard) is not None),
+                'constructive record existential source nonemptiness unproved')
+        return carrier,key,predicate,witness
     return (_constructive_bytes_relation(expr,fields,definitions) if carrier['type']=='bytes'
             else _constructive_string_relation(expr,fields,definitions))
 
@@ -997,6 +1028,8 @@ def _constructive_result_descriptor(write,fields,env,definitions):
     # Here env contains actual selected input/state witnesses; the global proof
     # is separately checked on Source and the operation-scoped field inventory.
     concrete_fields={k:{**v,'presence':'required'} if k in env else v for k,v in fields.items()}
+    carrier,_,_=_result_relation_scope(expr,concrete_fields,definitions)
+    require(carrier.get('type')!='record','constructive record relation vector transport unsupported; no witness substitution')
     carrier,key,predicate,witness=_constructive_relation(expr,concrete_fields,definitions)
     require(semantic_subtyping.subset(carrier,fields[write['target']]['domain']) is True,'constructive result carrier is outside output Domain')
     value=eval_expr(witness,env,definitions)
@@ -1043,7 +1076,7 @@ def _finite_result_relation_check(rule,write,fields,definitions,limit):
     try:
         require(fields[write['target']]['role'] in ('output','action'),'result_where requires output or action target')
         if len(write['expr'].get('args',[]))==4:
-            carrier,_,_,_=_constructive_relation(write['expr'],fields,definitions)
+            carrier,_,_,_=_constructive_relation(write['expr'],fields,definitions,rule['when'])
             require(semantic_subtyping.subset(carrier,fields[write['target']]['domain']) is True,'constructive result carrier is outside output Domain')
             return {'result':'proved','proof_method':'constructive-'+carrier['type']+'-result-relation/v1'}
         carrier,_,_=_result_relation_scope(write['expr'],fields,definitions)
