@@ -22,6 +22,7 @@ on:
       - 'tests/test_instant_order.py'
       - 'tests/test_observed_collection_filter.py'
       - 'tests/test_json_shape_predicates.py'
+      - 'tests/test_utf16_character_set.py'
   workflow_dispatch:
 
 permissions:
@@ -70,6 +71,7 @@ jobs:
           python -m unittest discover -s tests -p test_instant_order.py -v
           python -m unittest discover -s tests -p test_observed_collection_filter.py -v
           python -m unittest discover -s tests -p test_json_shape_predicates.py -v
+          python -m unittest discover -s tests -p test_utf16_character_set.py -v
       - name: Verify generated tests accept conforming implementation
         working-directory: .cat-vitest-smoke
         run: |

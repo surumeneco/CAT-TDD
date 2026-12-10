@@ -726,7 +726,7 @@ def _quantified_domain(expr,fields,guard):
 
 
 def _index_predicate(expr,fields,guard):
-    if types.direct_json_shape(expr,fields):return True
+    if types.direct_json_shape(expr,fields) or types.direct_utf16_all_in(expr,fields) or types.direct_utf16_length_order(expr,fields):return True
     if set(expr)=={'literal'}:return type(expr['literal']) is bool
     if set(expr)=={'ref'}:
         f=fields.get(expr['ref'],{})

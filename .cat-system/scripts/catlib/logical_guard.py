@@ -50,8 +50,11 @@ def candidates(domain, clauses):
                  if 'literal' in n and type(n['literal']) is int]
     from catlib import semantic_radix as radix
     lexical=[]
+    unit_sets=[]
     for clause in clauses:
         for n in nodes(clause):
+            if n.get('op')=='utf16-all-in' and len(n.get('args',[]))==2 and types.utf16_alphabet(n['args'][1].get('literal')):
+                unit_sets.append(n['args'][1]['literal'])
             if n.get('op')=='radix-match':
                 p=radix.profile('radix-match',n.get('args',[]))
                 if p is not None:lexical.extend((radix.encode(p,0),radix.encode(p,radix.maximum(p))))
@@ -160,6 +163,17 @@ def candidates(domain, clauses):
             raw = [None, *palette(d['of'], depth+1)]
         elif t == 'string':
             raw = ['', *lexical, '0', 'a']
+            if unit_sets:
+                # Real nonempty witnesses for blank-like predicates, plus
+                # length-boundary witnesses. Search limits are not Domain limits.
+                valid=[''.join(chr(v) for v in dict.fromkeys(units) if not 0xd800<=v<=0xdfff)
+                       for units in unit_sets]
+                raw=[*(s for s in valid if 0<len(s)<=4096),'\u0085','\u001c','\u180e','\u200b',*raw]
+                # The literal length cut is UTF-16; these BMP witnesses have
+                # precisely the requested length. Keep the palette bounded.
+                lengths=sorted({n+k for n in constants[:32] for k in (-1,0,1) if 0<=n+k<=4096})
+                raw.extend('a'*length for length in lengths)
+
         elif t == 'bytes':
             raw = [[], [0], [1]]
         else:
@@ -266,7 +280,7 @@ def prove(fields, constraints, rules, definitions, total, evaluate, blocked):
     clauses = [*constraints, *(r['when'] for r in rules)]
     from catlib import typed_domain_rule
     if not any(n.get('op') in ('all-indices', 'any-indices', 'sum-indices', 'min-indices', 'max-indices', 'bytes-equal', 'radix-match', 'set-add')
-               or types.direct_instant_order(n,fields) or types.direct_json_shape(n,fields)
+               or types.direct_instant_order(n,fields) or types.direct_json_shape(n,fields) or types.direct_utf16_all_in(n,fields)
                or (n.get('op')=='call' and typed_domain_rule.is_typed(definitions.get(n.get('name'),{})))
                for c in clauses for n in nodes(c)):
         return None
@@ -291,7 +305,7 @@ def prove(fields, constraints, rules, definitions, total, evaluate, blocked):
             op,args=node.get('op'),node.get('args',[])
             # Required integer or exact instant operands have complementary
             # order comparisons. No relation between different coordinates is assumed.
-            if (op in ('ge','gt') and len(args)==2 and (types.direct_instant_order(node,fields) or all(set(a)=={'ref'}
+            if (op in ('ge','gt') and len(args)==2 and (types.direct_instant_order(node,fields) or types.direct_utf16_length_order(node,fields) or all(set(a)=={'ref'}
                     and fields.get(a['ref'],{}).get('domain',{}).get('type')=='integer' for a in args))):
                 return ('not',(formula({'op':'lt' if op=='ge' else 'le','args':args}),))
             key=identity(node)

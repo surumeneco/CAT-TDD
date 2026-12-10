@@ -458,6 +458,32 @@ def same_in_domain(domain,left,right):
     return same(left,right)
 
 
+def utf16_alphabet(value):
+    return type(value) is list and all(type(v) is int and 0 <= v <= 65535 for v in value)
+
+
+def required_direct_string(term, fields):
+    if set(term)!={'ref'}:return False
+    f=fields.get(term['ref'],{})
+    return (f.get('role') in ('input','state','observation') and f.get('presence','required')=='required'
+            and f.get('domain')=={'type':'string'})
+
+
+def direct_utf16_all_in(expr, fields):
+    if set(expr)!={'op','args'} or expr['op']!='utf16-all-in' or len(expr['args'])!=2:return False
+    term,alphabet=expr['args']
+    return (required_direct_string(term,fields) and set(alphabet)=={'literal'}
+            and utf16_alphabet(alphabet['literal']))
+
+
+def direct_utf16_length_order(expr, fields):
+    if set(expr)!={'op','args'} or expr['op'] not in ('lt','le','gt','ge') or len(expr['args'])!=2:return False
+    left,right=expr['args']
+    return (left.get('op')=='utf16-length' and len(left.get('args',[]))==1
+            and required_direct_string(left['args'][0],fields)
+            and set(right)=={'literal'} and type(right['literal']) is int)
+
+
 def direct_json_shape(expr, fields):
     """Only required direct declared JSON coordinates and literal keys/kinds."""
     if set(expr) != {'op', 'args'} or expr['op'] not in json_time.JSON_SHAPE_OPERATORS:
