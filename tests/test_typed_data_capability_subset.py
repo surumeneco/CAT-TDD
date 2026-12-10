@@ -107,6 +107,60 @@ class TypedDataCapabilityTest(unittest.TestCase):
         self.assertTrue(clock['declaration']['path'].startswith('typescript/lib/'))
         self.assertEqual(data['status'],'candidate')
 
+    def test_returned_observation_identity_and_helper_alias(self):
+        for code, expected in [
+            ('export function check(){return Date.now();}', [('clock', [])]),
+            ('function stamp(){return Math.random();} export function check(){const v=stamp();return {value:v};}', [('random', ['value'])]),
+            ('function identity(n:number){return n;} export function check(){return identity(Date.now());}', [('clock', [])]),
+        ]:
+            with self.subTest(code=code):
+                r=self.observe(code)
+                self.assertEqual(r['status'],'blocked',r)
+                self.assertEqual(r['covered_obligation_ids'],[])
+                proof=next(f for f in r['source_discovery']['direct_return_flows'] if f['symbol']=='check')
+                self.assertEqual([(o['capability'],o['return_path']) for o in proof['observations']],expected)
+                self.assertTrue(all(o['site']['path']=='api.ts' for o in proof['observations']))
+                self.assertEqual(r['violations'][0]['kind'],'observation')
+                self.assertEqual(r['violations'][0]['semantic_ref'],'check')
+
+    def test_returned_observation_does_not_promote_candidates_or_dead_data(self):
+        cases=[
+            ('export function check(){const unused=Date.now();return true;}', 'inconclusive'),
+            ('function unused(){return Date.now();} export function check(){return true;}', 'inconclusive'),
+            ('export function check(){return false?Date.now():0;}', 'inconclusive'),
+            ('export function check(){return Date.now()-Date.now();}', 'inconclusive'),
+            ('function random(){return 1;} export function check(){return random();}', 'passed'),
+            ('export function check(){return true;}', 'passed'),
+        ]
+        for code, status in cases:
+            with self.subTest(code=code):
+                r=self.observe(code)
+                self.assertEqual(r['status'],status,r)
+                self.assertFalse(any(x['kind']=='observation' for x in r['violations']),r)
+        r=self.observe('export function check(){return Date.now();}',mapping={})
+        self.assertEqual(r['status'],'inconclusive',r)
+        self.assertEqual(r['violations'],[])
+        # A name alone cannot identify the callable when two modules export it.
+        other=self.repo/'other.ts';other.write_text('export function check(){return 1;}',encoding='utf-8')
+        binding=self.root/'binding.json';raw=json.loads(binding.read_bytes())
+        raw['interface_symbols']={'check':'check'}
+        raw['source_globs']=['api.ts','other.ts'];raw['public_entrypoints']=raw['source_globs']
+        binding.write_text(json.dumps(raw),encoding='utf-8')
+        try:
+            r=inspector.inspect(self.repo,binding,self.root/'Process.md',self.root/'PI.md')
+            self.assertEqual(r['status'],'inconclusive',r)
+            self.assertEqual(r['violations'],[])
+        finally:
+            other.unlink()
+            raw['source_globs']=['api.ts'];raw['public_entrypoints']=['api.ts']
+            binding.write_text(json.dumps(raw),encoding='utf-8')
+        # An opt-in pure-data binding is required: general discovery remains a candidate.
+        binding=self.root/'binding.json';raw=json.loads(binding.read_bytes())
+        raw['interface_symbols']={'check':'check'};raw.pop('capability_analysis');binding.write_text(json.dumps(raw),encoding='utf-8')
+        r=inspector.inspect(self.repo,binding,self.root/'Process.md',self.root/'PI.md')
+        self.assertEqual(r['status'],'inconclusive',r)
+        self.assertEqual(r['violations'],[])
+
     def test_discovery_resolves_direct_const_functions_without_claiming_semantic_coverage(self):
         code = '\n'.join([
             'const readClock=()=>Date.now();',

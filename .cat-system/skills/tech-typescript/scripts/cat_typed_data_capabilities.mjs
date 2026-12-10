@@ -117,7 +117,7 @@ try {
   const typeText = (t,n) => checker.typeToString(t,n,ts.TypeFormatFlags.NoTruncation);
   const selected = new Set(sources);
   for(const sf of program.getSourceFiles()) observeInput(sf.fileName);
-  const exports=[], calls=[], edges=new Map();
+  const exports=[], calls=[], edges=new Map(), callNodes=new Map();
   function addEdge(from,to){
     if(!edges.has(from)) edges.set(from,new Set());
     edges.get(from).add(to);
@@ -190,7 +190,7 @@ try {
          (n.arguments?.length??0)===0) call.capability_candidate='clock';
       if(ts.isCallExpression(n)&&lib(callee)&&callee?.getName()==='fetch') call.capability_candidate='network';
       if(ts.isCallExpression(n)&&lib(callee)&&callee?.getName()==='Date') call.capability_candidate='clock';
-      calls.push(call);
+      calls.push(call);callNodes.set(n,call);
     }
     ts.forEachChild(n,child=>visit(child,caller));
   }
@@ -212,11 +212,96 @@ try {
     }
   }
   for(const call of calls) call.direct_path_roots=reach.get(call.caller)??[];
+  // A sufficient identity-flow proof, not generic taint/reachability. In a
+  // straight-line ordinary-data callable, a returned standard observation
+  // must survive exact aliases, argument passing and literal construction.
+  // Unsupported control, arithmetic, dispatch and initialization produce no
+  // such proof. Merely calling/declaring an observation is not return flow.
+  function directReturnFlows(){
+    const bodies=new Map();
+    for(const sf of sources){
+      if(/@ts-(?:nocheck|ignore|expect-error)\b/.test(sf.text) ||
+         sf.referencedFiles.length || sf.typeReferenceDirectives.length || sf.libReferenceDirectives.length) return [];
+      for(const n of sf.statements){
+        if(ts.isInterfaceDeclaration(n)||ts.isTypeAliasDeclaration(n)||
+           ts.isImportDeclaration(n)&&n.importClause?.isTypeOnly||
+           ts.isExportDeclaration(n)&&n.isTypeOnly) continue;
+        if(!ts.isFunctionDeclaration(n)||!n.name||!n.body||n.asteriskToken||
+           n.modifiers?.some(m=>m.kind!==ts.SyntaxKind.ExportKeyword)) return [];
+        bodies.set(key(n),n);
+      }
+    }
+    function rootFlow(root){
+      let budget=4096;
+      const stack=new Set();
+      function functionFlow(fn,args){
+        if(!fn||stack.has(fn)||stack.size>=32||fn.parameters.length!==args.length||
+           !ts.isBlock(fn.body)||fn.parameters.some(p=>!ts.isIdentifier(p.name)||
+             p.initializer||p.dotDotDotToken||p.questionToken||p.modifiers?.length)) return null;
+        const env=new Map();
+        fn.parameters.forEach((p,i)=>env.set(symbolAt(p.name),args[i]));
+        stack.add(fn);
+        try{
+          function flow(n){
+            if(!n||--budget<0) return null;
+            if(ts.isIdentifier(n)) return env.get(symbolAt(n))??null;
+            if(ts.isStringLiteral(n)||ts.isNumericLiteral(n)||
+               [ts.SyntaxKind.TrueKeyword,ts.SyntaxKind.FalseKeyword,ts.SyntaxKind.NullKeyword].includes(n.kind)) return [];
+            if(ts.isParenthesizedExpression(n)) return flow(n.expression);
+            if(ts.isObjectLiteralExpression(n)||ts.isArrayLiteralExpression(n)){
+              const record=ts.isObjectLiteralExpression(n),out=[],keys=new Set();
+              for(const [i,el] of [...(record?n.properties:n.elements)].entries()){
+                if(record&&(!ts.isPropertyAssignment(el)||!(ts.isIdentifier(el.name)||ts.isStringLiteral(el.name)))) return null;
+                const field=record?el.name.text:i;
+                if(field==='__proto__'||keys.has(field)) return null;
+                keys.add(field);
+                const found=flow(record?el.initializer:el);
+                if(found===null||out.length+found.length>4096) return null;
+                out.push(...found.map(o=>({...o,return_path:[field,...o.return_path]})));
+              }
+              return out;
+            }
+            if(!ts.isCallExpression(n)||n.questionDotToken||n.arguments.some(ts.isSpreadElement)) return null;
+            const call=callNodes.get(n);
+            if(!call) return null;
+            if(n.arguments.length===0&&ts.isPropertyAccessExpression(n.expression)&&!n.expression.questionDotToken&&
+               ['clock','random'].includes(call.capability_candidate)&&call.origin==='standard-library')
+              return [{capability:call.capability_candidate,site:call.site,return_path:[],call_path:[]}];
+            if(call.resolution!=='direct-local-function') return null;
+            const args=n.arguments.map(flow);
+            if(args.some(a=>a===null)) return null;
+            const found=functionFlow(bodies.get(call.target_function),args);
+            return found===null?null:found.map(o=>({...o,call_path:[call.site,...o.call_path]}));
+          }
+          for(const [i,n] of [...fn.body.statements].entries()){
+            if(--budget<0) return null;
+            if(ts.isReturnStatement(n)&&i===fn.body.statements.length-1) return flow(n.expression);
+            if(!ts.isVariableStatement(n)||n.modifiers?.length||
+               !(n.declarationList.flags&ts.NodeFlags.Const)) return null;
+            for(const d of n.declarationList.declarations){
+              if(!ts.isIdentifier(d.name)||!d.initializer) return null;
+              const value=flow(d.initializer),id=symbolAt(d.name);
+              if(value===null||!id||env.has(id)) return null;
+              env.set(id,value);
+            }
+          }
+          return null;
+        }finally{stack.delete(fn);}
+      }
+      const fn=bodies.get(root.function_id);
+      if(!fn) return null;
+      const observations=functionFlow(fn,fn.parameters.map(()=>[]));
+      return observations?.length?{module:root.module,symbol:root.symbol,function_id:root.function_id,
+        method:'direct-return-identity/v1',observations}:null;
+    }
+    return exports.map(rootFlow).filter(Boolean);
+  }
+  const direct_return_flows=directReturnFlows();
   source_discovery={status:'candidate',scope:'compiler-resolved exports and calls in explicit source files; direct function paths only',
-    source_files:files.map(relative),source_sha256:hashes,exports,calls,configuration,
+    source_files:files.map(relative),source_sha256:hashes,exports,calls,direct_return_flows,configuration,
     compiler:{version:ts.version,sha256:digest(compiler)},
     limitations:['language exports are not semantic Interfaces','signature resolution is not dynamic dispatch proof',
-      'direct paths do not prove feasible execution or dataflow relevance','unresolved and indirect paths are not covered',
+      'direct paths alone do not prove feasible execution or dataflow relevance','direct return identity proofs assume ordinary data and unmodified standard intrinsics','unresolved and indirect paths are not covered',
       'type strings are not CAT state-space conformance','no closure or individual obligation coverage']};
   if(discoveryOnly){
     console.log(JSON.stringify({status:'candidate',source_discovery}));
