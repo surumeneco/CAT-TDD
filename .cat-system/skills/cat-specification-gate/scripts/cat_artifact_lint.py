@@ -6,6 +6,7 @@ Example:
 Only flat YAML scalar fields plus simple block/inline scalar lists are parsed.
 """
 import argparse
+import hashlib
 import re
 import sys
 from pathlib import Path
@@ -15,6 +16,7 @@ if PACKAGE_ROOT.name in (".github", ".agents", ".claude"):
     PACKAGE_ROOT = PACKAGE_ROOT.parent / ".cat-system"
 sys.path.insert(0, str(PACKAGE_ROOT / "scripts"))
 from catlib.markdown import parse_frontmatter
+from catlib import semantic_rules, semantic_named_types
 
 ID = re.compile(r"^[a-z][a-z0-9]*(?:\.[a-z0-9-]+)*$")
 KINDS = {"process", "pi", "tce", "common-rule", "domain-rule", "domain-spec", "test-model", "candidate", "work", "gate"}
@@ -40,23 +42,30 @@ def _section(body, *names):
     return None
 
 
-def _table_info(section):
+def _table_info(section, *, strict=False):
     if section is None:
         return [], []
-    lines=[x.strip() for x in section.splitlines() if x.strip().startswith('|') and x.strip().endswith('|')]
+    lines=[x.strip() for x in section.splitlines()
+           if x.strip().startswith('|') and (strict or x.strip().endswith('|'))]
     if len(lines) < 2:
         return [], []
     def cells(line):
-        return [x.strip() for x in line[1:-1].split('|')]
+        return semantic_rules._row(line) if strict else [x.strip() for x in line[1:-1].split('|')]
     header=cells(lines[0])
+    if strict and len({c.lower() for c in header})!=len(header):
+        raise ValueError('duplicate table column')
     sep=cells(lines[1])
     if len(sep)!=len(header) or not all(re.fullmatch(r':?-{3,}:?',x) for x in sep):
+        if strict:
+            raise ValueError('invalid table separator')
         return header, []
     rows=[]
     for line in lines[2:]:
         row=cells(line)
         if len(row)==len(header):
             rows.append(dict(zip(header,row)))
+        elif strict:
+            raise ValueError('table row width mismatch')
     return header, rows
 
 
@@ -64,9 +73,9 @@ def _table_header(section):
     return _table_info(section)[0]
 
 
-def _require_table_columns(errors, path, body, section_names, column_groups, require_row=False):
+def _require_table_columns(errors, path, body, section_names, column_groups, require_row=False, *, strict=False):
     section=_section(body,*section_names)
-    header,rows=_table_info(section)
+    header,rows=_table_info(section,strict=strict)
     for group in column_groups:
         if not any(name in header for name in group):
             errors.append(f"{path}: markdown-v2 {'/'.join(section_names)} missing column {sorted(group)}")
@@ -79,6 +88,7 @@ def _require_table_columns(errors, path, body, section_names, column_groups, req
 def artifact_errors(root=None, files=None):
     errors = []
     records = {}
+    type_documents = []
     if files is not None:
         paths = sorted(Path(f) for f in files)
         if not paths:
@@ -121,7 +131,7 @@ def artifact_errors(root=None, files=None):
                     "tce":[("Behaviors","振る舞い")],
                     "common-rule":[("Rules","規則")],
                     "domain-rule":[("Definitions","定義")],
-                    "domain-spec":[("Targets","対象"),("Rules","規則")],
+                    "domain-spec":[],  # checked below: types and/or rules
                 }.get(f.get("kind"),[])
                 for names in required_sections:
                     if not _has_section(body,*names):
@@ -168,14 +178,44 @@ def artifact_errors(root=None, files=None):
                                            [{'ID','Id','id'},{'Parameters','Params','parameters','params','引数'},
                                             {'Expression','Body','expression','body','式'}],require_row=True)
                 if f.get('kind')=='domain-spec':
-                    targets=_require_table_columns(errors,path,body,('Targets','対象'),
-                                                   [{'Ref','Reference','ref','参照'},{'Aspect','aspect','観点'}],require_row=True)
-                    rules=_require_table_columns(errors,path,body,('Rules','規則'),
-                                                 [{'ID','Id','id'},{'Condition','condition','条件'},
-                                                  {'Requirement','requirement','要求'},{'Verification','verification','検証'}],require_row=True)
+                    type_names=('Types','型定義')
+                    rule_names=('Rules','規則')
+                    target_names=('Targets','対象')
+                    types=[]
+                    if sum(len(re.findall(r"(?m)^## " + re.escape(name) + r"\s*$", body))
+                           for name in type_names)>1:
+                        raise ValueError('duplicate DomainSpec type section')
+                    if _has_section(body,*type_names):
+                        rows=_require_table_columns(errors,path,body,type_names,
+                            [{'ID','Id','id'},{'Domain','domain','型'}],require_row=True,strict=True)
+                        for row in rows:
+                            types.append(semantic_rules.named_type_row(list(row),list(row.values()),types))
+                        source_sha=hashlib.sha256(path.read_bytes()).hexdigest()
+                        for item in types:
+                            item.update(source_artifact=identifier,source_sha256=source_sha)
+                        type_documents.append((path,{'id':identifier,'process':f.get('process',''),'types':types}))
+                    # Rules still require their original tables. Type-only
+                    # DomainSpecs do not need a synthetic Target or Rule.
+                    _,present_rules=_table_info(_section(body,*rule_names),strict=True)
+                    needs_rules=not types or bool(present_rules)
+                    if needs_rules or _has_section(body,*rule_names):
+                        rules=_require_table_columns(errors,path,body,rule_names,
+                            [{'ID','Id','id'},{'Condition','condition','条件'},
+                             {'Requirement','requirement','要求'},{'Verification','verification','検証'}],
+                            require_row=needs_rules,strict=True)
+                    else:
+                        rules=[]
+                    if needs_rules or _has_section(body,*target_names):
+                        targets=_require_table_columns(errors,path,body,target_names,
+                            [{'Ref','Reference','ref','参照'},{'Aspect','aspect','観点'}],
+                            require_row=needs_rules,strict=True)
+                    else:
+                        targets=[]
                     for row in targets+rules:
                         if any(not value.strip() for value in row.values()):
                             errors.append(f"{path}: domain-spec rows must not contain empty cells")
+                    if types and not f.get('source_refs'):
+                        errors.append(f"{path}: named types require source_refs")
             for key in ("source_refs", "refs"):
                 if not isinstance(f.get(key), list) or not all(isinstance(x, str) and x.strip() for x in f.get(key, [])):
                     errors.append(f"{path}: {key} must be a scalar list")
@@ -185,6 +225,17 @@ def artifact_errors(root=None, files=None):
         for ref in fields.get("refs", []):
             if ref not in records:
                 errors.append(f"{path}: unresolved refs ID '{ref}' (partial snapshots require all referenced artifacts)")
+    # Resolve only explicit declarations supplied in this snapshot and
+    # visible in the same/ancestor Process scope. Compiler admission still
+    # checks the actual selected normative documents and their authority.
+    for path,doc in type_documents:
+        process=doc['process']
+        try:
+            visible=[other for _,other in type_documents
+                     if process==other['process'] or process.startswith(other['process']+'.')]
+            semantic_named_types.resolved_definitions(semantic_named_types.registry(visible))
+        except (ValueError,TypeError) as exc:
+            errors.append(f"{path}: named type inventory: {exc}")
     return errors
 
 
