@@ -28,7 +28,12 @@ def operator_domain(expr,fields):
         if set(args[0])!={'ref'} or set(args[1])!={'literal'}:return None
         if set(args[2])!={'literal'} and not (op=='filter-by' and set(args[2])=={'ref'}):return None
         f=fields[args[0]['ref']]
-        if f['role'] not in ('input','state') or not copy_relation._supported_value(f['domain']):return None
+        # A declared acquired collection can supply the same pure literal
+        # selection relation. Actual Trigger availability and the explicit
+        # observation witness scope are checked by their existing owners.
+        acquired=(f['role']=='observation' and op=='filter-by' and set(args[2])=={'literal'}
+                  and f.get('presence','required')=='required')
+        if (f['role'] not in ('input','state') and not acquired) or not copy_relation._supported_value(f['domain']):return None
         collection=_unwrap(f['domain'])
         if collection['type'] not in ('sequence','set') or (op=='stable-sort-by' and collection['type']!='sequence'):return None
         record=_unwrap(collection['element'])
