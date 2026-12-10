@@ -5,6 +5,7 @@ independently prove witness containment, predicate totality on the whole
 carrier, target inclusion and that the quantified source is nonempty.
 The original predicate (not this sufficient witness) is the allowed set.
 """
+from catlib import semantic_types as types
 from catlib.semantic_types import same
 
 
@@ -29,8 +30,8 @@ def nonempty(source, index_zero_valid):
     return index_zero_valid(source)
 
 
-def zero_offset_source(predicate, key, witness):
-    """Return the sequence for which offset zero establishes this relation.
+def rotation_pattern(predicate, key, witness):
+    """Return the source, result member and compared element projection paths.
 
     Recognize an explicit length match and existential rotation over a
     finite sequence. The universal body must contain a valid result index
@@ -87,16 +88,87 @@ def zero_offset_source(predicate, key, witness):
         return None
     left = op('sequence-at',result,i)
     right = op('sequence-at',source,op('mod',op('add',k,i),length_s))
-    def same_projection(a,b):
+    def projection(a,b):
         if same(a,left) and same(b,right):
-            return True
+            return ()
         if a.get('op') != 'record-get' or b.get('op') != 'record-get':
-            return False
-        if len(a.get('args', [])) != 2 or len(b.get('args', [])) != 2:
-            return False
-        return (same(a['args'][1],b['args'][1]) and
-                same_projection(a['args'][0],b['args'][0]))
-    for term in terms[1:]:
-        if term.get('op') != 'eq' or len(term.get('args', [])) != 2 or not same_projection(*term['args']):
             return None
-    return source
+        if len(a.get('args', [])) != 2 or len(b.get('args', [])) != 2:
+            return None
+        name=a['args'][1]
+        if set(name)!={'literal'} or type(name['literal']) is not str or not same(name,b['args'][1]):
+            return None
+        parent=projection(a['args'][0],b['args'][0])
+        return None if parent is None else (*parent,name['literal'])
+    paths=[]
+    for term in terms[1:]:
+        if term.get('op') != 'eq' or len(term.get('args', [])) != 2:
+            return None
+        path=projection(*term['args'])
+        if path is None:return None
+        paths.append(path)
+    return source, member, tuple(paths)
+
+
+def zero_offset_source(predicate, key, witness):
+    pattern=rotation_pattern(predicate,key,witness)
+    return None if pattern is None else pattern[0]
+
+
+def _exact_value_shape(domain):
+    # The equality proof uses exact typed structural equality. Do not
+    # derive identity from numeric coercion, special carrier equality,
+    # optional fields or unresolved/union member representations.
+    kind=domain.get('type')
+    if kind in ('integer','boolean','string'):return True
+    if kind=='enum':return all(type(v) in (int,bool,str) for v in domain['values'])
+    if kind=='sequence':return _exact_value_shape(domain['element'])
+    if kind=='record':return (domain.get('resolved') is True and all(
+        f['presence']=='required' and _exact_value_shape(f['domain']) for f in domain['fields']))
+    return False
+
+
+def _complete_projection(domain, paths):
+    if () in paths:return _exact_value_shape(domain)
+    if domain.get('type')!='record' or domain.get('resolved') is not True:return False
+    return all(f['presence']=='required' and _complete_projection(f['domain'],
+                tuple(p[1:] for p in paths if p and p[0]==f['id'])) for f in domain['fields'])
+
+
+def concrete_values(carrier, pattern, sequence, limit):
+    """Exact finite alternatives for a concrete rotation relation, or None.
+
+    The caller proves the relation on the whole input Domain. For the
+    selected concrete source, length and a single shared cyclic offset
+    determine every result element iff equality covers its entire shape.
+    Every other carrier member must have a fully enumerable finite Domain.
+    The witness is not used to fix any unconstrained member. The capacity
+    limit applies only to this concrete vector expansion, not Source.
+    """
+    import itertools
+    _,member,paths=pattern
+    if carrier.get('type')!='record' or not carrier.get('resolved') or type(sequence) is not list or not sequence:
+        return None
+    fields={f['id']:f for f in carrier['fields']}
+    selected=fields.get(member,{})
+    domain=selected.get('domain',{})
+    if selected.get('presence')!='required' or domain.get('type')!='sequence' or not _complete_projection(domain['element'],paths):
+        return None
+    names=[];dimensions=[];count=len(sequence)
+    if count>limit:return None
+    for name,f in fields.items():
+        if name==member:continue
+        if f['presence']!='required' or not _exact_value_shape(f['domain']):return None
+        values=types.finite_values(f['domain'],limit//count)
+        if not values:return None
+        count*=len(values);names.append(name);dimensions.append(values)
+    result=[];seen=set()
+    for offset in range(len(sequence)):
+        rotated=sequence[offset:]+sequence[:offset]
+        for values in itertools.product(*dimensions):
+            candidate={**dict(zip(names,values)),member:rotated}
+            if not types.contains(carrier,candidate):return None
+            signature=types._signature(candidate)
+            if signature not in seen:
+                seen.add(signature);result.append(candidate)
+    return result

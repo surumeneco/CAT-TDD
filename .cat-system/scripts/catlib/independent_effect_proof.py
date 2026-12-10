@@ -1076,7 +1076,7 @@ def _guard_domain(domain,guard,ref):
 def _constructive_string_certifies(write,fields,definitions,presence_map):
     from cat_compile_v2 import _result_relation_scope
     expr=write['expr']
-    carrier,key,predicate=_result_relation_scope(expr,fields,definitions)
+    carrier,key,predicate=_result_relation_scope(expr,fields,definitions,_typed_rule_symbolic)
     witness=expr['args'][3]
     if carrier!={'type':'string'} or subtyping.subset(carrier,fields[write['target']]['domain']) is not True:return False
     def term(node,allow_local):
@@ -1109,7 +1109,7 @@ def _constructive_string_certifies(write,fields,definitions,presence_map):
 
 def _constructive_bytes_certifies(write,fields,definitions,presence_map):
     from cat_compile_v2 import _result_relation_scope
-    e=write['expr'];d,key,predicate=_result_relation_scope(e,fields,definitions)
+    e=write['expr'];d,key,predicate=_result_relation_scope(e,fields,definitions,_typed_rule_symbolic)
     if d!={'type':'bytes'} or subtyping.subset(d,fields[write['target']]['domain']) is not True:return False
     def atom(n,local=False):
         if set(n)=={'op','args'} and n['op']=='octets-bytes':
@@ -1147,7 +1147,7 @@ def _finite_result_relation_certifies(rule,write,fields,definitions,presence_map
     expr=write['expr'];target=fields[write['target']]
     if target['role'] not in ('output','action'):return False
     if len(expr.get('args',[]))==4:
-        carrier,_,_=_result_relation_scope(expr,fields,definitions)
+        carrier,_,_=_result_relation_scope(expr,fields,definitions,_typed_rule_symbolic)
         if carrier=={'type':'bytes'}:return _constructive_bytes_certifies(write,fields,definitions,presence_map)
         if carrier.get('type')=='record':
             from catlib.semantic_rotation_witness import zero_offset_source, nonempty
@@ -1155,7 +1155,7 @@ def _finite_result_relation_certifies(rule,write,fields,definitions,presence_map
             scoped={ref:{**field,'presence':presence_map.get(ref,field.get('presence','required'))}
                     for ref,field in fields.items()}
             if any(scoped.get(ref,{}).get('presence','required')!='required' for ref in used_refs(expr,definitions)):return False
-            carrier,key,predicate=_result_relation_scope(expr,scoped,definitions)
+            carrier,key,predicate=_result_relation_scope(expr,scoped,definitions,_typed_rule_symbolic)
             witness=expr['args'][3]
             if not _symbolic(witness,carrier,scoped,rule['when']):return False
             result_scope={**scoped,key:{'id':key,'role':'input','presence':'required','domain':carrier}}
@@ -1166,7 +1166,7 @@ def _finite_result_relation_certifies(rule,write,fields,definitions,presence_map
             return (domain is not None and domain.get('type')=='sequence' and nonempty(source,lambda seq:
                     _indexed_element({'op':'sequence-at','args':[seq,{'literal':0}]},scoped,rule['when']) is not None))
         return _constructive_string_certifies(write,fields,definitions,presence_map)
-    carrier,key,predicate=_result_relation_scope(expr,fields,definitions)
+    carrier,key,predicate=_result_relation_scope(expr,fields,definitions,_typed_rule_symbolic)
     candidates=types.finite_values(carrier,limit)
     if not candidates:return False
     refs=sorted(used_refs(rule['when'],definitions)|used_refs(expr,definitions))
@@ -1201,11 +1201,11 @@ def _certifies(rule,write,fields,definitions,presence_map,limit=4096):
     domain=target.get('domain')
     if not isinstance(domain,dict):return False
     try:
+        if expr.get('op')=='result-where':return _finite_result_relation_certifies(rule,write,fields,definitions,presence_map,limit)
         if typed_domain_rule.has_call(expr,definitions):
             scoped={ref:{**field,'presence':presence_map.get(ref,field.get('presence','required'))}
                     if field.get('role')=='input' else field for ref,field in fields.items()}
             return typed_domain_rule.prove_effect(expr,domain,scoped,definitions,_typed_rule_symbolic,inspect_expr,rule['when'])
-        if expr.get('op')=='result-where':return _finite_result_relation_certifies(rule,write,fields,definitions,presence_map,limit)
         refs=sorted(used_refs(expr,definitions))
         for ref in refs:
             field=fields.get(ref)
