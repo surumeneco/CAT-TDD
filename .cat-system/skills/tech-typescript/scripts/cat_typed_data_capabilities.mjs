@@ -317,19 +317,49 @@ try {
       }
       const fn=bodies.get(root.function_id);
       if(!fn) return null;
+      // Exact own-key inventory of a direct ordinary object literal. This
+      // does not identify a semantic boundary; the Python inspector requires
+      // an explicit complete return-record correspondence to a PI operation.
+      function returnedRecord(){
+        let expr=fn.body;
+        if(ts.isBlock(expr)){
+          if(expr.statements.length!==1||!ts.isReturnStatement(expr.statements[0])) return null;
+          expr=expr.statements[0].expression;
+        }
+        while(expr&&ts.isParenthesizedExpression(expr)) expr=expr.expression;
+        if(!expr||!ts.isObjectLiteralExpression(expr)) return null;
+        const fields=[], keys=new Set(), params=new Set(fn.parameters.map(p=>symbolAt(p.name)));
+        for(const prop of expr.properties){
+          if(!ts.isPropertyAssignment(prop)||!(ts.isIdentifier(prop.name)||ts.isStringLiteral(prop.name))) return null;
+          const name=prop.name.text;
+          if(name==='__proto__'||keys.has(name)) return null;
+          keys.add(name);
+          let n=prop.initializer;
+          while(ts.isParenthesizedExpression(n)) n=n.expression;
+          if(ts.isIdentifier(n)&&params.has(symbolAt(n))) fields.push({key:name});
+          else if(ts.isStringLiteral(n)) fields.push({key:name,value:n.text});
+          else if(ts.isNumericLiteral(n)&&Number.isSafeInteger(Number(n.text))) fields.push({key:name,value:Number(n.text)});
+          else if(n.kind===ts.SyntaxKind.TrueKeyword||n.kind===ts.SyntaxKind.FalseKeyword) fields.push({key:name,value:n.kind===ts.SyntaxKind.TrueKeyword});
+          else if(n.kind===ts.SyntaxKind.NullKeyword) fields.push({key:name,value:null});
+          else return null;
+        }
+        return {site:location(expr),fields};
+      }
       const observations=functionFlow(fn,fn.parameters.map(()=>[]));
       return observations!==null?{module:root.module,symbol:root.symbol,function_id:root.function_id,
-        observations,actions}:null;
+        observations,actions,record:returnedRecord()}:null;
     }
     return exports.map(rootFlow).filter(Boolean);
   }
   const callableFlows=directCallableFlows();
   const direct_return_flows=callableFlows.filter(f=>f.observations.length)
-    .map(({actions,...f})=>({...f,method:'direct-return-identity/v1'}));
+    .map(({actions,record,...f})=>({...f,method:'direct-return-identity/v1'}));
   const direct_action_calls=callableFlows.filter(f=>f.actions.length)
-    .map(({observations,...f})=>({...f,method:'direct-network-invocation/v1'}));
+    .map(({observations,record,...f})=>({...f,method:'direct-network-invocation/v1'}));
+  const direct_return_records=callableFlows.filter(f=>f.record)
+    .map(({observations,actions,record,...f})=>({...f,...record,method:'direct-return-record/v1'}));
   source_discovery={status:'candidate',scope:'compiler-resolved exports and calls in explicit source files; direct function paths only',
-    source_files:files.map(relative),source_sha256:hashes,exports,calls,direct_return_flows,direct_action_calls,configuration,
+    source_files:files.map(relative),source_sha256:hashes,exports,calls,direct_return_flows,direct_action_calls,direct_return_records,configuration,
     compiler:{version:ts.version,sha256:digest(compiler)},
     limitations:['language exports are not semantic Interfaces','signature resolution is not dynamic dispatch proof',
       'direct paths alone do not prove feasible execution or dataflow relevance','direct return identity and network invocation proofs assume ordinary data and unmodified standard intrinsics','unresolved and indirect paths are not covered',

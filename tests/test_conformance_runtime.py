@@ -891,6 +891,82 @@ class ConformanceRuntimeTest(unittest.TestCase):
             self.assertNotEqual(items['capability.closed-set']['status'],'failed')
             self.assertEqual(result['implementation_checks']['independent']['status'],'stale')
 
+    def test_proved_return_record_refutation_is_bound_to_provide_operation(self):
+        import os
+        import shutil
+        from contextlib import redirect_stdout, redirect_stderr
+        from io import StringIO
+        from test_cat_compile_readable import write_v2
+        package=os.environ.get('CAT_TEST_TYPESCRIPT_PACKAGE')
+        if not package or not (Path(package)/'lib/typescript.js').is_file() or not shutil.which('node'):
+            self.skipTest('actual locked TypeScript compiler required')
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td).resolve();repo=root/'app';repo.mkdir()
+            installed=repo/'node_modules'/'typescript';shutil.copytree(package,installed)
+            version=json.loads((installed/'package.json').read_bytes())['version']
+            (repo/'package-lock.json').write_bytes(flow.json_bytes({'packages':{'node_modules/typescript':{'version':version}}}))
+            (repo/'package.json').write_text('{"private":true,"type":"module"}',encoding='utf-8')
+            (repo/'.gitignore').write_text('node_modules/\n',encoding='utf-8')
+            source=repo/'api.ts'
+            process,pi,tce=write_v2(root,False)
+            for artifact in (process,pi,tce):
+                artifact.write_text(artifact.read_text(encoding='utf-8').replace('status: draft','status: confirmed').replace("decision_ref: ''",'decision_ref: https://example.org/synthetic-test-only'),encoding='utf-8')
+            pi.write_text(pi.read_text(encoding='utf-8').replace('| submit_op | accept | submit |',
+                '| submit_op | accept | submit |\n| reply | provide | — |'),encoding='utf-8')
+            pure='export function reply(enabled:boolean){return {accepted:enabled};}'
+            source.write_text(pure,encoding='utf-8')
+            binding=root/'Binding.json';binding.write_bytes(flow.json_bytes({
+                'schema':'cat-typescript-conformance-binding/v1','repository':'app',
+                'source_globs':['api.ts'],'public_entrypoints':['api.ts'],
+                'interface_symbols':{'reply':'reply'},'capabilities':{},
+                'capability_analysis':'typed-data-functions/v1',
+                'return_record_fields':{'reply':{'accepted':'output.accepted'}}}))
+            work=base_work();work['technologies']=['TypeScript']
+            work['repositories']=[{'name':'app','path':'app','allowed_paths':['api.ts'],'production_paths':['api.ts'],'test_paths':[]}]
+            work['compilation']={'schema':'cat-compile/v2','process':process.name,'pi':pi.name,'tce':tce.name,
+                'model':'Model.json','obligations':'Obligations.json','conformance_binding':binding.name,'allow_draft':False}
+            wp=self.write_work(root,work)
+            def cli(*args,exit_code=0):
+                with redirect_stdout(StringIO()) as out,redirect_stderr(StringIO()) as err:
+                    code=flow.main([*args,'--work',str(wp)])
+                result=json.loads(out.getvalue() or err.getvalue());self.assertEqual(code,exit_code,result);return result
+            for args in [('conformance','--kind','process-closure'),('compile','--kind','model'),('conformance','--kind','model-conformance'),('obligations',)]:
+                self.assertEqual(cli(*args)['status'],'passed')
+            gate='implementation-conformance';args=('conformance','--kind',gate)
+            cases=[('extra',pure.replace('accepted:enabled','accepted:enabled,debug:true'),{'accepted':True,'debug':True}),
+                   ('missing',pure.replace('accepted:enabled',''),{}),
+                   ('wrong-type',pure.replace('accepted:enabled','accepted:"yes"'),{'accepted':'yes'})]
+            for kind,code,actual in cases:
+                with self.subTest(kind=kind):
+                    source.write_text(code,encoding='utf-8')
+                    # Independent actual TypeScript compilation and execution, not
+                    # a type annotation or a projected Driver's observations.
+                    emitted=repo/'out'
+                    subprocess.run(['node',str(installed/'lib/tsc.js'),'--target','ES2022','--module','NodeNext',
+                                    '--outDir',str(emitted),'--strict',str(source)],cwd=repo,check=True,capture_output=True,text=True)
+                    output=subprocess.check_output(['node','--input-type=module','-e',
+                        "import {reply} from './out/api.js'; console.log(JSON.stringify(reply(true)));"],cwd=repo,text=True)
+                    self.assertEqual(json.loads(output),actual)
+                    result=cli(*args,exit_code=2)
+                    self.assertEqual(result['status'],'blocked',result)
+                    items={i['id']:i for i in json.loads(Path(result['evaluated_obligations']).read_bytes())['items']}
+                    self.assertEqual(items['interface.reply']['status'],'failed',items)
+                    self.assertEqual(items['interface.submit_op']['status'],'inconclusive')
+                    self.assertEqual(items['interface-set.closed']['status'],'inconclusive')
+                    self.assertEqual(items['domain.semantic-map']['status'],'passed')
+                    self.assertEqual(result['tce_test_evidence']['status'],'not-run')
+                    technology,=result['technology_results']
+                    self.assertEqual(technology['refuted_obligation_ids'],['interface.reply'])
+                    self.assertEqual(flow.conformance_evidence_status(wp,work,gate)['status'],'blocked')
+                    source.write_text(pure,encoding='utf-8')
+                    self.assertEqual(flow.conformance_evidence_status(wp,work,gate)['status'],'stale')
+                    self.assertEqual(flow.conformance_evidence_status(wp,work,'process-closure')['status'],'passed')
+            result=cli(*args)
+            self.assertEqual(result['status'],'inconclusive')
+            items={i['id']:i for i in json.loads(Path(result['evaluated_obligations']).read_bytes())['items']}
+            self.assertEqual(items['interface.reply']['status'],'inconclusive')
+            self.assertEqual(result['technology_results'][0]['refuted_obligation_ids'],[])
+
     def test_explicit_refutation_wins_over_conflicting_coverage(self):
         from cat_implementation_obligations import aggregate, item
         skeleton={'items':[item('capability.closed-set','capability','demo.process','technology-inspector:capability-closed-set'),
