@@ -2055,6 +2055,18 @@ def implementation_check_source_context(wpath,w):
             'input_sha256':conformance_input_hashes(wpath,w,'model-conformance')}
 
 
+def _check_output_snapshot(cwd, name):
+    """Detect unchanged prior evidence without deleting user output files."""
+    dest=(cwd/name).resolve()
+    require(under(dest,cwd),f'check output outside cwd: {name}')
+    if not dest.exists():
+        return None
+    require(dest.is_file(),f'check output is not a file: {name}')
+    st=dest.stat()
+    return (str(dest),st.st_dev,st.st_ino,st.st_size,st.st_mtime_ns,st.st_ctime_ns,
+            sha(dest.read_bytes()))
+
+
 def command_work(wpath, w, key, execute=False):
     # Use the same Work identity as work_file(), including Windows path aliases.
     wpath = Path(wpath).resolve()
@@ -2112,6 +2124,9 @@ def command_work(wpath, w, key, execute=False):
     if check['stage']=='implementation-conformance':
         implementation_before=_verification_execution_state(
             wpath,w,check,_implementation_repository_snapshot(wpath,w))
+    output_before = ({name:_check_output_snapshot(cwd,name)
+                      for name in check.get('output_paths',[])}
+                     if check['stage']=='implementation-conformance' else {})
     inputs = {}
     for name in check.get('input_paths', []):
         source = (cwd / name).resolve()
@@ -2178,10 +2193,21 @@ def command_work(wpath, w, key, execute=False):
     except (Blocked,OSError) as exc:
         outcome='blocked';reason=str(exc)
     outputs = {}
+    refreshed_outputs = []
     for name in check.get('output_paths', []):
         dest = (cwd / name).resolve()
         if under(dest, cwd) and dest.is_file():
-            outputs[name] = sha(dest.read_bytes())
+            if check['stage']=='implementation-conformance':
+                try:
+                    snapshot=_check_output_snapshot(cwd,name)
+                    require(snapshot is not None, f'declared output missing: {name}')
+                    outputs[name]=snapshot[-1]
+                    require(snapshot!=output_before[name],f'declared output not refreshed by current implementation Check: {name}')
+                    refreshed_outputs.append(name)
+                except (Blocked,OSError) as exc:
+                    outcome='blocked';reason+=f'; {exc}'
+            else:
+                outputs[name] = sha(dest.read_bytes())
         else:
             outcome = 'blocked'
             reason += f'; declared output missing: {name}'
@@ -2236,6 +2262,7 @@ def command_work(wpath, w, key, execute=False):
     if check['stage']=='implementation-conformance':
         evidence['implementation_source_context']=implementation_context
         evidence['implementation_repository_sha256']=implementation_repo_sha
+        evidence['implementation_refreshed_outputs']=sorted(refreshed_outputs)
     if tdd_regression:
         evidence.update(regression_context=regression,regression_repo_sha256=regression_repo_sha)
     evpath = runtime / 'evidence' / (key + '.json')
@@ -2284,6 +2311,8 @@ def check_evidence_status(wpath,w,check):
                 stale_reason='implementation Check Source or Model changed after run'
             elif e.get('implementation_repository_sha256')!=_implementation_repository_fingerprint(wpath,w):
                 stale_reason='implementation Check repository identity changed after run'
+            elif e.get('verdict')=='passed' and check.get('output_paths') and e.get('implementation_refreshed_outputs')!=sorted(check['output_paths']):
+                stale_reason='passing implementation Check lacks current output refresh evidence'
         if not stale_reason and check['runner']=='junit':
             digest=e.get('junit_sha256')
             if digest is None and e.get('verdict')=='passed':
