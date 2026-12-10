@@ -227,5 +227,51 @@ class ImplementationNamedChecks(unittest.TestCase):
             self.assertEqual(flow.check_evidence_status(path,work,work['checks'][0])['status'],'stale')
 
 
+    def test_source_selected_domain_check_is_linked_without_semantic_promotion(self):
+        with tempfile.TemporaryDirectory() as td:
+            path, work, repo, rule = self.setup_work(Path(td))
+            def evaluate():
+                _, gate = self.cli(path, 'conformance', '--kind', 'implementation-conformance')
+                items = json.loads(Path(gate['evaluated_obligations']).read_bytes())['items']
+                return gate, next(x for x in items if x['id']=='normative-rule.demo.view')
+            def select(check):
+                source=rule.read_text(encoding='utf-8')
+                source=source.replace('inspect actual displayed links',check)
+                rule.write_text(source,encoding='utf-8')
+                self.refresh_spec(path)
+            select('cat:check/links')
+            gate, ob=evaluate()
+            self.assertEqual(ob['domain_check']['check_id'],'links')
+            self.assertEqual(ob['domain_check']['status'],'not-run')
+            self.assertEqual(ob['status'],'inconclusive')
+            self.cli(path,'run','--id','links','--execute')
+            gate, ob=evaluate()
+            self.assertEqual(ob['domain_check']['status'],'passed')
+            self.assertEqual(ob['status'],'inconclusive')
+            self.assertEqual(ob['domain_check']['test_ids'],['ordered-links'])
+            self.assertEqual(ob['domain_check']['source_sha256'],flow.sha(rule.read_bytes()))
+            receipt=Path(ob['domain_check']['receipt']['path'])
+            self.assertEqual(ob['domain_check']['receipt']['sha256'],flow.sha(receipt.read_bytes()))
+            report=Path(ob['domain_check']['report']['path'])
+            self.assertEqual(ob['domain_check']['report']['sha256'],flow.sha(report.read_bytes()))
+            (repo/'links.txt').write_text('a\na\nc\n',encoding='utf-8')
+            gate, ob=evaluate()
+            self.assertEqual(ob['domain_check']['status'],'stale')
+            self.assertNotIn('receipt',ob['domain_check'])
+            self.cli(path,'run','--id','links','--execute')
+            gate, ob=evaluate()
+            self.assertEqual(gate['status'],'blocked')
+            self.assertEqual(ob['domain_check']['status'],'blocked')
+            self.assertEqual(ob['status'],'inconclusive')
+            self.assertEqual(flow.conformance_evidence_status(path,work,'process-closure')['status'],'passed')
+            for target in ('unrelated','missing'):
+                rule.write_text(rule.read_text(encoding='utf-8').replace('cat:check/links' if target=='unrelated' else 'cat:check/unrelated','cat:check/'+target),encoding='utf-8')
+                self.refresh_spec(path)
+                gate, ob=evaluate()
+                self.assertEqual(ob['domain_check']['status'],'not-run')
+                self.assertEqual(ob['domain_check']['check_id'],target)
+                self.assertNotIn('receipt',ob['domain_check'])
+                self.assertEqual(ob['status'],'inconclusive')
+
 if __name__ == '__main__':
     unittest.main()

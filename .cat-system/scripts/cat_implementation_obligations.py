@@ -9,6 +9,7 @@ from pathlib import Path
 
 from cat_compile_v2 import Blocked, load, read_artifact
 from catlib import semantic_transition_relation
+from catlib.work import ID
 
 
 def item(identifier, category, source_ref, method):
@@ -105,6 +106,11 @@ def generate(process_path, pi_path, tce_paths, domain_path=None, technologies=()
         ))
         if rule.get('responsibility')=='domain-conformance':
             obligations[-1]['responsibility']='domain-conformance'
+            # A Source-selected Check identifies execution evidence, not
+            # a semantic proof of an arbitrary free-text requirement.
+            selector=rule.get('verification_contract','')
+            if selector.startswith('cat:check/') and ID.fullmatch(selector[len('cat:check/'):]):
+                obligations[-1]['verification_check_id']=selector[len('cat:check/'):]
 
     # DomainRule definitions are expressions in the Source/Model relation,
     # not required runtime functions. The existing semantic-map obligation
