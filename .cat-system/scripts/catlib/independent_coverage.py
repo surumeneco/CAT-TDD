@@ -1251,6 +1251,10 @@ def audit(process,pi_docs,tces,roles,domains,domain_rule=None,state_invariants=N
                         continue
                     matches=[item for item in operations if item['id']==ov['operation']
                              and item['source_pi']==op['source_pi']]
+                    if (len(matches)==1 and matches[0]['direction']=='accept'
+                            and matches[0].get('trigger') is not None and ov['presence']=='absent'):
+                        # Request-side absence does not describe result emission.
+                        continue
                     if (len(matches)!=1 or matches[0]['direction']!='provide'
                             or matches[0].get('trigger') in (None,ident)):
                         valid=False
