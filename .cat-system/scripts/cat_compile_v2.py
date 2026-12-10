@@ -3089,6 +3089,50 @@ def _inspect_tagged_pi_result_constraint(expr, fields, operations, overrides, de
     return True
 
 
+def _prove_tagged_pi_result_constraint(item,fields,operations,overrides,rules,definitions,effect_checks,explicit_frames):
+    """Prove all declared writes on the single explicit result Operation."""
+    from catlib import semantic_result_pi as result_pi
+    from catlib import semantic_radix as radix
+    predicate=item['expr'];owner=item['source_pi']
+    owned={k:f for k,f in fields.items() if f.get('source_pi')==owner}
+    ops=[op for op in operations if op['source_pi']==owner]
+    if item['reason']!='non-input result relation' or any(f['source_pi']==owner for f in explicit_frames):return False
+    if not _inspect_tagged_pi_result_constraint(predicate,owned,ops,overrides,definitions):return False
+    ref=result_pi.selector(predicate)[0];trigger=ops[0]['trigger']
+    # An explicit provide cut must not be inferred from an unrelated write.
+    selected=[r for r in rules if r['trigger']==trigger]
+    if not selected or any(w['target']==ref for r in rules if r['trigger']!=trigger
+                           for out in r['allowed'] for w in out['write']):return False
+    for rule in selected:
+        if not rule['allowed']:return False
+        accepted=[o for o in operations if o['direction']=='accept' and o.get('trigger')==trigger]
+        if len(accepted)>1:return False
+        bindings=_input_operation_bindings(operations,trigger)
+        scoped={k:({**f,'presence':_trigger_input_presence(f,bindings,overrides)} if f['role']=='input' else f)
+                for k,f in fields.items()}
+        scoped=_guarded_effect_fields(scoped,rule['when'])
+        for n,outcome in enumerate(rule['allowed'],1):
+            matches=[(k,w) for k,w in enumerate(outcome['write'],1) if w['target']==ref]
+            if len(matches)!=1:return False
+            k,write=matches[0]
+            ident=f"{rule['source_artifact']}#{rule['id']}:{n}:{k}:{ref}"
+            if effect_checks.get(ident,{}).get('result')!='proved':return False
+            atoms=result_pi.atoms(predicate,write['expr'])
+            if atoms is None:return False
+            for kind,term,*params in atoms:
+                if kind=='numeric':
+                    d=_bounded_numeric_domain(term,scoped,rule['when'])
+                    if not result_pi.numeric_inclusion(d,*params):return False
+                elif kind=='radix':
+                    profile=params[0]
+                    if set(term)=={'literal'}:
+                        if not radix.matches(profile,term['literal']):return False
+                    elif not (result_pi.encoded_grammar_inclusion(term,profile)
+                              and _radix_domain(term,scoped,rule['when'],prove=True)=={'type':'string'}):return False
+                else:return False
+    return True
+
+
 def _active_pi_constraints(model, trigger):
     """Constraints on a PI are obligations only at that PI's accepted operation.
 
@@ -3522,8 +3566,8 @@ def load(process_path,pi_path,tce_path,domain_path=None,allow_draft=False,common
     # A flattened inventory is retained for old source/model readers, but
     # normative Guard-space evaluation is bound to the owning PI's accept
     # operations. A provide-only constraint describes a later result, not an
-    # unobserved input at request start; it stays unproved until a result-time
-    # relation verifier is supplied. No name-based or product-specific rules.
+    # unobserved input at request start. The separately scoped result proof
+    # below may discharge the obligation, without making it an input Guard.
     pi_constraint_scopes=[]
     unbound_pi_constraints=[]
     for pi_id, predicate in pi_constraint_sources:
@@ -3726,6 +3770,9 @@ def load(process_path,pi_path,tce_path,domain_path=None,allow_draft=False,common
     explicit_frames=declarations(pi_docs)
     try:validate_declarations(explicit_frames,fields,pi_operations,operation_presence,rules,p['triggers'])
     except ValueError as exc:raise Blocked(str(exc)) from exc
+    unbound_pi_constraints=[item for item in unbound_pi_constraints
+        if not _prove_tagged_pi_result_constraint(item,fields,pi_operations,operation_presence,
+                                                 rules,definitions,effect_checks,explicit_frames)]
     intrinsic_proofs=semantic_intrinsic_rules.evaluate(
         rule_docs,list(fields.values()),p['triggers'],rules,pi_operations,
         operation_presence,effect_checks,guard_invariants,transition_proofs,observation_proof_ids,explicit_frames)

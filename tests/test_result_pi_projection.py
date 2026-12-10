@@ -44,8 +44,8 @@ class ResultPIProjection(unittest.TestCase):
             root=Path(td);p,pi,tce=self.build(root)
             m=c.load(p,pi,tce,allow_partial=True)
             self.assertEqual(m['coverage_checks']['submit']['result'],'proved')
-            self.assertEqual(m['status'],'draft')
-            self.assertEqual(len(m['unbound_pi_constraints']),1)
+            self.assertEqual(m['status'],'confirmed')
+            self.assertEqual(m['unbound_pi_constraints'],[])
             self.assertEqual(m['pi_constraint_scopes'][0]['triggers'],[])
             predicate=m['pi_constraints'][0]
             for value,expected in [({'kind':'ok','value':{'h':359.5,'hex':'#abcdef'}},True),({'kind':'ok','value':{'h':360,'hex':'#abcdef'}},False),({'kind':'ok','value':{'h':120,'hex':'#ABCDEF'}},False),({'kind':'invalid','reason':'bad'},True)]:
@@ -56,7 +56,7 @@ class ResultPIProjection(unittest.TestCase):
             self.assertNotIn('_pi_result_type_scope',result)
             for name,body in [('Model.json',json.dumps(m)),('Model.md',c.render_model_markdown(m))]:
                 out=root/name;out.write_text(body,encoding='utf-8');self.assertEqual(validate(p,pi,tce,out)['status'],'passed')
-            m['unbound_pi_constraints']=[];m['status']='confirmed';m['coverage_requirement']='closed';m['coverage_claim']='closed'
+            m['pi_constraint_scopes'][0]['triggers']=['submit']
             out=root/'Forged.json';out.write_text(json.dumps(m),encoding='utf-8');self.assertEqual(validate(p,pi,tce,out)['status'],'blocked')
 
     def test_invalid_projection_is_not_admitted(self):
