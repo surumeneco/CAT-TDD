@@ -19,6 +19,7 @@ on:
       - 'tests/test_observed_structural_relations.py'
       - 'tests/test_structural_copy_relation.py'
       - 'tests/test_explicit_output_frames.py'
+      - 'tests/test_instant_order.py'
   workflow_dispatch:
 
 permissions:
@@ -64,6 +65,7 @@ jobs:
         run: |
           python -m unittest discover -s tests -p test_spec_test_sync_integration.py -k test_confirmed_process -v
           python -m unittest discover -s tests -p test_vitest_oracle_isolation.py -v
+          python -m unittest discover -s tests -p test_instant_order.py -v
       - name: Verify generated tests accept conforming implementation
         working-directory: .cat-vitest-smoke
         run: |

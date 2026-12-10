@@ -458,6 +458,23 @@ def same_in_domain(domain,left,right):
     return same(left,right)
 
 
+def direct_instant_order(expr,fields):
+    """Typed order fragment over two required, declared instant coordinates.
+
+    No implicit codec, nullable projection or date-string interpretation.
+    The caller still owns the actual cut/availability and Guard proof.
+    """
+    if set(expr)!={'op','args'} or expr['op'] not in ('lt','le','gt','ge') or len(expr['args'])!=2:
+        return False
+    for arg in expr['args']:
+        if set(arg)!={'ref'}:return False
+        field=fields.get(arg['ref'],{})
+        if (field.get('role') not in ('input','state','observation')
+                or field.get('presence','required')!='required'
+                or field.get('domain')!={'type':'instant'}):return False
+    return True
+
+
 def compare_in_domain(domain,left,right):
     if not contains(domain,left) or not contains(domain,right):
         raise DomainError('typed ordering requires in-domain values')

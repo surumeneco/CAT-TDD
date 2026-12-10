@@ -320,7 +320,7 @@ instantは内部の厳密な瞬間carrierを表し、無制約stringや推測し
 
 semantic_json_instantは大整数/小数を保持するJSON解析・出力、明示offset/aware datetimeのcodecと型付き瞬間transportを提供する。codecの受理は製品入力の認可/書式許可ではない。データ形状以外のowner規則・Provider真正性は別に検証する。
 
-JSON/instantは非有限Domainであり、代表値からfinite coverageを生成しない。現在の型なしAST比較/DomainRule呼出しとVitest rendererにはこれらの意味を暗黙接続せず、明示的な対応bindingがない経路はblockedを維持する。新Domainの登録・構造的包含・Model再生成成功は、自由文規則の意味同値やProcess Closureの合格ではない。
+JSON/instantは非有限Domainであり、代表値からfinite coverageを生成しない。必須の直接参照2個がともに宣言済みinstantの場合に限り、`<` / `<=` / `>` / `>=` を厳密な瞬間carrierの順序述語として使える。文字列やepoch数値への暗黙変換、nullable・optionalの読取、任意record射影・DomainRuleへの暗黙接続は行わない。Guardの全域性・適用Trigger/Presenceは別に検査し、同じ2参照の相補比較は `total-predicate-logic/v1` の範囲で閉包を証明できる。Vitest rendererは既存の明示exact-values bindingのみを利用し、未対応経路はblockedを維持する。新Domainの登録・構造的包含・Model再生成成功は、自由文規則の意味同値やProcess Closureの合格ではない。
 
 ## 7. TCE
 

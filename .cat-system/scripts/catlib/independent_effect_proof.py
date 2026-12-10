@@ -762,6 +762,7 @@ def _index_predicate(expr,fields,guard):
             premise={'op':'and','args':[premise,assumption]}
         return True
     if op in ('eq','ne','lt','le','gt','ge') and len(args)==2:
+        if types.direct_instant_order(expr,fields):return True
         if op in ('eq','ne'):
             for original,added in (args,args[::-1]):
                 if set(original)!={'ref'} or added.get('op')!='set-add':continue

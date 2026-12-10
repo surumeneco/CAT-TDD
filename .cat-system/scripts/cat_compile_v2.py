@@ -1258,6 +1258,7 @@ def inspect_expr(expr, fields, definitions, params=(), stack=()):
                 'typed JSON/instant expression requires explicit domain binding')
         return 'boolean'
     if op in ('lt','le','gt','ge'):
+        if typed.direct_instant_order(expr,fields):return 'boolean'
         types_are({'integer','rational'} if 'rational' in types else {'integer','real'})
         parents=set().union(*(_member_parents(a) for a in args))
         if parents:
@@ -1565,6 +1566,9 @@ def eval_expr(expr, env, definitions, params=None):
             except (ValueError,typed.DomainError) as exc:raise Blocked(str(exc)) from exc
         return eval_expr(f['body'],env,definitions,dict(zip(f['params'],xs)))
     try:
+        if op in ('lt','le','gt','ge') and any(type(x) is json_time.InstantValue for x in xs):
+            order=typed.compare_in_domain({'type':'instant'},*xs)
+            return {'lt':order<0,'le':order<=0,'gt':order>0,'ge':order>=0}[op]
         if op=='rational':
             require(len(xs)==2 and all(type(x) is int for x in xs) and xs[1]!=0,'rational requires two integers and nonzero denominator')
             return Fraction(xs[0],xs[1])
@@ -2346,6 +2350,7 @@ def _total_index_predicate(expr,fields,guard):
             premise={'op':'and','args':[premise,assumption]}
         return True
     if op in ('eq','ne','lt','le','gt','ge') and len(args)==2:
+        if typed.direct_instant_order(expr,fields):return True
         if op in ('eq','ne'):
             for added,original in (args,args[::-1]):
                 parts=added.get('args',[])
