@@ -34,6 +34,18 @@ def _row(text):
     result.append(''.join(part).strip())
     return result
 
+def named_type_row(header,cells,prior):
+    """Parse one explicit DomainSpec type declaration for both reader and lint."""
+    if len(cells)!=len(header):raise RuleError('type table width mismatch')
+    item={k.lower():v for k,v in zip(header,cells)}
+    name=item.get('id');shape=item.get('domain') or item.get('型')
+    if not isinstance(name,str) or not re.fullmatch(r'[\w.-]+',name) or not shape:
+        raise RuleError('named type requires ID and Domain')
+    if any(t['name']==name for t in prior):raise RuleError('duplicate named type '+name)
+    try:domain=semantic_types.parse(shape)
+    except semantic_types.DomainError as exc:raise RuleError('named type domain: '+str(exc)) from exc
+    return {'name':name,'domain':domain}
+
 def load(path, process, allow_draft=False):
     path=Path(path)
     fm=parse_frontmatter(path)
@@ -57,18 +69,7 @@ def load(path, process, allow_draft=False):
             cells=_row(line)
             if all(c.replace(':','').strip('-')=='' for c in cells):continue
             if type_header is None:type_header=cells;continue
-            if len(cells)!=len(type_header):raise RuleError('type table width mismatch')
-            item={k.lower():v for k,v in zip(type_header,cells)}
-            name=item.get('id');shape=item.get('domain') or item.get('型')
-            if not isinstance(name,str) or not re.fullmatch(r'[\w.-]+',name) or not shape:
-                raise RuleError('named type requires ID and Domain')
-            if any(t['name']==name for t in types):raise RuleError('duplicate named type '+name)
-            try:domain=semantic_types.parse(shape)
-            except semantic_types.DomainError as exc:raise RuleError('named type domain: '+str(exc)) from exc
-            # Scalar/enum/union aliases are allowed only as explicit,
-            # provenance-bound type declarations. The declaration alone
-            # does not justify extra UUID/Delta/wire constraints.
-            types.append({'name':name,'domain':domain})
+            types.append(named_type_row(type_header,cells,types))
             continue
         if not heading or not line.startswith('|'):continue
         cells=_row(line)
