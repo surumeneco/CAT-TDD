@@ -459,8 +459,8 @@ def inspect(repo, binding_path, process_path, pi_path, pi_extras=()):
         except (UnsupportedPureSource,OSError,ValueError,KeyError,TypeError,subprocess.SubprocessError) as exc:
             discovery = {'status':'inconclusive','reason':str(exc)}
     # The selected typed-data profile has an explicit callable mapping and
-    # no declared external observations. A proved return identity contradicts
-    # that mapping/contract; it cannot be dismissed as a lexical API candidate.
+    # no declared external capabilities. A proved return identity or direct
+    # external invocation contradicts the mapping/contract, not just an API name.
     # No general export-to-PI correspondence or positive coverage is inferred.
     if (not violations and binding.get('capability_analysis')==TYPED_DATA_CONTRACT
             and process.get('closed_world') is True and not observations and not actions and not capabilities
@@ -468,19 +468,22 @@ def inspect(repo, binding_path, process_path, pi_path, pi_extras=()):
         actual={p.relative_to(repo).as_posix() for p in sources}
         declared=[Path(p).as_posix() for p in source_globs]
         if len(declared)==len(set(declared)) and set(declared)==actual=={Path(p).as_posix() for p in entrypoints}:
-            for flow in discovery.get('direct_return_flows',[]):
-                matching=[e for e in discovery.get('exports',[]) if e['symbol']==flow['symbol']]
-                if (flow['module'] not in actual or flow['symbol'] not in interface_symbols
-                        or len(matching)!=1 or matching[0].get('function_id')!=flow['function_id']
-                        or matching[0]['module']!=flow['module']
-                        or flow.get('method')!='direct-return-identity/v1'):
-                    continue
-                for observed in flow['observations']:
-                    violations.append({'kind':'observation','item':observed['capability'],
-                        'semantic_ref':interface_symbols[flow['symbol']],
-                        'reason':'declared callable directly returns an external observation; closed Process declares none',
-                        'proof':{'module':flow['module'],'symbol':flow['symbol'],'function_id':flow['function_id'],
-                                 'method':flow['method'],**observed}})
+            for key, entries, method, kind, reason in (
+                    ('direct_return_flows', 'observations', 'direct-return-identity/v1', 'observation',
+                     'declared callable directly returns an external observation; closed Process declares none'),
+                    ('direct_action_calls', 'actions', 'direct-network-invocation/v1', 'action',
+                     'declared callable directly invokes an external destination; closed Process declares none')):
+                for flow in discovery.get(key,[]):
+                    matching=[e for e in discovery.get('exports',[]) if e['symbol']==flow['symbol']]
+                    if (flow['module'] not in actual or flow['symbol'] not in interface_symbols
+                            or len(matching)!=1 or matching[0].get('function_id')!=flow['function_id']
+                            or matching[0]['module']!=flow['module'] or flow.get('method')!=method):
+                        continue
+                    for used in flow[entries]:
+                        violations.append({'kind':kind,'item':used['capability'],
+                            'semantic_ref':interface_symbols[flow['symbol']], 'reason':reason,
+                            'proof':{'module':flow['module'],'symbol':flow['symbol'],'function_id':flow['function_id'],
+                                     'method':flow['method'],**used}})
     covered = set()
     if not violations and analysis and analysis['status'] == 'passed':
         covered.add('capability.closed-set')

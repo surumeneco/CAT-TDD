@@ -161,6 +161,55 @@ class TypedDataCapabilityTest(unittest.TestCase):
         self.assertEqual(r['status'],'inconclusive',r)
         self.assertEqual(r['violations'],[])
 
+    def test_observation_flow_through_direct_const_callables(self):
+        for code, expected in [
+            ('export const check=()=>Date.now();', 'clock'),
+            ('export const check=function(){return Math.random();};', 'random'),
+            ('const stamp=()=>Date.now(); export function check(){return stamp();}', 'clock'),
+            ('const id=(n:number)=>n; export const check=()=>({value:id(Math.random())});', 'random'),
+        ]:
+            with self.subTest(code=code):
+                r=self.observe(code)
+                self.assertEqual(r['status'],'blocked',r)
+                self.assertEqual(r['covered_obligation_ids'],[])
+                self.assertEqual([(v['kind'],v['item']) for v in r['violations']],[('observation',expected)])
+
+    def test_direct_external_network_invocation_is_capability_use(self):
+        for code in [
+            "export function check(){fetch('https://example.org/api');return true;}",
+            "function send(){void fetch('https://example.org/api');} export function check(){send();return true;}",
+            "const send=()=>fetch('https://example.org/api');export const check=()=>{const unused=send();return true;};",
+            "export const check=()=>{const unused=fetch('https://example.org/api');return true;};",
+        ]:
+            with self.subTest(code=code):
+                r=self.observe(code)
+                self.assertEqual(r['status'],'blocked',r)
+                self.assertEqual(r['covered_obligation_ids'],[])
+                self.assertEqual([(v['kind'],v['item']) for v in r['violations']],[('action','network')])
+                self.assertEqual(r['violations'][0]['semantic_ref'],'check')
+                self.assertEqual(r['violations'][0]['proof']['target'],'https://example.org/api')
+                self.assertEqual(r['violations'][0]['proof']['site']['path'],'api.ts')
+
+    def test_direct_flow_does_not_infer_unknown_or_unreachable_usage(self):
+        for code in [
+            "const unused=()=>Date.now(); export const check=()=>true;",
+            "const unused=()=>fetch('https://example.org/api'); export const check=()=>true;",
+            "export function check(){if(false)fetch('https://example.org/api');return true;}",
+            "export function check(url:string){fetch(url);return true;}",
+            "export function check(){fetch('not-an-absolute-url');return true;}",
+            "function fetch(url:string){return url;} export function check(){return fetch('https://example.org/api');}",
+            "export const check=async()=>Date.now();",
+            "let stamp=()=>Date.now();export const check=()=>stamp();",
+            "const stamp=()=>Date.now();export const check=()=>{stamp();return true;};",
+        ]:
+            with self.subTest(code=code):
+                r=self.observe(code)
+                self.assertFalse(any(v['kind'] in ('action','observation') for v in r['violations']),r)
+        # No implicit mapping: an unbound exported helper does not establish an actual Process operation.
+        r=self.observe("export function check(){fetch('https://example.org/api');return true;}",mapping={})
+        self.assertFalse(r['violations'],r)
+        self.assertEqual(r['status'],'inconclusive',r)
+
     def test_discovery_resolves_direct_const_functions_without_claiming_semantic_coverage(self):
         code = '\n'.join([
             'const readClock=()=>Date.now();',

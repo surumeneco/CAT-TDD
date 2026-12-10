@@ -212,12 +212,13 @@ try {
     }
   }
   for(const call of calls) call.direct_path_roots=reach.get(call.caller)??[];
-  // A sufficient identity-flow proof, not generic taint/reachability. In a
+  // Sufficient identity-flow and invocation proofs, not generic taint/reachability. In a
   // straight-line ordinary-data callable, a returned standard observation
   // must survive exact aliases, argument passing and literal construction.
   // Unsupported control, arithmetic, dispatch and initialization produce no
   // such proof. Merely calling/declaring an observation is not return flow.
-  function directReturnFlows(){
+  // A resolved straight-line network invocation does not require a used result.
+  function directCallableFlows(){
     const bodies=new Map();
     for(const sf of sources){
       if(/@ts-(?:nocheck|ignore|expect-error)\b/.test(sf.text) ||
@@ -226,17 +227,25 @@ try {
         if(ts.isInterfaceDeclaration(n)||ts.isTypeAliasDeclaration(n)||
            ts.isImportDeclaration(n)&&n.importClause?.isTypeOnly||
            ts.isExportDeclaration(n)&&n.isTypeOnly) continue;
-        if(!ts.isFunctionDeclaration(n)||!n.name||!n.body||n.asteriskToken||
-           n.modifiers?.some(m=>m.kind!==ts.SyntaxKind.ExportKeyword)) return [];
-        bodies.set(key(n),n);
+        if(n.modifiers?.some(m=>m.kind!==ts.SyntaxKind.ExportKeyword)) return [];
+        if(ts.isFunctionDeclaration(n)&&n.name&&n.body&&!n.asteriskToken){
+          bodies.set(key(n),n);
+          continue;
+        }
+        if(!ts.isVariableStatement(n)||!(n.declarationList.flags&ts.NodeFlags.Const)) return [];
+        for(const d of n.declarationList.declarations){
+          if(!ts.isIdentifier(d.name)||!d.initializer||declaredBody(symbolAt(d.name))!==d.initializer||
+             d.initializer.asteriskToken||d.initializer.modifiers?.length) return [];
+          bodies.set(key(d.initializer),d.initializer);
+        }
       }
     }
     function rootFlow(root){
       let budget=4096;
-      const stack=new Set();
-      function functionFlow(fn,args){
+      const stack=new Set(), actions=[];
+      function functionFlow(fn,args,callPath=[]){
         if(!fn||stack.has(fn)||stack.size>=32||fn.parameters.length!==args.length||
-           !ts.isBlock(fn.body)||fn.parameters.some(p=>!ts.isIdentifier(p.name)||
+           fn.parameters.some(p=>!ts.isIdentifier(p.name)||
              p.initializer||p.dotDotDotToken||p.questionToken||p.modifiers?.length)) return null;
         const env=new Map();
         fn.parameters.forEach((p,i)=>env.set(symbolAt(p.name),args[i]));
@@ -248,6 +257,7 @@ try {
             if(ts.isStringLiteral(n)||ts.isNumericLiteral(n)||
                [ts.SyntaxKind.TrueKeyword,ts.SyntaxKind.FalseKeyword,ts.SyntaxKind.NullKeyword].includes(n.kind)) return [];
             if(ts.isParenthesizedExpression(n)) return flow(n.expression);
+            if(ts.isVoidExpression(n)) return flow(n.expression)===null?null:[];
             if(ts.isObjectLiteralExpression(n)||ts.isArrayLiteralExpression(n)){
               const record=ts.isObjectLiteralExpression(n),out=[],keys=new Set();
               for(const [i,el] of [...(record?n.properties:n.elements)].entries()){
@@ -267,15 +277,32 @@ try {
             if(n.arguments.length===0&&ts.isPropertyAccessExpression(n.expression)&&!n.expression.questionDotToken&&
                ['clock','random'].includes(call.capability_candidate)&&call.origin==='standard-library')
               return [{capability:call.capability_candidate,site:call.site,return_path:[],call_path:[]}];
+            // An unconditional invocation is an action even if the result is
+            // unused. Limit the proof to an exact standard fetch and literal
+            // HTTP(S) destination; it establishes invocation, not delivery.
+            if(call.origin==='standard-library'&&call.capability_candidate==='network'&&
+               ts.isIdentifier(n.expression)&&n.arguments.length===1&&ts.isStringLiteral(n.arguments[0])){
+              const target=n.arguments[0].text;
+              let url;
+              try{url=new URL(target);}catch{return null;}
+              if(!/^https?:\/\//i.test(target)||!['http:','https:'].includes(url.protocol)||url.username||url.password) return null;
+              actions.push({capability:'network',target,site:call.site,call_path:callPath});
+              return [];
+            }
             if(call.resolution!=='direct-local-function') return null;
             const args=n.arguments.map(flow);
             if(args.some(a=>a===null)) return null;
-            const found=functionFlow(bodies.get(call.target_function),args);
+            const found=functionFlow(bodies.get(call.target_function),args,[...callPath,call.site]);
             return found===null?null:found.map(o=>({...o,call_path:[call.site,...o.call_path]}));
           }
+          if(!ts.isBlock(fn.body)) return flow(fn.body);
           for(const [i,n] of [...fn.body.statements].entries()){
             if(--budget<0) return null;
-            if(ts.isReturnStatement(n)&&i===fn.body.statements.length-1) return flow(n.expression);
+            if(ts.isReturnStatement(n)&&i===fn.body.statements.length-1) return n.expression?flow(n.expression):[];
+            if(ts.isExpressionStatement(n)){
+              if(flow(n.expression)===null) return null;
+              continue;
+            }
             if(!ts.isVariableStatement(n)||n.modifiers?.length||
                !(n.declarationList.flags&ts.NodeFlags.Const)) return null;
             for(const d of n.declarationList.declarations){
@@ -285,23 +312,27 @@ try {
               env.set(id,value);
             }
           }
-          return null;
+          return [];
         }finally{stack.delete(fn);}
       }
       const fn=bodies.get(root.function_id);
       if(!fn) return null;
       const observations=functionFlow(fn,fn.parameters.map(()=>[]));
-      return observations?.length?{module:root.module,symbol:root.symbol,function_id:root.function_id,
-        method:'direct-return-identity/v1',observations}:null;
+      return observations!==null?{module:root.module,symbol:root.symbol,function_id:root.function_id,
+        observations,actions}:null;
     }
     return exports.map(rootFlow).filter(Boolean);
   }
-  const direct_return_flows=directReturnFlows();
+  const callableFlows=directCallableFlows();
+  const direct_return_flows=callableFlows.filter(f=>f.observations.length)
+    .map(({actions,...f})=>({...f,method:'direct-return-identity/v1'}));
+  const direct_action_calls=callableFlows.filter(f=>f.actions.length)
+    .map(({observations,...f})=>({...f,method:'direct-network-invocation/v1'}));
   source_discovery={status:'candidate',scope:'compiler-resolved exports and calls in explicit source files; direct function paths only',
-    source_files:files.map(relative),source_sha256:hashes,exports,calls,direct_return_flows,configuration,
+    source_files:files.map(relative),source_sha256:hashes,exports,calls,direct_return_flows,direct_action_calls,configuration,
     compiler:{version:ts.version,sha256:digest(compiler)},
     limitations:['language exports are not semantic Interfaces','signature resolution is not dynamic dispatch proof',
-      'direct paths alone do not prove feasible execution or dataflow relevance','direct return identity proofs assume ordinary data and unmodified standard intrinsics','unresolved and indirect paths are not covered',
+      'direct paths alone do not prove feasible execution or dataflow relevance','direct return identity and network invocation proofs assume ordinary data and unmodified standard intrinsics','unresolved and indirect paths are not covered',
       'type strings are not CAT state-space conformance','no closure or individual obligation coverage']};
   if(discoveryOnly){
     console.log(JSON.stringify({status:'candidate',source_discovery}));
