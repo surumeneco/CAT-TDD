@@ -245,9 +245,17 @@ def aggregate(document, queue=None, technology_results=(), model_conformance=Non
         elif method.startswith('technology-inspector:'):
             # A global inspector success is not proof that this particular
             # interface/capability was inspected. Require explicit coverage.
+            refuted=[x for x in tech if x.get('status')=='blocked'
+                     and ob['id'] in x.get('refuted_obligation_ids',[])]
             matched=[x for x in tech if x.get('status')=='passed'
                      and ob['id'] in x.get('covered_obligation_ids',[])]
-            if matched:
+            if refuted:
+                ob.update(status='failed',evidence=';'.join(
+                    'technology-inspector:'+x.get('technology','unknown')+':refuted:'+ob['id']
+                    for x in refuted))
+                ob.pop('reason',None)
+                limitation='explicit bounded contradiction of this obligation; detailed proof in technology results'
+            elif matched:
                 ob.update(status='passed',evidence=';'.join('technology-inspector:'+x.get('technology','unknown')
                                                          for x in matched))
                 ob.pop('reason',None)

@@ -979,7 +979,12 @@ def conformance_work(wpath, w, kind):
         status='inconclusive' if any(x in msg for x in ('unsupported','currently supports','unproven','cannot compare')) else 'blocked'
         return {'gate':kind,'status':status,'reason':msg[-1800:]}
     tech = technology_conformance(wpath, w, conf)
-    if tech['status'] == 'blocked':
+    # A concrete obligation refutation belongs in the evaluated inventory,
+    # not only a technology-wide rejection. Generic failures retain the
+    # existing fast-failure path; do not invent an obligation correspondence.
+    technology_blocked=tech['status']=='blocked'
+    if technology_blocked and not (conf.get('obligations') and any(
+            r.get('status')=='blocked' and r.get('refuted_obligation_ids') for r in tech['results'])):
         return {'gate': kind, 'status': 'blocked', 'reason': tech['reason'],
                 'technology_results': tech['results']}
     require(conf.get('obligations'), 'implementation-conformance requires Compilation Obligations')
@@ -997,8 +1002,9 @@ def conformance_work(wpath, w, kind):
         queue=read_json(qpath)
         if any(x.get('status')=='done' for x in queue.get('items',[])):
             if not (conf.get('model') and conf.get('vectors')):
-                return {'gate':kind,'status':'inconclusive',
-                        'reason':'completed Queue needs exact model/vectors and Green receipts'}
+                return {'gate':kind,'status':'blocked' if technology_blocked else 'inconclusive',
+                        'reason':'completed Queue needs exact model/vectors and Green receipts',
+                        **({'technology_results':tech['results']} if technology_blocked else {})}
             try:
                 require(conf.get('binding'), 'canonical Queue Green evidence requires selected test binding')
                 verified_green=queue_evidence.verify(
@@ -1043,7 +1049,9 @@ def conformance_work(wpath, w, kind):
     regression=tce_test_evidence.get('regression',{})
     regression_check=next((c for c in w.get('checks',[]) if c['id']==regression.get('check_id')),None) if regression.get('status')=='passed' else None
     for result in test_execution_conformance(wpath,w,conf,queue,regression_check):
-        tech['results']=[x for x in tech['results'] if x['technology']!=result['technology']]+[result]
+        # A separate runner result must not erase a proved contradiction.
+        tech['results']=[x for x in tech['results'] if x['technology']!=result['technology']
+                         or x.get('status')=='blocked']+[result]
     tech['status']='passed' if all(x['status']=='passed' for x in tech['results']) else 'inconclusive'
     data=obligation_runtime.aggregate(skeleton,queue,tech['results'],model_gate,verified_green=verified_green)
     data['tce_test_evidence']=tce_test_evidence
@@ -1079,6 +1087,8 @@ def conformance_work(wpath, w, kind):
           'tce_test_evidence':tce_test_evidence,'implementation_checks':checks}
     if any(x['status']=='failed' for x in items):
         return {'gate':kind,'status':'blocked','reason':'one or more implementation obligations failed',**base}
+    if technology_blocked:
+        return {'gate':kind,'status':'blocked','reason':'technology conformance violation',**base}
     if tce_test_evidence['status']=='blocked':
         return {'gate':kind,'status':'blocked','reason':tce_test_evidence['reason'],**base}
     if any(x['status'] in ('blocked','failed') for x in checks.values()):

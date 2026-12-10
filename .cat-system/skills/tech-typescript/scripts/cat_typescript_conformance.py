@@ -502,6 +502,11 @@ def inspect(repo, binding_path, process_path, pi_path, pi_extras=()):
         'source_files': [str(x.relative_to(repo)) for x in sources],
         'public_exports': sorted(observed_exports),
         'covered_obligation_ids': sorted(covered),
+        # Only the actual bounded contradiction above can refute closure;
+        # lexical candidates and malformed bindings do not prove a violation.
+        'refuted_obligation_ids': ['capability.closed-set'] if any(
+            v.get('kind') in ('observation','action') and v.get('proof',{}).get('method') in
+            ('direct-return-identity/v1','direct-network-invocation/v1') for v in violations) else [],
         **({'capability_analysis': analysis} if analysis is not None else {}),
         **({'source_discovery': discovery} if discovery is not None else {}),
     }
