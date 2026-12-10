@@ -46,7 +46,9 @@ Closed world: true
     operations = '| reply_second | provide | second |'
     if variant == 'ambiguous':
         operations += '\n| extra_reply | provide | first |'
-    override = 'request_second' if variant == 'accept_override' else 'reply_second'
+    # Request absence cannot satisfy a required reply's missing output.
+    default_presence = 'required' if variant == 'accept_override' else 'optional'
+    override = 'request_second' if variant.startswith('accept_override') else 'reply_second'
     pi.write_text(artifact('pi', 'probe.presence.pi', ['probe.presence'], f'''# PI
 ## Boundary
 | Peer process | Direction |
@@ -55,7 +57,7 @@ Closed world: true
 ## Fields
 | ID | Direction | Domain | Presence |
 | --- | --- | --- | --- |
-| output.answer | send | boolean | optional |
+| output.answer | send | boolean | {default_presence} |
 ## Operations
 | ID | Direction | Trigger |
 | --- | --- | --- |
@@ -72,7 +74,7 @@ Closed world: true
 | reply_first | output.answer | required |
 | {override} | output.answer | absent |'''), encoding='utf8')
     first = 'state.anchor = state.anchor' if variant == 'missing' else 'output.answer = true'
-    second = 'output.answer = false' if variant == 'absent_write' else 'state.anchor = state.anchor'
+    second = 'output.answer = false' if variant in ('absent_write', 'accept_override_optional_write') else 'state.anchor = state.anchor'
     tce.write_text(artifact('tce', 'probe.presence.tce', ['probe.presence.pi'], f'''# TCE
 Coverage requirement: closed
 ## Behaviors
@@ -177,6 +179,25 @@ class ScopedOutputPresenceTests(unittest.TestCase):
                         self.assertTrue(all(not outcome['output'] for outcome in case['allowed']))
                     else:
                         self.assertEqual(case['output_operation'],'reply_first')
+
+    def test_request_absence_does_not_narrow_optional_reply(self):
+        for variant in ('accept_override_optional', 'accept_override_optional_write'):
+            with self.subTest(variant=variant), tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                p, pi, tce, rule = fixture(root, variant)
+                run = gate(root)
+                self.assertEqual(run.returncode, 0, (run.stdout, run.stderr))
+                self.assertEqual(json.loads(run.stdout)['status'], 'passed')
+                model = load(p, pi, tce, domain_specs=[rule], allow_partial=True)
+                self.assertEqual(model['presence_unproven'], [])
+                cases = expand_cases(model, selection_vectors(model))
+                second = [case for case in cases if case['trigger'] == 'second']
+                self.assertTrue(second)
+                for case in second:
+                    self.assertEqual(case['output_operation'], 'reply_second')
+                    for outcome in case['allowed']:
+                        self.assertEqual('output.answer' in outcome['output'],
+                                         variant.endswith('_write'))
 
     def test_negative_frames(self):
         for variant in ('ambiguous','missing','absent_write','wrong_owner','accept_override'):

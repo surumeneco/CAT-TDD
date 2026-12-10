@@ -3149,7 +3149,9 @@ def _provided_output_frames(fields,operations,overrides,trigger):
     if len(candidates)>1 and any(op.get('trigger')!=trigger for op in candidates):
         return None
     # Overrides of explicitly distinct response Triggers belong to those
-    # fresh frames. Reject accept, unscoped, unknown or ambiguous operations.
+    # fresh frames. A declared absent send field on an explicit accept
+    # operation belongs to the request, not the later result frame.
+    # Other accept overrides and ambiguous/unscoped operations remain unproved.
     for item in overrides:
         field=fields[item['field']]
         operation=frames.get(field.get('source_pi'))
@@ -3157,6 +3159,9 @@ def _provided_output_frames(fields,operations,overrides,trigger):
             continue
         other=[op for op in operations if op['id']==item['operation']
                and op['source_pi']==operation['source_pi']]
+        if len(other)==1 and (other[0]['direction']=='accept'
+                and other[0].get('trigger') is not None and item['presence']=='absent'):
+            continue
         if (len(other)!=1 or other[0]['direction']!='provide'
                 or other[0].get('trigger') in (None,trigger)):
             return None
