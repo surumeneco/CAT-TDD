@@ -1943,6 +1943,13 @@ def _sequence_at_proved_domain(expr,fields,guard):
     if index.get('op')=='mod' and index.get('args',[])[1:]==[length]:
         return element if _modulo_proved_domain(index,fields,guard) is not None else None
     if not _integer_term_total(index,fields,guard):return None
+    # A nonempty sequence admits length(s)-1, without enumerating lengths.
+    # Reuse the strict half-open integer bound proof after source totality.
+    if index=={'op':'sub','args':[length,{'literal':1}]}:
+        from catlib.semantic_slice_bounds import slice_in_range
+        if (_bytes_expression_domain(owner,fields,guard,prove=True) is not None
+                and slice_in_range(owner,index,length,guard,lambda term:0 if term==length else None)):
+            return element
     if set(index)=={'literal'}:bounds={'min':index['literal'],'max':index['literal']}
     elif set(index)=={'ref'}:bounds=fields[index['ref']]['domain']
     elif index.get('op')=='member':bounds=_member_domain(index,fields)
@@ -2159,7 +2166,8 @@ def _bytes_expression_domain(expr,fields,guard=None,*,prove=False):
                 if a.get('op')=='length':
                     # Only called after integer-term totality established.
                     return 0
-                t=_bytes_expression_domain(a,fields,guard,prove=True)
+                t=(_sequence_at_proved_domain(a,fields,guard) if a.get('op')=='sequence-at'
+                   else _bytes_expression_domain(a,fields,guard,prove=True))
                 return t.get('min') if t and t.get('type')=='integer' else None
             if not slice_in_range(source,start,end,guard,integer_min):return None
         return d
