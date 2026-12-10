@@ -993,7 +993,7 @@ def _constructive_relation(expr,fields,definitions):
 
 def _constructive_result_descriptor(write,fields,env,definitions):
     expr=write['expr']
-    require(fields[write['target']]['role']=='output','constructive relation requires output target')
+    require(fields[write['target']]['role'] in ('output','action'),'constructive relation requires output or action target')
     # Here env contains actual selected input/state witnesses; the global proof
     # is separately checked on Source and the operation-scoped field inventory.
     concrete_fields={k:{**v,'presence':'required'} if k in env else v for k,v in fields.items()}
@@ -1041,7 +1041,7 @@ def effect_assignments(outcome,env,definitions,selected_targets=None):
 
 def _finite_result_relation_check(rule,write,fields,definitions,limit):
     try:
-        require(fields[write['target']]['role']=='output','result_where requires output target')
+        require(fields[write['target']]['role'] in ('output','action'),'result_where requires output or action target')
         if len(write['expr'].get('args',[]))==4:
             carrier,_,_,_=_constructive_relation(write['expr'],fields,definitions)
             require(semantic_subtyping.subset(carrier,fields[write['target']]['domain']) is True,'constructive result carrier is outside output Domain')
@@ -3620,8 +3620,8 @@ def load(process_path,pi_path,tce_path,domain_path=None,allow_draft=False,common
                     if contract=='markdown-v2':_bind_member_refs(e['expr'],fields)
                     else:require(not _member_parents(e['expr']),'record projection requires markdown-v2 Source')
                     if e['expr'].get('op')=='result-where':
-                        require(contract=='markdown-v2' and fields[e['target']]['role']=='output',
-                                'result_where requires a markdown-v2 output Effect')
+                        require(contract=='markdown-v2' and fields[e['target']]['role'] in ('output','action'),
+                                'result_where requires a markdown-v2 output or action Effect')
                         require(sum(w['expr'].get('op')=='result-where' for w in outcome['write'])==1,
                                 'only one result relation per Outcome is supported')
                         _result_relation_scope(e['expr'],fields,definitions)
