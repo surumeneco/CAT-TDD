@@ -21,6 +21,7 @@ if PACKAGE.name in ('.github', '.agents', '.claude'):
     PACKAGE = PACKAGE.parent / '.cat-system'
 sys.path.insert(0, str(PACKAGE / 'scripts'))
 from cat_compile_v2 import Blocked, read_artifact
+from catlib import semantic_types
 
 
 KNOWN_CAPABILITIES = {
@@ -341,6 +342,15 @@ def typed_data_capability_analysis(repo, binding, sources, entrypoints, process)
     return report
 
 
+def direct_scalar_domain(domain):
+    kind = domain.get('type')
+    if kind == 'nullable':
+        return direct_scalar_domain(domain['of'])
+    if kind == 'union':
+        return all(direct_scalar_domain(d) for d in domain['variants'])
+    return kind in ('boolean', 'string', 'integer', 'real', 'enum', 'null')
+
+
 def inspect(repo, binding_path, process_path, pi_path, pi_extras=()):
     repo = Path(repo).resolve()
     binding_path = Path(binding_path).resolve()
@@ -398,6 +408,28 @@ def inspect(repo, binding_path, process_path, pi_path, pi_extras=()):
         if ref not in operations:
             violations.append({'kind': 'binding', 'item': symbol,
                                'reason': 'public symbol maps to undeclared PI operation: ' + ref})
+
+    return_fields = binding.get('return_record_fields', {})
+    require(isinstance(return_fields, dict), 'return_record_fields must map symbols to complete provided PI field mappings')
+    mapped_records = {}
+    if return_fields:
+        require(binding.get('capability_analysis') == TYPED_DATA_CONTRACT,
+                'return_record_fields requires the typed-data profile')
+        for symbol, mapping in return_fields.items():
+            require(symbol in interface_symbols and isinstance(mapping, dict) and
+                    all(isinstance(k, str) and isinstance(v, str) and v for k, v in mapping.items()),
+                    'return_record_fields requires an existing callable mapping and field IDs')
+            op = interface_symbols[symbol]
+            owners = [(pif, pi) for pif, pi in pi_docs if any(
+                o['id'] == op and o['direction'] == 'provide' for o in pi.get('operations', []))]
+            require(len(owners) == 1, 'return_record_fields requires a unique provide operation: ' + op)
+            pif, pi = owners[0]
+            fields = {f['id']: f for f in pi.get('fields', []) if f['direction'] == 'send'}
+            require(set(mapping.values()) == set(fields) and len(mapping) == len(fields),
+                    'return_record_fields must map every owning PI send field exactly once: ' + op)
+            overrides = {e['field']: e['presence'] for e in pi.get('operation_presence', [])
+                         if e['operation'] == op}
+            mapped_records[symbol] = (pif['id'], op, mapping, fields, overrides)
 
     observed_exports = set()
     wildcard_exports = []
@@ -484,6 +516,46 @@ def inspect(repo, binding_path, process_path, pi_path, pi_extras=()):
                             'semantic_ref':interface_symbols[flow['symbol']], 'reason':reason,
                             'proof':{'module':flow['module'],'symbol':flow['symbol'],'function_id':flow['function_id'],
                                      'method':flow['method'],**used}})
+            # A literal record can refute only the explicitly mapped provide
+            # operation. Never infer a PI from a language export, DTO, or
+            # projected test result, or infer general interface coverage.
+            for record in discovery.get('direct_return_records', []):
+                symbol = record['symbol']
+                if symbol not in mapped_records or record['method'] != 'direct-return-record/v1':
+                    continue
+                matching = [e for e in discovery.get('exports', []) if e['symbol'] == symbol]
+                if (record['module'] not in actual or len(matching) != 1 or
+                        matching[0].get('function_id') != record['function_id'] or
+                        matching[0]['module'] != record['module']):
+                    continue
+                pi_id, op, mapping, fields, overrides = mapped_records[symbol]
+                returned = {f['key']: f for f in record['fields']}
+                def refute(key, mismatch, field=None):
+                    proof = {'method': record['method'], 'module': record['module'],
+                             'symbol': symbol, 'function_id': record['function_id'], 'site': record['site'],
+                             'pi': pi_id, 'operation': op, 'key': key, 'mismatch': mismatch}
+                    if field is not None:
+                        proof['field'] = field
+                    violations.append({'kind': 'interface', 'item': key, 'semantic_ref': op,
+                                       'reason': 'direct unprojected return record contradicts provided PI: ' + mismatch,
+                                       'proof': proof})
+                for key in sorted(set(returned) - set(mapping)):
+                    refute(key, 'extra-field')
+                for key, field in sorted(mapping.items()):
+                    declaration = fields[field]
+                    presence = overrides.get(field, declaration['presence'])
+                    if key not in returned:
+                        if presence in ('required', 'undefined'):
+                            refute(key, 'missing-field', field)
+                    elif presence == 'absent':
+                        refute(key, 'forbidden-field', field)
+                    elif 'value' in returned[key] and direct_scalar_domain(declaration['domain']):
+                        value = returned[key]['value']
+                        if isinstance(value, str) and not value.isascii():
+                            continue
+                        state, valid = semantic_types.check_presence(declaration['domain'], presence, value)
+                        if not valid:
+                            refute(key, state if presence != 'undefined' else 'forbidden-value', field)
     covered = set()
     if not violations and analysis and analysis['status'] == 'passed':
         covered.add('capability.closed-set')
@@ -504,9 +576,10 @@ def inspect(repo, binding_path, process_path, pi_path, pi_extras=()):
         'covered_obligation_ids': sorted(covered),
         # Only the actual bounded contradiction above can refute closure;
         # lexical candidates and malformed bindings do not prove a violation.
-        'refuted_obligation_ids': ['capability.closed-set'] if any(
-            v.get('kind') in ('observation','action') and v.get('proof',{}).get('method') in
-            ('direct-return-identity/v1','direct-network-invocation/v1') for v in violations) else [],
+        'refuted_obligation_ids': sorted({
+            'capability.closed-set' if v['kind'] in ('observation', 'action') else 'interface.' + v['semantic_ref']
+            for v in violations if v.get('proof', {}).get('method') in
+            ('direct-return-identity/v1', 'direct-network-invocation/v1', 'direct-return-record/v1')}),
         **({'capability_analysis': analysis} if analysis is not None else {}),
         **({'source_discovery': discovery} if discovery is not None else {}),
     }

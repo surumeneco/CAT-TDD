@@ -25,6 +25,60 @@ class TypedDataCapabilityTest(unittest.TestCase):
         (self.root/'binding.json').write_text(json.dumps(binding))
         return inspector.inspect(self.repo,self.root/'binding.json',self.root/'Process.md',self.root/'PI.md')
 
+    def test_explicit_complete_return_record_refutes_pi_shape_and_scalar_domain(self):
+        # The actual unprojected return record is explicitly mapped to a provide
+        # Operation, not inferred from TypeScript property or export names.
+        pi=self.root/'PI.md'
+        source=PI.replace('| check | 受付 | 判定 |', '| check | 受付 | 判定 |\n| reply | 提供 | — |')
+        (self.repo/'package-lock.json').write_text(json.dumps({'packages':{'node_modules/typescript':{'version':self.version}}}))
+        binding={'schema':'cat-typescript-conformance-binding/v1','repository':'app',
+                 'source_globs':['api.ts'],'public_entrypoints':['api.ts'],
+                 'interface_symbols':{'check':'reply'},'capabilities':{},
+                 'capability_analysis':'typed-data-functions/v1',
+                 'return_record_fields':{'check':{'result':'出力.結果'}}}
+        bp=self.root/'binding.json'
+        try:
+            for code, kind in [
+                ('export function check(a:boolean){return {result:a};}', None),
+                ('export function check(a:boolean){return {result:a,debug:true};}', 'extra-field'),
+                ('export const check=()=>({});', 'missing-field'),
+                ('export const check=()=>({result:"yes"});', 'out-of-domain'),
+                ('export function check(){return {result:null};}', 'null'),
+                ('export function check(a:boolean){return a?{result:true}:{result:false,debug:true};}', None),
+                ('export function check(a:boolean){return { ...{result:a,debug:true} };}', None),
+                ('export function check(){return {result:true};} export function helper(){return {debug:true};}', None),
+            ]:
+                with self.subTest(code=code):
+                    pi.write_text(source,encoding='utf-8')
+                    (self.repo/'api.ts').write_text(code,encoding='utf-8')
+                    bp.write_text(json.dumps(binding),encoding='utf-8')
+                    r=inspector.inspect(self.repo,bp,self.root/'Process.md',pi)
+                    self.assertNotIn('interface.reply',r['covered_obligation_ids'],r)
+                    if kind:
+                        self.assertEqual(r['status'],'blocked',r)
+                        self.assertEqual(r['refuted_obligation_ids'],['interface.reply'],r)
+                        v,=[v for v in r['violations'] if v['kind']=='interface']
+                        self.assertEqual(v['proof']['mismatch'],kind,v)
+                        self.assertEqual(v['proof']['site']['path'],'api.ts',v)
+                    else:
+                        self.assertNotIn('interface.reply',r['refuted_obligation_ids'],r)
+            # Explicit operation Presence overrides base Presence, even with
+            # an otherwise identical returned record and mapping.
+            pi.write_text(source+'\n## 操作別存在\n| 操作 | 項目 | 存在 |\n| --- | --- | --- |\n| reply | 出力.結果 | 不在 |\n',encoding='utf-8')
+            (self.repo/'api.ts').write_text('export function check(){return {result:true};}',encoding='utf-8')
+            r=inspector.inspect(self.repo,bp,self.root/'Process.md',pi)
+            self.assertEqual(r['refuted_obligation_ids'],['interface.reply'],r)
+            self.assertEqual(r['violations'][0]['proof']['mismatch'],'forbidden-field',r)
+            # A candidate operation mapping alone cannot establish that the
+            # raw return record is an external boundary rather than a DTO.
+            pi.write_text(source,encoding='utf-8')
+            del binding['return_record_fields'];bp.write_text(json.dumps(binding),encoding='utf-8')
+            (self.repo/'api.ts').write_text('export function check(){return {result:true,debug:true};}',encoding='utf-8')
+            r=inspector.inspect(self.repo,bp,self.root/'Process.md',pi)
+            self.assertFalse(r['refuted_obligation_ids'],r)
+        finally:
+            pi.write_text(PI,encoding='utf-8')
+
     def test_data_functions(self):
         for code in [
             'export function check<T>(items:readonly T[],i:number):T[]{const copy=[...items];if(!Number.isInteger(i)||i<0||i+1>=copy.length)return copy;[copy[i],copy[i+1]]=[copy[i+1]!,copy[i]!];return copy;}',
