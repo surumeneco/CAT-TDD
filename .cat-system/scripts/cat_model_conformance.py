@@ -391,6 +391,10 @@ def source_semantics(process_path, pi_path, tce_path, domain_path=None, common_r
                 reason=(('non-input result relation' if not input_only
                          else 'no accepted Operation to bind PI constraint')
                         if not active else None)
+                if reason=='non-input result relation' and independent_effect_proof.certifies_tagged_result(
+                        expr,fm['id'],effect_fields,effect_operations,effect_presence,effect_rules,effect_definitions,
+                        {owner['id'] for _,owner,doc in pi_docs if doc.get('output_frames')}):
+                    reason=None
                 markdown_bindings.append((fm['id'],tuple(active),
                                           format_expr(expr,language=tf.get('language','en')),
                                           reason))
@@ -465,8 +469,8 @@ def source_semantics(process_path, pi_path, tce_path, domain_path=None, common_r
         'source_guard_audit':source_guard_audit,
         'constraint_scopes':sorted(constraint_scopes),
         'constraint_bindings':sorted(markdown_bindings),
-        # A result-time or ownerless PI constraint is not proved by local
-        # acceptance-Guard partitioning. Independently retain its exact Source.
+        # Unproved result-time or ownerless constraints remain independent of
+        # acceptance-Guard partitioning. Discharge only Source-certified results.
         'unbound_pi_constraints':(unbound_constraints
                                   if pf.get('semantic_contract')=='markdown-v2' else None),
         'sources': {
