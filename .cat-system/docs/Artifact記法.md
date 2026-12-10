@@ -320,6 +320,8 @@ instantは内部の厳密な瞬間carrierを表し、無制約stringや推測し
 
 semantic_json_instantは大整数/小数を保持するJSON解析・出力、明示offset/aware datetimeのcodecと型付き瞬間transportを提供する。codecの受理は製品入力の認可/書式許可ではない。データ形状以外のowner規則・Provider真正性は別に検証する。
 
+JSONの必須直接参照（宣言済み`json`/`json-object`のInput/State/取得可能Observation）について、`json_kind_is(v, "object")` は根の種別を、`json_has_member(v, "key")` はobjectの指定文字列キーの存在を、`json_member_kind_is(v, "key", "null")` は存在する項目の種別を、`json_member_equals(v, "key", "literal")` は存在する項目のscalar literalとのJSON等値を真偽値で返す。種別は `null` / `boolean` / `number` / `string` / `array` / `object` に限定し、等値のliteralは文字列・boolean・null・厳密整数に限定する。非objectまたは指定キー不在の場合、3つの項目述語は偽。nullは存在するJSON値であり、欠落やundefinedと同一視しない。文字列・boolean・数値を相互変換しない。配列の添字をobjectのキーと同一視しない。literalと同値なJSON数値（1と1.0等）は等しく、真偽値と数値は区別する。任意の項目値射影・動的キー・小数literalの精度規則・入れ子・optional/nullableの読取・JSON textのparseはこのfragmentに含まない。Guard/Effectの証明では元のJSON Domainを縮小せず、既存の型・Presence・取得断面制約を保持する。
+
 JSON/instantは非有限Domainであり、代表値からfinite coverageを生成しない。必須の直接参照2個がともに宣言済みinstantの場合に限り、`<` / `<=` / `>` / `>=` を厳密な瞬間carrierの順序述語として使える。文字列やepoch数値への暗黙変換、nullable・optionalの読取、任意record射影・DomainRuleへの暗黙接続は行わない。Guardの全域性・適用Trigger/Presenceは別に検査し、同じ2参照の相補比較は `total-predicate-logic/v1` の範囲で閉包を証明できる。Vitest rendererは既存の明示exact-values bindingのみを利用し、未対応経路はblockedを維持する。新Domainの登録・構造的包含・Model再生成成功は、自由文規則の意味同値やProcess Closureの合格ではない。
 
 ## 7. TCE

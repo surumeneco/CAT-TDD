@@ -19,6 +19,31 @@ def nodes(expr):
         yield from nodes(child)
 
 
+def _json_kind_examples():
+    return [None,False,0,'',[],{}]
+
+
+def _json_member_examples(predicates):
+    """Complete quotient for the supported scalar literal equalities and kind tests.
+
+    All exact number literals are integers, which denote JSON numbers (not
+    booleans). One fresh integer and one fresh string represent all remaining
+    numbers/strings respectively. Both booleans and null are fully represented.
+    Array/object content is immaterial to these predicates.
+    """
+    literals=[n['args'][2]['literal'] for n in predicates
+              if n.get('op')=='json-member-equals' and len(n.get('args',[]))==3
+              and set(n['args'][2])=={'literal'}
+              and type(n['args'][2]['literal']) in (type(None),bool,int,str)]
+    numbers={v for v in literals if type(v) is int}
+    strings={v for v in literals if type(v) is str}
+    number=0
+    while number in numbers:number+=1
+    string=''
+    while string in strings:string+='x'
+    return [None,False,True,number,string,[],{},*sorted(numbers),*sorted(strings)]
+
+
 def candidates(domain, clauses):
     """Finite search palette only: every value is checked against its Domain."""
     constants = [n['literal'] for c in clauses for n in nodes(c)
@@ -43,6 +68,20 @@ def candidates(domain, clauses):
             raw = [Fraction(n) for n in [0, 1, -1, *constants[:32]]]
         elif t == 'real':
             raw = [0, 1, -1, d.get('min'), d.get('max'), *constants[:32]]
+        elif t == 'json':
+            # Existential witnesses only. All requested top-level keys get a
+            # legal missing/present witness, plus bounded combinations.
+            predicates=[n for c in clauses for n in nodes(c) if n.get('op') in ('json-has-member','json-member-kind-is','json-member-equals')
+                        and len(n.get('args',[])) >= 2 and type(n['args'][1].get('literal')) is str]
+            keys=sorted({n['args'][1]['literal'] for n in predicates})
+            examples=_json_member_examples(predicates)
+            raw=_json_kind_examples()
+            raw.extend({k:v} for k in keys for v in examples)
+            if keys:
+                raw.append(dict.fromkeys(keys,None))
+                absent=object()
+                raw.extend({k:v for k,v in zip(keys,vs) if v is not absent}
+                           for vs in itertools.islice(itertools.product([absent,*examples],repeat=len(keys)),256))
         elif t == 'instant':
             raw = [json_time.InstantValue(Fraction(n)) for n in (0, 1, -1)]
         elif t == 'set' and d['element'].get('type') in ('integer','string'):
@@ -187,6 +226,37 @@ def _finite_atom_profiles(atoms,fields):
     return profiles
 
 
+def _json_atom_profiles(atoms, fields):
+    """Exact shape quotient, not a sample of arbitrary JSON values.
+
+    For one required JSON coordinate and a literal key, the complete partition
+    is six root kinds (object only for json-object), with object refined into
+    absent or one of six member kinds, refined by each compared scalar literal
+    and a residual number/string class. Other members, size and nesting cannot
+    change these predicates. Per-key profiles share root atoms; leaving
+    cross-key correlations otherwise unconstrained is sound.
+    """
+    grouped = {}
+    for key,index in atoms.items():
+        node=json.loads(key)
+        if not types.direct_json_shape(node,fields):continue
+        grouped.setdefault(node['args'][0]['ref'],[]).append((index,node))
+    profiles=[]
+    for ref, entries in grouped.items():
+        roots=[(i,n) for i,n in entries if n['op']=='json-kind-is']
+        by_key={}
+        for i,n in entries:
+            if n['op']!='json-kind-is':by_key.setdefault(n['args'][1]['literal'],[]).append((i,n))
+        for key,members in (by_key.items() if by_key else [(None,[])]):
+            cells=_json_kind_examples() if fields[ref]['domain']['root']=='value' else [{}]
+            if key is not None:cells.extend({key:v} for v in _json_member_examples([n for _,n in members]))
+            selected=roots+members
+            possible={tuple(json_time.json_shape_predicate(n['op'],[v,*[a['literal'] for a in n['args'][1:]]])
+                            for _,n in selected) for v in cells}
+            profiles.append(([i for i,_ in selected],possible))
+    return profiles
+
+
 def prove(fields, constraints, rules, definitions, total, evaluate, blocked):
     """Return a receipt only for total predicates with sufficient real evidence.
 
@@ -196,7 +266,7 @@ def prove(fields, constraints, rules, definitions, total, evaluate, blocked):
     clauses = [*constraints, *(r['when'] for r in rules)]
     from catlib import typed_domain_rule
     if not any(n.get('op') in ('all-indices', 'any-indices', 'sum-indices', 'min-indices', 'max-indices', 'bytes-equal', 'radix-match', 'set-add')
-               or types.direct_instant_order(n,fields)
+               or types.direct_instant_order(n,fields) or types.direct_json_shape(n,fields)
                or (n.get('op')=='call' and typed_domain_rule.is_typed(definitions.get(n.get('name'),{})))
                for c in clauses for n in nodes(c)):
         return None
@@ -258,7 +328,7 @@ def prove(fields, constraints, rules, definitions, total, evaluate, blocked):
             atoms,forms=abstraction(mode)
             if len(atoms)>16:continue
             if selected is None:selected=atoms
-            finite_profiles=_finite_atom_profiles(atoms,fields)
+            finite_profiles=_finite_atom_profiles(atoms,fields)+_json_atom_profiles(atoms,fields)
             exact=True
             for row in itertools.product((False,True),repeat=len(atoms)):
                 if any(tuple(row[i] for i in indices) not in possible for indices,possible in finite_profiles):continue
