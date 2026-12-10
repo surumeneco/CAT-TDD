@@ -92,7 +92,7 @@ Gate ContractとGate Executorを分離する。Gateは必須でもReviewer Agent
 - model-conformance: Validator → inconclusive時だけ`cat-model-reviewer`
 - generated test: Renderer/validator。legacy/handwritten等のinconclusive時だけ`tdd-reviewer`
 - Red reason: signature等で確定できればScript。不能時だけ`tdd-checker`
-- implementation-conformance: deterministic obligation skeletonの再生成一致を確認後、Queue/technology/model-conformance evidenceをAggregatorが評価 → inconclusive項目だけ`cat-implementation-reviewer`。各obligationは`method / evidenceまたはreason / limitation`を保持する。評価済み義務一覧を既存Gate receiptに所在・SHAで拘束する。conditional handoffでは現行のreceiptと未証明（inconclusive）義務のみをreview_contextで渡し、TCE実行証拠は別状態として保持する。評価結果の変更・欠落、対象義務なしでは実装Reviewerを起動しない。conformance Reviewer（spec-closureの別入口を含む）はValidatorの証拠生成コマンドを継承せずReviewのみを書き、guard完了時にも同じレビュー証拠の同一性を確認する。Reviewは機械Gateを昇格させない
+- implementation-conformance: deterministic obligation skeletonの再生成一致を確認後、Queue/technology/model-conformance evidenceをAggregatorが評価 → inconclusive項目だけ`cat-implementation-reviewer`。各obligationは`method / evidenceまたはreason / limitation`を保持する。評価済み義務一覧を既存Gate receiptに所在・SHAで拘束する。Workで`implementation-conformance`工程に明示したnamed Checkも独立した必要検査として既存Check receipt・JUnit report・Source/Model入力・実行文脈の鮮度を照合し、失敗はblocked、未実行・失効・未証明はinconclusiveとする。Check結果は個別義務・TCEテスト証拠とは別に記録し、一般のCheck成功を特定RuleやInterfaceの証明へ転用しない。他工程のCheckを追加要求しない。conditional handoffでは現行のreceiptと未証明（inconclusive）義務のみをreview_contextで渡し、TCE実行証拠は別状態として保持する。評価結果の変更・欠落、対象義務なしでは実装Reviewerを起動しない。conformance Reviewer（spec-closureの別入口を含む）はValidatorの証拠生成コマンドを継承せずReviewのみを書き、guard完了時にも同じレビュー証拠の同一性を確認する。Reviewは機械Gateを昇格させない
 
 ## Git / CI / integration
 
