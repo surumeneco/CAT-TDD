@@ -100,8 +100,18 @@ def split_list(value):
     return [x.strip() for x in value.split(',') if x.strip()]
 
 
-def _source_bind_member_refs(expr,roles,domains,presences):
+def _source_bind_member_refs(expr,roles,domains,presences,result_local=None):
     """Re-derive exact parent/member bindings from parsed Source declarations."""
+    if expr.get('op')=='result-where' and len(expr.get('args',[]))==4:
+        _,name,predicate,witness=expr['args']
+        require(set(name)=={'literal'} and type(name['literal']) is str and name['literal'].isidentifier(),
+                'invalid Source result binder')
+        local='local.'+name['literal']
+        require(local not in roles and result_local is None,'colliding Source result binder')
+        # The subsequent result scope type checker resolves its carrier and
+        # projections. It is not an accepted PI parent, nor visible in witness.
+        return (_source_bind_member_refs(predicate,roles,domains,presences,local)|
+                _source_bind_member_refs(witness,roles,domains,presences))
     if set(expr)=={'ref'} and expr['ref'] not in roles:
         text=expr['ref'];prefix,dot,name=text.rpartition('.')
         if dot and prefix in domains:
@@ -122,9 +132,10 @@ def _source_bind_member_refs(expr,roles,domains,presences):
     result=set()
     if expr.get('op')=='record-get' and len(expr.get('args',[]))==2 and set(expr['args'][0])=={'ref'}:
         root=expr['args'][0]['ref']
-        require(roles.get(root)=='input' and presences.get(root)=='required','Source record-get parent must be required PI input')
-        result.add(root)
-    for arg in expr.get('args',[]):result.update(_source_bind_member_refs(arg,roles,domains,presences))
+        if root!=result_local:
+            require(roles.get(root)=='input' and presences.get(root)=='required','Source record-get parent must be required PI input')
+            result.add(root)
+    for arg in expr.get('args',[]):result.update(_source_bind_member_refs(arg,roles,domains,presences,result_local))
     return result
 
 
