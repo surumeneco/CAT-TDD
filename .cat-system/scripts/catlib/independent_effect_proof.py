@@ -335,6 +335,12 @@ def _indexed_element(expr,fields,guard):
     if idx.get('op')=='mod' and idx.get('args',[])[1:]==[{'op':'length','args':[sequence]}]:
         return domain['element'] if _positive_modulo(idx,fields,guard) is not None else None
     if not _integer_term(idx,fields,guard):return None
+    size={'op':'length','args':[sequence]}
+    if idx=={'op':'sub','args':[size,{'literal':1}]}:
+        from catlib.semantic_slice_bounds import slice_in_range
+        if (_octet_expression(sequence,fields,guard) is not None
+                and slice_in_range(sequence,idx,size,guard,lambda term:0 if term==size else None)):
+            return domain['element']
     if set(idx)=={'literal'} and type(idx['literal']) is int:
         if idx['literal']<0:return None
         lo=hi=idx['literal']
@@ -570,7 +576,8 @@ def _octet_expression(expr,fields,guard):
         def minimum(term):
             if set(term)=={'literal'} and type(term['literal']) is int:return term['literal']
             if term.get('op')=='length':return 0
-            dom=_octet_expression(term,fields,guard)
+            dom=(_indexed_element(term,fields,guard) if term.get('op')=='sequence-at'
+                 else _octet_expression(term,fields,guard))
             return dom.get('min') if dom and dom.get('type')=='integer' else None
         if slice_in_range(collection,lower,upper,guard,minimum):return d
         return None
