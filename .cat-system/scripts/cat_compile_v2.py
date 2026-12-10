@@ -2867,9 +2867,11 @@ def _record_projection_values(fields,names,predicates,presence,definitions,membe
             a,b=args[0]['args']
             if (a['ref'],b['literal']) not in presence_pairs:raise Blocked('unresolved member Presence')
             return {**node,'args':[{'ref':keys[a['ref'],b['literal']]}]}
-        if node.get('op')=='member':
+        if node.get('op')=='member' or node.get('op')=='record-get':
+            if node.get('op')=='record-get' and _direct_presence_member(node,fields) is None:
+                raise Blocked('not a direct member projection')
             parent,mid=node['args'][0]['ref'],node['args'][1]['literal']
-            if (parent,mid) not in keys:raise Blocked('projection not in required member scope')
+            if (parent,mid) not in keys:raise Blocked('projection not in declared member scope')
             return {'ref':keys[parent,mid]}
         if node.get('ref') in parents or node.get('op')=='call':raise Blocked('whole record or opaque call in projection partition')
         return ({**node,'args':[rewrite(a) for a in node['args']]} if 'args' in node else node)
@@ -2941,6 +2943,33 @@ def _record_projection_values(fields,names,predicates,presence,definitions,membe
             # representatives witness nonempty unread sibling Domains only.
             if domain.get('type')=='json':candidates=[{} if domain['root']=='object' else None]
             elif domain.get('type')=='instant':candidates=[json_time.decode_offset_datetime('1970-01-01T00:00:00Z')]
+        if candidates is None and pr=='optional' and name in {keys[p] for p in presence_pairs}:
+            # The present-value partition ignores only Presence predicates on
+            # this exact coordinate. Reassemble missing separately and evaluate
+            # the unchanged Source AST, including ordered short circuit reads.
+            def present_clause(node):
+                if node.get('op') in ('is-present','is-missing','is-undefined') and node.get('args')==[{'ref':name}]:
+                    return {'literal':node['op']=='is-present'}
+                return {**node,'args':[present_clause(c) for c in node['args']]} if 'args' in node else node
+            present_clauses=[present_clause(c) for c in clauses]
+            present=semantic_interval_partition.real_partition_values(domain,name,present_clauses)
+            if present is not None and guard_only:
+                # Exact real cells may split equality boundaries even when
+                # the actual strict/non-strict predicates agree. Keep one
+                # representative of each observed unary atom profile.
+                def atoms(node):
+                    if node.get('op') in ('and','or','not'):
+                        return [a for child in node['args'] for a in atoms(child)]
+                    return [node] if name in used_refs(node,definitions) else []
+                tests=[a for clause in present_clauses for a in atoms(clause)]
+                distinct={}
+                for value in present:
+                    signature=tuple(eval_expr(a,{name:value},definitions) for a in tests)
+                    distinct.setdefault(signature,value)
+                present=list(distinct.values())
+            if present is None:
+                present=semantic_string_partition.single_radix_partition_values(domain,name,present_clauses)
+            if present is not None:candidates=[typed.MISSING,*present]
         if candidates is None and pr=='required':
             for solver in (semantic_interval_partition.integer_partition_values,semantic_string_partition.string_partition_values,semantic_interval_partition.real_partition_values,semantic_interval_partition.rational_partition_values):
                 candidates=solver(domain,name,clauses,allow_unused=name not in used)
