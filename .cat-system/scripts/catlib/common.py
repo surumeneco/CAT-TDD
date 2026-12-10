@@ -62,7 +62,7 @@ def git_file_names(root, *args):
     return {os.fsdecode(raw) for raw in run.stdout.split(b'\0') if raw}
 
 
-def scope_file_sets(root, patterns):
+def scope_file_sets(root, patterns, known=()):
     """Resolve each Work selector against the actual repository inventory.
 
     Keep the existing Guard fnmatchcase semantics (including path separators)
@@ -70,7 +70,7 @@ def scope_file_sets(root, patterns):
     Include ignored matching files; an absent selector stays empty.
     """
     root = Path(root).resolve()
-    effective = scope_patterns(root, patterns)
+    effective = scope_patterns(root, patterns, known)
     names = None
     result = {}
     for raw, pattern in zip(patterns, effective):
