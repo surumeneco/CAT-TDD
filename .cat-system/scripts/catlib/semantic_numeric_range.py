@@ -103,11 +103,61 @@ def subdivide_integer(expr, leaves, target, budget=16384):
     if not repeated:return None
     def evaluate(root,region):
         memo={}
+        def unit_scaled(term,base):
+            # Native rounded multiplication by a value in [0,1] cannot
+            # exceed a nonnegative representable base. Integer-only paths
+            # are exact; combine already requires safe mixed operands.
+            if term==base:return True
+            op,children=term
+            if op!='mul' or len(children)!=2:return False
+            for i in (0,1):
+                if children[i]==base:
+                    factor=visit(children[1-i])
+                    if factor is not None and 0<=factor[1]<=factor[2]<=1:return True
+            return False
+        def complement(term):
+            op,children=term
+            if op!='sub' or len(children)!=2:return None
+            base,part=children
+            a,b=visit(base),visit(part)
+            if (a is None or b is None or a[1]<0 or b[1]<0
+                    or max(a[2],b[2])>SAFE or not unit_scaled(part,base)):
+                return None
+            return base,part,a
+        def tighten(n,result):
+            if result is None:return None
+            op,children=n
+            if op=='sub':
+                relation=complement(n)
+                if relation is not None:
+                    return result[0],max(result[1],Fraction(0)),min(result[2],relation[2][2])
+            if op=='add' and len(children)==2:
+                for i in (0,1):
+                    remainder,component=children[i],children[1-i]
+                    relation=complement(remainder)
+                    if relation is None:continue
+                    _,part,base=relation
+                    component_range=visit(component)
+                    if (component_range is None or component_range[1]<0
+                            or not unit_scaled(component,part)):continue
+                    upper=base[2]
+                    if result[0]=='real':
+                        # Let r=RN(base-part), q<=part. The exact sum of
+                        # the computed operands q+r is <= base+ulp(base_max).
+                        # Include the final addition's rounded extrema too.
+                        # No reassociation of the evaluated expression occurs.
+                        error=Fraction(math.ulp(float(upper)))
+                        bound=combine('add',[('real',Fraction(0),upper),
+                                             ('real',Fraction(0),error)])
+                        if bound is None:continue
+                        upper=bound[2]
+                    return result[0],max(result[1],Fraction(0)),min(result[2],upper)
+            return result
         def visit(n):
             if n not in memo:
                 op,payload=n
                 memo[n]=(payload if op=='constant' else region[payload] if op=='leaf'
-                         else combine(op,[visit(c) for c in payload]))
+                         else tighten(n,combine(op,[visit(c) for c in payload])))
             return memo[n]
         return visit(root)
     pending=[(box,0)]
