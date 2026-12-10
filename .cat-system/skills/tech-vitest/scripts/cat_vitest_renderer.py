@@ -352,7 +352,7 @@ function accept(after: Record<string,unknown>, output: Record<string,unknown>, a
             *(['    expect((driver as {semanticValueTransport?: string}).semanticValueTransport).toBe("cat-exact-values/v1")'] if binding.get('semantic_value_transport')=='cat-exact-values/v1' else []),
             "    const pre = " + _ts(c["initial_state"]) + " as Record<string,unknown>",
             *input_lines,
-            "    await driver.prepare(pre, input)",
+            "    await driver.prepare(structuredClone(pre), structuredClone(input))",
             *observation_lines,
             "    const before = await driver.observeState()",
             "    for (const id of " + _ts(declared) + ") { expect(equalCATValue(id,before[id],pre[id]," + _ts(set_fields) + ")).toBe(true); }",
