@@ -2707,6 +2707,16 @@ def _integer_reference_range_values(fields, names, predicates, input_presence, d
         if op not in ('eq','ne','lt','le','gt','ge') or not isinstance(args,list) or len(args)!=2:
             return False
         left,right=args
+        # A comparison of exact integer x-y with the literal integer zero
+        # depends only on the weak order of x and y. Keep Source AST intact;
+        # only admit it to the existing complete rank palette.
+        for difference,zero in ((left,right),(right,left)):
+            if (set(zero)=={'literal'} and type(zero['literal']) is int and zero['literal']==0
+                    and difference.get('op')=='sub' and len(difference.get('args',[]))==2):
+                terms=difference['args']
+                if all(set(term)=={'ref'} and term['ref'] in group for term in terms):
+                    saw_reference_pair=True
+                    return True
         if (all(isinstance(a,dict) and set(a)=={'ref'} and a['ref'] in group for a in args)
                 and left['ref']!=right['ref']):
             saw_reference_pair=True

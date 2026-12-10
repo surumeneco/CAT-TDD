@@ -596,7 +596,8 @@ def _independent_integer_range_values(names, domains, inputs, current_presence, 
     """Independent Source-derived integer order cells across unequal Domains.
 
     The only admissible atoms use two distinct integer references or one
-    reference and an exact integer literal. Domain endpoints/literals are
+    reference and an exact integer literal, including integer differences
+    compared with zero. Domain endpoints/literals are
     singleton cells; all open cells are represented by up to N rank values.
     No Compiler proof receipt or sampled unknown state is consulted.
     """
@@ -627,6 +628,16 @@ def _independent_integer_range_values(names, domains, inputs, current_presence, 
             return all(safe(part) for part in args)
         if op not in ('eq','ne','lt','le','gt','ge') or not isinstance(args,list) or len(args)!=2:
             return False
+        for index in (0,1):
+            term,limit=args[index],args[1-index]
+            if (set(limit)=={'literal'} and type(limit['literal']) is int and limit['literal']==0
+                    and term.get('op')=='sub'):
+                operands=term.get('args',[])
+                if len(operands)==2 and all(set(v)=={'ref'} and v['ref'] in allowed for v in operands):
+                    # Every original difference-vs-zero truth value is
+                    # preserved by a rank map on these required integers.
+                    saw_pair=True
+                    return True
         if (all(isinstance(x,dict) and set(x)=={'ref'} and x['ref'] in allowed for x in args)
                 and args[0]['ref']!=args[1]['ref']):
             saw_pair=True
