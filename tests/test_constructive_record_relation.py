@@ -112,18 +112,18 @@ class ConstructiveRecordRelation(unittest.TestCase):
     def test_source_model_and_gate_preserve_relation(self):
         with tempfile.TemporaryDirectory() as td:
             root=Path(td);paths=fixture(root);p,pi,tce,_=paths
-            pi.write_text(pi.read_text().replace('| input.extra | receive | boolean | optional |',
-                 '| input.values | receive | sequence<integer> | required |\n| output.result | send | record<value:sequence<integer>> | required |'))
+            pi.write_text(pi.read_text(encoding="utf-8").replace('| input.extra | receive | boolean | optional |',
+                 '| input.values | receive | sequence<integer> | required |\n| output.result | send | record<value:sequence<integer>> | required |'), encoding="utf-8")
             e='result_where("record<value:sequence<integer>>", "r", length(record_get(local.r, "value")) == length(input.values) and any_indices(input.values, "k", length(record_get(local.r, "value")) == length(input.values) and all_indices(input.values, "i", local.i < length(record_get(local.r, "value")) and sequence_at(record_get(local.r, "value"), local.i) == sequence_at(input.values, (local.k + local.i) % length(input.values)))), {"value": input.values})'
-            body=tce.read_text().replace('`input.enabled`','`input.enabled and length(input.values) > 0`').replace('output.accepted = true`',f'output.accepted = true; output.result = {e}`').replace('`not input.enabled`','`not (input.enabled and length(input.values) > 0)`').replace('output.accepted = false`','output.accepted = false; output.result = {"value": []}`')
-            tce.write_text(body)
+            body=tce.read_text(encoding="utf-8").replace('`input.enabled`','`input.enabled and length(input.values) > 0`').replace('output.accepted = true`',f'output.accepted = true; output.result = {e}`').replace('`not input.enabled`','`not (input.enabled and length(input.values) > 0)`').replace('output.accepted = false`','output.accepted = false; output.result = {"value": []}`')
+            tce.write_text(body,encoding="utf-8")
             model=compiler.load(p,pi,tce,allow_partial=True)
             self.assertEqual(model['status'],'confirmed',model.get('unverified_effect_ids'))
             for name,content in [('Model.json',json.dumps(model)),('Model.md',compiler.render_model_markdown(model))]:
-                dest=root/name;dest.write_text(content);self.assertEqual(conformance.validate(p,pi,tce,dest)['status'],'passed')
+                dest=root/name;dest.write_text(content,encoding="utf-8");self.assertEqual(conformance.validate(p,pi,tce,dest)['status'],'passed')
             self.assertEqual(closure(paths)['status'],'passed')
             # A changed source relation must not be accepted with the old Model.
-            tce.write_text(body.replace('local.k + local.i','local.k + local.i + 1'))
+            tce.write_text(body.replace('local.k + local.i','local.k + local.i + 1'),encoding='utf-8')
             self.assertNotEqual(conformance.validate(p,pi,tce,root/'Model.json')['status'],'passed')
 
 if __name__=='__main__':unittest.main()
