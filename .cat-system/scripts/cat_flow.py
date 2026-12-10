@@ -642,9 +642,9 @@ def _implementation_repository_fingerprint(wpath,w):
     return sha(json_bytes(_implementation_repository_snapshot(wpath,w)))
 
 
-def _regression_execution_state(wpath,w,check,state):
-    # Preserve legitimate declared output writes without exempting any
-    # production source or declared input from the pre/post comparison.
+def _verification_execution_state(wpath,w,check,state):
+    # Preserve legitimate declared output writes without exempting production
+    # source or declared inputs from the pre/post comparison.
     cwd=resolve_dir(wpath,w,check['cwd'])
     outputs={(cwd/raw).resolve() for raw in check.get('output_paths',[])}
     files={}
@@ -655,7 +655,7 @@ def _regression_execution_state(wpath,w,check,state):
                                     set(state['files'][name]) | permitted)
         require(not any(fnmatch.fnmatchcase(p,pattern) for p in permitted
                         for pattern in production),
-                'regression outputs cannot include production source')
+                'verification outputs cannot include production source')
         files[name]={p:h for p,h in state['files'][name].items() if p not in permitted}
     return {'files':files,'heads':state['heads']}
 
@@ -2073,7 +2073,7 @@ def command_work(wpath, w, key, execute=False):
         require(route(w,'regression')['status']=='ready','regression stage is not ready')
         require(_pending_guard(wpath,w) is None,'finish pending Agent guard before regression')
         regression=canonical_regression(wpath,w,check)
-        before_repo=_regression_execution_state(wpath,w,check,_implementation_repository_snapshot(wpath,w))
+        before_repo=_verification_execution_state(wpath,w,check,_implementation_repository_snapshot(wpath,w))
     cwd = resolve_dir(wpath, w, check['cwd'])
     require(cwd.is_dir(), f'command cwd unavailable: {cwd}')
     runtime = wpath.parent / '.cat-flow'
@@ -2097,6 +2097,11 @@ def command_work(wpath, w, key, execute=False):
     manifest_sha = sha(wpath.read_bytes())
     implementation_context=(implementation_check_source_context(wpath,w)
                             if check['stage']=='implementation-conformance' else None)
+    implementation_before=None
+    implementation_repo_sha=None
+    if check['stage']=='implementation-conformance':
+        implementation_before=_verification_execution_state(
+            wpath,w,check,_implementation_repository_snapshot(wpath,w))
     inputs = {}
     for name in check.get('input_paths', []):
         source = (cwd / name).resolve()
@@ -2172,6 +2177,10 @@ def command_work(wpath, w, key, execute=False):
             reason += f'; declared output missing: {name}'
     if check['stage']=='implementation-conformance':
         try:
+            after_repo=_implementation_repository_snapshot(wpath,w)
+            implementation_repo_sha=sha(json_bytes(after_repo))
+            require(implementation_before==_verification_execution_state(wpath,w,check,after_repo),
+                    'repository changed during implementation Check')
             require(implementation_context==implementation_check_source_context(wpath,w),
                     'implementation Check Source or Model changed during execution')
         except (Blocked,OSError,ValueError,KeyError,TypeError) as exc:
@@ -2194,7 +2203,7 @@ def command_work(wpath, w, key, execute=False):
     if tdd_regression:
         try:
             after_repo=_implementation_repository_snapshot(wpath,w)
-            require(before_repo==_regression_execution_state(wpath,w,check,after_repo),
+            require(before_repo==_verification_execution_state(wpath,w,check,after_repo),
                     'implementation repository changed during regression')
             require(regression==regression_context(wpath,w),'canonical regression inputs changed during execution')
             for gate in ('process-closure','model-conformance'):
@@ -2216,6 +2225,7 @@ def command_work(wpath, w, key, execute=False):
                 'test_technology':runner_observation}
     if check['stage']=='implementation-conformance':
         evidence['implementation_source_context']=implementation_context
+        evidence['implementation_repository_sha256']=implementation_repo_sha
     if tdd_regression:
         evidence.update(regression_context=regression,regression_repo_sha256=regression_repo_sha)
     evpath = runtime / 'evidence' / (key + '.json')
@@ -2262,6 +2272,8 @@ def check_evidence_status(wpath,w,check):
         if not stale_reason and check['stage']=='implementation-conformance':
             if e.get('implementation_source_context')!=implementation_check_source_context(wpath,w):
                 stale_reason='implementation Check Source or Model changed after run'
+            elif e.get('implementation_repository_sha256')!=_implementation_repository_fingerprint(wpath,w):
+                stale_reason='implementation Check repository identity changed after run'
         if not stale_reason and check['runner']=='junit':
             digest=e.get('junit_sha256')
             if digest is None and e.get('verdict')=='passed':

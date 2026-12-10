@@ -142,5 +142,71 @@ class ImplementationNamedChecks(unittest.TestCase):
             self.assertEqual(flow.conformance_evidence_status(path,work,'implementation-conformance')['status'],'stale')
 
 
+    def test_implicit_production_input_cannot_change_during_check(self):
+        with tempfile.TemporaryDirectory() as td:
+            path, work, repo, rule = self.setup_work(Path(td))
+            # The check reads actual production, then accidentally replaces it
+            # after recording the successful assertion. It was not a declared
+            # input_path, but it is in the Work's production scope.
+            runner = RUNNER.replace('sys.exit(0 if passed else 1)',
+                "Path('links.txt').write_text('wrong\\n', encoding='utf-8')\n" +
+                'sys.exit(0 if passed else 1)')
+            (repo / 'check.py').write_text(runner, encoding='utf-8')
+            work['checks'][0]['input_paths'] = ['check.py']
+            path.write_bytes(flow.json_bytes(work))
+            code, run = self.cli(path, 'run', '--id', 'links', '--execute')
+            self.assertEqual((code, run['verdict']), (2, 'blocked'), run)
+            self.assertIn('repository changed during implementation Check', run['reason'])
+            _, gate = self.cli(path, 'conformance', '--kind', 'implementation-conformance')
+            self.assertEqual(gate['status'], 'blocked', gate)
+            self.assertEqual(flow.conformance_evidence_status(path, work, 'process-closure')['status'], 'passed')
+
+    def test_check_binds_other_work_repository_and_head(self):
+        with tempfile.TemporaryDirectory() as td:
+            path, work, repo, rule = self.setup_work(Path(td))
+            other = path.parent / 'provider'
+            other.mkdir()
+            (other / 'links.txt').write_text('a\nc\n', encoding='utf-8')
+            def git(*args):
+                return subprocess.run(['git','-C',str(other),*args],check=True,
+                                      capture_output=True,encoding='utf-8').stdout.strip()
+            git('init'); git('add','links.txt')
+            git('-c','user.name=CAT fixture','-c','user.email=fixture@example.org','commit','-m','initial')
+            work['repositories'].append({'name':'provider','path':'provider',
+                'allowed_paths':['links.txt'],'production_paths':['links.txt'],'test_paths':[]})
+            (repo / 'check.py').write_text(RUNNER.replace("Path('links.txt')", "Path('../provider/links.txt')"),encoding='utf-8')
+            work['checks'][0]['input_paths']=['check.py']
+            path.write_bytes(flow.json_bytes(work))
+            code, run=self.cli(path,'run','--id','links','--execute')
+            self.assertEqual((code,run['verdict']),(0,'passed'),run)
+            self.assertEqual(flow.check_evidence_status(path,work,work['checks'][0])['status'],'passed')
+            old_tree=git('rev-parse','HEAD^{tree}')
+            git('-c','user.name=CAT fixture','-c','user.email=fixture@example.org','commit','--allow-empty','-m','same tree')
+            self.assertEqual(git('rev-parse','HEAD^{tree}'),old_tree)
+            self.assertEqual(flow.check_evidence_status(path,work,work['checks'][0])['status'],'stale')
+            self.cli(path,'run','--id','links','--execute')
+            (other/'links.txt').write_text('wrong\n',encoding='utf-8')
+            self.assertEqual(flow.check_evidence_status(path,work,work['checks'][0])['status'],'stale')
+            _,gate=self.cli(path,'conformance','--kind','implementation-conformance')
+            self.assertEqual(gate['implementation_checks']['links']['status'],'stale')
+            self.assertEqual(gate['status'],'inconclusive')
+            self.assertEqual(flow.conformance_evidence_status(path,work,'process-closure')['status'],'passed')
+
+    def test_declared_nonproduction_output_is_permitted_and_bound(self):
+        with tempfile.TemporaryDirectory() as td:
+            path, work, repo, rule = self.setup_work(Path(td))
+            runner = RUNNER.replace('sys.exit(0 if passed else 1)',
+                "Path('diagnostic.txt').write_text('observed', encoding='utf-8')\n"+
+                'sys.exit(0 if passed else 1)')
+            (repo/'check.py').write_text(runner,encoding='utf-8')
+            work['checks'][0]['output_paths']=['diagnostic.txt']
+            path.write_bytes(flow.json_bytes(work))
+            code, run=self.cli(path,'run','--id','links','--execute')
+            self.assertEqual((code,run['verdict']),(0,'passed'),run)
+            self.assertEqual(flow.check_evidence_status(path,work,work['checks'][0])['status'],'passed')
+            (repo/'diagnostic.txt').write_text('altered',encoding='utf-8')
+            self.assertEqual(flow.check_evidence_status(path,work,work['checks'][0])['status'],'stale')
+
+
 if __name__ == '__main__':
     unittest.main()
