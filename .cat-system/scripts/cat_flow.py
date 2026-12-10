@@ -1054,6 +1054,8 @@ def conformance_work(wpath, w, kind):
                          or x.get('status')=='blocked']+[result]
     tech['status']='passed' if all(x['status']=='passed' for x in tech['results']) else 'inconclusive'
     data=obligation_runtime.aggregate(skeleton,queue,tech['results'],model_gate,verified_green=verified_green)
+    checks=implementation_check_results(wpath,w)
+    attach_domain_check_results(wpath,w,data,checks,model_gate)
     data['tce_test_evidence']=tce_test_evidence
     evaluated=runtime/'implementation-obligations-evaluated.json'
     evaluated_bytes=json_bytes(data)
@@ -1081,7 +1083,6 @@ def conformance_work(wpath, w, kind):
     # Declared stage Checks are independently required by this Work, just
     # as status_work reports. A successful Check is not by itself a proof
     # of a particular Interface/Capability/Domain obligation.
-    checks=implementation_check_results(wpath,w)
     base={'missing_categories':missing,'technology_results':tech['results'],
           'evaluated_obligations':str(evaluated),'evaluated_obligations_sha256':sha(evaluated_bytes),
           'tce_test_evidence':tce_test_evidence,'implementation_checks':checks}
@@ -2335,6 +2336,46 @@ def check_evidence_status(wpath,w,check):
     if stale_reason:
         return {**result,'status':'stale','reason':stale_reason}
     return {**result,'status':e['verdict'],'reason':e['reason']}
+
+
+def attach_domain_check_results(wpath,w,document,checks,model_gate):
+    """Link explicit Source selectors to fresh Check evidence without proving semantics."""
+    selected={c['id']:c for c in w.get('checks',[]) if c['stage']=='implementation-conformance'}
+    for item in document.get('items',[]):
+        key=item.get('verification_check_id')
+        if item.get('method')!='domain-conformance' or not key:
+            continue
+        artifact=item['source_ref'].split('#',1)[0]
+        result={'check_id':key,'source_ref':item['source_ref'],
+                'source_sha256':document['source_sha256'][artifact],
+                'status':'not-run'}
+        item['domain_check']=result
+        if model_gate.get('status')!='passed':
+            result['reason']='fresh independent Model conformance required to attribute a Check to this Rule'
+            continue
+        if key not in selected:
+            result['reason']='Source-selected implementation-conformance Check is not declared'
+            continue
+        check=selected[key]
+        result.update(checks[key],runner=check['runner'],test_ids=check.get('test_ids',[]))
+        if result['status'] in ('not-run','stale'):
+            continue
+        # The containing Gate independently binds these same files and
+        # validates the Check's Source/Model/Work/repository dependencies.
+        receipt=wpath.parent/'.cat-flow'/'evidence'/(key+'.json')
+        require(not receipt.is_symlink() and receipt.resolve().is_relative_to((wpath.parent/'.cat-flow').resolve()),
+                'implementation Check evidence must be regular and in the script-owned root')
+        raw=receipt.read_bytes()
+        result['receipt']={'path':str(receipt.resolve()),'sha256':sha(raw)}
+        # An exit-zero Check (or a failed invocation with no JUnit report)
+        # must not inherit a previously written XML merely by filename.
+        digest=read_json(receipt).get('junit_sha256')
+        if check['runner']=='junit' and digest:
+            report=wpath.parent/'.cat-flow'/'reports'/(key+'.xml')
+            require(not report.is_symlink() and report.resolve().is_relative_to((wpath.parent/'.cat-flow').resolve())
+                    and report.is_file() and sha(report.read_bytes())==digest,
+                    'implementation Check report changed during attribution')
+            result['report']={'path':str(report.resolve()),'sha256':digest}
 
 
 def implementation_check_results(wpath,w):
