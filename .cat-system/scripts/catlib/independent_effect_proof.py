@@ -1138,7 +1138,7 @@ def _finite_result_relation_certifies(rule,write,fields,definitions,presence_map
     """Independently enumerate every Guard-active context and every candidate."""
     from cat_compile_v2 import _result_relation_scope
     expr=write['expr'];target=fields[write['target']]
-    if target['role']!='output':return False
+    if target['role'] not in ('output','action'):return False
     if len(expr.get('args',[]))==4:
         carrier,_,_=_result_relation_scope(expr,fields,definitions)
         if carrier=={'type':'bytes'}:return _constructive_bytes_certifies(write,fields,definitions,presence_map)
