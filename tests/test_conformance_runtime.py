@@ -810,6 +810,98 @@ class ConformanceRuntimeTest(unittest.TestCase):
             self.assertEqual(flow.conformance_evidence_status(wp,work,'process-closure')['status'],'passed')
             self.assertEqual(flow.conformance_evidence_status(wp,work,'model-conformance')['status'],'passed')
 
+    def test_proved_capability_refutation_is_aggregated_without_overclaiming(self):
+        import os
+        import shutil
+        from contextlib import redirect_stdout, redirect_stderr
+        from io import StringIO
+        from test_cat_compile_readable import write_v2
+        package=os.environ.get('CAT_TEST_TYPESCRIPT_PACKAGE')
+        if not package or not (Path(package)/'lib/typescript.js').is_file() or not shutil.which('node'):
+            self.skipTest('actual locked TypeScript compiler required')
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td).resolve();repo=root/'app';repo.mkdir()
+            installed=repo/'node_modules'/'typescript';shutil.copytree(package,installed)
+            version=json.loads((installed/'package.json').read_bytes())['version']
+            (repo/'package-lock.json').write_bytes(flow.json_bytes({'packages':{'node_modules/typescript':{'version':version}}}))
+            (repo/'package.json').write_text('{"private":true}',encoding='utf-8')
+            (repo/'.gitignore').write_text('node_modules/\n',encoding='utf-8')
+            source=repo/'api.ts'
+            pure='export const submit=(enabled:boolean,ready:boolean)=>({accepted:enabled,ready:ready});'
+            source.write_text(pure,encoding='utf-8')
+            process,pi,tce=write_v2(root,False)
+            for artifact in (process,pi,tce):
+                artifact.write_text(artifact.read_text(encoding='utf-8').replace('status: draft','status: confirmed').replace("decision_ref: ''",'decision_ref: https://example.org/synthetic-test-only'),encoding='utf-8')
+            binding=root/'Binding.json';binding.write_bytes(flow.json_bytes({
+                'schema':'cat-typescript-conformance-binding/v1','repository':'app',
+                'source_globs':['api.ts'],'public_entrypoints':['api.ts'],
+                'interface_symbols':{'submit':'submit_op'},'capabilities':{},
+                'capability_analysis':'typed-data-functions/v1'}))
+            work=base_work();work['technologies']=['TypeScript']
+            work['repositories']=[{'name':'app','path':'app','allowed_paths':['api.ts'],'production_paths':['api.ts'],'test_paths':[]}]
+            work['compilation']={'schema':'cat-compile/v2','process':process.name,'pi':pi.name,'tce':tce.name,
+                'model':'Model.json','obligations':'Obligations.json','conformance_binding':binding.name,'allow_draft':False}
+            # A real, independently declared check of a source property. Its
+            # success must not erase a closed-set contradiction or prove TCE.
+            checker=repo/'check.py'
+            checker.write_text("import sys\nfrom pathlib import Path\nfrom xml.etree.ElementTree import Element, SubElement, ElementTree\n"
+                "ok='export const submit=' in Path('api.ts').read_text(encoding='utf-8')\n"
+                "suite=Element('testsuite',tests='1',failures=str(int(not ok)))\n"
+                "case=SubElement(suite,'testcase',name='entrypoint-present')\n"
+                "if not ok: SubElement(case,'failure')\n"
+                "ElementTree(suite).write(sys.argv[1],encoding='utf-8')\nsys.exit(0 if ok else 1)\n",encoding='utf-8')
+            work['repositories'][0]['test_paths']=['check.py']
+            work['checks']=[{'id':'independent','stage':'implementation-conformance','runner':'junit',
+                'cwd':'@repo:app','argv':[sys.executable,'check.py','{report}'],'test_ids':['entrypoint-present'],
+                'input_paths':['check.py','api.ts'],'output_paths':[]}]
+            wp=self.write_work(root,work)
+            def cli(*args,exit_code=0):
+                with redirect_stdout(StringIO()) as out,redirect_stderr(StringIO()) as err:
+                    code=flow.main([*args,'--work',str(wp)])
+                result=json.loads(out.getvalue() or err.getvalue());self.assertEqual(code,exit_code,result);return result
+            for args in [('conformance','--kind','process-closure'),('compile','--kind','model'),('conformance','--kind','model-conformance'),('obligations',)]:
+                self.assertEqual(cli(*args)['status'],'passed')
+            gate='implementation-conformance';args=('conformance','--kind',gate)
+            cases=[('clock',pure.replace('ready:ready','ready:Date.now()')),
+                   ('network','export const submit=(enabled:boolean,ready:boolean)=>{void fetch("https://example.org/api");return {accepted:enabled,ready:ready};};')]
+            for kind,code in cases:
+                with self.subTest(kind=kind):
+                    source.write_text(code,encoding='utf-8')
+                    self.assertEqual(cli('run','--id','independent','--execute')['verdict'],'passed')
+                    result=cli(*args,exit_code=2)
+                    self.assertEqual(result['status'],'blocked',result)
+                    self.assertIn('evaluated_obligations',result)
+                    items={i['id']:i for i in json.loads(Path(result['evaluated_obligations']).read_bytes())['items']}
+                    self.assertEqual(items['capability.closed-set']['status'],'failed',items)
+                    self.assertTrue(items['capability.closed-set']['evidence'])
+                    self.assertEqual(items['interface-set.closed']['status'],'inconclusive')
+                    self.assertEqual(items['domain.semantic-map']['status'],'passed')
+                    self.assertEqual(result['tce_test_evidence']['status'],'not-run')
+                    self.assertEqual(result['implementation_checks']['independent']['status'],'passed')
+                    technology,=result['technology_results']
+                    self.assertEqual(technology['refuted_obligation_ids'],['capability.closed-set'])
+                    self.assertEqual(technology['covered_obligation_ids'],[])
+                    self.assertEqual(flow.conformance_evidence_status(wp,work,gate)['status'],'blocked')
+                    source.write_text(pure,encoding='utf-8')
+                    self.assertEqual(flow.conformance_evidence_status(wp,work,gate)['status'],'stale')
+                    self.assertEqual(flow.conformance_evidence_status(wp,work,'process-closure')['status'],'passed')
+            result=cli(*args)
+            self.assertEqual(result['status'],'inconclusive')
+            items={i['id']:i for i in json.loads(Path(result['evaluated_obligations']).read_bytes())['items']}
+            self.assertNotEqual(items['capability.closed-set']['status'],'failed')
+            self.assertEqual(result['implementation_checks']['independent']['status'],'stale')
+
+    def test_explicit_refutation_wins_over_conflicting_coverage(self):
+        from cat_implementation_obligations import aggregate, item
+        skeleton={'items':[item('capability.closed-set','capability','demo.process','technology-inspector:capability-closed-set'),
+                           item('interface-set.closed','interface','demo.process','technology-inspector:interface-closed-set')]}
+        success={'technology':'example-pass','status':'passed','covered_obligation_ids':['capability.closed-set']}
+        refutation={'technology':'example-refutation','status':'blocked','refuted_obligation_ids':['capability.closed-set']}
+        evaluated=aggregate(skeleton,technology_results=[success,refutation])['items']
+        self.assertEqual([x['status'] for x in evaluated],['failed','inconclusive'])
+        self.assertIn('example-refutation',evaluated[0]['evidence'])
+        self.assertEqual(aggregate(skeleton,technology_results=[{'technology':'candidate','status':'inconclusive','refuted_obligation_ids':['capability.closed-set']}])['items'][0]['status'],'inconclusive')
+
     def test_real_typescript_loaded_package_declarations_are_freshness_bound(self):
         import os
         import shutil
