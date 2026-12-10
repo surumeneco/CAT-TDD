@@ -240,7 +240,7 @@ def source_semantics(process_path, pi_path, tce_path, domain_path=None, common_r
             def has_binder(node):return node.get('op') in ('sum-indices','all-indices','any-indices','min-indices','max-indices','filter-map-indices') or any(has_binder(a) for a in node.get('args',[]))
             def has_relation(node):return node.get('op')=='result-where' or any(has_relation(a) for a in node.get('args',[]))
             if has_relation(expr):
-                require(expr.get('op')=='result-where' and fields.get(target)=='output','result_where requires an output Effect')
+                require(expr.get('op')=='result-where' and fields.get(target) in ('output','action'),'result_where requires an output or action Effect')
                 from cat_compile_v2 import _result_relation_scope
                 _result_relation_scope(expr,source_fields,defs)
             elif parents or has_binder(expr):inspect_expr(expr,source_fields,defs)

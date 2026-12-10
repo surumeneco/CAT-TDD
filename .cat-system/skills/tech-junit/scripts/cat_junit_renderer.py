@@ -158,6 +158,8 @@ def render_junit(model, cases, binding):
         allowed = c.get('allowed')
         if not isinstance(allowed, list) or not allowed:
             raise ValueError("CAT case lacks allowed outcomes")
+        if any(a.get('relations') for a in allowed):
+            raise ValueError('JUnit renderer cannot transport constructive result relations; no finite witness substitution')
         alt_values=["new Allowed(" + _map(a['state']) + ", " + _map(a['output']) + ")" for a in allowed]
         alternatives=", ".join(alt_values)
         operations=c.get('output_operations') or ([c['output_operation']] if 'output_operation' in c else [])
