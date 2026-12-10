@@ -458,6 +458,25 @@ def same_in_domain(domain,left,right):
     return same(left,right)
 
 
+def direct_json_shape(expr, fields):
+    """Only required direct declared JSON coordinates and literal keys/kinds."""
+    if set(expr) != {'op', 'args'} or expr['op'] not in json_time.JSON_SHAPE_OPERATORS:
+        return False
+    op, args = expr['op'], expr['args']
+    if (len(args) != (3 if op in ('json-member-kind-is','json-member-equals') else 2)
+            or set(args[0]) != {'ref'}
+            or set(args[1]) != {'literal'} or type(args[1]['literal']) is not str
+            or any(set(a) != {'literal'} for a in args[2:])):
+        return False
+    f = fields.get(args[0]['ref'], {})
+    return (f.get('role') in ('input', 'state', 'observation')
+            and f.get('presence', 'required') == 'required'
+            and f.get('domain', {}).get('type') == 'json'
+            and (op == 'json-has-member'
+                 or (op == 'json-member-equals' and type(args[-1]['literal']) in (type(None),bool,int,str))
+                 or (op in ('json-kind-is','json-member-kind-is') and args[-1]['literal'] in json_time.JSON_KINDS)))
+
+
 def direct_instant_order(expr,fields):
     """Typed order fragment over two required, declared instant coordinates.
 

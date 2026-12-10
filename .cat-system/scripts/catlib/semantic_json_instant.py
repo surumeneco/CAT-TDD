@@ -48,6 +48,37 @@ def json_contains(value, object_root=False):
     return True
 
 
+# JSON kind is distinct from Python equality (bool is not number) and from
+# missing/undefined, which are not JSON values. Predicate inputs are complete
+# in-domain trees; no partial read or fallback value is introduced.
+JSON_SHAPE_OPERATORS = frozenset(('json-kind-is', 'json-has-member', 'json-member-kind-is', 'json-member-equals'))
+JSON_KINDS = ('null', 'boolean', 'number', 'string', 'array', 'object')
+
+
+def _json_kind(value):
+    if value is None: return 'null'
+    return {bool:'boolean', int:'number', float:'number', Decimal:'number',
+            str:'string', list:'array', dict:'object'}[type(value)]
+
+
+def json_shape_predicate(op, values):
+    arity = 3 if op in ('json-member-kind-is','json-member-equals') else 2
+    if (op not in JSON_SHAPE_OPERATORS or len(values) != arity
+            or not json_contains(values[0]) or type(values[1]) is not str
+            or (op in ('json-kind-is','json-member-kind-is') and values[-1] not in JSON_KINDS)
+            or (op == 'json-member-equals' and type(values[-1]) not in (type(None),bool,int,str))):
+        raise BindingError('invalid JSON shape predicate')
+    value = values[0]
+    if op == 'json-kind-is':
+        return _json_kind(value) == values[1]
+    present = type(value) is dict and values[1] in value
+    if op == 'json-has-member':
+        return present
+    if op == 'json-member-equals':
+        return present and json_equal(value[values[1]],values[2])
+    return present and _json_kind(value[values[1]]) == values[2]
+
+
 def _number(value):
     # A float is already a decoded value. This does not recover its input token.
     return Decimal(str(value)) if type(value) is float else Decimal(value)
