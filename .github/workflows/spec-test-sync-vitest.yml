@@ -60,7 +60,9 @@ jobs:
       - name: Canonical spec-test-sync run and receipt against real Vitest XML
         env:
           CAT_SYNC_VITEST_ENTRY: ${{ github.workspace }}/.cat-vitest-smoke/node_modules/vitest/vitest.mjs
-        run: python -m unittest discover -s tests -p test_spec_test_sync_integration.py -k test_confirmed_process -v
+        run: |
+          python -m unittest discover -s tests -p test_spec_test_sync_integration.py -k test_confirmed_process -v
+          python -m unittest discover -s tests -p test_vitest_oracle_isolation.py -v
       - name: Verify generated tests accept conforming implementation
         working-directory: .cat-vitest-smoke
         run: |
