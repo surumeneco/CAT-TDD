@@ -4487,9 +4487,10 @@ def _vector_observation_context(model, trigger, fields):
                         and isinstance(binding['source'],str) and binding['source'].strip(),
                         'observation witness source scope mismatch '+name)
                 inventory.add(name)
-        elif token==copy_relation.TOKEN:
-            require(scope.startswith(copy_relation.PREFIX),'invalid structural copy scope')
-            spec=json.loads(scope[len(copy_relation.PREFIX):],object_pairs_hook=relation._unique_object)
+        elif token in (copy_relation.TOKEN,collection_relation.TOKEN):
+            prefix=copy_relation.PREFIX if token==copy_relation.TOKEN else collection_relation.PREFIX
+            require(scope.startswith(prefix),'invalid structural relation scope')
+            spec=json.loads(scope[len(prefix):],object_pairs_hook=relation._unique_object)
             if spec.get('trigger')!=trigger:continue
             names={n for n in used_refs(parse_expr_text(spec['relation']),defs) if fields.get(n,{}).get('role')=='observation'}
             if names:
