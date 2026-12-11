@@ -326,7 +326,7 @@ def _contains(expr, target, fields, symbolic, inspect, guard=None):
     return symbolic(expr, target, fields, guard or {'literal': True}) is True
 
 
-def _fresh(fields, domain):
+def _fresh(fields, domain, proof_locals=()):
     i = len(fields)
     ref = 'input.__cat_rule_proof_' + str(i)
     while ref in fields:
@@ -335,12 +335,28 @@ def _fresh(fields, domain):
     # Pure proof coordinate, never a Source or Model PI field. Required
     # record projections use the established required-input proof fragment.
     fields[ref] = {'id': ref, 'role': 'input', 'presence': 'required', 'domain': domain}
+    if proof_locals:
+        # Proof-only lifetime, never a Source field or a shared invariant.
+        fields[ref]['proof_locals'] = frozenset(proof_locals)
     return ref
 
 
-def _local_read(expr):
-    return (expr.get('ref', '').startswith('local.')
-            or any(_local_read(arg) for arg in expr.get('args', [])))
+def _local_read(expr, fields, bound=frozenset()):
+    """Free iteration dependencies, including normalized call results."""
+    if set(expr) == {'ref'}:
+        ref = expr['ref']
+        dependencies = set(fields.get(ref, {}).get('proof_locals', ()))
+        if ref.startswith('local.'):
+            dependencies.add(ref)
+        return bool(dependencies - bound)
+    op, args = expr.get('op'), expr.get('args', [])
+    if op in BINDERS:
+        # The source and the sum identity are outside the new local scope.
+        local = 'local.' + args[1]['literal']
+        split = 3 if op == 'sum-indices' else 2
+        return (any(_local_read(arg, fields, bound) for arg in args[:split])
+                or any(_local_read(arg, fields, bound | {local}) for arg in args[split:]))
+    return any(_local_read(arg, fields, bound) for arg in args)
 
 
 def _exact_literal(value):
@@ -349,24 +365,25 @@ def _exact_literal(value):
 
 
 def _normalize(expr, fields, refs, definitions, verify, symbolic, inspect, calls,
-               local_fields=None, premise=None, direct_body=False,
-               lexical_facts=None, invariant_lexical=None):
+               local_fields=None, premise=None,
+               lexical_facts=None, invariant_premise=None):
     """Normalize proof-only coordinates; preserve the original Source AST.
 
-    Invariant calls share a coordinate. A direct binder-body invocation is
-    instead proved pointwise under its own index premises; its result
-    coordinate is private to that body occurrence and is never shared with
-    a different expression or used as a witness of its value.
+    Invariant calls share a coordinate only after proving arguments and
+    preconditions independently of iteration. A pointwise call, including
+    nested calls, uses its actual lexical premises and a private occurrence
+    coordinate. Its Domain is a universal overapproximation of each result,
+    not a shared value or a witness across different iterations.
     """
     local_fields = local_fields or {}
     premise = premise or {'literal': True}
     lexical_facts = {} if lexical_facts is None else lexical_facts
-    invariant_lexical = invariant_lexical or {'literal': True}
+    invariant_premise = invariant_premise or {'literal': True}
 
-    def normalize(node, scope=refs, locals_=local_fields, guard=premise, body=False,
-                  invariant=invariant_lexical):
+    def normalize(node, scope=refs, locals_=local_fields, guard=premise,
+                  invariant=invariant_premise):
         return _normalize(node, fields, scope, definitions, verify, symbolic, inspect,
-                          calls, locals_, guard, body, lexical_facts, invariant)
+                          calls, locals_, guard, lexical_facts, invariant)
 
     if set(expr) == {'literal'}:
         require(_exact_literal(expr['literal']), 'typed DomainRule literal outside exact fragment')
@@ -387,29 +404,21 @@ def _normalize(expr, fields, refs, definitions, verify, symbolic, inspect, calls
         definition = definitions[name]
         require(len(args) == len(definition['params']), 'typed DomainRule arity mismatch: ' + name)
         values = [normalize(arg) for arg in args]
-        if direct_body:
-            # Only a whole binder body is abstracted here. The enclosing
-            # proof checks every selected element / summand / predicate
-            # against its Domain, never compares values across iterations.
-            for value, target in zip(values, definition['param_domains']):
-                require(_contains(value, target, {**fields, **local_fields}, symbolic, inspect, premise),
-                        'typed DomainRule scoped argument Domain inclusion unproved: ' + name)
-            if 'precondition' in definition:
-                required = _instantiate(definition['precondition'], definition['params'], values)
-                require(_entails(required, {**fields, **local_fields}, premise),
-                        'typed DomainRule scoped precondition unproved: ' + name)
-            return {'ref': _fresh(fields, definition['result_domain'])}
-        # Invariant calls below a binder must not use its pointwise facts
-        # when represented by a shared invariant proof coordinate.
-        call_premise = invariant_lexical if local_fields else premise
-        for value, target in zip(values, definition['param_domains']):
-            require(not _local_read(value), 'typed DomainRule local-dependent invocation unproved: ' + name)
-            require(_contains(value, target, fields, symbolic, inspect, call_premise),
-                    'typed DomainRule argument Domain inclusion unproved: ' + name)
-        if 'precondition' in definition:
-            required = _instantiate(definition['precondition'], definition['params'], values)
-            require(_entails(required, fields, call_premise),
-                    'typed DomainRule precondition unproved: ' + name)
+        required = (_instantiate(definition['precondition'], definition['params'], values)
+                    if 'precondition' in definition else {'literal': True})
+        def invocation_proved(scope, guard):
+            return (all(_contains(value, target, scope, symbolic, inspect, guard)
+                        for value, target in zip(values, definition['param_domains']))
+                    and _entails(required, scope, guard))
+        # A shared coordinate is licensed only by iteration-independent
+        # arguments and premises. A normalized pointwise result retains its
+        # free local dependencies, including when used by a further call.
+        independent = not any(_local_read(value, fields) for value in values)
+        call_premise = invariant_premise if local_fields else premise
+        if not (independent and invocation_proved(fields, call_premise)):
+            require(local_fields and invocation_proved({**fields, **local_fields}, premise),
+                    'typed DomainRule scoped argument Domain or precondition unproved: ' + name)
+            return {'ref': _fresh(fields, definition['result_domain'], local_fields)}
         key = (name, types._signature(values))
         if key not in calls:
             calls[key] = _fresh(fields, definition['result_domain'])
@@ -438,12 +447,9 @@ def _normalize(expr, fields, refs, definitions, verify, symbolic, inspect, calls
         bound = {'id': local, 'role': 'state', 'presence': 'required',
                  'domain': {'type': 'integer', 'min': 0}}
         locals_ = {**local_fields, local: bound}
-        # An invariant call can use lexical facts established before entry
-        # into the outermost binder, never its own iteration/selection facts.
-        invariant = invariant_lexical
-        if not local_fields:
-            facts = [a for a in _conjuncts(premise) if _lexical_precondition(a, fields)]
-            invariant = {'op': 'and', 'args': facts} if len(facts) > 1 else facts[0] if facts else {'literal': True}
+        # An invariant call uses only premises already established before
+        # the outermost binder; iteration/selection premises stay local.
+        invariant = invariant_premise if local_fields else premise
         size = {'op': 'length', 'args': [result[0]]}
         active = {'op': 'and', 'args': [premise,
                   {'op': 'gt', 'args': [size, {'literal': 0}]},
@@ -461,7 +467,7 @@ def _normalize(expr, fields, refs, definitions, verify, symbolic, inspect, calls
                               symbolic, inspect, active),
                     'typed DomainRule binder selection predicate totality unproved')
             active = {'op': 'and', 'args': [active, predicate]}
-        result.append(normalize(tail[-1], scoped, locals_, active, body=True, invariant=invariant))
+        result.append(normalize(tail[-1], scoped, locals_, active, invariant=invariant))
         return {'op': op, 'args': result}
     if op == 'member':
         # Only the existing input-only dot projection, on the declared
