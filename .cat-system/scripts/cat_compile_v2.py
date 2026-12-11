@@ -1409,7 +1409,7 @@ def _linear_order_values(fields,names,predicates,presence,definitions):
 def _copy_semantic_value(value):
     # Python deepcopy otherwise creates a new object() for a nested
     # Presence sentinel, losing its identity in record/sequence values.
-    return deepcopy(value,{id(typed.MISSING):typed.MISSING,id(typed.UNDEFINED):typed.UNDEFINED})
+    return typed.copy_value(value)
 
 
 def eval_expr(expr, env, definitions, params=None):
@@ -4754,6 +4754,11 @@ def _ordered_effect_witness_values(model, trigger, fields, guard_names, observed
                 or presence.get(name, 'required') != 'required'
                 or (name in observed and name not in refs)):
             continue
+        if name in typed_refs and shape.get('type') in ('json','instant'):
+            from catlib import logical_guard
+            palette=logical_guard.candidates(domain,[],definitions)
+            if palette:values[name]=[palette[0]]
+            continue
         if shape.get('type')=='bytes':
             if name not in partition_refs:continue
             from catlib import logical_guard
@@ -4863,7 +4868,7 @@ def selection_vectors(model, strategy='rule-witness/v1'):
         for field_id in variable_ids:
             if logical_mode and field_id in guard_names:
                 require(presence.get(field_id,'required')=='required','logical Guard witness requires readable field')
-                values=logical_guard.candidates(fields[field_id]['domain'],predicates)
+                values=logical_guard.candidates(fields[field_id]['domain'],predicates,defs)
                 require(values,'logical Guard witness domain is empty: '+field_id)
                 domains.append(values);continue
             if projected:
@@ -4922,7 +4927,7 @@ def selection_vectors(model, strategy='rule-witness/v1'):
             if values is None and field_id in ordered_values:
                 values=ordered_values[field_id]
             if values is None and logical_mode and presence.get(field_id,'required')=='required':
-                values=logical_guard.candidates(field['domain'],predicates)
+                values=logical_guard.candidates(field['domain'],predicates,defs)
             require(values is not None,
                     'rule-witness/v1 cannot enumerate or soundly partition domain/Presence of '+field_id)
             require(values,'test-selection domain is empty: '+field_id)

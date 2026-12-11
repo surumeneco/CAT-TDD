@@ -1,0 +1,104 @@
+"""J12: reusable, typed semantic predicates preserve the original carriers."""
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from fractions import Fraction
+from test_cat_compile_readable import write_v2, fm
+import cat_compile_v2 as c
+import cat_model_conformance as independent
+import cat_flow
+from catlib import typed_domain_rule as dr, independent_effect_proof as proof
+from catlib import semantic_types as types, semantic_json_instant as codec
+
+
+def definition(name, params, domains, expression, result='boolean'):
+    return {'id':name,'params':params,'param_domains':[types.parse(d) for d in domains],
+            'body':c.parse_expr_text(expression,params),'result_domain':types.parse(result)}
+
+
+class TypedSemanticRule(unittest.TestCase):
+    def test_admitted_proofs_and_exact_evaluation(self):
+        definitions={
+            'Blank':definition('Blank',['s'],['string'],'utf16_all_in(s,[9,32])'),
+            'Before':definition('Before',['a','b'],['instant','instant'],'a < b'),
+            'Raw':definition('Raw',['x'],['json'],'json_kind_is(x,"object")'),
+            'Mode':definition('Mode',['x'],['record<value[optional]:json>'],'json_member_equals(x,"value","inherit")')}
+        for symbolic in (c._typed_rule_symbolic,proof._typed_rule_symbolic):
+            self.assertEqual(dr.verify_definitions(definitions,symbolic,c.inspect_expr),set(definitions))
+        a=codec.InstantValue(Fraction(0));b=codec.InstantValue(Fraction(1,10**12))
+        checks=[('Blank',[" \t"],True),('Blank',['\u0085'],False),('Before',[a,b],True),
+                ('Before',[a,a],False),('Raw',[{}],True),('Raw',[[]],False),
+                ('Mode',[{}],False),('Mode',[{'value':None}],False),('Mode',[{'value':'inherit'}],True)]
+        for name,args,want in checks:
+            self.assertIs(dr.evaluate(name,args,definitions,c.eval_expr),want)
+        for name,args in [('Before',['2026-01-01',a]),('Mode',[{'value':types.UNDEFINED}]),('Raw',[types.UNDEFINED])]:
+            with self.assertRaises(dr.RuleError):dr.evaluate(name,args,definitions,c.eval_expr)
+        for bad in (definition('Bad',['x'],['json'],'x == "inherit"'),
+                    definition('Bad',['x'],['record<value[optional]:json>'],'json_member_equals(x,"missing","inherit")'),
+                    definition('Bad',['x'],['instant'],'x < 0'),
+                    definition('Bad',['x'],['record<value[optional]:json>'],'record_get(x,"value")','json')):
+            for symbolic in (c._typed_rule_symbolic,proof._typed_rule_symbolic):
+                with self.assertRaises((dr.RuleError,c.Blocked)):dr.verify_definitions({'Bad':bad},symbolic,c.inspect_expr)
+
+    def source(self, root, domain, signature, expression, call):
+        p,pi,tce=write_v2(root,False)
+        pi.write_text(pi.read_text(encoding='utf-8').replace('input.enabled | receive | boolean','input.value | receive | '+domain),encoding='utf-8')
+        tce.write_text(tce.read_text(encoding='utf-8').split('| demo.accept |')[0]
+                       .replace('  - demo.process.pi\n','  - demo.process.pi\n  - demo.domain\n')+
+                       f'| demo.accept | submit | `{call}` | 1 | `output.accepted = true` |\n'
+                       f'| demo.reject | submit | `not ({call})` | 1 | `output.accepted = false` |\n',encoding='utf-8')
+        rule=root/'DomainRule.md'
+        rule.write_text(fm('domain-rule','demo.domain',[],language='en')+
+                       '\n# Domain Rule: demo\n## Definitions\n| ID | Parameters | Expression | Result Domain |\n'
+                       '| --- | --- | --- | --- |\n'+f'| Predicate | {signature} | `{expression}` | boolean |\n',encoding='utf-8')
+        for f in (p,pi,tce,rule):
+            f.write_text(f.read_text(encoding='utf-8').replace('status: draft','status: confirmed')
+                         .replace("decision_ref: ''","decision_ref: 'https://example.org/decision'"),encoding='utf-8')
+        return p,pi,tce,rule
+
+    def test_source_model_vector_semantics(self):
+        for domain,expression in [('string','x == "inherit"'),('json','json_member_equals(x,"mode","inherit")'),
+                                  ('record<value[optional]:json>','json_member_equals(x,"value","inherit")')]:
+            with self.subTest(domain=domain),tempfile.TemporaryDirectory() as td:
+                root=Path(td);p,pi,tce,rule=self.source(root,domain,'x: '+domain,expression,'Predicate(input.value)')
+                model=c.load(p,pi,tce,rule)
+                self.assertEqual(model['coverage_claim'],'closed')
+                self.assertEqual(len(c.selection_vectors(model)['cases']),2)
+                work={'id':'demo.work','scope':{'process_ids':['demo.process']},
+                      'compilation':{'process':p.name,'pi':pi.name,'tce':tce.name,'domain_rule':rule.name,
+                                     'allow_partial':False,'allow_draft':False}}
+                wp=root/'Work.json';wp.write_text(json.dumps(work),encoding='utf-8')
+                self.assertEqual(cat_flow.conformance_work(wp,work,'process-closure')['status'],'passed')
+                for name,body in [('Model.json',json.dumps(model)),('Model.md',c.render_model_markdown(model))]:
+                    dest=root/name;dest.write_text(body,encoding='utf-8')
+                    self.assertEqual(independent.validate(p,pi,tce,dest,rule)['status'],'passed')
+
+    def test_instant_guard_and_exact_identity_effects(self):
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td);p,pi,tce,rule=self.source(root,'instant','a: instant, b: instant','a < b','Predicate(input.value,input.other)')
+            pi.write_text(pi.read_text(encoding='utf-8').replace('| input.value | receive | instant | required |',
+                          '| input.value | receive | instant | required |\n| input.other | receive | instant | required |'),encoding='utf-8')
+            model=c.load(p,pi,tce,rule)
+            self.assertEqual(len(c.selection_vectors(model)['cases']),2)
+            out=root/'Model.json';out.write_text(json.dumps(model),encoding='utf-8')
+            self.assertEqual(independent.validate(p,pi,tce,out,rule)['status'],'passed')
+        for domain in ('json','instant','record<value[optional]:json>'):
+            with self.subTest(domain=domain),tempfile.TemporaryDirectory() as td:
+                root=Path(td);p,pi,tce,rule=self.source(root,domain,'x: '+domain,'x','Predicate(input.value)')
+                pi.write_text(pi.read_text(encoding='utf-8').replace('output.accepted | send | boolean','output.accepted | send | '+domain),encoding='utf-8')
+                rule.write_text(rule.read_text(encoding='utf-8').replace('| `x` | boolean |','| `x` | '+domain+' |'),encoding='utf-8')
+                prefix=tce.read_text(encoding='utf-8').split('| demo.accept |')[0]
+                tce.write_text(prefix+'| demo.accept | submit | `true` | 1 | `output.accepted = Predicate(input.value)` |\n',encoding='utf-8')
+                model=c.load(p,pi,tce,rule);self.assertFalse(model['unverified_effect_ids'])
+                vectors=c.selection_vectors(model);self.assertEqual(len(vectors['cases']),1)
+                case=c.expand_cases(model,vectors)[0]
+                self.assertEqual(case['input']['input.value'],case['allowed'][0]['output']['output.accepted'])
+                out=root/'Model.json';out.write_text(json.dumps(model),encoding='utf-8')
+                self.assertEqual(independent.validate(p,pi,tce,out,rule)['status'],'passed')
+
+    def test_deep_json_parameter(self):
+        data={}
+        for _ in range(1500):data=[data]
+        definitions={'Array':definition('Array',['x'],['json'],'json_kind_is(x,"array")')}
+        self.assertTrue(c.eval_expr(c.parse_expr_text('Array(input.value)'),{'input.value':data},definitions))

@@ -44,8 +44,22 @@ def _json_member_examples(predicates):
     return [None,False,True,number,string,[],{},*sorted(numbers),*sorted(strings)]
 
 
-def candidates(domain, clauses):
+def candidates(domain, clauses, definitions=None):
     """Finite search palette only: every value is checked against its Domain."""
+    # Inspect each reachable definition once for concrete search candidates.
+    # This does not inline a definition in the logical proof or assume that
+    # different calls have related truth values.
+    clauses=list(clauses)
+    definitions=definitions or {}
+    seen=set()
+    for clause in clauses:
+        for node in nodes(clause):
+            name=node.get('name') if node.get('op')=='call' else None
+            if name in definitions and name not in seen:
+                seen.add(name)
+                definition=definitions[name]
+                clauses.append(definition['body'])
+                if 'precondition' in definition:clauses.append(definition['precondition'])
     constants = [n['literal'] for c in clauses for n in nodes(c)
                  if 'literal' in n and type(n['literal']) is int]
     from catlib import semantic_radix as radix
@@ -53,6 +67,8 @@ def candidates(domain, clauses):
     unit_sets=[]
     for clause in clauses:
         for n in nodes(clause):
+            if n.get('op') in ('eq','ne') and len(n.get('args',[]))==2:
+                lexical.extend(a['literal'] for a in n['args'] if type(a.get('literal')) is str)
             if n.get('op')=='utf16-all-in' and len(n.get('args',[]))==2 and types.utf16_alphabet(n['args'][1].get('literal')):
                 unit_sets.append(n['args'][1]['literal'])
             if n.get('op')=='radix-match':
@@ -371,7 +387,7 @@ def prove(fields, constraints, rules, definitions, total, evaluate, blocked):
         if selected is None:return None
         atoms=selected
         names = sorted(fields)
-        dimensions = [candidates(fields[n]['domain'], clauses) for n in names]
+        dimensions = [candidates(fields[n]['domain'], clauses, definitions) for n in names]
         if not all(dimensions): return None
         visited = set()
         gaps, overlaps = [], []

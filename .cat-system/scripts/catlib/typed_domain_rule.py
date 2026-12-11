@@ -5,15 +5,15 @@ This module shares lexical scope, signature and invocation semantics, not a
 positive proof receipt. Definitions are not expanded into other proof bodies.
 """
 from contextvars import ContextVar
-from copy import deepcopy
 from catlib import semantic_types as types, semantic_subtyping as subtyping
 
-SCALARS = frozenset(('integer', 'rational', 'boolean', 'bytes'))
+SCALARS = frozenset(('integer', 'rational', 'boolean', 'bytes', 'string', 'json', 'instant'))
 OPS = frozenset(('add', 'sub', 'mul', 'rational', 'div', 'abs', 'floor', 'mod',
                  'eq', 'ne', 'lt', 'le', 'gt', 'ge', 'and', 'or', 'not',
                  'record-get', 'record-value', 'sequence-at', 'length',
                  'sequence-slice', 'sequence-concat', 'partition-offsets','sequence-flatten',
-                 'bytes-octets','octets-bytes','bytes-equal'))
+                 'bytes-octets','octets-bytes','bytes-equal', 'utf16-all-in', 'utf16-length',
+                 'json-kind-is','json-has-member','json-member-kind-is','json-member-equals'))
 BINDERS = frozenset(('sum-indices', 'all-indices', 'any-indices', 'min-indices',
                      'max-indices', 'filter-map-indices'))
 
@@ -50,14 +50,15 @@ def supported(domain):
     if kind == 'record':
         return (domain.get('resolved') is True and 'name' not in domain
                 and isinstance(domain.get('fields'), list)
-                and all(member.get('presence') == 'required' and supported(member.get('domain'))
+                and all(supported(member.get('domain')) and (member.get('presence') == 'required'
+                        or member.get('presence') == 'optional' and member['domain'].get('type') == 'json')
                         for member in domain['fields']))
     return False
 
 
 def admitted_domain(domain):
     types.validate(domain)
-    require(supported(domain), 'typed DomainRule requires exact scalar or required structural Domain')
+    require(supported(domain), 'typed DomainRule requires a supported exact scalar or structural Domain')
     return domain
 
 
@@ -226,7 +227,7 @@ def _local_read(expr):
 
 
 def _exact_literal(value):
-    return (type(value) in (bool, int)
+    return (type(value) in (bool, int, str, type(None))
             or type(value) is list and all(_exact_literal(x) for x in value))
 
 
@@ -435,11 +436,14 @@ def evaluate(name, args, definitions, evaluator):
         state = ({}, set())
         token = _evaluation.set(state)
     cache, active = state
-    key = (id(definitions), name, types._signature(args))
+    # The JSON Domain has no prescribed nesting limit. The legacy recursive
+    # value signature is not an admissible requirement on these parameters.
+    cacheable = not any(types._has_domain(d, {'json'}) for d in definition['param_domains'])
+    key = (id(definitions), name, types._signature(args)) if cacheable else None
     marker = (id(definitions), name)
     try:
         require(marker not in active, 'recursive typed DomainRule evaluation: ' + name)
-        if key not in cache:
+        if not cacheable or key not in cache:
             active.add(marker)
             try:
                 params = dict(zip(definition['params'], args))
@@ -448,10 +452,10 @@ def evaluate(name, args, definitions, evaluator):
                             'typed DomainRule concrete precondition false: ' + name)
                 value = evaluator(definition['body'], {}, definitions, params)
                 require(types.contains(result_domain, value), 'typed DomainRule concrete result Domain mismatch: ' + name)
-                cache[key] = value
+                if cacheable:cache[key] = value
             finally:
                 active.remove(marker)
-        return deepcopy(cache[key])
+        return types.copy_value(cache[key] if cacheable else value)
     finally:
         if token is not None:
             _evaluation.reset(token)

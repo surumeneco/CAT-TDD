@@ -211,6 +211,32 @@ def validate(d):
     else:raise DomainError('unsupported type '+repr(t))
     return d
 
+def copy_value(value):
+    """Copy structured carrier values without imposing Python's recursion depth.
+
+    Retain exact numeric types, Presence sentinels and shared substructures.
+    Domain validation, not the copy operation, decides whether a cycle is legal.
+    """
+    from copy import deepcopy
+    memo={id(MISSING):MISSING,id(UNDEFINED):UNDEFINED}
+    pending=[]
+    def clone(v):
+        if id(v) in memo:return memo[id(v)]
+        if type(v) not in (dict,list):return deepcopy(v,memo)
+        result={} if type(v) is dict else []
+        memo[id(v)]=result
+        pending.append((v,result))
+        return result
+    result=clone(value)
+    while pending:
+        source,target=pending.pop()
+        if type(source) is dict:
+            for key,item in source.items():target[key]=clone(item)
+        else:
+            target.extend(clone(item) for item in source)
+    return result
+
+
 def _signature(value):
     if isinstance(value,list):return ('list',tuple(_signature(x) for x in value))
     if isinstance(value,dict):return ('record',tuple(sorted((k,_signature(v)) for k,v in value.items())))
