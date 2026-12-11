@@ -738,10 +738,10 @@ def _bind_member_refs(expr,fields):
 
 
 def _member_parents(expr):
-    if expr.get('op')=='result-where' and len(expr.get('args',[]))==4:
-        _,name,predicate,witness=expr['args']
+    if expr.get('op')=='result-where' and len(expr.get('args',[])) in (3,4):
+        _,name,predicate,*witness=expr['args']
         if set(name)=={'literal'} and type(name['literal']) is str:
-            return (_member_parents(predicate)-{'local.'+name['literal']})|_member_parents(witness)
+            return (_member_parents(predicate)-{'local.'+name['literal']}) | set().union(*(_member_parents(w) for w in witness))
     if expr.get('op')=='member':return {expr['args'][0]['ref']}
     if expr.get('op')=='record-get' and len(expr.get('args',[]))==2 and set(expr['args'][0])=={'ref'}:
         return {expr['args'][0]['ref']}
@@ -891,7 +891,7 @@ def _filter_map_contains(expr,target,fields,guard):
     except (Blocked,typed.DomainError,KeyError,TypeError,ValueError):return False
 
 
-def _result_relation_scope(expr,fields,definitions,rule_symbolic=None):
+def _result_relation_scope(expr,fields,definitions,rule_symbolic=None,*,guard=None):
     """Typed candidate carrier, distinct from the receiving output Domain."""
     require(set(expr)=={'op','args'} and expr['op']=='result-where'
             and len(expr['args']) in (3,4),'result_where requires carrier, local name, predicate and optional witness')
@@ -908,9 +908,10 @@ def _result_relation_scope(expr,fields,definitions,rule_symbolic=None):
     require(not _unresolved_domain(domain),'unresolved result_where carrier Domain')
     record_relation=len(expr['args'])==4 and domain.get('type')=='record'
     finite_relation=len(expr['args'])==3
-    forbidden={'result-where','sum-indices','min-indices','max-indices'}
-    if not finite_relation:forbidden.add('call')
-    if not record_relation:forbidden.update(('all-indices','any-indices','filter-map-indices'))
+    forbidden={'result-where'}
+    if not finite_relation:
+        forbidden.update(('call','sum-indices','min-indices','max-indices'))
+        if not record_relation:forbidden.update(('all-indices','any-indices','filter-map-indices'))
     def check_names(node):
         if node.get('op')=='call':
             require(node.get('name') in definitions,'unknown DomainRule '+str(node.get('name')))
@@ -922,21 +923,13 @@ def _result_relation_scope(expr,fields,definitions,rule_symbolic=None):
     require(safe(predicate),'unsupported nested binder or call in result_where')
     # The synthetic record is a lexical result coordinate, not a PI field.
     # Use the same required-record projection checks as for a readable PI.
-    scoped={**fields,key:{'id':key,'role':'input' if record_relation else 'state','domain':domain,'presence':'required'}}
+    scoped={**fields,key:{'id':key,'role':'input','domain':domain,'presence':'required'}}
     if typed_domain_rule.has_call(predicate,definitions):
-        # Only the existing pure, typed predicate fragment is admitted.
-        # Symbolic result coordinates establish totality, never allowed values;
-        # the finite relation proof evaluates the original definition for every candidate.
-        proof_fields=dict(fields)
-        coordinate=typed_domain_rule._fresh(proof_fields,domain)
-        def replace_local(node):
-            if node=={'ref':key}:return {'ref':coordinate}
-            if 'args' in node:return {**node,'args':[replace_local(a) for a in node['args']]}
-            return node
-        # The finite fragment has no nested binders; renaming this one local
-        # into a fresh proof coordinate cannot capture any other binding.
-        try:proved=typed_domain_rule.prove_predicate(replace_local(predicate),proof_fields,definitions,
-                    rule_symbolic or _typed_rule_symbolic,inspect_expr)
+        # Prove the actual predicate under the active Guard and lexical
+        # candidate Domain. Enumerate/evaluate its original AST below.
+        try:proved=typed_domain_rule.prove_predicate(predicate,fields,definitions,
+                    rule_symbolic or _typed_rule_symbolic,inspect_expr,
+                    guard=guard,result_binding=(key,domain))
         except (ValueError,typed.DomainError,KeyError,TypeError) as exc:raise Blocked(str(exc)) from exc
         require(proved,'result_where typed DomainRule predicate totality or Boolean Domain unproved')
     else:require(inspect_expr(predicate,scoped,definitions)=='boolean','result_where predicate must be boolean')
@@ -1128,7 +1121,7 @@ def _finite_result_relation_check(rule,write,fields,definitions,limit):
             carrier,_,_,_=_constructive_relation(write['expr'],fields,definitions,rule['when'])
             require(semantic_subtyping.subset(carrier,fields[write['target']]['domain']) is True,'constructive result carrier is outside output Domain')
             return {'result':'proved','proof_method':'constructive-'+carrier['type']+'-result-relation/v1'}
-        carrier,_,_=_result_relation_scope(write['expr'],fields,definitions)
+        carrier,_,_=_result_relation_scope(write['expr'],fields,definitions,guard=rule['when'])
         candidates=typed.finite_values(carrier,limit)
         require(bool(candidates),'result_where carrier not finite within proof capacity')
         refs=sorted(used_refs(rule['when'],definitions)|used_refs(write['expr'],definitions))
@@ -3728,14 +3721,14 @@ def load(process_path,pi_path,tce_path,domain_path=None,allow_draft=False,common
             check_keys(r,['id','trigger','when','allowed'],where='TCE behavior')
             (semantic_ident(r['id'],'TCE behavior id') if contract=='markdown-v2' else ident(r['id'],'TCE rule id'))
             require(r['trigger'] in {t['id'] for t in p['triggers']},'undeclared trigger '+str(r['trigger']))
-            if contract=='markdown-v2':_bind_member_refs(r['when'],fields)
+            scoped=_proof_input_environment(fields,r['trigger'],pi_operations,operation_presence)
+            if contract=='markdown-v2':_bind_member_refs(r['when'],scoped)
             else:require(not _member_parents(r['when']),'record projection requires markdown-v2 Source')
             if typed_domain_rule.has_call(r['when'],definitions):
-                scoped=_proof_input_environment(fields,r['trigger'],pi_operations,operation_presence)
                 try:proved=typed_domain_rule.prove_predicate(r['when'],scoped,definitions,_typed_rule_symbolic,inspect_expr)
                 except (ValueError,typed.DomainError,KeyError,TypeError):proved=False
                 require(proved,'typed DomainRule Guard totality or Boolean Domain unproved')
-            else:require(inspect_expr(r['when'],fields,definitions)=='boolean','TCE condition must be boolean')
+            else:require(inspect_expr(r['when'],scoped,definitions)=='boolean','TCE condition must be boolean')
             require(not any(fields[x]['role'] in ('output','action') for x in used_refs(r['when'],definitions)),'Condition reads non-observable output/action')
             require(isinstance(r['allowed'],list) and r['allowed'],'allowed results must be nonempty')
             outcomes=[]
@@ -3745,14 +3738,14 @@ def load(process_path,pi_path,tce_path,domain_path=None,allow_draft=False,common
                 for e in outcome['write']:
                     check_keys(e,['target','expr'],where='Effect')
                     require(e['target'] in fields and fields[e['target']]['role'] in ('state','output','action'),'Effect target not declared/actuable '+str(e['target']))
-                    if contract=='markdown-v2':_bind_member_refs(e['expr'],fields)
+                    if contract=='markdown-v2':_bind_member_refs(e['expr'],scoped)
                     else:require(not _member_parents(e['expr']),'record projection requires markdown-v2 Source')
                     if e['expr'].get('op')=='result-where':
                         require(contract=='markdown-v2' and fields[e['target']]['role'] in ('output','action'),
                                 'result_where requires a markdown-v2 output or action Effect')
                         require(sum(w['expr'].get('op')=='result-where' for w in outcome['write'])==1,
                                 'only one result relation per Outcome is supported')
-                        _result_relation_scope(e['expr'],fields,definitions)
+                        _result_relation_scope(e['expr'],scoped,definitions,guard=r['when'])
                         targets.append(e['target']);continue
                     if typed_domain_rule.has_call(e['expr'],definitions):
                         # Type/totality/inclusion of the entire composed Effect
@@ -3760,7 +3753,7 @@ def load(process_path,pi_path,tce_path,domain_path=None,allow_draft=False,common
                         # on its actual Operation/Guard; unproved remains Draft.
                         # Never treat its declared target as the inferred type.
                         targets.append(e['target']);continue
-                    produced=inspect_expr(e['expr'],fields,definitions)
+                    produced=inspect_expr(e['expr'],scoped,definitions)
                     expected=fields[e['target']]['domain']['type']
                     # Direct references preserve their full declared Domain, not only
                     # the top-level type. Python == would equate enum true with 1.
