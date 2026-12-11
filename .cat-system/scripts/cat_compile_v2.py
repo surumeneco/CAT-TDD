@@ -3784,8 +3784,16 @@ def load(process_path,pi_path,tce_path,domain_path=None,allow_draft=False,common
                         require(semantic_subtyping.subset(collection_relation.operator_domain(expression,fields),target_domain) is True,
                                 f'Effect {e["target"]}: collection Domain mismatch')
                     elif expression.get('op')=='record-get':
-                        require(semantic_subtyping.subset(_record_get_domain(expression,fields),target_domain) is True,
-                                f'Effect {e["target"]}: projected member Domain mismatch')
+                        included=semantic_subtyping.subset(_record_get_domain(expression,fields),target_domain) is True
+                        if not included:
+                            # A broad projection type may narrow under this Rule's
+                            # actual Guard and Operation. Use the same totality and
+                            # inclusion proof as the subsequent Effect checks.
+                            candidate={**r,'source_artifact':tce_fm['id'],'allowed':[{'write':[e]}]}
+                            proof=_effect_totality_checks([candidate],fields,definitions,
+                                pi_operations=pi_operations,operation_presence=operation_presence)
+                            included=next(iter(proof.values()))['result']=='proved'
+                        require(included,f'Effect {e["target"]}: projected member Domain mismatch')
                     elif expression.get('op')=='sequence-at':
                         require(semantic_subtyping.subset(_sequence_at_element_domain(expression,fields),target_domain) is True,
                                 f'Effect {e["target"]}: sequence element Domain mismatch')
@@ -3822,6 +3830,9 @@ def load(process_path,pi_path,tce_path,domain_path=None,allow_draft=False,common
                         expr=e['expr']
                         if 'literal' in expr:
                             require(in_domain(fields[e['target']]['domain'],expr['literal']),'enum literal not in Effect target domain')
+                        elif expr.get('op')=='record-get':
+                            # The full projection inclusion was checked above.
+                            pass
                         elif expr.get('op')=='sequence-at':
                             require(semantic_subtyping.subset(_sequence_at_element_domain(expr,fields),fields[e['target']]['domain']) is True,
                                     'sequence element enum not subset of effect enum')
