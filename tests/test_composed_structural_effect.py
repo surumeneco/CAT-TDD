@@ -115,6 +115,26 @@ class ComposedStructuralEffect(unittest.TestCase):
             wp=root/'Work.json';wp.write_text(json.dumps(work),encoding='utf-8')
             self.assertEqual(cat_flow.conformance_work(wp,work,'process-closure')['status'],'passed')
 
+    def test_guarded_heterogeneous_member_through_source_admission(self):
+        from test_tagged_record_projection import TaggedProjection
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td)
+            fixture=TaggedProjection()
+            fixture.DOMAIN='union<record<kind:enum{ok},id:string>,record<kind:enum{failed},id:integer>>'
+            p,pi,tce=fixture.fixture(root)
+            m=c.load(p,pi,tce,allow_partial=True)
+            self.assertEqual(m['status'],'confirmed',m['effect_checks'])
+            for name,body in [('Model.json',json.dumps(m)),('Model.md',c.render_model_markdown(m))]:
+                dest=root/name;dest.write_text(body,encoding='utf-8')
+                self.assertEqual(validate(p,pi,tce,dest)['status'],'passed')
+            work={'id':'demo.work','scope':{'process_ids':['demo.process']},
+                  'compilation':{'process':p.name,'pi':pi.name,'tce':tce.name,'allow_partial':False,'allow_draft':False}}
+            wp=root/'Work.json';wp.write_text(json.dumps(work),encoding='utf-8')
+            self.assertEqual(cat_flow.conformance_work(wp,work,'process-closure')['status'],'passed')
+            # The opposite discriminator selects the integer arm, not string.
+            tce.write_text(tce.read_text(encoding='utf-8').replace('== "ok"','== "failed"'),encoding='utf-8')
+            with self.assertRaises(c.Blocked): c.load(p,pi,tce,allow_partial=True)
+
     def test_forged_nested_append_is_rejected_independently(self):
         with tempfile.TemporaryDirectory() as td:
             root=Path(td)
