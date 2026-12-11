@@ -478,7 +478,7 @@ def _json_atom_profiles(atoms, fields):
     return profiles
 
 
-def _definition_partition(clauses, constraint_count, definitions):
+def _definition_partition(clauses, constraint_count, definitions, *, fields=None, total=None):
     """Exact structural identity of pure calls and their expanded expressions.
 
     The caller must already have independently proved every complete clause
@@ -539,6 +539,23 @@ def _definition_partition(clauses, constraint_count, definitions):
         if i not in atoms:atoms[i]=len(atoms)
         return ('atom',atoms[i])
     forms=[formula(r) for r in roots]
+    # Apply existing Source-coordinate profiles to the same truth assignment
+    # as exact expansion. A raw predicate may expand to a compound formula,
+    # so keep its formula rather than inventing a second independent atom.
+    profiles=[];raw_forms=[]
+    if fields is not None and total is not None:
+        raw_atoms={}
+        def collect(node):
+            if node.get('op') in ('and','or','not'):
+                for child in node['args']:collect(child)
+            elif not (set(node)=={'literal'} and type(node['literal']) is bool):
+                identity=json.dumps(node,sort_keys=True,separators=(',',':'),ensure_ascii=False)
+                if identity not in raw_atoms:
+                    raw_atoms[identity]=len(raw_forms)
+                    raw_forms.append(formula(key(node,{}, {},0,frozenset())))
+        for clause in clauses:collect(clause)
+        profiles=(_finite_atom_profiles(raw_atoms,fields)+_json_atom_profiles(raw_atoms,fields)
+                  +_length_atom_profiles(raw_atoms,fields,definitions,total))
     if len(atoms)>16:return None
     def truth(f,row):
         op,arg=f
@@ -548,6 +565,7 @@ def _definition_partition(clauses, constraint_count, definitions):
         if op=='and':return all(truth(x,row) for x in arg)
         return any(truth(x,row) for x in arg)
     for row in itertools.product((False,True),repeat=len(atoms)):
+        if any(tuple(truth(raw_forms[i],row) for i in indices) not in possible for indices,possible in profiles):continue
         if all(truth(f,row) for f in forms[:constraint_count]) and sum(truth(f,row) for f in forms[constraint_count:])!=1:
             return None
     return len(atoms)
@@ -635,7 +653,7 @@ def prove(fields, constraints, rules, definitions, total, evaluate, blocked):
                 selected=atoms;closed=True;break
         atom_count=None
         if not closed:
-            try:atom_count=_definition_partition(clauses,len(constraints),definitions)
+            try:atom_count=_definition_partition(clauses,len(constraints),definitions,fields=fields,total=total)
             except (ValueError, TypeError, KeyError, RecursionError):pass
             closed=atom_count is not None
         if selected is None and not closed:return None
