@@ -13,6 +13,29 @@ METHOD = 'total-predicate-logic/v1'
 LIMIT = 65536
 
 
+def witness_rows(dimensions):
+    """Deterministic finite search order, not a complete Domain partition.
+
+    Keep the existing order for small palettes. For a larger product grow
+    every coordinate's prefix together. Each shell enumerates disjoint
+    blocks by the first coordinate outside the previous prefix.
+    """
+    import math
+    if math.prod(map(len,dimensions)) <= LIMIT:
+        yield from itertools.product(*dimensions)
+        return
+    previous=0
+    width=1
+    while previous<max(map(len,dimensions),default=0):
+        for index,dimension in enumerate(dimensions):
+            if len(dimension)<=previous:continue
+            parts=[d[:previous] if i<index else d[previous:width] if i==index else d[:width]
+                   for i,d in enumerate(dimensions)]
+            yield from itertools.product(*parts)
+        previous=width
+        width*=2
+
+
 def nodes(expr):
     yield expr
     for child in expr.get('args', []):
@@ -78,8 +101,41 @@ def candidates(domain, clauses, definitions=None):
             if n.get('op')=='radix-match':
                 p=radix.profile('radix-match',n.get('args',[]))
                 if p is not None:lexical.extend((radix.encode(p,0),radix.encode(p,radix.maximum(p))))
+    # Prioritize candidates from literal member comparisons and proved lexical
+    # call bodies. Member names are search hints only: they do not assert
+    # equality of distinct carriers or participate in the universal proof.
+    preferred={}
+    def member_key(term):
+        args=term.get('args',[])
+        if term.get('op') in ('member','record-get') and len(args)==2 and set(args[1])=={'literal'} and type(args[1]['literal']) is str:
+            return args[1]['literal']
+        return None
+    for clause in clauses:
+        for n in nodes(clause):
+            args=n.get('args',[])
+            if n.get('op') in ('eq','ne') and len(args)==2:
+                for term,other in (args,args[::-1]):
+                    key=member_key(term)
+                    if key is not None and set(other)=={'literal'}:
+                        preferred.setdefault(key,[]).append(other['literal'])
+            if n.get('op')=='call' and len(args)==1:
+                key=member_key(args[0]);definition=definitions.get(n.get('name'),{})
+                body=definition.get('body',{});condition=definition.get('precondition',body)
+                if key is not None and condition.get('op')=='ecma-regex-test':
+                    grammar=semantic_lexical.expression_profile(condition.get('args',[]))
+                    if grammar is not None:
+                        values=semantic_lexical.witnesses(grammar)
+                        preferred.setdefault(key,[]).extend(values)
+                        if body.get('op')=='ascii-lower':
+                            preferred[key].extend(semantic_lexical.ascii_lower(v) for v in values)
     def record_member_palette(f, depth):
         values=palette(f['domain'],depth)
+        if f['id'] in preferred:
+            ordered=[v for v in [*preferred[f['id']],*values] if types.contains(f['domain'],v)]
+            seen=set();values=[]
+            for v in ordered:
+                sig=types._signature(v)
+                if sig not in seen:seen.add(sig);values.append(v)
         if f['domain'].get('type')=='json':
             predicates=[n for c in clauses for n in nodes(c)
                         if n.get('op') in ('json-member-kind-is','json-member-equals')
@@ -136,6 +192,10 @@ def candidates(domain, clauses, definitions=None):
             element_domain=d['element']
             while element_domain.get('type')=='reference' and element_domain.get('resolved'):
                 element_domain=element_domain['of']
+            if element_domain.get('type')=='record':
+                # Preserve the length strata above, then expose alternative
+                # single rows before larger windows consume the budget.
+                raw.extend([v] for v in elements[1:5])
             if elements and element_domain.get('type')=='integer':
                 # Both orientations expose nontrivial ordered scalar pairs.
                 for v in elements[1:5]:
@@ -272,6 +332,48 @@ def _finite_atom_profiles(atoms,fields):
         possible={tuple((type(v) is type(c) and types.same(v,c))==(op=='eq')
                         for _,op,c in comparisons) for v in values}
         profiles.append((indices,possible))
+    # Correlate literal string comparisons of required finite members of
+    # the *same* tagged record. Each arm supplies its own member domain;
+    # unavailable or nonfinite projections retain every Boolean assignment.
+    # In a short-circuited total clause these undefined atoms are immaterial.
+    tagged={}
+    for key,index in atoms.items():
+        node=json.loads(key);op,args=node.get('op'),node.get('args',[])
+        if op not in ('eq','ne') or len(args)!=2:continue
+        for term,constant in (args,args[::-1]):
+            if set(constant)!={'literal'} or type(constant['literal']) is not str:continue
+            operands=term.get('args',[])
+            if term.get('op')!='record-get' or len(operands)!=2:continue
+            base,member=operands
+            if set(base)!={'ref'} or set(member)!={'literal'} or type(member['literal']) is not str:continue
+            field=fields.get(base['ref'],{})
+            if field.get('role') not in ('input','observation') or field.get('presence','required')!='required':continue
+            shape=resolve(field.get('domain',{}))
+            if not types.tagged_record_discriminators(shape):continue
+            tagged.setdefault(base['ref'],(shape,[]))[1].append((index,member['literal'],op,constant['literal']))
+            break
+    for shape,comparisons in tagged.values():
+        if len(comparisons)>16:continue
+        indices=[i for i,_,_,_ in comparisons];possible=set()
+        for variant in shape['variants']:
+            members={f['id']:f for f in resolve(variant)['fields']}
+            by_member={}
+            for j,(_,member,op,literal) in enumerate(comparisons):
+                by_member.setdefault(member,[]).append((j,op,literal))
+            parts=[]
+            for member,tests in by_member.items():
+                f=members.get(member,{})
+                d=resolve(f.get('domain',{}))
+                if f.get('presence')=='required' and d.get('type')=='enum' and all(type(v) is str for v in d['values']):
+                    choices={tuple(types.same(v,literal)==(op=='eq') for _,op,literal in tests) for v in d['values']}
+                else:choices=itertools.product((False,True),repeat=len(tests))
+                parts.append([tuple((j,value) for (j,_,_),value in zip(tests,choice)) for choice in choices])
+            for choice in itertools.product(*parts):
+                row=[False]*len(indices)
+                for part in choice:
+                    for j,value in part:row[j]=value
+                possible.add(tuple(row))
+        profiles.append((indices,possible))
     return profiles
 
 
@@ -396,7 +498,7 @@ def prove(fields, constraints, rules, definitions, total, evaluate, blocked):
         visited = set()
         gaps, overlaps = [], []
         # This is existential search, not another finite partition.
-        for row in itertools.islice(itertools.product(*dimensions), LIMIT):
+        for row in itertools.islice(witness_rows(dimensions), LIMIT):
             env = dict(zip(names, row))
             if not all(evaluate(c, env, definitions) for c in constraints): continue
             hit = [r['id'] for r in rules if evaluate(r['when'], env, definitions)]

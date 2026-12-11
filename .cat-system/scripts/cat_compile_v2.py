@@ -4956,7 +4956,7 @@ def selection_vectors(model, strategy='rule-witness/v1'):
         combinations=__import__('math').prod(len(x) for x in domains)
         cache=None
         if logical_mode:
-            selected=itertools.islice(itertools.product(*domains),logical_guard.LIMIT)
+            selected=itertools.islice(logical_guard.witness_rows(domains),logical_guard.LIMIT)
         elif combinations>65536:
             require(model.get('coverage_requirement')=='closed'
                     and model.get('coverage_checks',{}).get(trigger,{}).get('result')=='proved',
