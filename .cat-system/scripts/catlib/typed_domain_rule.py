@@ -105,6 +105,44 @@ def _condition_term(node, domains):
     return False
 
 
+def _required_projection(term, fields):
+    """One declared required member of a required direct record.
+
+    Dot notation is input-only; explicit record_get also admits observations.
+    This is an unconditional projection, not a narrowing from a Guard.
+    """
+    if set(term) != {'op', 'args'} or term['op'] not in ('member', 'record-get'):
+        return None
+    args = term['args']
+    if len(args) != 2 or set(args[0]) != {'ref'} or set(args[1]) != {'literal'} or type(args[1]['literal']) is not str:
+        return None
+    field = fields.get(args[0]['ref'], {})
+    roles = ('input',) if term['op'] == 'member' else ('input', 'observation')
+    if field.get('role') not in roles or field.get('presence', 'required') != 'required':
+        return None
+    shape = types.resolved_domain(field['domain'])
+    if shape.get('type') != 'record' or not shape.get('resolved'):
+        return None
+    members = [m for m in shape['fields'] if m['id'] == args[1]['literal'] and m['presence'] == 'required']
+    return types.resolved_domain(members[0]['domain']) if len(members) == 1 else None
+
+
+def _canonical_projection(term, fields):
+    if term.get('op') == 'member' and _required_projection(term, fields) is not None:
+        return {'op': 'record-get', 'args': term['args']}
+    return term
+
+
+def _lexical_precondition(node, fields):
+    from catlib import semantic_lexical
+    if types.direct_ecma_regex(node, fields):
+        return True
+    args = node.get('args', [])
+    return (set(node) == {'op', 'args'} and node['op'] == 'ecma-regex-test'
+            and len(args) == 3 and _required_projection(args[0], fields) == {'type': 'string'}
+            and semantic_lexical.expression_profile(args) is not None)
+
+
 def _condition_shape(node, domains):
     if not isinstance(node, dict):
         return False
@@ -130,7 +168,7 @@ def _conjuncts(node):
         yield node
 
 
-def _effect_premise(guard, readable, definitions, verified):
+def _effect_premise(guard, readable, definitions, verified, symbolic, inspect):
     # Only use proven readable, direct comparison facts from the actual
     # TCE Guard. No opaque predicate or fabricated proof coordinate is
     # interpreted as a fact. No Guard assumptions are used to prove itself.
@@ -143,14 +181,14 @@ def _effect_premise(guard, readable, definitions, verified):
         # general opaque call (or a disjunction) as a premise.
         name=atom.get('name')
         if atom.get('op')!='call' or name not in verified:continue
-        definition=definitions[name];args=atom.get('args',[])
+        definition=definitions[name];args=[_canonical_projection(a,readable) for a in atom.get('args',[])]
         if ('precondition' in definition or definition['body'].get('op')!='ecma-regex-test'
                 or len(args)!=len(definition['params'])
-                or any(set(a)!={'ref'} or a['ref'] not in readable
-                       or subtyping.subset(readable[a['ref']]['domain'],d) is not True
+                or any(not (set(a)=={'ref'} and a['ref'] in readable or _required_projection(a,readable) is not None)
+                       or not _contains(a,d,readable,symbolic,inspect)
                        for a,d in zip(args,definition['param_domains']))):continue
         fact=_instantiate(definition['body'],definition['params'],args)
-        if _condition_shape(fact,domains):facts.append(fact)
+        if _lexical_precondition(fact,readable):facts.append(fact)
     return {'op': 'and', 'args': facts} if len(facts) > 1 else facts[0] if facts else {'literal': True}
 
 
@@ -179,7 +217,7 @@ def _entails(condition, fields, premise):
         return all(_entails(a, fields, premise) for a in condition['args'])
     op = condition.get('op')
     if op=='ecma-regex-test':
-        return types.direct_ecma_regex(condition,fields) and any(types._signature(a)==types._signature(condition) for a in _conjuncts(premise))
+        return _lexical_precondition(condition,fields) and any(types._signature(a)==types._signature(condition) for a in _conjuncts(premise))
     if op not in _ORDERS:
         return False
     left, right = condition['args']
@@ -350,6 +388,12 @@ def _normalize(expr, fields, refs, definitions, verify, symbolic, inspect, calls
             active = {'op': 'and', 'args': [active, predicate]}
         result.append(normalize(tail[-1], scoped, locals_, active, body=True))
         return {'op': op, 'args': result}
+    if op == 'member':
+        # Only the existing input-only dot projection, on the declared
+        # original coordinate, can be normalized to explicit record_get.
+        require(_required_projection(expr, fields) is not None,
+                'typed DomainRule member requires a declared required PI input member')
+        return normalize(_canonical_projection(expr, fields))
     require(op in OPS, 'typed DomainRule expression outside exact fragment: ' + str(op))
     if op == 'record-get':
         require(len(args) == 2 and set(args[1]) == {'literal'} and type(args[1]['literal']) is str,
@@ -432,7 +476,7 @@ def prove_effect(expr, target, fields, definitions, symbolic, inspect, guard=Non
                 and supported(field.get('domain'))}
     refs = {ref: ref for ref in readable}
     proof_fields = dict(readable)
-    premise = _effect_premise(guard, readable, definitions, verified)
+    premise = _effect_premise(guard, readable, definitions, verified, symbolic, inspect)
     body = _normalize(expr, proof_fields, refs, definitions,
                       lambda name: require(name in verified, 'unproved typed DomainRule'),
                       symbolic, inspect, {}, premise=premise)

@@ -254,6 +254,11 @@ def source_semantics(process_path, pi_path, tce_path, domain_path=None, common_r
                 require(expr.get('op')=='result-where' and fields.get(target) in ('output','action'),'result_where requires an output or action Effect')
                 from cat_compile_v2 import _result_relation_scope
                 _result_relation_scope(expr,source_fields,defs,independent_effect_proof._typed_rule_symbolic)
+            elif typed_call:
+                # The direct typed Effect is checked by the independent
+                # Effect proof on its actual Guard and accepted Operation.
+                # Untyped inspect_expr deliberately rejects typed calls.
+                return parents
             elif parents or has_binder(expr):inspect_expr(expr,source_fields,defs)
             return parents
         def require_active(parents,trigger):
