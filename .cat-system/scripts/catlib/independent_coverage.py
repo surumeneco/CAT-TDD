@@ -95,8 +95,12 @@ def _independent_integer_cells(domain, field, clauses, allow_presence=False):
 def _independent_sequence_lengths(domain, field, clauses):
     if domain.get('type')!='sequence':return None
     constants=set()
+    # Literal-length partition has no semantics for a DomainRule call,
+    # including a call nested inside a Boolean composition. Do not pass
+    # such a subtree to used_refs with an empty definition environment.
+    def call_free(node):return node.get('op')!='call' and all(call_free(x) for x in node.get('args',[]))
+    if not all(call_free(c) for c in clauses):return None
     def legal(node):
-        if node.get('op')=='call':return False
         if field not in used_refs(node,{}):return True
         op=node.get('op');args=node.get('args',[])
         if op in ('and','or','not'):return all(legal(x) for x in args)
@@ -154,8 +158,12 @@ def _independent_sequence_index_lengths(domain,field,clauses,integer_domains):
 def _independent_utf16_lengths(domain, field, clauses):
     if domain!={'type':'string'}:return None
     constants=set()
+    # Literal-length partition has no semantics for a DomainRule call,
+    # including a call nested inside a Boolean composition. Do not pass
+    # such a subtree to used_refs with an empty definition environment.
+    def call_free(node):return node.get('op')!='call' and all(call_free(x) for x in node.get('args',[]))
+    if not all(call_free(c) for c in clauses):return None
     def legal(node):
-        if node.get('op')=='call':return False
         if field not in used_refs(node,{}):return True
         op=node.get('op');args=node.get('args',[])
         if op in ('and','or','not'):return all(legal(child) for child in args)
