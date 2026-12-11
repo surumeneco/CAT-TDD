@@ -495,6 +495,20 @@ def required_direct_string(term, fields):
             and f.get('domain')=={'type':'string'})
 
 
+def direct_ecma_regex(expr, fields):
+    from catlib import semantic_lexical as lexical
+    args=expr.get('args',[])
+    return (set(expr)=={'op','args'} and expr['op']=='ecma-regex-test'
+            and len(args)==3 and required_direct_string(args[0],fields)
+            and lexical.expression_profile(args) is not None)
+
+
+def direct_ascii_lower(expr, fields):
+    args=expr.get('args',[])
+    return (set(expr)=={'op','args'} and expr['op']=='ascii-lower'
+            and len(args)==1 and required_direct_string(args[0],fields))
+
+
 def direct_utf16_all_in(expr, fields):
     if set(expr)!={'op','args'} or expr['op']!='utf16-all-in' or len(expr['args'])!=2:return False
     term,alphabet=expr['args']
