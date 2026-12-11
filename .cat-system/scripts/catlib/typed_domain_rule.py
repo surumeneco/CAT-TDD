@@ -608,14 +608,13 @@ def prove_predicate(expr, fields, definitions, symbolic, inspect, *, guard=None,
     return _contains(body, {'type': 'boolean'}, proof_fields, symbolic, inspect, premise)
 
 
-def prove_effect(expr, target, fields, definitions, symbolic, inspect, guard=None):
-    """Typed Effect expression under its true, source-bound Guard.
+def prove_value(expr, target, fields, definitions, symbolic, inspect, guard=None):
+    """Compositional exact value containment under a true Source Guard.
 
     Required readable arguments only; the restricted comparison premise
     never replaces the independent Guard totality/coverage check.
     """
     verified = verify_definitions(definitions, symbolic, inspect)
-    require(has_call(expr, definitions), 'typed Effect requires a declared typed DomainRule invocation')
     readable = {ref: field for ref, field in fields.items()
                 if field.get('role') in ('input', 'state', 'observation')
                 and field.get('presence', 'required') == 'required'
@@ -627,6 +626,11 @@ def prove_effect(expr, target, fields, definitions, symbolic, inspect, guard=Non
                       lambda name: require(name in verified, 'unproved typed DomainRule'),
                       symbolic, inspect, {}, premise=premise)
     return _contains(body, admitted_domain(target), proof_fields, symbolic, inspect, premise)
+
+
+def prove_effect(expr, target, fields, definitions, symbolic, inspect, guard=None):
+    require(has_call(expr, definitions), 'typed Effect requires a declared typed DomainRule invocation')
+    return prove_value(expr, target, fields, definitions, symbolic, inspect, guard)
 
 
 # Cache only one pure evaluation, never across Source revisions or
