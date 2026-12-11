@@ -377,6 +377,73 @@ def _finite_atom_profiles(atoms,fields):
     return profiles
 
 
+def _length_comparison(node):
+    """One exact comparison of length with an integer literal."""
+    op, args = node.get('op'), node.get('args', [])
+    reverse = {'eq':'eq','ne':'ne','lt':'gt','le':'ge','gt':'lt','ge':'le'}
+    if op not in reverse or len(args) != 2:return None
+    left, right = args
+    if set(left) == {'literal'}:
+        left, right = right, left
+        op = reverse[op]
+    if (set(left) != {'op','args'} or left['op'] != 'length' or len(left['args']) != 1
+            or set(right) != {'literal'} or type(right['literal']) is not int):return None
+    return left['args'][0], op, right['literal']
+
+
+def _length_atom_profiles(atoms, fields, definitions, total):
+    """Unbounded nonnegative lengths, plus proved typed conjunct implications.
+
+    Only unconditionally total atoms are correlated. A true total typed
+    predicate implies a length comparison explicitly conjoined in its body,
+    on the identical substituted carrier. False supplies no information.
+    """
+    from catlib import typed_domain_rule as rules
+    import operator
+    compare = {'eq':operator.eq,'ne':operator.ne,'lt':operator.lt,
+               'le':operator.le,'gt':operator.gt,'ge':operator.ge}
+    def identity(node):return json.dumps(node,sort_keys=True,separators=(',',':'),ensure_ascii=False)
+    def cells(tests):
+        # Every nonnegative integer lies in a cell with the same comparison
+        # truth values as one of these representatives. No length cap.
+        return {0,*(max(0,n+d) for _,_,n in tests for d in (-1,0,1))}
+    groups={};calls=[]
+    for key,index in atoms.items():
+        node=json.loads(key);item=_length_comparison(node)
+        if item is not None and total(node,fields,{'literal':True}):
+            source,op,n=item
+            groups.setdefault(identity(source),[]).append((index,op,n))
+        elif node.get('op')=='call':calls.append((index,node))
+    profiles=[]
+    for tests in groups.values():
+        profiles.append(([i for i,_,_ in tests],{tuple(compare[op](v,n) for _,op,n in tests) for v in cells(tests)}))
+    for index,call in calls:
+        definition=definitions.get(call.get('name'),{})
+        if (not rules.is_typed(definition) or 'precondition' in definition
+                or definition.get('result_domain')!={'type':'boolean'}):continue
+        names=definition['params'];args=call.get('args',[])
+        if len(names)!=len(args):continue
+        bindings=dict(zip(('param.'+name for name in names),args))
+        proved=False
+        for conjunct in rules._conjuncts(definition['body']):
+            item=_length_comparison(conjunct)
+            if item is None:continue
+            source,op,n=item
+            if set(source)!={'ref'} or source['ref'] not in bindings:continue
+            tests=groups.get(identity(bindings[source['ref']]))
+            if not tests:continue
+            if not proved:
+                if not total(call,fields,{'literal':True}):break
+                proved=True
+            possible=set()
+            for v in cells([*tests,(index,op,n)]):
+                row=tuple(compare[o](v,k) for _,o,k in tests)
+                possible.add((False,*row))
+                if compare[op](v,n):possible.add((True,*row))
+            profiles.append(([index,*[i for i,_,_ in tests]],possible))
+    return profiles
+
+
 def _json_atom_profiles(atoms, fields):
     """Exact shape quotient, not a sample of arbitrary JSON values.
 
@@ -482,7 +549,8 @@ def prove(fields, constraints, rules, definitions, total, evaluate, blocked):
             atoms,forms=abstraction(mode)
             if len(atoms)>16:continue
             if selected is None:selected=atoms
-            finite_profiles=_finite_atom_profiles(atoms,fields)+_json_atom_profiles(atoms,fields)
+            finite_profiles=(_finite_atom_profiles(atoms,fields)+_json_atom_profiles(atoms,fields)
+                             +_length_atom_profiles(atoms,fields,definitions,total))
             exact=True
             for row in itertools.product((False,True),repeat=len(atoms)):
                 if any(tuple(row[i] for i in indices) not in possible for indices,possible in finite_profiles):continue
