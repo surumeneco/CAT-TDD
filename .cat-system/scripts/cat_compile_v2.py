@@ -711,8 +711,8 @@ def _member_domain(expr,fields):
     require(set(expr)=={'op','args'} and len(args)==2 and set(args[0])=={'ref'}
             and set(args[1])=={'literal'} and isinstance(args[1]['literal'],str),'invalid member projection')
     parent=fields.get(args[0]['ref'])
-    require(parent and parent['role']=='input' and parent.get('presence','required')=='required',
-            'member projection requires declared required PI input record')
+    require(parent and parent['role']=='input', 'member projection requires declared PI input record')
+    require(parent.get('presence','required')=='required', 'member projection reads nonrequired PI input record')
     record=_record_shape(parent['domain'])
     require(record is not None,'member projection requires resolved record')
     member=next((f for f in record['fields'] if f['id']==args[1]['literal']),None)
