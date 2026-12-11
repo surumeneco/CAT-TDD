@@ -290,7 +290,8 @@ def _exact_literal(value):
 
 
 def _normalize(expr, fields, refs, definitions, verify, symbolic, inspect, calls,
-               local_fields=None, premise=None, direct_body=False):
+               local_fields=None, premise=None, direct_body=False,
+               lexical_facts=None, invariant_lexical=None):
     """Normalize proof-only coordinates; preserve the original Source AST.
 
     Invariant calls share a coordinate. A direct binder-body invocation is
@@ -300,10 +301,13 @@ def _normalize(expr, fields, refs, definitions, verify, symbolic, inspect, calls
     """
     local_fields = local_fields or {}
     premise = premise or {'literal': True}
+    lexical_facts = {} if lexical_facts is None else lexical_facts
+    invariant_lexical = invariant_lexical or {'literal': True}
 
-    def normalize(node, scope=refs, locals_=local_fields, guard=premise, body=False):
+    def normalize(node, scope=refs, locals_=local_fields, guard=premise, body=False,
+                  invariant=invariant_lexical):
         return _normalize(node, fields, scope, definitions, verify, symbolic, inspect,
-                          calls, locals_, guard, body)
+                          calls, locals_, guard, body, lexical_facts, invariant)
 
     if set(expr) == {'literal'}:
         require(_exact_literal(expr['literal']), 'typed DomainRule literal outside exact fragment')
@@ -338,7 +342,7 @@ def _normalize(expr, fields, refs, definitions, verify, symbolic, inspect, calls
             return {'ref': _fresh(fields, definition['result_domain'])}
         # Invariant calls below a binder must not use its pointwise facts
         # when represented by a shared invariant proof coordinate.
-        call_premise = {'literal': True} if local_fields else premise
+        call_premise = invariant_lexical if local_fields else premise
         for value, target in zip(values, definition['param_domains']):
             require(not _local_read(value), 'typed DomainRule local-dependent invocation unproved: ' + name)
             require(_contains(value, target, fields, symbolic, inspect, call_premise),
@@ -350,6 +354,12 @@ def _normalize(expr, fields, refs, definitions, verify, symbolic, inspect, calls
         key = (name, types._signature(values))
         if key not in calls:
             calls[key] = _fresh(fields, definition['result_domain'])
+        # A proved unconditional lexical predicate wrapper denotes exactly
+        # this predicate on the same invariant argument coordinates.
+        if 'precondition' not in definition and definition['body'].get('op') == 'ecma-regex-test':
+            fact = _instantiate(definition['body'], definition['params'], values)
+            if _lexical_precondition(fact, fields):
+                lexical_facts[calls[key]] = fact
         return {'ref': calls[key]}
     require(set(expr) == {'op', 'args'}, 'invalid typed DomainRule expression')
     if op in BINDERS:
@@ -369,6 +379,12 @@ def _normalize(expr, fields, refs, definitions, verify, symbolic, inspect, calls
         bound = {'id': local, 'role': 'state', 'presence': 'required',
                  'domain': {'type': 'integer', 'min': 0}}
         locals_ = {**local_fields, local: bound}
+        # An invariant call can use lexical facts established before entry
+        # into the outermost binder, never its own iteration/selection facts.
+        invariant = invariant_lexical
+        if not local_fields:
+            facts = [a for a in _conjuncts(premise) if _lexical_precondition(a, fields)]
+            invariant = {'op': 'and', 'args': facts} if len(facts) > 1 else facts[0] if facts else {'literal': True}
         size = {'op': 'length', 'args': [result[0]]}
         active = {'op': 'and', 'args': [premise,
                   {'op': 'gt', 'args': [size, {'literal': 0}]},
@@ -378,7 +394,7 @@ def _normalize(expr, fields, refs, definitions, verify, symbolic, inspect, calls
             result.append(normalize(tail[0]))
             tail = tail[1:]
         if len(tail) == 2:
-            predicate = normalize(tail[0], scoped, locals_, active)
+            predicate = normalize(tail[0], scoped, locals_, active, invariant=invariant)
             result.append(predicate)
             # Only a proven total selection predicate may narrow the
             # premise of a call that occurs in the selected body.
@@ -386,7 +402,7 @@ def _normalize(expr, fields, refs, definitions, verify, symbolic, inspect, calls
                               symbolic, inspect, active),
                     'typed DomainRule binder selection predicate totality unproved')
             active = {'op': 'and', 'args': [active, predicate]}
-        result.append(normalize(tail[-1], scoped, locals_, active, body=True))
+        result.append(normalize(tail[-1], scoped, locals_, active, body=True, invariant=invariant))
         return {'op': op, 'args': result}
     if op == 'member':
         # Only the existing input-only dot projection, on the declared
@@ -395,6 +411,19 @@ def _normalize(expr, fields, refs, definitions, verify, symbolic, inspect, calls
                 'typed DomainRule member requires a declared required PI input member')
         return normalize(_canonical_projection(expr, fields))
     require(op in OPS, 'typed DomainRule expression outside exact fragment: ' + str(op))
+    if op == 'and':
+        active = premise
+        normalized = []
+        for arg in args:
+            value = normalize(arg, guard=active)
+            normalized.append(value)
+            # Only a total, already evaluated true conjunct may justify
+            # the next operand. Negations/disjunctions give no such fact.
+            facts = [lexical_facts[a['ref']] for a in _conjuncts(value)
+                     if set(a) == {'ref'} and a['ref'] in lexical_facts]
+            if facts and _contains(value, {'type': 'boolean'}, {**fields, **local_fields}, symbolic, inspect, active):
+                active = {'op': 'and', 'args': [active, *facts]}
+        return {'op': op, 'args': normalized}
     if op == 'record-get':
         require(len(args) == 2 and set(args[1]) == {'literal'} and type(args[1]['literal']) is str,
                 'typed DomainRule record_get requires a literal member name')
