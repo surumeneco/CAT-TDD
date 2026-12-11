@@ -239,9 +239,8 @@ def source_semantics(process_path, pi_path, tce_path, domain_path=None, common_r
         def bound(expr,target=None,guard=False):
             typed_call=typed_domain_rule.has_call(expr,defs)
             if typed_call:
-                require(guard or (target is not None and (expr.get('op')=='result-where' or (expr.get('op')=='call'
-                        and typed_domain_rule.is_typed(defs.get(expr.get('name'),{}))))),
-                        'typed DomainRule requires TCE Guard or direct Effect invocation')
+                require(guard or target is not None,
+                        'typed DomainRule requires TCE Guard or Effect invocation')
             parents=_source_bind_member_refs(expr,fields,domains,presence)
             if typed_call and guard:
                 try:proved=typed_domain_rule.prove_predicate(expr,source_fields,defs,independent_effect_proof._typed_rule_symbolic,inspect_expr)
@@ -255,7 +254,7 @@ def source_semantics(process_path, pi_path, tce_path, domain_path=None, common_r
                 from cat_compile_v2 import _result_relation_scope
                 _result_relation_scope(expr,source_fields,defs,independent_effect_proof._typed_rule_symbolic)
             elif typed_call:
-                # The direct typed Effect is checked by the independent
+                # The composed typed Effect is checked by the independent
                 # Effect proof on its actual Guard and accepted Operation.
                 # Untyped inspect_expr deliberately rejects typed calls.
                 return parents

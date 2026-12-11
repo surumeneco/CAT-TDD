@@ -14,7 +14,7 @@ OPS = frozenset(('add', 'sub', 'mul', 'rational', 'div', 'abs', 'floor', 'mod',
                  'sequence-slice', 'sequence-concat', 'partition-offsets','sequence-flatten',
                  'bytes-octets','octets-bytes','bytes-equal', 'utf16-all-in', 'utf16-length',
                  'json-kind-is','json-has-member','json-member-kind-is','json-member-equals',
-                 'ecma-regex-test','ascii-lower'))
+                 'ecma-regex-test','ascii-lower','sequence-append','set-add','set-remove'))
 BINDERS = frozenset(('sum-indices', 'all-indices', 'any-indices', 'min-indices',
                      'max-indices', 'filter-map-indices'))
 
@@ -46,7 +46,7 @@ def supported(domain):
     kind = domain.get('type') if isinstance(domain, dict) else None
     if kind in SCALARS:
         return True
-    if kind == 'sequence':
+    if kind in ('sequence','set'):
         return supported(domain.get('element'))
     if kind == 'record':
         return (domain.get('resolved') is True and 'name' not in domain
@@ -522,14 +522,13 @@ def prove_predicate(expr, fields, definitions, symbolic, inspect):
 
 
 def prove_effect(expr, target, fields, definitions, symbolic, inspect, guard=None):
-    """Direct typed Effect call under its true, source-bound Guard.
+    """Typed Effect expression under its true, source-bound Guard.
 
     Required readable arguments only; the restricted comparison premise
     never replaces the independent Guard totality/coverage check.
     """
     verified = verify_definitions(definitions, symbolic, inspect)
-    require(expr.get('op') == 'call' and expr.get('name') in verified,
-            'typed DomainRule initially requires a direct Effect invocation')
+    require(has_call(expr, definitions), 'typed Effect requires a declared typed DomainRule invocation')
     readable = {ref: field for ref, field in fields.items()
                 if field.get('role') in ('input', 'state', 'observation')
                 and field.get('presence', 'required') == 'required'

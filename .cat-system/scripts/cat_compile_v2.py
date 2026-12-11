@@ -3754,10 +3754,12 @@ def load(process_path,pi_path,tce_path,domain_path=None,allow_draft=False,common
                         _result_relation_scope(e['expr'],fields,definitions)
                         targets.append(e['target']);continue
                     if typed_domain_rule.has_call(e['expr'],definitions):
-                        require(e['expr'].get('op')=='call' and typed_domain_rule.is_typed(definitions.get(e['expr'].get('name'),{})),
-                                'typed DomainRule initially requires direct Effect invocation')
-                        produced=definitions[e['expr']['name']]['result_domain']['type']
-                    else:produced=inspect_expr(e['expr'],fields,definitions)
+                        # Type/totality/inclusion of the entire composed Effect
+                        # are checked together by the typed expression proof
+                        # on its actual Operation/Guard; unproved remains Draft.
+                        # Never treat its declared target as the inferred type.
+                        targets.append(e['target']);continue
+                    produced=inspect_expr(e['expr'],fields,definitions)
                     expected=fields[e['target']]['domain']['type']
                     # Direct references preserve their full declared Domain, not only
                     # the top-level type. Python == would equate enum true with 1.
