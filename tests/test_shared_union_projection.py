@@ -29,12 +29,17 @@ class SharedUnionProjection(unittest.TestCase):
         self.assertEqual(c.eval_expr(expr,{'state.rows':rows,'observation.request':'drop'},{}),[rows[0],rows[2],rows[4]])
         self.assertEqual(c.eval_expr(expr,{'state.rows':[],'observation.request':'drop'},{}),[])
 
-    def test_member_must_be_required_with_same_domain_in_every_variant(self):
+    def test_unconditional_filter_requires_total_comparable_member_in_every_variant(self):
         for domain in (DOMAIN.replace('kind:enum{b},request:string,','kind:enum{b},'), DOMAIN.replace('kind:enum{b},request:string,','kind:enum{b},request[optional]:string,'), DOMAIN.replace('kind:enum{b},request:string,','kind:enum{b},request:integer,')):
             with self.subTest(domain=domain):
                 fields=self.fields(domain);expr=c.parse_expr_text(EXPR);c._bind_member_refs(expr,fields)
-                with self.assertRaises(c.Blocked):c.inspect_expr(expr,fields,{})
-                self.assertFalse(_certifies({'when':{'literal':True}}, {'target':'state.rows','expr':expr},fields,{},{}))
+                # Possible member types can be inferred even for a partial
+                # read. This unguarded filter must not gain a totality proof.
+                self.assertEqual(c.inspect_expr(expr,fields,{}),'sequence')
+                w={'target':'state.rows','expr':expr}
+                r={'id':'filter','source_artifact':'test','trigger':'submit','when':{'literal':True},'allowed':[{'write':[w]}]}
+                self.assertNotEqual(next(iter(c._effect_totality_checks([r],fields,{}).values()))['result'],'proved')
+                self.assertFalse(_certifies(r,w,fields,{},{}))
 
     def test_unproved_read_is_not_total(self):
         for mode in ('optional-observation','wrong-index'):

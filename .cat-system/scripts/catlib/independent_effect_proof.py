@@ -312,6 +312,7 @@ def _indexed_element(expr,fields,guard):
         if set(term)=={'ref'}:
             owner=fields.get(term['ref'],{})
             if owner.get('role') not in ('input','state','observation'):return None
+            if owner.get('presence','required')!='required' and not _implies_value(guard or {},term['ref']):return None
             return owner['domain']
         if term.get('op') in ('record-get','bytes-octets','sequence-slice','sequence-concat','partition-offsets','sequence-flatten','filter-map-indices'):return _octet_expression(term,fields,guard)
         if term.get('op')!='member':return None
@@ -607,30 +608,31 @@ def _record_projection(expr,fields,guard):
     if shape is None:return None
     while shape.get('type')=='reference' and shape.get('resolved'):shape=shape['of']
     if shape.get('type')=='union':
-        discriminator=types.direct_record_tag_domain(expr,fields)
-        if discriminator is not None:return discriminator
-        projected=[];complete=True
-        for alternative in shape['variants']:
-            alternative=types.resolved_domain(alternative)
-            if alternative.get('type')!='record' or not alternative.get('resolved'):return None
+        # Derive the viable alternatives from Source and the independently
+        # proved base. A declared possible type is not proof of a read.
+        alternatives=types.union_arms(shape)
+        if any(d.get('type')!='record' or not d.get('resolved') for d in alternatives):return None
+        def entails(node, coordinate, tag):
+            op=node.get('op');children=node.get('args',[])
+            if op=='and':return any(entails(c,coordinate,tag) for c in children)
+            if op=='or':return bool(children) and all(entails(c,coordinate,tag) for c in children)
+            negated=op=='not' and len(children)==1 and children[0].get('op')=='ne'
+            if negated:children=children[0].get('args',[])
+            return (op=='eq' or negated) and len(children)==2 and any(
+                a==coordinate and b=={'literal':tag} for a,b in (children,children[::-1]))
+        for name,choices in types.tagged_record_discriminators(shape).items():
+            possible=[arm for tag,arm in choices.items()
+                      if entails(guard or {},{'op':'record-get','args':[base,{'literal':name}]},tag)]
+            if len(possible)>1:return None
+            if possible:alternatives=[d for d in alternatives if types.same(d,possible[0])]
+        projected=[]
+        for alternative in alternatives:
             required=[f['domain'] for f in alternative['fields'] if f['id']==args[1]['literal'] and f['presence']=='required']
-            if len(required)!=1:complete=False;continue
-            projected.append(types.resolved_domain(required[0]))
-        if not projected or any(d!=projected[0] for d in projected):return None
-        if not complete:
-            if set(base)!={'ref'}:return None
-            def entails(node, coordinate, tag):
-                op=node.get('op');children=node.get('args',[])
-                if op=='and':return any(entails(c,coordinate,tag) for c in children)
-                if op=='or':return bool(children) and all(entails(c,coordinate,tag) for c in children)
-                negated=op=='not' and len(children)==1 and children[0].get('op')=='ne'
-                if negated:children=children[0].get('args',[])
-                return (op=='eq' or negated) and len(children)==2 and any(
-                    a==coordinate and b=={'literal':tag} for a,b in (children,children[::-1]))
-            if not any(entails(guard or {},{'op':'record-get','args':[base,{'literal':key}]},tag)
-                       and any(m['id']==args[1]['literal'] and m['presence']=='required' for m in arm['fields'])
-                       for key,arms in types.tagged_record_discriminators(shape).items() for tag,arm in arms.items()):return None
-        selected=[{'domain':projected[0],'presence':'required'}]
+            if len(required)!=1:return None
+            projected.append(required[0])
+        result=types.union_of_domains(projected)
+        if result is None:return None
+        selected=[{'domain':result,'presence':'required'}]
     else:
         if shape.get('type')!='record' or not shape.get('resolved'):return None
         selected=[f for f in shape['fields'] if f['id']==args[1]['literal']]
@@ -641,7 +643,7 @@ def _record_projection(expr,fields,guard):
     result=selected[0]['domain']
     while result.get('type')=='reference' and result.get('resolved'):result=result['of']
     from catlib.semantic_named_types import _resolved
-    if result.get('type') not in ('integer','real','rational','boolean','string','enum','record','sequence','bytes') or not _resolved(result):return None
+    if result.get('type') not in ('integer','real','rational','boolean','string','enum','record','sequence','bytes','union') or not _resolved(result):return None
     return result
 
 
@@ -957,36 +959,10 @@ def _symbolic(expr, target, fields, guard=None):
         if set(node)=={'literal'}:return types.contains(domain,node['literal'])
         if set(node)=={'ref'}:
             source=fields.get(node['ref'],{})
-            return source.get('role') in ('input','state','observation') and subtyping.subset(source['domain'],domain) is True
-        if domain.get('type')=='boolean' and _index_predicate(node,fields,guard):return True
-        exact=_exact_arithmetic(node,fields,guard)
-        if exact is not None:return subtyping.subset(exact,domain) is True
-        numeric_domain=_independent_numeric_domain(node,fields,guard,domain)
-        if numeric_domain is not None and subtyping.subset(numeric_domain,domain) is True:return True
-        if node.get('op') in ('radix-match','radix-decode','radix-encode'):
-            d=_independent_radix_domain(node,fields,guard)
-            return d is not None and subtyping.subset(d,domain) is True
-        if node.get('op') in ('bytes-equal','bytes-octets','octets-bytes','sequence-slice','sequence-concat','partition-offsets','sequence-flatten'):
-            d=_octet_expression(node,fields,guard)
-            return d is not None and subtyping.subset(d,domain) is True
-        if node.get('op')=='concat':return _symbolic(node,domain,fields,guard)
-        if node.get('op')=='filter-map-indices':return _filter_map_proof(node,domain,fields,guard)
-        if node.get('op') in ('all-indices','any-indices'):
-            d=_quantified_domain(node,fields,guard)
-            return d is not None and subtyping.subset(d,domain) is True
-        if node.get('op') in ('min-indices','max-indices'):
-            d=_extreme_domain(node,fields,guard)
-            return d is not None and subtyping.subset(d,domain) is True
-        if node.get('op') in ('mod','sum-indices'):
-            d=(_positive_modulo(node,fields,guard) if node['op']=='mod' else _sum_domain(node,fields,guard))
-            return d is not None and subtyping.subset(d,domain) is True
-        if node.get('op')=='record-get':
-            projected=_record_projection(node,fields,guard)
-            return projected is not None and subtyping.subset(projected,domain) is True
-        if node.get('op')=='sequence-at':
-            element=_indexed_element(node,fields,guard)
-            return element is not None and subtyping.subset(element,domain) is True
-        if node.get('op')!='record-value':return False
+            return (source.get('role') in ('input','state','observation') and
+                    (source.get('presence','required')=='required' or _implies_value(guard or {},node['ref'])) and
+                    subtyping.subset(_guard_domain(source['domain'],guard or {},node['ref']),domain) is True)
+        if node.get('op')!='record-value':return _symbolic(node,domain,fields,guard) is True
         while domain.get('type')=='reference' and domain.get('resolved'):domain=domain['of']
         if domain.get('type')=='union':
             return any(constructed_value_fits(node,variant) for variant in domain['variants'])
@@ -1005,15 +981,20 @@ def _symbolic(expr, target, fields, guard=None):
             if presence not in ('required','optional') or not constructed_value_fits(result.pop(name),member['domain']):return False
         return not result
     if op=='record-value':return constructed_value_fits(expr,target)
-    if op in ('sequence-append','sequence-swap','sequence-replace-member'):
-        if not isinstance(args,list) or len(args)!={'sequence-append':2,'sequence-swap':3,'sequence-replace-member':4}[op]:return False
+    if op=='sequence-append':
+        # Re-derive the whole source containment and the appended member's
+        # containment separately. No assumption about the source syntax.
+        sequence=types.resolved_domain(target)
+        return (len(args)==2 and sequence.get('type')=='sequence'
+                and constructed_value_fits(args[0],sequence)
+                and constructed_value_fits(args[1],sequence['element']))
+    if op in ('sequence-swap','sequence-replace-member'):
+        if not isinstance(args,list) or len(args)!={'sequence-swap':3,'sequence-replace-member':4}[op]:return False
         if set(args[0])!={'ref'} or args[0]['ref'] not in fields:return False
         source=fields[args[0]['ref']]
         if source['role'] not in ('input','state','observation'):return False
         collection=source['domain']
         if collection.get('type')!='sequence' or target.get('type')!='sequence' or subtyping.subset(collection,target) is not True:return False
-        if op=='sequence-append':
-            return constructed_value_fits(args[1],target['element'])
         # A swap never introduces a new value. Totality of the index
         # arithmetic is derived from its own integer-only expression tree.
         if op=='sequence-replace-member':

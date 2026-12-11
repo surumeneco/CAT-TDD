@@ -816,10 +816,8 @@ def _index_scope(expr,fields):
 def _index_source_total(source,fields,guard):
     # Prove eager evaluation of a derived source before adding any local
     # index/length premise. Empty results cannot hide a partial source.
-    if source.get('op') in ('record-get','bytes-octets','sequence-slice','sequence-concat','partition-offsets','sequence-flatten','filter-map-indices'):
-        d=_bytes_expression_domain(source,fields,guard,prove=True)
-        return d is not None and d.get('type')=='sequence'
-    return True  # Existing direct required source checks in _index_scope.
+    d=_bytes_expression_domain(source,fields,guard,prove=True)
+    return d is not None and d.get('type')=='sequence'
 
 
 def _sum_indices_domain(expr,fields,guard):
@@ -2323,29 +2321,29 @@ def _record_get_domain(expr,fields,guard=None,*,prove=False):
     while domain is not None and domain.get('type')=='reference' and domain.get('resolved'):domain=domain['of']
     if domain is None:return None
     if domain.get('type')=='union':
-        # A direct discriminator is total even when its singleton enum differs.
-        tag_domain=typed.direct_record_tag_domain(expr,fields)
-        if tag_domain is not None:return tag_domain
-        # A common required member has the same projection in every alternative.
-        members=[];complete=True
-        for variant in domain['variants']:
-            shape=_record_shape(variant)
-            if shape is None:return None
-            member=next((m for m in shape['fields'] if m['id']==key['literal'] and m['presence']=='required'),None)
-            if member is None:complete=False;continue
-            members.append(typed.resolved_domain(member['domain']))
-        if not members or any(d!=members[0] for d in members):return None
-        if not complete:
-            # A partial projection is typed from the declared member; it is
-            # total only when the same direct record's discriminator selects
-            # an arm on which that member is required.
-            if set(base)!={'ref'} or fields[base['ref']].get('role') not in ('input','observation'):return None
-            discriminators=typed.tagged_record_discriminators(domain)
-            if not discriminators:return None
-            if prove and not any(_guard_selects_tag(guard or {},{'op':'record-get','args':[base,{'literal':k}]},tag)
-                                 and any(m['id']==key['literal'] and m['presence']=='required' for m in arm['fields'])
-                                 for k,arms in discriminators.items() for tag,arm in arms.items()):return None
-        member={'presence':'required','domain':members[0]}
+        # The type of a projection is the union of its declared member
+        # types, not a requirement that all arms have identical types.
+        # Totality is separate: restrict alternatives only using a true
+        # discriminator comparison of this exact, already-readable base.
+        arms=typed.union_arms(domain)
+        if any(_record_shape(arm) is None for arm in arms):return None
+        if prove:
+            for name,choices in typed.tagged_record_discriminators(domain).items():
+                selected=[arm for tag,arm in choices.items()
+                          if _guard_selects_tag(guard or {},{'op':'record-get','args':[base,{'literal':name}]},tag)]
+                if len(selected)>1:return None
+                if selected:arms=[arm for arm in arms if typed.same(arm,selected[0])]
+        members=[]
+        for arm in arms:
+            shape=_record_shape(arm)
+            candidate=next((m for m in shape['fields'] if m['id']==key['literal'] and m['presence']=='required'),None)
+            if candidate is None:
+                if prove:return None
+                continue
+            members.append(candidate['domain'])
+        result=typed.union_of_domains(members)
+        if result is None:return None
+        member={'presence':'required','domain':result}
     else:
         shape=_record_shape(domain)
         if shape is None:return None
@@ -2359,7 +2357,7 @@ def _record_get_domain(expr,fields,guard=None,*,prove=False):
         if prove and not _guard_member_present(expr,guard or {}):return None
     domain=member['domain']
     while domain.get('type')=='reference' and domain.get('resolved'):domain=domain['of']
-    if domain.get('type') not in ('integer','real','rational','boolean','string','enum','record','sequence','bytes') or _unresolved_domain(domain):return None
+    if domain.get('type') not in ('integer','real','rational','boolean','string','enum','record','sequence','bytes','union') or _unresolved_domain(domain):return None
     return domain
 
 
@@ -2543,36 +2541,11 @@ def _symbolic_effect_containment(expr, target_domain, fields, guard=None):
         if set(node)=={'literal'}:return typed.contains(domain,node['literal'])
         if set(node)=={'ref'}:
             f=fields.get(node['ref'],{})
-            return f.get('role') in ('input','state','observation') and semantic_subtyping.subset(f['domain'],domain) is True
-        if domain.get('type')=='boolean' and _total_index_predicate(node,fields,guard):return True
-        rational_domain=_rational_expression_domain(node,fields,guard)
-        if rational_domain is not None:return semantic_subtyping.subset(rational_domain,domain) is True
-        numeric_domain=_bounded_numeric_domain(node,fields,guard,domain)
-        if numeric_domain is not None and semantic_subtyping.subset(numeric_domain,domain) is True:return True
-        if node.get('op') in ('radix-match','radix-decode','radix-encode'):
-            d=_radix_domain(node,fields,guard,prove=True)
-            return d is not None and semantic_subtyping.subset(d,domain) is True
-        if node.get('op') in ('bytes-equal','bytes-octets','octets-bytes','sequence-slice','sequence-concat','partition-offsets','sequence-flatten'):
-            d=_bytes_expression_domain(node,fields,guard,prove=True)
-            return d is not None and semantic_subtyping.subset(d,domain) is True
-        if node.get('op')=='concat':return _symbolic_effect_containment(node,domain,fields,guard) is True
-        if node.get('op')=='filter-map-indices':return _filter_map_contains(node,domain,fields,guard)
-        if node.get('op') in ('all-indices','any-indices'):
-            d=_quantifier_domain(node,fields,guard)
-            return d is not None and semantic_subtyping.subset(d,domain) is True
-        if node.get('op') in ('min-indices','max-indices'):
-            d=_extreme_indices_domain(node,fields,guard)
-            return d is not None and semantic_subtyping.subset(d,domain) is True
-        if node.get('op') in ('mod','sum-indices'):
-            d=(_modulo_proved_domain(node,fields,guard) if node['op']=='mod' else _sum_indices_domain(node,fields,guard))
-            return d is not None and semantic_subtyping.subset(d,domain) is True
-        if node.get('op')=='record-get':
-            projected=_record_get_domain(node,fields,guard,prove=True)
-            return projected is not None and semantic_subtyping.subset(projected,domain) is True
-        if node.get('op')=='sequence-at':
-            element=_sequence_at_proved_domain(node,fields,guard)
-            return element is not None and semantic_subtyping.subset(element,domain) is True
-        if node.get('op')!='record-value':return False
+            return (f.get('role') in ('input','state','observation') and
+                    (f.get('presence','required')=='required' or _guard_guarantees_present(guard or {},node['ref'])) and
+                    semantic_subtyping.subset(_guarded_source_domain(f['domain'],guard or {},node['ref']),domain) is True)
+        if node.get('op')!='record-value':
+            return _symbolic_effect_containment(node,domain,fields,guard) is True
         while domain.get('type')=='reference' and domain.get('resolved'):domain=domain['of']
         if domain.get('type')=='union':
             return any(constructed_value_fits(node,variant) for variant in domain['variants'])
@@ -2588,15 +2561,21 @@ def _symbolic_effect_containment(expr, target_domain, fields, guard=None):
             elif presence in ('required','undefined'):return False
         return True
     if op=='record-value':return constructed_value_fits(expr,target_domain)
-    if op in ('sequence-append','sequence-swap','sequence-replace-member'):
-        if len(args)!={'sequence-append':2,'sequence-swap':3,'sequence-replace-member':4}[op] or set(args[0])!={'ref'}:return None
+    if op=='sequence-append':
+        # Append preserves the source elements and contributes exactly one
+        # value. Both operands must prove containment recursively; an empty
+        # sequence literal has no invented element Domain.
+        target=typed.resolved_domain(target_domain)
+        return (len(args)==2 and target.get('type')=='sequence' and not _unresolved_domain(target)
+                and constructed_value_fits(args[0],target)
+                and constructed_value_fits(args[1],target['element']))
+    if op in ('sequence-swap','sequence-replace-member'):
+        if len(args)!={'sequence-swap':3,'sequence-replace-member':4}[op] or set(args[0])!={'ref'}:return None
         source=fields.get(args[0]['ref'],{})
         if source.get('role') not in ('input','state','observation'):return None
         collection=source['domain']
         if collection.get('type')!='sequence' or target_domain.get('type')!='sequence':return None
         if semantic_subtyping.subset(collection,target_domain) is not True:return None
-        if op=='sequence-append':
-            return constructed_value_fits(args[1],target_domain['element'])
         def integer_index(node):
             if set(node)=={'literal'}:return type(node['literal']) is int
             if set(node)=={'ref'}:
@@ -3805,8 +3784,16 @@ def load(process_path,pi_path,tce_path,domain_path=None,allow_draft=False,common
                         require(semantic_subtyping.subset(collection_relation.operator_domain(expression,fields),target_domain) is True,
                                 f'Effect {e["target"]}: collection Domain mismatch')
                     elif expression.get('op')=='record-get':
-                        require(semantic_subtyping.subset(_record_get_domain(expression,fields),target_domain) is True,
-                                f'Effect {e["target"]}: projected member Domain mismatch')
+                        included=semantic_subtyping.subset(_record_get_domain(expression,fields),target_domain) is True
+                        if not included:
+                            # A broad projection type may narrow under this Rule's
+                            # actual Guard and Operation. Use the same totality and
+                            # inclusion proof as the subsequent Effect checks.
+                            candidate={**r,'source_artifact':tce_fm['id'],'allowed':[{'write':[e]}]}
+                            proof=_effect_totality_checks([candidate],fields,definitions,
+                                pi_operations=pi_operations,operation_presence=operation_presence)
+                            included=next(iter(proof.values()))['result']=='proved'
+                        require(included,f'Effect {e["target"]}: projected member Domain mismatch')
                     elif expression.get('op')=='sequence-at':
                         require(semantic_subtyping.subset(_sequence_at_element_domain(expression,fields),target_domain) is True,
                                 f'Effect {e["target"]}: sequence element Domain mismatch')
@@ -3843,6 +3830,9 @@ def load(process_path,pi_path,tce_path,domain_path=None,allow_draft=False,common
                         expr=e['expr']
                         if 'literal' in expr:
                             require(in_domain(fields[e['target']]['domain'],expr['literal']),'enum literal not in Effect target domain')
+                        elif expr.get('op')=='record-get':
+                            # The full projection inclusion was checked above.
+                            pass
                         elif expr.get('op')=='sequence-at':
                             require(semantic_subtyping.subset(_sequence_at_element_domain(expr,fields),fields[e['target']]['domain']) is True,
                                     'sequence element enum not subset of effect enum')
