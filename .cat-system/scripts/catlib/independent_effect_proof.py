@@ -1164,7 +1164,7 @@ def _finite_result_relation_certifies(rule,write,fields,definitions,presence_map
             return (domain is not None and domain.get('type')=='sequence' and nonempty(source,lambda seq:
                     _indexed_element({'op':'sequence-at','args':[seq,{'literal':0}]},scoped,rule['when']) is not None))
         return _constructive_string_certifies(write,fields,definitions,presence_map)
-    carrier,key,predicate=_result_relation_scope(expr,fields,definitions,_typed_rule_symbolic)
+    carrier,key,predicate=_result_relation_scope(expr,fields,definitions,_typed_rule_symbolic,guard=rule['when'])
     candidates=types.finite_values(carrier,limit)
     if not candidates:return False
     refs=sorted(used_refs(rule['when'],definitions)|used_refs(expr,definitions))
