@@ -1,0 +1,87 @@
+"""Common constructive relation proof over exact, source-bound expressions.
+
+The caller supplies its own value/predicate containment proof. The witness is
+used only to establish existence, never to restrict the allowed result set.
+"""
+from catlib import typed_domain_rule as rules, semantic_types as types, logical_guard
+
+
+def prove(carrier, key, predicate, witness, fields, definitions, guard,
+          symbolic, inspect, evaluate, refs, blocked):
+    guard = guard or {'literal': True}
+    try:
+        rules.admitted_domain(carrier)
+        names = (refs(predicate, definitions) - {key}) | refs(witness, definitions) | refs(guard, definitions)
+        # All substituted coordinates must denote ordinary exact, available
+        # values. No proof is obtained from an absent or candidate-local witness.
+        if key in names or not names <= fields.keys():
+            return False
+        readable = {name: fields[name] for name in names}
+        if any(field.get('role') not in ('input', 'state', 'observation')
+               or field.get('presence', 'required') != 'required'
+               or not rules.supported(field['domain']) for field in readable.values()):
+            return False
+        if not rules.prove_value(witness, carrier, readable, definitions, symbolic, inspect, guard):
+            return False
+        # Prove totality on EVERY candidate, not just on the witness.
+        if not rules.prove_predicate(predicate, readable, definitions, symbolic, inspect,
+                                     guard=guard, result_binding=(key, carrier)):
+            return False
+        if not rules.prove_predicate(guard, readable, definitions, symbolic, inspect):
+            return False
+        if not refs(witness, definitions) and not (refs(predicate, definitions) - {key}):
+            value = evaluate(witness, {}, definitions)
+            return types.contains(carrier, value) and evaluate(predicate, {key: value}, definitions) is True
+
+        # This proof uses substitution only in the extensional exact fragment.
+        # Legacy set-insertion equality has a syntax-sensitive evaluator; do
+        # not silently change its meaning by replacing a result coordinate.
+        seen = set()
+        def extensional(node):
+            args = node.get('args', [])
+            if node.get('op') in ('eq', 'ne') and any(a.get('op') == 'set-add' for a in args):
+                return False
+            if node.get('op') == 'call':
+                name = node['name']
+                if name not in seen:
+                    seen.add(name)
+                    if not rules.is_typed(definitions[name]) or not extensional(definitions[name]['body']):
+                        return False
+            return all(extensional(a) for a in args)
+        if not all(extensional(n) for n in (predicate, witness, guard)):
+            return False
+        def substitute(node):
+            if node == {'ref': key}:
+                return witness
+            return {**node, 'args': [substitute(a) for a in node['args']]} if 'args' in node else node
+        substituted = substitute(predicate)
+        # The typed lexical proof rejects binder collisions after substitution
+        # and rechecks all calls and totality at the actual Guard premise.
+        if not rules.prove_predicate(substituted, readable, definitions, symbolic, inspect, guard=guard):
+            return False
+        def simplify(node):
+            op, args = node.get('op'), node.get('args', [])
+            if op in ('and', 'or', 'not'):
+                return {**node, 'args': [simplify(a) for a in args]}
+            if op in ('eq', 'ne', 'lt', 'le', 'gt', 'ge', 'bytes-equal') and len(args) == 2 and types._signature(args[0]) == types._signature(args[1]):
+                # Reflexivity of a total exact comparison at one coordinate.
+                return {'literal': op in ('eq', 'le', 'ge', 'bytes-equal')}
+            if not refs(node, definitions):
+                try:
+                    value = evaluate(node, {}, definitions)
+                    if type(value) is bool:
+                        return {'literal': value}
+                except (blocked, ValueError, TypeError, KeyError, IndexError, ArithmeticError):
+                    pass  # A short-circuited atom may be undefined.
+            return node
+        conclusion = simplify(substituted)
+        if conclusion == {'literal': True}:
+            return True
+        # Reuse the exact logical partition; no concrete representative is
+        # used as universal evidence. Guard false short-circuits the consequent.
+        clause = {'op': 'and', 'args': [guard, conclusion]}
+        return logical_guard._definition_partition([guard, clause], 1, definitions,
+                    fields=readable, total=lambda expr, scope, premise:
+                        rules.prove_predicate(expr, scope, definitions, symbolic, inspect, guard=premise)) is not None
+    except (blocked, types.DomainError, ValueError, TypeError, KeyError, IndexError, ArithmeticError, RecursionError):
+        return False
