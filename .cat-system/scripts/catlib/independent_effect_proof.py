@@ -641,7 +641,7 @@ def _record_projection(expr,fields,guard):
     result=selected[0]['domain']
     while result.get('type')=='reference' and result.get('resolved'):result=result['of']
     from catlib.semantic_named_types import _resolved
-    if result.get('type') not in ('integer','real','rational','boolean','string','record','sequence','bytes') or not _resolved(result):return None
+    if result.get('type') not in ('integer','real','rational','boolean','string','enum','record','sequence','bytes') or not _resolved(result):return None
     return result
 
 
@@ -806,6 +806,7 @@ def _index_predicate(expr,fields,guard):
                 ms=[m for m in shape['fields'] if m['id']==parts[1]['literal'] and m['presence']=='required']
                 if len(ms)!=1:return False
                 d=resolved(ms[0]['domain'])
+            elif a.get('op')=='record-get':d=_record_projection(a,fields,guard) or {}
             else:return False
             return d.get('type')=='string' or (d.get('type')=='enum' and
                    all(type(v) in (str,int,float,bool,type(None)) for v in d['values']))
@@ -819,7 +820,7 @@ def _index_predicate(expr,fields,guard):
             else:return False
             if d is None:return False
             while d.get('type')=='reference' and d.get('resolved'):d=d['of']
-            return d.get('type')=='string'
+            return d.get('type')=='string' or (d.get('type')=='enum' and all(type(v) is str for v in d['values']))
         return all(numeric(a) for a in args) or op in ('eq','ne') and (
             all(_index_predicate(a,fields,guard) for a in args)
             or all(total_string(a) for a in args)
