@@ -581,12 +581,12 @@ def verify_definitions(definitions, symbolic, inspect):
     return verified
 
 
-def prove_predicate(expr, fields, definitions, symbolic, inspect):
+def prove_predicate(expr, fields, definitions, symbolic, inspect, *, guard=None, result_binding=None):
     """Total Boolean expression over required typed Source arguments.
 
-    This proves totality only, not a truth value, coverage, or reachability.
-    Guard calls currently require argument validity without any Guard
-    assumption. Coverage must evaluate the original AST, not this abstraction.
+    A Guard itself is checked without assumptions. A result predicate may
+    receive the separately established active Guard and a lexically bound
+    candidate Domain; neither determines a concrete truth value.
     """
     verified = verify_definitions(definitions, symbolic, inspect)
     readable = {ref: field for ref, field in fields.items()
@@ -594,10 +594,18 @@ def prove_predicate(expr, fields, definitions, symbolic, inspect):
                 and field.get('presence', 'required') == 'required'
                 and _resolved_carrier(field.get('domain'))}
     proof_fields = dict(readable)
-    body = _normalize(expr, proof_fields, {ref: ref for ref in readable}, definitions,
+    refs = {ref: ref for ref in readable}
+    premise = _effect_premise(guard, readable, definitions, verified, symbolic, inspect)
+    if result_binding is not None:
+        key, domain = result_binding
+        require(key not in fields and _resolved_carrier(domain), 'invalid typed result binder')
+        # Map the lexical variable, not its textual occurrences. Nested
+        # binders obey the same collision rules as other typed expressions.
+        refs[key] = _fresh(proof_fields, domain)
+    body = _normalize(expr, proof_fields, refs, definitions,
                       lambda name: require(name in verified, 'unproved typed DomainRule'),
-                      symbolic, inspect, {})
-    return _contains(body, {'type': 'boolean'}, proof_fields, symbolic, inspect)
+                      symbolic, inspect, {}, premise=premise)
+    return _contains(body, {'type': 'boolean'}, proof_fields, symbolic, inspect, premise)
 
 
 def prove_effect(expr, target, fields, definitions, symbolic, inspect, guard=None):
