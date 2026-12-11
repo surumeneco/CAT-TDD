@@ -36,7 +36,10 @@ class MixedTypedGuard(unittest.TestCase):
                 with self.subTest(ref=ref,presence=presence), self.assertRaises(dr.RuleError):
                     dr.prove_predicate(ast(f'{prefix} and {match}'),bad,defs,symbolic,c.inspect_expr)
 
-    def test_source_carrier_does_not_expand_signature(self):
+    def test_signature_uses_resolved_carriers_without_licensing_partial_reads(self):
         for domain in ('enum{allowed,exception}','stringまたはnull','union<record<id:string>,record<reason:string>>'):
+            with self.subTest(domain=domain):
+                self.assertEqual(dr.admitted_domain(types.parse(domain)), types.parse(domain))
+        for domain in ('ref<Unknown>', 'record<Unknown>', 'sequence<ref<Unknown>>'):
             with self.subTest(domain=domain), self.assertRaises(dr.RuleError):
                 dr.admitted_domain(types.parse(domain))
