@@ -63,6 +63,7 @@ def candidates(domain, clauses, definitions=None):
     constants = [n['literal'] for c in clauses for n in nodes(c)
                  if 'literal' in n and type(n['literal']) is int]
     from catlib import semantic_radix as radix
+    from catlib import semantic_lexical
     lexical=[]
     unit_sets=[]
     for clause in clauses:
@@ -71,6 +72,9 @@ def candidates(domain, clauses, definitions=None):
                 lexical.extend(a['literal'] for a in n['args'] if type(a.get('literal')) is str)
             if n.get('op')=='utf16-all-in' and len(n.get('args',[]))==2 and types.utf16_alphabet(n['args'][1].get('literal')):
                 unit_sets.append(n['args'][1]['literal'])
+            if n.get('op')=='ecma-regex-test':
+                p=semantic_lexical.expression_profile(n.get('args',[]))
+                if p is not None:lexical.extend(semantic_lexical.witnesses(p))
             if n.get('op')=='radix-match':
                 p=radix.profile('radix-match',n.get('args',[]))
                 if p is not None:lexical.extend((radix.encode(p,0),radix.encode(p,radix.maximum(p))))
@@ -314,7 +318,7 @@ def prove(fields, constraints, rules, definitions, total, evaluate, blocked):
     clauses = [*constraints, *(r['when'] for r in rules)]
     from catlib import typed_domain_rule
     if not any(n.get('op') in ('all-indices', 'any-indices', 'sum-indices', 'min-indices', 'max-indices', 'bytes-equal', 'radix-match', 'set-add')
-               or types.direct_instant_order(n,fields) or types.direct_json_shape(n,fields) or types.direct_utf16_all_in(n,fields) or types.direct_record_tag_comparison(n,fields)
+               or types.direct_ecma_regex(n,fields) or types.direct_instant_order(n,fields) or types.direct_json_shape(n,fields) or types.direct_utf16_all_in(n,fields) or types.direct_record_tag_comparison(n,fields)
                or (n.get('op')=='call' and typed_domain_rule.is_typed(definitions.get(n.get('name'),{})))
                for c in clauses for n in nodes(c)):
         return None

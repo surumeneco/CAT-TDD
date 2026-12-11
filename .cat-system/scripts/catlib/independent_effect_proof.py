@@ -739,7 +739,7 @@ def _quantified_domain(expr,fields,guard):
 
 
 def _index_predicate(expr,fields,guard):
-    if types.direct_json_shape(expr,fields) or types.direct_utf16_all_in(expr,fields) or types.direct_utf16_length_order(expr,fields) or types.direct_record_tag_comparison(expr,fields):return True
+    if types.direct_ecma_regex(expr,fields) or types.direct_json_shape(expr,fields) or types.direct_utf16_all_in(expr,fields) or types.direct_utf16_length_order(expr,fields) or types.direct_record_tag_comparison(expr,fields):return True
     if set(expr)=={'literal'}:return type(expr['literal']) is bool
     if set(expr)=={'ref'}:
         f=fields.get(expr['ref'],{})
@@ -883,6 +883,7 @@ def _typed_rule_symbolic(expr,target,fields,guard=None):
 def _symbolic(expr, target, fields, guard=None):
     """An independent sufficient condition for exact integer/Set closure."""
     if target.get('type')=='boolean' and _index_predicate(expr,fields,guard):return True
+    if types.direct_ascii_lower(expr,fields):return subtyping.subset({'type':'string'},target) is True
     exact=_exact_arithmetic(expr,fields,guard)
     if exact is not None:return subtyping.subset(exact,target) is True
     numeric_domain=_independent_numeric_domain(expr,fields,guard,target)
