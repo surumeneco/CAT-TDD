@@ -57,6 +57,18 @@ def supported(domain):
     return False
 
 
+def _resolved_carrier(domain):
+    # Source coordinates need not themselves be admissible Rule signatures.
+    # Preserve the original declared shape; each read/operator still needs
+    # its own independent totality and inclusion proof.
+    from catlib.semantic_named_types import _resolved
+    if not isinstance(domain, dict):return False
+    try:
+        types.validate(domain)
+        return _resolved(domain)
+    except (types.DomainError, KeyError, TypeError, ValueError):return False
+
+
 def admitted_domain(domain):
     types.validate(domain)
     require(supported(domain), 'typed DomainRule requires a supported exact scalar or structural Domain')
@@ -482,7 +494,7 @@ def prove_predicate(expr, fields, definitions, symbolic, inspect):
     readable = {ref: field for ref, field in fields.items()
                 if field.get('role') in ('input', 'state', 'observation')
                 and field.get('presence', 'required') == 'required'
-                and supported(field.get('domain'))}
+                and _resolved_carrier(field.get('domain'))}
     proof_fields = dict(readable)
     body = _normalize(expr, proof_fields, {ref: ref for ref in readable}, definitions,
                       lambda name: require(name in verified, 'unproved typed DomainRule'),
@@ -502,7 +514,7 @@ def prove_effect(expr, target, fields, definitions, symbolic, inspect, guard=Non
     readable = {ref: field for ref, field in fields.items()
                 if field.get('role') in ('input', 'state', 'observation')
                 and field.get('presence', 'required') == 'required'
-                and supported(field.get('domain'))}
+                and _resolved_carrier(field.get('domain'))}
     refs = {ref: ref for ref in readable}
     proof_fields = dict(readable)
     premise = _effect_premise(guard, readable, definitions, verified, symbolic, inspect)

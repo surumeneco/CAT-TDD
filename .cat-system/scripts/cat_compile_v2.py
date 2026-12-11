@@ -752,6 +752,10 @@ def _comparison_value_refs(expr, definitions, fields):
     # A validated scalar member reads its own Domain, not the parent record's
     # sibling values. Keep used_refs unchanged for provenance and ownership.
     if expr.get('op')=='member' or typed.direct_record_tag_domain(expr,fields):return set()
+    if expr.get('op')=='record-get':
+        domain=_record_get_domain(expr,fields)
+        if domain is not None and domain.get('type') in ('integer','real','rational','boolean','string','enum'):
+            return set()
     if 'ref' in expr or expr.get('op')=='call':return used_refs(expr,definitions)
     return set().union(*(_comparison_value_refs(a,definitions,fields) for a in expr.get('args',[])))
 
@@ -2355,7 +2359,7 @@ def _record_get_domain(expr,fields,guard=None,*,prove=False):
         if prove and not _guard_member_present(expr,guard or {}):return None
     domain=member['domain']
     while domain.get('type')=='reference' and domain.get('resolved'):domain=domain['of']
-    if domain.get('type') not in ('integer','real','rational','boolean','string','record','sequence','bytes') or _unresolved_domain(domain):return None
+    if domain.get('type') not in ('integer','real','rational','boolean','string','enum','record','sequence','bytes') or _unresolved_domain(domain):return None
     return domain
 
 
@@ -2422,6 +2426,8 @@ def _total_index_predicate(expr,fields,guard):
             elif a.get('op')=='member':
                 try:d=_member_domain(a,fields)
                 except Blocked:return False
+            elif a.get('op')=='record-get':
+                d=_record_get_domain(a,fields,guard,prove=True) or {}
             else:return False
             while d.get('type')=='reference' and d.get('resolved'):d=d['of']
             return d.get('type')=='string' or (d.get('type')=='enum' and
@@ -2435,7 +2441,7 @@ def _total_index_predicate(expr,fields,guard):
             elif term.get('op')=='record-get':domain=_record_get_domain(term,fields,guard,prove=True) or {}
             else:return False
             while domain.get('type')=='reference' and domain.get('resolved'):domain=domain['of']
-            return domain.get('type')=='string'
+            return domain.get('type')=='string' or (domain.get('type')=='enum' and all(type(v) is str for v in domain['values']))
         return (all(exact_numeric(a) for a in args) or op in ('eq','ne') and
                 (all(_total_index_predicate(a,fields,guard) for a in args)
                  or all(string_value(a) for a in args)
