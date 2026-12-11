@@ -549,7 +549,7 @@ def _readable_spec_v2(path, kind, fm):
                             'body':parse_expr_text(_cell(row,'Expression','Body','expression','body','式'),names)}
                 if precondition_text not in ('','-','—'):
                     definition['precondition']=parse_expr_text(precondition_text,names)
-                try:typed_domain_rule.signature(definition)
+                try:typed_domain_rule.signature(definition,defer_resolution=True)
                 except (ValueError,typed.DomainError) as exc:raise Blocked(str(exc)) from exc
                 require(parse_expr_text(ident_text+'()').get('op')=='call','typed DomainRule ID collides with builtin')
             else:
@@ -3672,7 +3672,9 @@ def load(process_path,pi_path,tce_path,domain_path=None,allow_draft=False,common
             require(isinstance(d['params'],list),'DomainRule params array required')
             for param in d['params']:
                 (semantic_ident(param,'DomainRule param',False) if contract=='markdown-v2' else ident(param,'DomainRule param'))
-            unique(d['params'],'DomainRule params');definitions[d['id']]=d
+            unique(d['params'],'DomainRule params')
+            try:definitions[d['id']]=typed_domain_rule.resolve_signature(d,resolve_domain_types)
+            except (ValueError,typed.DomainError) as exc:raise Blocked(str(exc)) from exc
         try:typed_domain_rule.verify_definitions(definitions,_typed_rule_symbolic,inspect_expr)
         except (ValueError,typed.DomainError) as exc:raise Blocked(str(exc)) from exc
         for d in definitions.values():
