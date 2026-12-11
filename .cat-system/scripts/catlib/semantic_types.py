@@ -643,6 +643,31 @@ def resolved_domain(domain):
     return domain
 
 
+def union_arms(domain):
+    """Flatten resolved union alternatives without changing any carrier."""
+    domain=resolved_domain(domain)
+    if domain.get('type')=='union':
+        return [arm for item in domain['variants'] for arm in union_arms(item)]
+    return [domain]
+
+
+def union_of_domains(domains):
+    """Exact union of projected Domains; preserve typed value identity."""
+    arms=[]
+    for domain in domains:
+        for arm in union_arms(domain):
+            if not any(same(arm,previous) for previous in arms):arms.append(arm)
+    if not arms:return None
+    if len(arms)==1:return arms[0]
+    if all(arm.get('type')=='enum' for arm in arms):
+        values=[]
+        for arm in arms:
+            for value in arm['values']:
+                if not any(same(value,previous) for previous in values):values.append(value)
+        return {'type':'enum','values':values}
+    return {'type':'union','variants':arms}
+
+
 def tagged_record_discriminators(domain):
     """Only disjoint required singleton string enum tags, in closed records."""
     domain=resolved_domain(domain)
