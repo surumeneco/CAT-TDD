@@ -478,6 +478,81 @@ def _json_atom_profiles(atoms, fields):
     return profiles
 
 
+def _definition_partition(clauses, constraint_count, definitions):
+    """Exact structural identity of pure calls and their expanded expressions.
+
+    The caller must already have independently proved every complete clause
+    total, including the argument Domains and partial call preconditions.
+    This proof-only graph preserves binder scope and operand order. It neither
+    rewrites Source nor evaluates a call outside its declared precondition.
+    """
+    from catlib import typed_domain_rule as rules
+    table, graph, expanded = {}, [], {}
+    def intern(key):
+        if key not in table:
+            table[key]=len(graph);graph.append(key)
+        return table[key]
+    def key(node, parameters, locals_, depth, active):
+        if set(node)=={'literal'}:
+            return intern(('literal',json.dumps(node['literal'],sort_keys=True,separators=(',',':'),ensure_ascii=False)))
+        if set(node)=={'ref'}:
+            ref=node['ref']
+            if ref.startswith('param.'):
+                return parameters[ref]
+            if ref.startswith('local.'):
+                return locals_[ref]
+            return intern(('ref',ref))
+        op,args=node.get('op'),node.get('args',[])
+        if op=='call':
+            name=node['name'];definition=definitions.get(name,{})
+            if not rules.is_typed(definition):raise ValueError('untyped expansion')
+            rules.signature(definition)
+            if name in active or len(args)!=len(definition['params']):raise ValueError('invalid expansion')
+            values=tuple(key(a,parameters,locals_,depth,active) for a in args)
+            invocation=(name,values,depth)
+            if invocation not in expanded:
+                bound=dict(zip(('param.'+p for p in definition['params']),values))
+                expanded[invocation]=key(definition['body'],bound,{},depth,active|{name})
+            return expanded[invocation]
+        if set(node)!={'op','args'}:raise ValueError('unsupported expansion node')
+        if op in rules.BINDERS:
+            source,name=args[:2];local='local.'+name['literal']
+            if local in locals_:raise ValueError('binder collision')
+            outer=[key(source,parameters,locals_,depth,active)]
+            tail=args[2:]
+            if op=='sum-indices':
+                outer.append(key(tail[0],parameters,locals_,depth,active));tail=tail[1:]
+            scoped={**locals_,local:intern(('bound',depth))}
+            inner=tuple(key(a,parameters,scoped,depth+1,active) for a in tail)
+            # Retain the binder level even if the body never reads its index.
+            # A substituted argument is scoped where it was evaluated, not
+            # captured by a binder introduced inside the called definition.
+            return intern(('binder',op,depth,tuple(outer),inner))
+        return intern(('op',op,tuple(key(a,parameters,locals_,depth,active) for a in args)))
+    roots=[key(c,{}, {},0,frozenset()) for c in clauses]
+    atoms={}
+    def formula(i):
+        node=graph[i]
+        if node in (('literal','true'),('literal','false')):return ('constant',node[1]=='true')
+        if node[0]=='op' and node[1] in ('and','or','not'):
+            return (node[1],tuple(formula(x) for x in node[2]))
+        if i not in atoms:atoms[i]=len(atoms)
+        return ('atom',atoms[i])
+    forms=[formula(r) for r in roots]
+    if len(atoms)>16:return None
+    def truth(f,row):
+        op,arg=f
+        if op=='constant':return arg
+        if op=='atom':return row[arg]
+        if op=='not':return not truth(arg[0],row)
+        if op=='and':return all(truth(x,row) for x in arg)
+        return any(truth(x,row) for x in arg)
+    for row in itertools.product((False,True),repeat=len(atoms)):
+        if all(truth(f,row) for f in forms[:constraint_count]) and sum(truth(f,row) for f in forms[constraint_count:])!=1:
+            return None
+    return len(atoms)
+
+
 def prove(fields, constraints, rules, definitions, total, evaluate, blocked):
     """Return a receipt only for total predicates with sufficient real evidence.
 
@@ -558,8 +633,13 @@ def prove(fields, constraints, rules, definitions, total, evaluate, blocked):
                     exact=False;break
             if exact:
                 selected=atoms;closed=True;break
-        if selected is None:return None
-        atoms=selected
+        atom_count=None
+        if not closed:
+            try:atom_count=_definition_partition(clauses,len(constraints),definitions)
+            except (ValueError, TypeError, KeyError, RecursionError):pass
+            closed=atom_count is not None
+        if selected is None and not closed:return None
+        if atom_count is None:atom_count=len(selected)
         names = sorted(fields)
         dimensions = [candidates(fields[n]['domain'], clauses, definitions) for n in names]
         if not all(dimensions): return None
@@ -588,7 +668,7 @@ def prove(fields, constraints, rules, definitions, total, evaluate, blocked):
         return {'result':'conflict' if overlaps else 'uncovered' if gaps else 'proved',
                 'guard_refs':names, 'unreachable_rules':[], 'uncovered':transport(gaps), 'overlaps':transport(overlaps),
                 'uncovered_count':None, 'overlap_count':None, 'proof_method':METHOD,
-                'partition_fields':names, 'abstract_state_count':2**len(atoms),
+                'partition_fields':names, 'abstract_state_count':2**atom_count,
                 'proof_scope':'local-total-predicate-logic-and-concrete-reachability-not-effect-or-implementation'}
     except (blocked, ValueError, TypeError, KeyError, RecursionError, OverflowError):
         return None

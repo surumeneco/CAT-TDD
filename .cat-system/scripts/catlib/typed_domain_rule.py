@@ -221,7 +221,9 @@ def _entails(condition, fields, premise):
     Atom identity is type-sensitive. A true comparison on the same ordered
     operands permits only a subset of their three order cases. Declared
     integer bounds and nonnegative sequence lengths also supply facts.
-    No transitive, cross-sequence, or disjunctive inference is assumed.
+    True integer-literal bounds refine only the identical term, including
+    sequence length. No transitive, cross-sequence, or disjunctive inference
+    is assumed.
     """
     if condition == {'literal': True}:
         return True
@@ -250,13 +252,30 @@ def _entails(condition, fields, premise):
             return node['literal'], node['literal']
         if set(node) == {'ref'}:
             d = fields.get(node['ref'], {}).get('domain', {})
-            if d.get('type') == 'integer':
-                return d.get('min'), d.get('max')
-        if node.get('op') == 'length':
-            return 0, None
-        return None, None
+            if d.get('type') != 'integer':return None, None
+            lo, hi = d.get('min'), d.get('max')
+        elif node.get('op') == 'length':
+            lo, hi = 0, None
+        else:return None, None
+        # Only facts from the true conjuncts of this premise; the callers
+        # establish the readable coordinate and comparison's totality.
+        reverse={'lt':'gt','le':'ge','gt':'lt','ge':'le','eq':'eq'}
+        for atom in _conjuncts(premise):
+            relation=atom.get('op');args=atom.get('args',[])
+            if relation not in reverse or len(args)!=2:continue
+            a,b=args
+            if ident(b)==ident(node):a,b=b,a;relation=reverse[relation]
+            if ident(a)!=ident(node) or set(b)!={'literal'} or type(b['literal']) is not int:continue
+            n=b['literal']
+            if relation in ('ge','gt','eq'):
+                v=n+int(relation=='gt');lo=v if lo is None else max(lo,v)
+            if relation in ('le','lt','eq'):
+                v=n-int(relation=='lt');hi=v if hi is None else min(hi,v)
+        return lo,hi
     lo, hi = bounds(left)
     rlo, rhi = bounds(right)
+    if (lo is not None and hi is not None and lo>hi or
+            rlo is not None and rhi is not None and rlo>rhi):return False
     possible = {-1, 0, 1}
     if lo is not None and rhi is not None:
         if lo >= rhi:possible.discard(-1)
