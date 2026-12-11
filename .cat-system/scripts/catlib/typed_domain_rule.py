@@ -7,7 +7,7 @@ positive proof receipt. Definitions are not expanded into other proof bodies.
 from contextvars import ContextVar
 from catlib import semantic_types as types, semantic_subtyping as subtyping
 
-SCALARS = frozenset(('integer', 'rational', 'boolean', 'bytes', 'string', 'json', 'instant'))
+SCALARS = frozenset(('integer', 'rational', 'boolean', 'bytes', 'string', 'json', 'instant', 'enum', 'null'))
 OPS = frozenset(('add', 'sub', 'mul', 'rational', 'div', 'abs', 'floor', 'mod',
                  'eq', 'ne', 'lt', 'le', 'gt', 'ge', 'and', 'or', 'not',
                  'record-get', 'record-value', 'sequence-at', 'length',
@@ -42,18 +42,31 @@ def parameter_items(text):
     return [] if text in ('', '-', '—', 'none', 'なし') else types._parts(text)
 
 
-def supported(domain):
+def supported(domain, *, defer_resolution=False):
+    """One recursive signature grammar over the existing exact Domain algebra.
+
+    Unresolved names are only syntax at Artifact parsing. Every proof and
+    concrete evaluation requires a resolved Source-bound declaration.
+    Presence describes the record carrier, never permission to read a member.
+    """
     kind = domain.get('type') if isinstance(domain, dict) else None
+    def nested(item):
+        return supported(item, defer_resolution=defer_resolution)
     if kind in SCALARS:
         return True
-    if kind in ('sequence','set'):
-        return supported(domain.get('element'))
+    if kind in ('sequence', 'set'):
+        return nested(domain.get('element'))
+    if kind in ('nullable', 'reference'):
+        if kind == 'reference' and not domain.get('resolved'):
+            return defer_resolution
+        return nested(domain.get('of'))
+    if kind == 'union':
+        return all(nested(arm) for arm in domain['variants'])
     if kind == 'record':
-        return (domain.get('resolved') is True and 'name' not in domain
-                and isinstance(domain.get('fields'), list)
-                and all(supported(member.get('domain')) and (member.get('presence') == 'required'
-                        or member.get('presence') == 'optional' and member['domain'].get('type') == 'json')
-                        for member in domain['fields']))
+        if 'name' in domain and not domain.get('resolved'):
+            return defer_resolution
+        return (isinstance(domain.get('fields'), list)
+                and all(nested(member.get('domain')) for member in domain['fields']))
     return False
 
 
@@ -69,13 +82,15 @@ def _resolved_carrier(domain):
     except (types.DomainError, KeyError, TypeError, ValueError):return False
 
 
-def admitted_domain(domain):
+def admitted_domain(domain, *, defer_resolution=False):
     types.validate(domain)
-    require(supported(domain), 'typed DomainRule requires a supported exact scalar or structural Domain')
+    require(supported(domain, defer_resolution=defer_resolution)
+            and (defer_resolution or _resolved_carrier(domain)),
+            'typed DomainRule requires a supported resolved exact scalar or structural Domain')
     return domain
 
 
-def signature(definition):
+def signature(definition, *, defer_resolution=False):
     keys = {'id', 'params', 'body', 'param_domains', 'result_domain'}
     require(set(definition) in (keys, keys | {'precondition'}),
             'invalid typed DomainRule signature')
@@ -86,12 +101,23 @@ def signature(definition):
             and len(set(names)) == len(names) and type(domains) is list
             and len(names) == len(domains), 'invalid typed DomainRule parameters')
     for domain in domains:
-        admitted_domain(domain)
-    if 'precondition' in definition:
+        admitted_domain(domain, defer_resolution=defer_resolution)
+    if 'precondition' in definition and not (defer_resolution and not all(_resolved_carrier(d) for d in domains)):
         scope = {'param.' + p: d for p, d in zip(names, domains)}
         require(_condition_shape(definition['precondition'], scope),
                 'typed DomainRule precondition outside exact comparison fragment')
-    return admitted_domain(definition['result_domain'])
+    return admitted_domain(definition['result_domain'], defer_resolution=defer_resolution)
+
+
+
+def resolve_signature(definition, resolve):
+    if not is_typed(definition):
+        return definition
+    resolved = {**definition,
+                'param_domains': [resolve(d) for d in definition['param_domains']],
+                'result_domain': resolve(definition['result_domain'])}
+    signature(resolved)
+    return resolved
 
 
 # Preconditions are explicit restrictions on the Cartesian argument Domain,
@@ -317,13 +343,29 @@ def _entails(condition, fields, premise):
 def _contains(expr, target, fields, symbolic, inspect, guard=None):
     # Notation type checking is shared, but the actual inclusion/totality
     # proof of the normalized expression is supplied independently.
-    if inspect(expr, fields, {}) != target['type']:
-        return False
+    # Check the expression grammar before attempting containment. Its coarse
+    # type tag is not the inclusion relation (e.g. enum ⊆ string, or a record
+    # arm ⊆ union). Every positive path still proves the full target Domain.
+    inspect(expr, fields, {})
     if set(expr) == {'literal'}:
         return types.contains(target, expr['literal'])
     if set(expr) == {'ref'}:
         return subtyping.subset(fields[expr['ref']]['domain'], target) is True
-    return symbolic(expr, target, fields, guard or {'literal': True}) is True
+    def proves(domain):
+        if symbolic(expr, domain, fields, guard or {'literal': True}) is True:
+            return True
+        # Sufficient structural inclusion: an expression wholly in one
+        # target arm also belongs to the union/nullable. Never infer a
+        # positive proof merely from a possible result type or a witness.
+        kind = domain['type']
+        if kind == 'reference':
+            return proves(domain['of'])
+        if kind == 'nullable':
+            return proves(domain['of'])
+        if kind == 'union':
+            return any(proves(arm) for arm in domain['variants'])
+        return False
+    return proves(target)
 
 
 def _fresh(fields, domain, proof_locals=()):
