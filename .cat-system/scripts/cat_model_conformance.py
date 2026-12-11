@@ -194,6 +194,9 @@ def source_semantics(process_path, pi_path, tce_path, domain_path=None, common_r
         tces.append((path, tf, tce))
     tf = tces[0][1]
     dfile, domain = read_artifact(domain_path, 'domain-rule', allow_draft) if domain_path else (None, None)
+    if domain:
+        try:domain['definitions']=[typed_domain_rule.resolve_signature(d,resolve_domain) for d in domain['definitions']]
+        except (ValueError,semantic_types.DomainError) as exc:raise Blocked(str(exc)) from exc
 
     files = [(process_path, pf), *[(path,fm) for path,fm,_ in pi_docs],
              *[(path, fm) for path, fm, _ in tces]]
