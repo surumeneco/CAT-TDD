@@ -204,6 +204,34 @@ def _effect_premise(guard, readable, definitions, verified, symbolic, inspect):
     return {'op': 'and', 'args': facts} if len(facts) > 1 else facts[0] if facts else {'literal': True}
 
 
+
+# Complement of a total exact comparison, on the same ordered operands.
+_COMPLEMENT = {'lt':'ge', 'le':'gt', 'eq':'ne', 'ne':'eq', 'gt':'le', 'ge':'lt'}
+
+
+def _evaluated_facts(node, truth, fields, lexical_facts):
+    """Extract supported facts from an already evaluated Boolean operand.
+
+    A true conjunction (or false disjunction) supplies every child fact;
+    a true disjunction or false conjunction supplies no individual fact.
+    The caller must prove the operand total under the preceding premise.
+    """
+    op = node.get('op')
+    args = node.get('args', [])
+    if op == 'not' and len(args) == 1:
+        return _evaluated_facts(args[0], not truth, fields, lexical_facts)
+    if (op == 'and' and truth) or (op == 'or' and not truth):
+        return [fact for arg in args for fact in _evaluated_facts(arg, truth, fields, lexical_facts)]
+    if truth and set(node) == {'ref'} and node['ref'] in lexical_facts:
+        return [lexical_facts[node['ref']]]
+    domains = {ref: field['domain'] for ref, field in fields.items()}
+    if op in _ORDERS and _condition_shape(node, domains):
+        return [node if truth else {'op': _COMPLEMENT[op], 'args': args}]
+    if truth and _lexical_precondition(node, fields):
+        return [node]
+    return []
+
+
 def _instantiate(condition, names, values):
     bindings = dict(zip(('param.' + p for p in names), values))
     def visit(node):
@@ -442,17 +470,20 @@ def _normalize(expr, fields, refs, definitions, verify, symbolic, inspect, calls
                 'typed DomainRule member requires a declared required PI input member')
         return normalize(_canonical_projection(expr, fields))
     require(op in OPS, 'typed DomainRule expression outside exact fragment: ' + str(op))
-    if op == 'and':
+    if op in ('and', 'or'):
         active = premise
         normalized = []
         for arg in args:
             value = normalize(arg, guard=active)
             normalized.append(value)
-            # Only a total, already evaluated true conjunct may justify
-            # the next operand. Negations/disjunctions give no such fact.
-            facts = [lexical_facts[a['ref']] for a in _conjuncts(value)
-                     if set(a) == {'ref'} and a['ref'] in lexical_facts]
-            if facts and _contains(value, {'type': 'boolean'}, {**fields, **local_fields}, symbolic, inspect, active):
+            # A later AND operand is evaluated only when the prefix is true;
+            # a later OR operand only when it is false. Derive only supported
+            # exact facts of that polarity, after establishing totality of
+            # the preceding operand. Do not infer facts from its own result
+            # before evaluation, or from just one possible alternative.
+            scoped_fields = {**fields, **local_fields}
+            facts = _evaluated_facts(value, op == 'and', scoped_fields, lexical_facts)
+            if facts and _contains(value, {'type': 'boolean'}, scoped_fields, symbolic, inspect, active):
                 active = {'op': 'and', 'args': [active, *facts]}
         return {'op': op, 'args': normalized}
     if op == 'record-get':

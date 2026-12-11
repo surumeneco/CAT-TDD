@@ -2625,6 +2625,23 @@ def _symbolic_effect_containment(expr, target_domain, fields, guard=None):
     return None
 
 
+def _proof_input_environment(fields,trigger,pi_operations,operation_presence):
+    """Use the effective Operation Presence for all expression proof entries."""
+    accepted=[op for op in pi_operations
+              if op['direction']=='accept' and op.get('trigger')==trigger]
+    bindings=_input_operation_bindings(pi_operations,trigger)
+    def input_presence(field):
+        if len(accepted)>1:
+            # Every possible accepted Operation must guarantee readability.
+            return ('required' if all(
+                op['source_pi']==field.get('source_pi') and
+                _presence_for_field(field,op,operation_presence)=='required'
+                for op in accepted) else 'optional')
+        return _trigger_input_presence(field,bindings,operation_presence)
+    return {key:({**field,'presence':input_presence(field)}
+                 if field['role']=='input' else field) for key,field in fields.items()}
+
+
 def _effect_totality_checks(rules, fields, definitions, max_combinations=4096,
                              pi_operations=(), operation_presence=()):
     """Prove Effect target containment separately from Guard closure.
@@ -2639,26 +2656,7 @@ def _effect_totality_checks(rules, fields, definitions, max_combinations=4096,
     checks={}
     declared_fields=fields
     for rule in rules:
-        # A Guard with ambiguous accepted Operations is already unproven.
-        # For Effect input reads, nevertheless inspect *every* such Operation:
-        # silently falling back to the base PI Presence can produce a false
-        # positive Effect proof that the independent Source audit rejects.
-        accepted=[op for op in pi_operations
-                  if op['direction']=='accept' and op.get('trigger')==rule['trigger']]
-        bindings=_input_operation_bindings(pi_operations,rule['trigger'])
-        def input_presence(field):
-            if len(accepted)>1:
-                # The referenced PI input must be available under every
-                # candidate accepted Operation. A different owning PI or any
-                # optional/absent/undefined override prevents positive proof.
-                return ('required' if all(
-                    op['source_pi']==field.get('source_pi') and
-                    _presence_for_field(field,op,operation_presence)=='required'
-                    for op in accepted) else 'optional')
-            return _trigger_input_presence(field,bindings,operation_presence)
-        fields={key:({**field,'presence':input_presence(field)}
-                     if field['role']=='input' else field)
-                for key,field in declared_fields.items()}
+        fields=_proof_input_environment(declared_fields,rule['trigger'],pi_operations,operation_presence)
         for outcome_number,outcome in enumerate(rule['allowed'],1):
             for write_number,write in enumerate(outcome['write'],1):
                 target=write['target'];expr=write['expr']
@@ -3731,7 +3729,8 @@ def load(process_path,pi_path,tce_path,domain_path=None,allow_draft=False,common
             if contract=='markdown-v2':_bind_member_refs(r['when'],fields)
             else:require(not _member_parents(r['when']),'record projection requires markdown-v2 Source')
             if typed_domain_rule.has_call(r['when'],definitions):
-                try:proved=typed_domain_rule.prove_predicate(r['when'],fields,definitions,_typed_rule_symbolic,inspect_expr)
+                scoped=_proof_input_environment(fields,r['trigger'],pi_operations,operation_presence)
+                try:proved=typed_domain_rule.prove_predicate(r['when'],scoped,definitions,_typed_rule_symbolic,inspect_expr)
                 except (ValueError,typed.DomainError,KeyError,TypeError):proved=False
                 require(proved,'typed DomainRule Guard totality or Boolean Domain unproved')
             else:require(inspect_expr(r['when'],fields,definitions)=='boolean','TCE condition must be boolean')

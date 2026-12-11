@@ -236,14 +236,21 @@ def source_semantics(process_path, pi_path, tce_path, domain_path=None, common_r
         require(not domain or len(defs)==len(domain['definitions']),'duplicate Source DomainRule')
         try:typed_domain_rule.verify_definitions(defs,independent_effect_proof._typed_rule_symbolic,inspect_expr)
         except (ValueError,semantic_types.DomainError) as exc:raise Blocked(str(exc)) from exc
-        def bound(expr,target=None,guard=False):
+        source_operations=[{**op,'source_pi':fm['id']} for _,fm,pi in pi_docs for op in pi.get('operations',[])]
+        source_overrides=[{**ov,'source_pi':fm['id']} for _,fm,pi in pi_docs for ov in pi.get('operation_presence',[])]
+        proof_fields={name:({**f,'source_pi':field_owners[name]} if name in field_owners else f)
+                      for name,f in source_fields.items()}
+        def bound(expr,target=None,guard=False,trigger=None):
             typed_call=typed_domain_rule.has_call(expr,defs)
             if typed_call:
                 require(guard or target is not None,
                         'typed DomainRule requires TCE Guard or Effect invocation')
             parents=_source_bind_member_refs(expr,fields,domains,presence)
             if typed_call and guard:
-                try:proved=typed_domain_rule.prove_predicate(expr,source_fields,defs,independent_effect_proof._typed_rule_symbolic,inspect_expr)
+                effective=independent_effect_proof._source_input_presence({'trigger':trigger},proof_fields,source_operations,source_overrides)
+                require(effective is not None,'ambiguous Source Operation Presence')
+                scoped={name:{**f,'presence':effective.get(name,f.get('presence','required'))} for name,f in proof_fields.items()}
+                try:proved=typed_domain_rule.prove_predicate(expr,scoped,defs,independent_effect_proof._typed_rule_symbolic,inspect_expr)
                 except (ValueError,semantic_types.DomainError,KeyError,TypeError):proved=False
                 require(proved,'Source typed DomainRule Guard totality or Boolean Domain unproved')
                 return parents
@@ -288,7 +295,7 @@ def source_semantics(process_path, pi_path, tce_path, domain_path=None, common_r
                     if op['direction']=='accept':require_active(parents,op['trigger'])
         for _,_,tce in tces:
             for rule in tce['rules']:
-                parents=bound(rule['when'],guard=True)
+                parents=bound(rule['when'],guard=True,trigger=rule['trigger'])
                 for outcome in rule['allowed']:
                     require(sum(e['expr'].get('op')=='result-where' for e in outcome['write'])<=1,'only one result relation per Outcome is supported')
                     for effect in outcome['write']:parents.update(bound(effect['expr'],effect['target']))
