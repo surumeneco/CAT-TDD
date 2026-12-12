@@ -1130,8 +1130,9 @@ def _finite_result_relation_check(rule,write,fields,definitions,limit):
     try:
         require(fields[write['target']]['role'] in ('output','action'),'result_where requires output or action target')
         if len(write['expr'].get('args',[]))==4:
-            carrier,_,_,_=_constructive_relation(write['expr'],fields,definitions,rule['when'])
-            require(semantic_subtyping.subset(carrier,fields[write['target']]['domain']) is True,'constructive result carrier is outside output Domain')
+            from catlib import semantic_constructive_relation
+            carrier,key,predicate,_=_constructive_relation(write['expr'],fields,definitions,rule['when'])
+            require(semantic_constructive_relation.includes(carrier,key,predicate,fields[write['target']]['domain'],rule['when'],_guarded_source_domain),'constructive result inclusion in output Domain unproved')
             return {'result':'proved','proof_method':'constructive-'+carrier['type']+'-result-relation/v1'}
         carrier,_,_=_result_relation_scope(write['expr'],fields,definitions,guard=rule['when'])
         candidates=typed.finite_values(carrier,limit)

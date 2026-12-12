@@ -1175,9 +1175,9 @@ def _finite_result_relation_certifies(rule,write,fields,definitions,presence_map
             pass
         from catlib import semantic_constructive_relation
         carrier,key,predicate=_result_relation_scope(expr,fields,definitions,_typed_rule_symbolic,guard=rule['when'])
-        return (subtyping.subset(carrier,target['domain']) is True and
-                semantic_constructive_relation.prove(carrier,key,predicate,expr['args'][3],fields,definitions,rule['when'],
-                    _typed_rule_symbolic,inspect_expr,eval_expr,used_refs,Blocked))
+        return (semantic_constructive_relation.prove(carrier,key,predicate,expr['args'][3],fields,definitions,rule['when'],
+                    _typed_rule_symbolic,inspect_expr,eval_expr,used_refs,Blocked) and
+                semantic_constructive_relation.includes(carrier,key,predicate,target['domain'],rule['when'],_guard_domain))
     carrier,key,predicate=_result_relation_scope(expr,fields,definitions,_typed_rule_symbolic,guard=rule['when'])
     candidates=types.finite_values(carrier,limit)
     if not candidates:return False
