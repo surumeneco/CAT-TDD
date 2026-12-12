@@ -490,21 +490,26 @@ def inspect(repo, binding_path, process_path, pi_path, pi_extras=()):
                 'status':'inconclusive','reason':payload.get('reason','source discovery unavailable')}
         except (UnsupportedPureSource,OSError,ValueError,KeyError,TypeError,subprocess.SubprocessError) as exc:
             discovery = {'status':'inconclusive','reason':str(exc)}
-    # The selected typed-data profile has an explicit callable mapping and
-    # no declared external capabilities. A proved return identity or direct
-    # external invocation contradicts the mapping/contract, not just an API name.
+    # The explicit callable/scope correspondence is common to the bounded
+    # refutations. Each contradiction has its own normative premise: a closed
+    # observation set, a closed action set, or the mapped PI return record.
+    # A declaration in one category cannot suppress a proof in another.
     # No general export-to-PI correspondence or positive coverage is inferred.
     if (not violations and binding.get('capability_analysis')==TYPED_DATA_CONTRACT
-            and process.get('closed_world') is True and not observations and not actions and not capabilities
+            and process.get('closed_world') is True
             and isinstance(discovery,dict) and discovery.get('status')=='candidate'):
         actual={p.relative_to(repo).as_posix() for p in sources}
         declared=[Path(p).as_posix() for p in source_globs]
         if len(declared)==len(set(declared)) and set(declared)==actual=={Path(p).as_posix() for p in entrypoints}:
-            for key, entries, method, kind, reason in (
-                    ('direct_return_flows', 'observations', 'direct-return-identity/v1', 'observation',
+            for declared, key, entries, method, kind, reason in (
+                    (observations, 'direct_return_flows', 'observations', 'direct-return-identity/v1', 'observation',
                      'declared callable directly returns an external observation; closed Process declares none'),
-                    ('direct_action_calls', 'actions', 'direct-network-invocation/v1', 'action',
+                    (actions, 'direct_action_calls', 'actions', 'direct-network-invocation/v1', 'action',
                      'declared callable directly invokes an external destination; closed Process declares none')):
+                if declared:
+                    # A nonempty role needs actual source/target correspondence;
+                    # the class-to-ID candidate binding alone cannot prove it.
+                    continue
                 for flow in discovery.get(key,[]):
                     matching=[e for e in discovery.get('exports',[]) if e['symbol']==flow['symbol']]
                     if (flow['module'] not in actual or flow['symbol'] not in interface_symbols
