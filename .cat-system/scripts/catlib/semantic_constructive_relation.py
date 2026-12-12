@@ -6,6 +6,19 @@ used only to establish existence, never to restrict the allowed result set.
 from catlib import typed_domain_rule as rules, semantic_types as types, logical_guard
 
 
+def includes(carrier, key, predicate, target, guard, narrow):
+    """After totality/existence, prove inclusion of all predicate-allowed values.
+
+    Use the caller's conservative Guard-domain inference, never the witness
+    or a restriction imposed by the destination itself.
+    """
+    from catlib import semantic_subtyping as subtyping
+    if subtyping.subset(carrier, target) is True:
+        return True
+    active = {'op': 'and', 'args': [guard or {'literal': True}, predicate]}
+    return subtyping.subset(narrow(carrier, active, key), target) is True
+
+
 def prove(carrier, key, predicate, witness, fields, definitions, guard,
           symbolic, inspect, evaluate, refs, blocked):
     guard = guard or {'literal': True}
