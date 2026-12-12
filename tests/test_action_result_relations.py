@@ -45,7 +45,7 @@ class ActionResultRelations(unittest.TestCase):
             for framework,binding in [('vitest',{'schema':'cat-test-driver/v2','process':m['process'],'driver':'./driver'}),('junit',{'schema':'cat-junit-driver-binding/v1','process':m['process'],'test_package':'demo','test_class':'Generated','driver_class':'demo.Driver','capability_scope':{'kind':'pi-only-unverified','observations':[],'actions':['action.effect']}})]:
                 from catlib import test_renderers
                 renderer,_=test_renderers.load(compiler.ROOT,framework,test_renderers.catalogue(compiler.ROOT)[framework])
-                reason='constructive result relations' if framework=='junit' else 'observation/action capabilities'
+                reason='general result relation requires actual PI output observation' if framework=='junit' else 'observation/action capabilities'
                 with self.assertRaisesRegex((ValueError,compiler.Blocked),reason):
                     compiler.render_selected_tests(m,compiler.selection_vectors(m),binding,renderer)
 
