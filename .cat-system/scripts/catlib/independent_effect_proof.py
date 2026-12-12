@@ -741,6 +741,8 @@ def _quantified_domain(expr,fields,guard):
 
 
 def _index_predicate(expr,fields,guard):
+    from catlib import logical_guard
+    if logical_guard.direct_presence_predicate(expr,fields) or logical_guard.direct_nullable_comparison(expr,fields):return True
     if types.direct_ecma_regex(expr,fields) or types.direct_json_shape(expr,fields) or types.direct_utf16_all_in(expr,fields) or types.direct_utf16_length_order(expr,fields) or types.direct_record_tag_comparison(expr,fields):return True
     if set(expr)=={'literal'}:return type(expr['literal']) is bool
     if set(expr)=={'ref'}:
