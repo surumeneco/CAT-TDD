@@ -47,6 +47,25 @@ class OperationContextCompositionTests(unittest.TestCase):
                     result = validate(p, pi, tce, dest)
                     self.assertEqual(result['status'], 'passed', result)
 
+    def test_guard_independent_structural_vector_witness(self):
+        import cat_compile_v2 as c
+        from catlib import semantic_types as ty
+        with tempfile.TemporaryDirectory() as td:
+            p, pi, tce = self.fixture(Path(td), 'optional', 'required',
+                'filter_map_indices(input.items, "i", record_get(sequence_at(input.items, local.i), "context") != input.score, sequence_at(input.items, local.i))',
+                'sequence<record<context:string>>')
+            m = load(p, pi, tce, allow_partial=True)
+            self.assertEqual(m['status'], 'confirmed')
+            vectors = c.selection_vectors(m)
+            self.assertEqual(vectors, c.selection_vectors(m))
+            cases = c.expand_cases(m, vectors)
+            self.assertEqual({v['source_tce'] for v in cases}, {'demo.accept', 'demo.reject'})
+            for v in vectors['cases']:
+                self.assertTrue(ty.contains(ty.parse('sequence<record<context:string>>'), v['input']['input.items']))
+            forged = {**m, 'effect_checks': {k: {'result': 'unproven'} for k in m['effect_checks']}}
+            with self.assertRaises(c.Blocked):
+                c.selection_vectors(forged)
+
     def test_nonrequired_operation_cannot_certify_forged_recursive_effect(self):
         for override in ('optional', 'absent', 'undefined'):
             with self.subTest(override=override), tempfile.TemporaryDirectory() as td:

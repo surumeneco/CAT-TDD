@@ -4884,6 +4884,15 @@ def selection_vectors(model, strategy='rule-witness/v1'):
         from catlib.semantic_structural_copy import witness_values
         copy_values=witness_values(model,trigger,fields,guard_names,observed,presence)
         ordered_values=_ordered_effect_witness_values(model,trigger,fields,guard_names,observed,presence,defs)
+        # Guard-independent coordinates do not need a universal value partition
+        # to select a legal concrete test. Use the existing typed candidate
+        # generator only after closed coverage and all Effects are proved.
+        checks=model.get('effect_checks',{})
+        independent_witness=(model.get('coverage_requirement')=='closed'
+            and model.get('coverage_checks',{}).get(trigger,{}).get('result')=='proved'
+            and all(checks.get(f"{r['source_artifact']}#{r['id']}:{n}:{i}:{w['target']}",{}).get('result')=='proved'
+                for r in rules_here for n,o in enumerate(r['allowed'],1)
+                for i,w in enumerate(o['write'],1)))
         for field_id in variable_ids:
             if logical_mode and field_id in guard_names:
                 require(presence.get(field_id,'required')=='required','logical Guard witness requires readable field')
@@ -4947,6 +4956,9 @@ def selection_vectors(model, strategy='rule-witness/v1'):
                 values=ordered_values[field_id]
             if values is None and logical_mode and presence.get(field_id,'required')=='required':
                 values=logical_guard.candidates(field['domain'],predicates,defs)
+            if values is None and independent_witness and field_id not in guard_names and presence.get(field_id,'required')=='required':
+                palette=[v for v in logical_guard.candidates(field['domain'],[],defs) if typed.contains(field['domain'],v)]
+                if palette:values=[next((v for v in palette if v),palette[0])]
             require(values is not None,
                     'rule-witness/v1 cannot enumerate or soundly partition domain/Presence of '+field_id)
             require(values,'test-selection domain is empty: '+field_id)
