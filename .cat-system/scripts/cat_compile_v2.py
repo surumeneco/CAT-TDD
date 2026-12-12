@@ -1075,6 +1075,20 @@ def _relation_definitions(predicate, definitions):
     return {k:deepcopy(selected[k]) for k in sorted(selected)}
 
 
+def result_membership_descriptor(relation):
+    """Lift the existing closed string/bytes descriptor to the common schema.
+
+    The old descriptor already substitutes all free context references during
+    Case generation. Retain its predicate; do not choose a concrete witness.
+    Other schemas are not interchangeable.
+    """
+    if (type(relation) is dict and set(relation)=={'carrier','local','predicate'}
+            and relation['carrier'] in ({'type':'string'},{'type':'bytes'})):
+        relation={**relation,'schema':RESULT_MEMBERSHIP,'context':{},'definitions':{}}
+    _result_relation_context(relation)
+    return relation
+
+
 def _result_relation_context(relation):
     check_keys(relation,['schema','carrier','local','predicate','context','definitions'],where='result membership')
     require(relation['schema']==RESULT_MEMBERSHIP,'unsupported result membership schema')
