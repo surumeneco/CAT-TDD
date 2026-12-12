@@ -34,6 +34,13 @@ class SymbolicResultRelation(unittest.TestCase):
         self.proof('integer','integer','local.r >= 0, local.r',False)
         self.proof('sequence<integer>','sequence<integer>','sequence_at(local.r,0) == 0, input.x',False)
         self.proof('sequence<integer>','sequence<integer>','all_indices(local.r,"r",true), input.x',False)
+    def test_predicate_restricts_allowed_set(self):
+        self.proof('integer','integer','local.r >= 0, 0',True,target='integer[0..]')
+        self.proof('integer','integer','local.r >= 0 and local.r <= 5, 2',True,target='integer[0..5]')
+        self.proof('integer','integer','0 <= local.r, 0',True,target='integer[0..]')
+        self.proof('integer','integer','local.r >= 0 or local.r == -1, 0',False,target='integer[0..]')
+        self.proof('integer','integer','local.r >= 0, -1',False,target='integer[0..]')
+
     def test_typed_calls_under_true_guard(self):
         fields={'input.x':{'id':'input.x','role':'input','presence':'required','domain':types.parse('integer')},
                 'output.value':{'id':'output.value','role':'output','presence':'required','domain':types.parse('integer')}}
@@ -51,6 +58,23 @@ class SymbolicResultRelation(unittest.TestCase):
         self.assertFalse(c.eval_expr(expr['args'][2],{'input.x':2,'local.r':1},defs))
         with self.assertRaisesRegex(c.Blocked,'vector transport unsupported'):
             c._constructive_result_descriptor(w,fields,{'input.x':2},defs)
+
+    def test_source_model_restricted_inclusion(self):
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td);p,pi,tce,d=fixture.TypedDomainRule().source(root,
+                'result_where("integer", "r", local.r >= 0, 0)','integer','integer[0..]')
+            m=c.load(p,pi,tce,d,allow_partial=True)
+            self.assertEqual(m['status'],'confirmed',m.get('effect_checks'))
+            expr=m['rules'][0]['allowed'][0]['write'][0]['expr']
+            self.assertTrue(c.eval_expr(expr['args'][2],{'local.r':10**30},{}))
+            self.assertFalse(c.eval_expr(expr['args'][2],{'local.r':-1},{}))
+            for name,body in [('Model.json',json.dumps(m)),('Model.md',c.render_model_markdown(m))]:
+                f=root/name;f.write_text(body,encoding='utf-8');self.assertEqual(independent.validate(p,pi,tce,f,d)['status'],'passed')
+            work={'id':'demo.work','scope':{'process_ids':['demo.process']},'compilation':{'process':p.name,'pi':pi.name,'tce':tce.name,'domain_rule':d.name,'allow_partial':False,'allow_draft':False}}
+            wp=root/'Work.json';wp.write_text(json.dumps(work),encoding='utf-8');self.assertEqual(cat_flow.conformance_work(wp,work,'process-closure')['status'],'passed')
+            tce.write_text(tce.read_text(encoding='utf-8').replace('local.r >= 0','local.r >= -1'),encoding='utf-8')
+            self.assertNotEqual(independent.validate(p,pi,tce,root/'Model.json',d)['status'],'passed')
+            self.assertNotEqual(c.load(p,pi,tce,d,allow_partial=True)['status'],'confirmed')
 
     def test_formal_closure_and_model_not_witness_oracle(self):
         with tempfile.TemporaryDirectory() as td:
