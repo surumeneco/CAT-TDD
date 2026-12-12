@@ -106,6 +106,12 @@ def render_vitest(model, cases, binding):
         "describe(" + _ts(suite_name(model)) + ", () => {",
     ]
     if uses_relations:
+        # The general descriptor has exact Python membership semantics but
+        # not yet an equivalent JavaScript transport/evaluator. Never feed
+        # it to the old string/bytes-only evaluator or a fixed-value oracle.
+        if any('schema' in r or r.get('carrier') not in ({'type':'string'},{'type':'bytes'})
+               for c in cases for a in c['allowed'] for r in a.get('relations',{}).values()):
+            raise ValueError('Vitest renderer cannot transport general constructive result membership; no witness substitution')
         if any(r.get('carrier')=={'type':'bytes'} for c in cases for a in c['allowed'] for r in a.get('relations',{}).values()) and binding.get('bytes_transport')!='js-driver-octets/v1':
             raise ValueError('constructive bytes relation requires explicit js-driver-octets/v1 transport')
         # JS strings collapse some distinct Python surrogate representations.

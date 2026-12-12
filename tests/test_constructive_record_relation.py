@@ -85,10 +85,21 @@ class ConstructiveRecordRelation(unittest.TestCase):
         self.prove(True,predicate=replace(self.predicate),witness=replace(self.witness))
         self.prove(False,predicate=replace(self.predicate),witness=replace(self.witness),guard=lit(True))
 
-    def test_vector_transport_refuses_witness_substitution(self):
-        write={'target':'output.result','expr':self.expr()}
-        with self.assertRaisesRegex(compiler.Blocked,'constructive relation vector transport unsupported; no witness substitution'):
-            compiler._constructive_result_descriptor(write,self.fields,{'input.values':[1,2,3]}, {})
+    def test_relation_membership_preserves_unbounded_record_coordinates(self):
+        self.carrier='record<value:sequence<integer>,tag:string>'
+        self.fields['output.result']['domain']=compiler.typed.parse(self.carrier)
+        witness=op('record-value',lit('value'),self.source,lit('tag'),lit('witness'))
+        write={'target':'output.result','expr':self.expr(witness=witness)}
+        relation=compiler._constructive_result_descriptor(write,self.fields,{'input.values':[1,2,3]}, {}, self.guard)
+        self.assertEqual(relation['predicate'],self.predicate)
+        self.assertNotIn('witness',relation)
+        self.assertEqual(set(relation['context']),{'input.values'})
+        for value in ({'value':[1,2,3],'tag':'anything'},{'value':[2,3,1],'tag':'different'}):
+            self.assertTrue(compiler.result_relation_accept(relation,value))
+        for value in ({'value':[1,3,2],'tag':'witness'},{'value':[1,2,3]}, {'value':[1,2,3],'tag':True}):
+            self.assertFalse(compiler.result_relation_accept(relation,value))
+        with self.assertRaises(compiler.Blocked):
+            compiler._constructive_result_descriptor(write,self.fields,{'input.values':[]}, {}, self.guard)
 
     def concrete(self, sequence, predicate=None, witness=None, limit=4096):
         write={'target':'output.result','expr':self.expr(predicate,witness)}

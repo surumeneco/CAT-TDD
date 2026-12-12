@@ -1053,28 +1053,105 @@ def _constructive_relation(expr,fields,definitions,guard=None):
     return carrier,key,predicate,witness
 
 
-def _constructive_result_descriptor(write,fields,env,definitions):
+RESULT_MEMBERSHIP = 'cat-result-membership/v1'
+
+
+def _relation_definitions(predicate, definitions):
+    """Only the transitive typed definitions referenced by the predicate."""
+    selected={}
+    def visit(node):
+        require(type(node) is dict,'invalid result membership expression node')
+        if node.get('op')=='call':
+            name=node['name']
+            if name not in selected:
+                definition=definitions[name]
+                require(typed_domain_rule.is_typed(definition),'result membership requires a typed definition')
+                typed_domain_rule.signature(definition)
+                selected[name]=definition
+                visit(definition['body'])
+                if 'precondition' in definition:visit(definition['precondition'])
+        for arg in node.get('args',[]):visit(arg)
+    visit(predicate)
+    return {k:deepcopy(selected[k]) for k in sorted(selected)}
+
+
+def result_relation_accept(relation,value):
+    """Decide concrete membership with the canonical exact evaluator.
+
+    The relation is generated from a conformed Model, not proof supplied by
+    the implementation. Never replace its predicate by an existence witness.
+    The caller supplies an actual semantic value (not an encoded wire value).
+    """
+    try:
+        check_keys(relation,['schema','carrier','local','predicate','context','definitions'],where='result membership')
+        require(relation['schema']==RESULT_MEMBERSHIP,'unsupported result membership schema')
+        carrier,key,predicate=relation['carrier'],relation['local'],relation['predicate']
+        typed.validate(carrier)
+        require(type(key) is str and key.startswith('local.') and key[6:].isidentifier(),'invalid result membership binder')
+        definitions=relation['definitions'];context=relation['context']
+        require(type(definitions) is dict and type(context) is dict and key not in context,'invalid result membership scope')
+        require(set(definitions)==set(_relation_definitions(predicate,definitions)), 'result membership definition inventory mismatch')
+        require(set(context)==used_refs(predicate,definitions)-{key},'result membership context inventory mismatch')
+        env={}
+        for name,entry in context.items():
+            check_keys(entry,['domain','value'],where='result membership context')
+            domain=typed.validate(entry['domain'])
+            member=_decode_vector_value(domain,entry['value'])
+            require(typed.contains(domain,member),'result membership context outside Domain')
+            env[name]=member
+        return typed.contains(carrier,value) and eval_expr(predicate,{**env,key:value},definitions) is True
+    except (Blocked,typed.DomainError,ValueError,TypeError,KeyError,IndexError,ArithmeticError,RecursionError):
+        return False
+
+
+def _constructive_result_descriptor(write,fields,env,definitions,guard=None):
     expr=write['expr']
     require(fields[write['target']]['role'] in ('output','action'),'constructive relation requires output or action target')
-    # Here env contains actual selected input/state witnesses; the global proof
-    # is separately checked on Source and the operation-scoped field inventory.
-    concrete_fields={k:{**v,'presence':'required'} if k in env else v for k,v in fields.items()}
-    carrier,_,_=_result_relation_scope(expr,concrete_fields,definitions)
-    require(carrier in ({'type':'string'},{'type':'bytes'}),'constructive relation vector transport unsupported; no witness substitution')
-    # The general proof does not establish renderer support. Keep the exact
-    # legacy transport boundary until a full membership oracle is available.
-    carrier,key,predicate,witness=_legacy_constructive_relation(expr,concrete_fields,definitions)
-    require(semantic_subtyping.subset(carrier,fields[write['target']]['domain']) is True,'constructive result carrier is outside output Domain')
+    from catlib import semantic_constructive_relation
+    carrier,key,predicate,witness=_constructive_relation(expr,fields,definitions,guard)
+    require(semantic_constructive_relation.includes(carrier,key,predicate,fields[write['target']]['domain'],guard,_guarded_source_domain),
+            'constructive result inclusion in output Domain unproved')
+    require(key not in env and (guard is None or eval_expr(guard,env,definitions) is True),
+            'constructive relation requires active Guard and separate result binder')
     value=eval_expr(witness,env,definitions)
     require(typed.contains(carrier,value) and eval_expr(predicate,{**env,key:value},definitions) is True,'constructive witness invalid for selected context')
-    def bind(node):
-        if set(node)=={'ref'} and node['ref']!=key or carrier['type']=='bytes' and node.get('op')=='octets-bytes':
-            v=eval_expr(node,env,definitions)
-            require(typed.contains(carrier,v),'invalid constructive relation context')
-            return {'literal':list(typed.octet_values(v)) if carrier['type']=='bytes' else v}
-        if 'args' in node:return {**node,'args':[bind(a) for a in node['args']]}
-        return deepcopy(node)
-    return {'carrier':carrier,'local':key,'predicate':bind(predicate)}
+    # Preserve the existing renderer descriptor for its already supported
+    # closed string/bytes equality fragment. General membership retains the
+    # original AST, exact selected coordinates, and lexical definition DAG.
+    if carrier in ({'type':'string'},{'type':'bytes'}):
+        try:
+            _legacy_constructive_relation(expr,fields,definitions,guard)
+        except (Blocked,typed.DomainError,ValueError,TypeError,KeyError,IndexError,ArithmeticError):
+            pass
+        else:
+            def bind(node):
+                if set(node)=={'ref'} and node['ref']!=key or carrier['type']=='bytes' and node.get('op')=='octets-bytes':
+                    v=eval_expr(node,env,definitions)
+                    require(typed.contains(carrier,v),'invalid constructive relation context')
+                    return {'literal':list(typed.octet_values(v)) if carrier['type']=='bytes' else v}
+                if 'args' in node:return {**node,'args':[bind(a) for a in node['args']]}
+                return deepcopy(node)
+            return {'carrier':carrier,'local':key,'predicate':bind(predicate)}
+    context={}
+    for name in sorted(used_refs(predicate,definitions)-{key}):
+        domain=fields[name]['domain'];member=env[name]
+        require(typed.contains(domain,member),'result membership context outside Domain')
+        try:
+            encoded=decimal_integer.loads(decimal_integer.dumps(_encode_vector_value(domain,member),allow_nan=False))
+            decoded=_decode_vector_value(domain,encoded)
+            require(typed.same(member,decoded),'result membership context changes semantic value')
+        except (typed.DomainError,ValueError,TypeError,KeyError,RecursionError) as exc:
+            raise Blocked('result membership requires exact context transport') from exc
+        context[name]={'domain':deepcopy(domain),'value':encoded}
+    relation={'schema':RESULT_MEMBERSHIP,'carrier':deepcopy(carrier),'local':key,
+              'predicate':deepcopy(predicate),'context':context,'definitions':_relation_definitions(predicate,definitions)}
+    try:
+        transported=decimal_integer.loads(decimal_integer.dumps(relation,allow_nan=False))
+        require(typed.same(relation,transported),'result membership transport changes AST, Domain or scope')
+    except (ValueError,TypeError,RecursionError) as exc:
+        raise Blocked('result membership requires exact relation transport') from exc
+    require(result_relation_accept(transported,value),'result membership transport does not preserve witness membership')
+    return transported
 
 
 def _constructive_record_values(write,fields,env,definitions,guard,limit=4096):
@@ -4653,10 +4730,16 @@ def expand_cases(model, vectors):
             require(len(constructive)<=1,'only one constructive relation per Outcome')
             relations={};record_results=None
             for w in constructive:
+                scope=_proof_input_environment(fields,rule['trigger'],model.get('pi_operations',[]),model.get('operation_presence',[]))
                 carrier=typed.parse(w['expr']['args'][0]['literal'])
                 if carrier.get('type')=='record':
-                    record_results=(w['target'],_constructive_record_values(w,fields,env,defs,rule['when']))
-                else:relations[w['target']]=_constructive_result_descriptor(w,fields,env,defs)
+                    try:
+                        record_results=(w['target'],_constructive_record_values(w,scope,env,defs,rule['when']))
+                    except Blocked:
+                        # Finite materialization is an optimization, never
+                        # a requirement on the mathematical result carrier.
+                        relations[w['target']]=_constructive_result_descriptor(w,scope,env,defs,rule['when'])
+                else:relations[w['target']]=_constructive_result_descriptor(w,scope,env,defs,rule['when'])
             common=effect_assignments(out,env,defs,{w['target'] for w in out['write'] if w not in constructive})
             if record_results is not None:
                 target,values=record_results
