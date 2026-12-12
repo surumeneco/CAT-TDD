@@ -8,6 +8,7 @@ unsupported semantics must be refused, never approximated.
 from __future__ import annotations
 
 import hashlib
+import base64
 import json
 import re
 
@@ -50,6 +51,20 @@ def _map(values):
     return "java.util.Map.ofEntries(" + ", ".join(pairs) + ")"
 
 
+def _data_literal(value):
+    """Construct the existing exact CAT tagged input, not a product codec."""
+    if value is None:return 'null'
+    if type(value) is int and not -(2**63)<=value<=2**63-1:
+        from catlib import decimal_integer
+        return 'new java.math.BigInteger('+_quote(decimal_integer.format_int(value))+')'
+    if isinstance(value,list):return 'java.util.Arrays.asList('+', '.join(_data_literal(v) for v in value)+')'
+    if isinstance(value,dict):
+        return 'dataMap('+', '.join(_quote(k)+', '+_data_literal(v) for k,v in sorted(value.items()))+')'
+    if isinstance(value,str) and any(ord(c)>0xffff or 0xd800<=ord(c)<=0xdfff for c in value):
+        raise ValueError('JUnit exact data input has ambiguous Unicode transport')
+    return _scalar(value)
+
+
 def _nested_map(values, render_value):
     if not values:return "Map.of()"
     return "Map.ofEntries(" + ", ".join("Map.entry(" + _quote(key) + ", " + render_value(value) + ")"
@@ -60,7 +75,7 @@ def _list(values):
     return "List.of(" + ", ".join(_quote(value) for value in values) + ")"
 
 
-def render_junit(model, cases, binding):
+def render_junit(model, cases, binding, runtime_sha256=None):
     """Return deterministic UTF-8 Java test source; never infer a runtime adapter."""
     package = binding.get("test_package")
     name = binding.get("test_class")
@@ -92,6 +107,94 @@ def render_junit(model, cases, binding):
         "        return alternatives.stream().anyMatch(x -> x.state().equals(state) && x.output().equals(output));",
         "    }",
     ]
+    general=any(a.get('relations') for c in cases for a in c['allowed'])
+    if general:
+        if not runtime_sha256:
+            raise ValueError('JUnit result membership requires canonical runtime identity')
+        start=next(i for i,line in enumerate(lines) if 'private record Allowed' in line)
+        lines[start:]=r"""    private record Allowed(Map<String,Object> state, Map<String,Object> output, Map<String,String> relations) {}
+    private static IllegalStateException transport(String message) {
+        return new IllegalStateException("CAT result membership transport: " + message);
+    }
+    private static String jsonString(String text) {
+        StringBuilder result = new StringBuilder("\"");
+        for (int i=0;i<text.length();i++) {
+            char ch=text.charAt(i);
+            if (Character.isSurrogate(ch)) throw transport("ambiguous Unicode value");
+            result.append(String.format("\\u%04x", (int)ch));
+        }
+        return result.append('"').toString();
+    }
+    private static String valueJSON(Object value, java.util.Set<Object> active) {
+        if (value==null) return "null";
+        if (value instanceof Boolean || value instanceof Byte || value instanceof Short || value instanceof Integer || value instanceof Long || value.getClass()==java.math.BigInteger.class) return value.toString();
+        if (value instanceof String text) return jsonString(text);
+        if (!active.add(value)) throw transport("cyclic result value");
+        try {
+            java.util.StringJoiner entries;
+            if (value instanceof List<?> items) {
+                entries=new java.util.StringJoiner(",", "[", "]");
+                for (Object item:items) entries.add(valueJSON(item,active));
+                return entries.toString();
+            }
+            if (value instanceof Map<?,?> items) {
+                entries=new java.util.StringJoiner(",", "{", "}");
+                java.util.Set<String> seen=new java.util.HashSet<>();
+                for (var item:items.entrySet()) {
+                    if (!(item.getKey() instanceof String key) || !seen.add(key)) throw transport("invalid record key");
+                    entries.add(jsonString(key)+":"+valueJSON(item.getValue(),active));
+                }
+                return entries.toString();
+            }
+            throw transport("value is not losslessly representable");
+        } finally {active.remove(value);}
+    }
+    private static boolean relationAccept(Object value,String encoded) {
+        String python=System.getenv("CAT_RESULT_MEMBERSHIP_PYTHON"), compiler=System.getenv("CAT_RESULT_MEMBERSHIP_COMPILER");
+        if (python==null || compiler==null) throw transport("canonical runtime environment missing");
+        var utf8=java.nio.charset.StandardCharsets.UTF_8;
+        String relation=new String(java.util.Base64.getDecoder().decode(encoded),utf8);
+        String request="{\"relation\":"+relation+",\"value\":"+valueJSON(value,java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>()))+"}";
+        Process process=null;
+        try {
+            process=new ProcessBuilder(python,"-E","-s",compiler,"result-membership","--runtime-sha256",__RUNTIME__).redirectError(ProcessBuilder.Redirect.INHERIT).start();
+            try(var input=process.getOutputStream()){input.write(request.getBytes(utf8));}
+            String response=new String(process.getInputStream().readAllBytes(),utf8).trim();
+            if(process.waitFor()!=0) throw transport("evaluator unavailable or rejected request");
+            if(response.equals("{\"accepted\":true}")) return true;
+            if(response.equals("{\"accepted\":false}")) return false;
+            throw transport("invalid evaluator response");
+        } catch(java.io.IOException e){throw transport(e.toString());}
+          catch(InterruptedException e){Thread.currentThread().interrupt();throw transport(e.toString());}
+        finally {if(process!=null && process.isAlive())process.destroyForcibly();}
+    }
+    private static boolean accepts(Map<String,Object> state, Map<String,Object> output, List<Allowed> alternatives) {
+        IllegalStateException transportFailure=null;
+        for (Allowed x:alternatives) {
+            java.util.Set<String> keys=new java.util.HashSet<>(x.output().keySet());
+            keys.addAll(x.relations().keySet());
+            if(!x.state().equals(state)||!keys.equals(output.keySet())||!x.output().entrySet().stream().allMatch(e->java.util.Objects.equals(e.getValue(),output.get(e.getKey())))) continue;
+            try {
+                if(x.relations().entrySet().stream().allMatch(e->relationAccept(output.get(e.getKey()),e.getValue())))return true;
+            } catch(IllegalStateException e){transportFailure=e;}
+        }
+        if(transportFailure!=null)throw transportFailure;
+        return false;
+    }""".replace('__RUNTIME__',_quote(runtime_sha256)).splitlines()
+    exact_inputs={f['id'] for f in model['fields'] if f['role']=='input' and
+                  f['domain']['type'] not in ('boolean','integer','enum')} if binding.get('semantic_value_transport')=='cat-exact-values/v1' else set()
+    if exact_inputs:
+        lines.extend([
+            '    private static Map<String,Object> dataMap(Object... entries) {',
+            '        Map<String,Object> result=new java.util.LinkedHashMap<>();',
+            '        for(int i=0;i<entries.length;i+=2)result.put((String)entries[i],entries[i+1]);',
+            '        return result;',
+            '    }',
+        ])
+    def input_map(values):
+        if not exact_inputs.intersection(values):return _map(values)
+        return 'dataMap('+', '.join(_quote(k)+', '+(_data_literal(v) if k in exact_inputs else _scalar(v))
+                                   for k,v in sorted(values.items()))+')'
     scope = binding.get('capability_scope')
     if scope is not None:
         # These Process capabilities are deliberately OUT OF TEST SCOPE:
@@ -158,9 +261,18 @@ def render_junit(model, cases, binding):
         allowed = c.get('allowed')
         if not isinstance(allowed, list) or not allowed:
             raise ValueError("CAT case lacks allowed outcomes")
-        if any(a.get('relations') for a in allowed):
-            raise ValueError('JUnit renderer cannot transport constructive result relations; no finite witness substitution')
-        alt_values=["new Allowed(" + _map(a['state']) + ", " + _map(a['output']) + ")" for a in allowed]
+        def relation_text(relation):
+            from catlib import decimal_integer
+            if relation.get('schema')!='cat-result-membership/v1':
+                raise ValueError('JUnit renderer cannot transport unknown constructive result relation')
+            # Preserve exact source descriptor, including integers beyond Long;
+            # avoid Java's Unicode preprocessing and constant-pool size limit.
+            raw=decimal_integer.dumps(relation,ensure_ascii=True,sort_keys=True,separators=(',',':'),allow_nan=False)
+            encoded=base64.b64encode(raw.encode('ascii')).decode('ascii')
+            parts=[_quote(encoded[i:i+16000]) for i in range(0,len(encoded),16000)]
+            return parts[0] if len(parts)==1 else 'String.join("", '+', '.join(parts)+')'
+        alt_values=["new Allowed(" + _map(a['state']) + ", " + _map(a['output']) +
+                    (", " + _nested_map(a.get('relations',{}),relation_text) if general else '') + ")" for a in allowed]
         alternatives=", ".join(alt_values)
         operations=c.get('output_operations') or ([c['output_operation']] if 'output_operation' in c else [])
         framed_case=bool(operations) or 'output_operations' in c
@@ -199,7 +311,7 @@ def render_junit(model, cases, binding):
             "        // Source TCE: " + c['source_tce'],
             "        " + driver + " driver = new " + driver + "();",
             "        Map<String,Object> pre = " + _map(c['initial_state']) + ";",
-            "        Map<String,Object> input = " + _map(c['input']) + ";",
+            "        Map<String,Object> input = " + input_map(c['input']) + ";",
             "        driver.prepare(pre, input);",
             *observation_lines,
             "        assertEquals(pre, driver.observeState(), \"CAT precondition drift\");",
@@ -232,7 +344,7 @@ def emit(model, vectors, binding, compiler):
     _check_observation_transport=compiler._check_observation_transport
     expand_cases=compiler.expand_cases
     check_keys(binding,['schema','process','test_package','test_class','driver_class'],
-               optional=('capability_scope','output_operation_transport','observation_transport'), where='JUnit driver binding')
+               optional=('capability_scope','output_operation_transport','observation_transport','semantic_value_transport'), where='JUnit driver binding')
     require(binding['schema']=='cat-junit-driver-binding/v1'
             and binding['process']==model['process'], 'JUnit driver binding incompatible')
     observations=[f['id'] for f in model['fields'] if f['role']=='observation']
@@ -266,26 +378,61 @@ def emit(model, vectors, binding, compiler):
     # by the scalar PI-only test; its Domain must not reject generation.
     tested_fields=[f for f in model['fields']
                    if f['role'] in ('input','state','output')]
-    require(not any(typed.has_rational_domain(f['domain']) for f in tested_fields),
+    cases=expand_cases(model,vectors)
+    cases=[{**case,'allowed':[{**alt,**({'relations':{k:compiler.result_membership_descriptor(r)
+             for k,r in alt['relations'].items()}} if alt.get('relations') else {})}
+             for alt in case['allowed']]} for case in cases]
+    relations=[(key,r) for case in cases for alternative in case['allowed']
+               for key,r in alternative.get('relations',{}).items()]
+    # Fixed values retain the legacy transport contract. A field represented
+    # exclusively by relational outcomes is checked by the common evaluator;
+    # its actual data carrier need not be a scalar Long.
+    fixed={k for case in cases for alt in case['allowed'] for k in alt['output']}
+    relational_only={k for k,r in relations}-fixed
+    require(binding.get('semantic_value_transport') in (None,'cat-exact-values/v1'),
+            'unsupported JUnit semantic value transport')
+    for key,r in relations:
+        require(key in {f['id'] for f in tested_fields if f['role']=='output'},
+                'JUnit general result relation requires actual PI output observation')
+        require(r.get('schema')==compiler.RESULT_MEMBERSHIP,
+                'JUnit renderer cannot transport unknown constructive result relation')
+        carrier=r['carrier']
+        require(not typed._has_domain(carrier,{'real'}),
+                'JUnit general result relation requires supported exact carrier')
+        require(not typed.has_semantic_domain(carrier) or compiler._exact_value_kind(carrier),
+                'JUnit general result relation requires supported recursive exact carrier')
+        require(not (typed.has_rational_domain(carrier) or typed.has_semantic_domain(carrier)) or
+                binding.get('semantic_value_transport')=='cat-exact-values/v1',
+                'JUnit exact result relation requires explicit cat-exact-values/v1 transport')
+    exact_inputs={f['id'] for f in tested_fields if f['role']=='input' and
+                  (typed.has_rational_domain(f['domain']) or typed.has_semantic_domain(f['domain']))}
+    require(not exact_inputs or (binding.get('semantic_value_transport')=='cat-exact-values/v1'
+                and vectors.get('semantic_value_transport')=='cat-exact-values/v1'
+                and all(not typed._has_domain(f['domain'],{'real','bytes'}) and
+                        (not typed.has_semantic_domain(f['domain']) or compiler._exact_value_kind(f['domain']))
+                        for f in tested_fields if f['id'] in exact_inputs)),
+            'JUnit exact input requires supported cat-exact-values/v1 transport')
+    scalar_fields=[f for f in tested_fields if f['id'] not in exact_inputs and
+                   (f['role']!='output' or f['id'] not in relational_only)]
+    require(not any(typed.has_rational_domain(f['domain']) for f in scalar_fields),
             'JUnit renderer requires an explicit rational technology transport; unsupported')
-    require(not any(typed.has_semantic_domain(f['domain']) for f in tested_fields),
+    require(not any(typed.has_semantic_domain(f['domain']) for f in scalar_fields),
             'JUnit renderer requires explicit structured/instant transport binding')
-    require(all(f['domain']['type'] in ('boolean','enum','integer')
-                and (f.get('presence','required')=='required' or
-                     (framed and f['role']=='output' and f.get('presence') in ('optional','absent')))
-                for f in tested_fields),
-            'JUnit scalar renderer supports only required boolean/enum/integer fields')
+    require(all(f['domain']['type'] in ('boolean','enum','integer') for f in scalar_fields)
+            and all(f.get('presence','required')=='required' or
+                     (framed and f['role']=='output' and f.get('presence') in ('optional','absent'))
+                    for f in tested_fields),
+            'JUnit scalar renderer supports only required boolean/enum/integer fields outside relational outputs')
     field_roles={f['id']:f['role'] for f in model['fields']}
     require(not model.get('operation_presence') or (framed and all(
             field_roles[item['field']]=='output' and item['presence'] in ('required','optional','absent')
             for item in model['operation_presence'])),
             'JUnit scalar renderer does not carry unsupported operation-scoped Presence')
-    cases=expand_cases(model,vectors)
     require(observed or not any('observations' in c for c in cases),
             'JUnit renderer cannot transport observed test environment witnesses')
     require(framed or not any('output_operation' in c or 'output_operations' in c for c in cases),
             'JUnit scalar renderer cannot carry output-operation identity')
-    return render_junit(model,cases,binding)
+    return render_junit(model,cases,binding,compiler.result_membership_runtime_sha256() if relations else None)
 
 
 def _method_name(index):

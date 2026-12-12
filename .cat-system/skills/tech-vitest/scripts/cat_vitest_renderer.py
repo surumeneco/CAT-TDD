@@ -448,14 +448,13 @@ def emit(model, vectors, binding, compiler):
                optional=('undefined_transport','output_operation_transport','observation_transport','semantic_value_transport','bytes_transport'),
                where='driver binding')
     require(binding['schema']=='cat-test-driver/v2' and binding['process']==model['process'],'driver binding incompatible')
-    require(not any(typed.has_rational_domain(f['domain']) for f in model.get('fields',[])),
-            'Vitest renderer requires an explicit rational technology transport; unsupported')
+    rational=[f for f in model.get('fields',[]) if typed.has_rational_domain(f['domain'])]
     semantic=[f for f in model.get('fields',[]) if typed.has_semantic_domain(f['domain'])]
     require(binding.get('semantic_value_transport') in (None,'cat-exact-values/v1'), 'unsupported semantic value transport')
     require(not semantic or (binding.get('semantic_value_transport')=='cat-exact-values/v1' and all(
             f['role'] in ('input','state','output','observation') and _exact_value_kind(f['domain']) for f in semantic)),
             'Vitest renderer requires explicit JSON/instant binding for supported recursive fields')
-    require(semantic or binding.get('semantic_value_transport') is None, 'semantic transport requires semantic fields')
+    require(semantic or rational or binding.get('semantic_value_transport') is None, 'semantic transport requires semantic fields')
     require(not semantic or vectors.get('semantic_value_transport')=='cat-exact-values/v1',
             'exact semantic driver requires explicitly tagged vectors; regenerate or convert vectors explicitly')
     require(isinstance(binding['driver'],str) and binding['driver'].startswith('./') and not '..' in Path(binding['driver']).parts,
@@ -464,6 +463,13 @@ def emit(model, vectors, binding, compiler):
     require(observed or not any(f['role'] in ('observation','action') for f in model['fields']),
             'test-code generation for explicit observation/action capabilities requires a technology binding extension; TestModel remains valid')
     cases=expand_cases(model,vectors)
+    relational={k for c in cases for a in c['allowed'] for k,r in a.get('relations',{}).items()
+                if r.get('schema')==compiler.RESULT_MEMBERSHIP}
+    fixed={k for c in cases for a in c['allowed'] for k in a['output']}
+    require(not rational or (binding.get('semantic_value_transport')=='cat-exact-values/v1'
+                and vectors.get('semantic_value_transport')=='cat-exact-values/v1'
+                and all(f['role']=='output' and f['id'] in relational-fixed for f in rational)),
+            'Vitest renderer requires explicit rational transport confined to general relational outputs')
     byte_relations=any(r.get('carrier')=={'type':'bytes'} for case in cases
                        for alternative in case['allowed'] for r in alternative.get('relations',{}).values())
     require(binding.get('bytes_transport') in (None,'js-driver-octets/v1'),'unsupported bytes transport binding')
