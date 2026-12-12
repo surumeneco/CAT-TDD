@@ -74,6 +74,7 @@ jobs:
           python -m unittest discover -s tests -p test_json_shape_predicates.py -v
           python -m unittest discover -s tests -p test_utf16_character_set.py -v
           python -m unittest discover -s tests -p test_tagged_record_projection.py -v
+          python -m unittest discover -s tests -p test_result_membership_transport.py -k test_actual_vitest -v
       - name: Verify generated tests accept conforming implementation
         working-directory: .cat-vitest-smoke
         run: |

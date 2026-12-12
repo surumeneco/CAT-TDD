@@ -71,9 +71,11 @@ function exactInstant(a: unknown,b: unknown): boolean {
 }"""
 
 
-def render_vitest(model, cases, binding):
+def render_vitest(model, cases, binding, runtime_sha256=None):
     uses_observations=any('observations' in case for case in cases)
-    uses_relations=any(a.get('relations') for c in cases for a in c['allowed'])
+    relations=[r for c in cases for a in c['allowed'] for r in a.get('relations',{}).values()]
+    uses_relations=bool(relations)
+    general=[r for r in relations if r.get('schema')=='cat-result-membership/v1']
     if uses_observations and binding.get('observation_transport')!='js-driver-observed/v1':
         raise ValueError('Vitest renderer cannot transport observed test environment witnesses')
     lines=[
@@ -106,12 +108,11 @@ def render_vitest(model, cases, binding):
         "describe(" + _ts(suite_name(model)) + ", () => {",
     ]
     if uses_relations:
-        # The general descriptor has exact Python membership semantics but
-        # not yet an equivalent JavaScript transport/evaluator. Never feed
-        # it to the old string/bytes-only evaluator or a fixed-value oracle.
-        if any('schema' in r or r.get('carrier') not in ({'type':'string'},{'type':'bytes'})
-               for c in cases for a in c['allowed'] for r in a.get('relations',{}).values()):
-            raise ValueError('Vitest renderer cannot transport general constructive result membership; no witness substitution')
+        if any(r not in general and ('schema' in r or r.get('carrier') not in ({'type':'string'},{'type':'bytes'}))
+               for r in relations):
+            raise ValueError('Vitest renderer cannot transport unknown constructive result membership')
+        if general and not runtime_sha256:
+            raise ValueError('Vitest renderer cannot transport general constructive result membership without canonical runtime identity')
         if any(r.get('carrier')=={'type':'bytes'} for c in cases for a in c['allowed'] for r in a.get('relations',{}).values()) and binding.get('bytes_transport')!='js-driver-octets/v1':
             raise ValueError('constructive bytes relation requires explicit js-driver-octets/v1 transport')
         # JS strings collapse some distinct Python surrogate representations.
@@ -119,7 +120,7 @@ def render_vitest(model, cases, binding):
         # exact Unicode carrier exists; never silently narrow observed strings.
         def ascii_predicate(node):
             return ('literal' not in node or type(node['literal']) is not str or node['literal'].isascii()) and all(ascii_predicate(a) for a in node.get('args',[]))
-        if any(not ascii_predicate(r['predicate']) for c in cases for a in c['allowed'] for r in a.get('relations',{}).values()):
+        if any(not ascii_predicate(r['predicate']) for r in relations if r not in general):
             raise ValueError('constructive relation renderer requires ASCII comparison literals or an exact Unicode transport')
         index=next(i for i,line in enumerate(lines) if line.startswith('function accept('))
         lines[index:index+3]=[r'''type ResultPredicate = {literal:string|boolean|number[]}|{ref:string}|{op:'eq'|'ne'|'bytes-equal'|'and'|'or'|'not',args:ResultPredicate[]};
@@ -173,6 +174,68 @@ function accept(after: Record<string,unknown>, output: Record<string,unknown>, a
       && relational.every(id=>owns(output,id)&&relationAccept(output[id],relations[id]));
   });
 }''']
+    if general:
+        from catlib import decimal_integer
+        # Keep the Source-derived descriptor as text: JSON.parse in JS would
+        # change large integers, real literals and potentially Unicode scalars.
+        # Only actual observations cross the existing exact CAT value boundary.
+        lines.insert(5,"import {spawnSync} from 'node:child_process'")
+        helper=r"""function resultValueJSON(value: unknown, active = new Set<object>()): string {
+  const invalid=()=>{throw new Error('CAT result membership transport: value is not losslessly representable');};
+  if(value===null||typeof value==='boolean')return JSON.stringify(value);
+  if(typeof value==='string'){
+    if(/[\uD800-\uDFFF]/.test(value))return invalid();
+    return JSON.stringify(value);
+  }
+  if(typeof value==='bigint')return value.toString(10);
+  if(typeof value==='number'){
+    if(!Number.isFinite(value)||(Number.isInteger(value)&&!Number.isSafeInteger(value)))return invalid();
+    return JSON.stringify(value);
+  }
+  if(typeof value!=='object'||active.has(value))return invalid();
+  active.add(value);
+  try {
+    if(Array.isArray(value)){
+      if(Reflect.ownKeys(value).length!==value.length+1)return invalid();
+      const items:string[]=[];
+      for(let i=0;i<value.length;i++){
+        const d=Object.getOwnPropertyDescriptor(value,String(i));
+        if(!d||!('value' in d)||!d.enumerable)return invalid();
+        items.push(resultValueJSON(d.value,active));
+      }
+      return '['+items.join(',')+']';
+    }
+    if(Object.getPrototypeOf(value)!==Object.prototype&&Object.getPrototypeOf(value)!==null)return invalid();
+    const entries:string[]=[];
+    for(const key of Reflect.ownKeys(value)){
+      const d=Object.getOwnPropertyDescriptor(value,key);
+      if(typeof key!=='string'||!d||!('value' in d)||!d.enumerable)return invalid();
+      entries.push(resultValueJSON(key)+':'+resultValueJSON(d.value,active));
+    }
+    return '{'+entries.join(',')+'}';
+  } finally {active.delete(value);}
+}
+function generalRelationAccept(value:unknown,relation:string):boolean {
+  const python=process.env.CAT_RESULT_MEMBERSHIP_PYTHON, compiler=process.env.CAT_RESULT_MEMBERSHIP_COMPILER;
+  if(!python||!compiler)throw new Error('CAT result membership transport: canonical runtime environment missing');
+  const request='{"relation":'+relation+',"value":'+resultValueJSON(value)+'}';
+  const p=spawnSync(python,['-E','-s',compiler,'result-membership','--runtime-sha256',__RUNTIME__],
+    {input:request,encoding:'utf8',windowsHide:true});
+  if(p.error||p.status!==0)throw new Error('CAT result membership transport: evaluator unavailable or rejected request: '+(p.error??p.stderr));
+  const result=p.stdout.trim();
+  if(result==='{"accepted":true}')return true;
+  if(result==='{"accepted":false}')return false;
+  throw new Error('CAT result membership transport: invalid evaluator response');
+}""".replace('__RUNTIME__',_ts(runtime_sha256))
+        index=next(i for i,line in enumerate(lines) if line.startswith('type ResultPredicate'))
+        lines[index]=helper+'\n'+lines[index].replace("type CATResultRelation = {carrier:","type CATResultRelation = string | {carrier:").replace(
+            'function relationAccept(value:unknown,relation:CATResultRelation): boolean {',
+            "function relationAccept(value:unknown,relation:CATResultRelation): boolean {\n  if(typeof relation==='string')return generalRelationAccept(value,relation);")
+        # A transport failure in one alternative cannot suppress another
+        # allowed Outcome that can be compared without that transport.
+        lines[index]=lines[index].replace('  return alternatives.some(expected=>{',
+            '  let transportFailure: unknown;\n  const accepted = alternatives.some(expected=>{\n    try {').replace(
+            '  });\n}', '    } catch(error) {transportFailure=error;return false;}\n  });\n  if(!accepted&&transportFailure!==undefined)throw transportFailure;\n  return accepted;\n}')
     def special(d):
         return d['type'] in ('json','instant','set') or any(special(d[k]) for k in ('of','element') if k in d) or any(special(f['domain']) for f in d.get('fields',[]))
     domains={f['id']:f['domain'] for f in model['fields'] if special(f['domain'])}
@@ -282,7 +345,7 @@ function accept(after: Record<string,unknown>, output: Record<string,unknown>, a
     set_fields=[f["id"] for f in model["fields"] if f["role"]=="state" and is_set_domain(f["domain"])]
     output_set_fields=[f["id"] for f in model["fields"] if f["role"]=="output" and is_set_domain(f["domain"])]
     for c in cases:
-        alt=[{"state":a["state"],"output":a["output"],**({"operations":a["output_operations"]} if explicit else {}),**({"relations":a["relations"]} if a.get("relations") else {})} for a in c["allowed"]]
+        alt=[{"state":a["state"],"output":a["output"],**({"operations":a["output_operations"]} if explicit else {}),**({"relations":{k:(decimal_integer.dumps(r,ensure_ascii=True,sort_keys=True,separators=(",",":"),allow_nan=False) if r in general else r) for k,r in a["relations"].items()}} if a.get("relations") else {})} for a in c["allowed"]]
         undefined_fields=sorted(
             id_ for id_,v in c['input'].items() if v=={'$cat_presence':'undefined'})
         if undefined_fields:
@@ -425,14 +488,30 @@ def emit(model, vectors, binding, compiler):
     # The bundled Vitest renderer emits ordinary JavaScript number literals.
     # Integers beyond Number.MAX_SAFE_INTEGER would silently lose precision;
     # require a separately specified BigInt/transport contract instead.
-    stack=[cases]
+    # General relation descriptors are embedded as exact JSON text, not
+    # JavaScript numeric literals. Check only native values and legacy
+    # descriptors here, including every fixed alternative and input/state.
+    stack=[v for c in cases for k,v in c.items() if k!='allowed']
+    stack.extend(v for c in cases for a in c['allowed'] for k,v in a.items() if k!='relations')
+    stack.extend(r for c in cases for a in c['allowed'] for r in a.get('relations',{}).values()
+                 if r.get('schema')!=compiler.RESULT_MEMBERSHIP)
     while stack:
         item=stack.pop()
         if type(item) is int and abs(item)>9007199254740991:
             raise Blocked('Vitest renderer cannot safely encode integer outside JS safe range; explicit transport required')
         if isinstance(item,dict):stack.extend(item.values())
         elif isinstance(item,(list,tuple)):stack.extend(item)
-    return render_vitest(model,cases,binding)
+    general=[r for c in cases for a in c['allowed'] for r in a.get('relations',{}).values()
+             if r.get('schema')==compiler.RESULT_MEMBERSHIP]
+    for r in general:
+        carrier=r['carrier']
+        require(not typed._has_domain(carrier,{'real'}),
+                'general result membership requires exact real transport; JS Number is ambiguous')
+        require(not typed.has_semantic_domain(carrier) or _exact_value_kind(carrier),
+                'general result membership requires supported exact semantic carrier')
+        require(not typed._has_domain(carrier,{'bytes'}) or binding.get('bytes_transport')=='js-driver-octets/v1',
+                'general bytes membership requires explicit octet transport')
+    return render_vitest(model,cases,binding,compiler.result_membership_runtime_sha256() if general else None)
 
 
 def suite_filename(binding, identity):
