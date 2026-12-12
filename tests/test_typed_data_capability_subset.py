@@ -79,6 +79,55 @@ class TypedDataCapabilityTest(unittest.TestCase):
         finally:
             pi.write_text(PI,encoding='utf-8')
 
+    def test_independent_interface_and_capability_refutations(self):
+        process, pi = self.root/'Process.md', self.root/'PI.md'
+        binding_path = self.root/'binding.json'
+        (self.repo/'package-lock.json').write_text(json.dumps({'packages':{'node_modules/typescript':{'version':self.version}}}))
+        observation = '| 観測.時刻 | システム時刻 | 整数 |'
+        action = '| 作用.通知 | 外部通知先 | 真偽 |'
+        # The presence of a different responsibility must not suppress a
+        # concrete contradiction of an independent closed-world obligation.
+        try:
+            for has_observation, has_action in ((False,False),(True,False),(False,True),(True,True)):
+                spec = PROCESS
+                if has_observation:
+                    spec = spec.replace('## 作用能力', observation+'\n\n## 作用能力')
+                if has_action:
+                    spec = spec.replace('## 起点', action+'\n\n## 起点')
+                process.write_text(spec,encoding='utf-8')
+                pi.write_text(PI.replace('| check | 受付 | 判定 |', '| check | 受付 | 判定 |\n| reply | 提供 | — |'),encoding='utf-8')
+                capabilities = {}
+                if has_observation: capabilities['clock'] = '観測.時刻'
+                if has_action: capabilities['network'] = '作用.通知'
+                binding = {'schema':'cat-typescript-conformance-binding/v1','repository':'app',
+                           'source_globs':['api.ts'],'public_entrypoints':['api.ts'],
+                           'interface_symbols':{'check':'check'},'capabilities':capabilities,
+                           'capability_analysis':'typed-data-functions/v1'}
+                for code, expected in (
+                    ('export function check(){return {result:true,debug:true};}', {'interface.reply'}),
+                    ('export function check(){return {result:null};}', {'interface.reply'}),
+                    ('export function check(){return Date.now();}', set() if has_observation else {'capability.closed-set'}),
+                    ("export function check(){fetch('https://example.org/api');return true;}", set() if has_action else {'capability.closed-set'}),
+                    ('export function check(){const ignored=Date.now();return true;}', set()),
+                    ('export function check(){return {result:true};}', set()),
+                ):
+                    with self.subTest(observation=has_observation,action=has_action,code=code):
+                        case_binding = dict(binding)
+                        if 'return {result:' in code:
+                            case_binding.update(interface_symbols={'check':'reply'},
+                                return_record_fields={'check':{'result':'出力.結果'}})
+                        binding_path.write_text(json.dumps(case_binding),encoding='utf-8')
+                        (self.repo/'api.ts').write_text(code,encoding='utf-8')
+                        r=inspector.inspect(self.repo,binding_path,process,pi)
+                        self.assertEqual(set(r['refuted_obligation_ids']),expected,r)
+                        self.assertNotIn('interface.reply',r['covered_obligation_ids'],r)
+                        if expected: self.assertEqual(r['status'],'blocked',r)
+                        if has_observation or has_action:
+                            self.assertNotIn('capability.closed-set',r['covered_obligation_ids'],r)
+        finally:
+            process.write_text(PROCESS,encoding='utf-8')
+            pi.write_text(PI,encoding='utf-8')
+
     def test_data_functions(self):
         for code in [
             'export function check<T>(items:readonly T[],i:number):T[]{const copy=[...items];if(!Number.isInteger(i)||i<0||i+1>=copy.length)return copy;[copy[i],copy[i+1]]=[copy[i+1]!,copy[i]!];return copy;}',
