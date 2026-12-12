@@ -1159,6 +1159,17 @@ def result_membership_request(raw, runtime_sha256):
         require(math.isfinite(value),'non-finite result membership JSON number')
         return value
     request=decimal_integer.loads(raw,object_pairs_hook=unique_object,parse_constant=invalid_number,parse_float=finite_float)
+    if type(request) is dict and set(request)=={'comparison','value'}:
+        comparison=request['comparison']
+        check_keys(comparison,['domain','expected'],where='typed value comparison')
+        domain=typed.validate(comparison['domain'])
+        require(not typed._has_domain(domain,{'real'}),'unsupported exact real comparison transport')
+        require(not typed.has_semantic_domain(domain) or _exact_value_kind(domain),
+                'unsupported exact semantic comparison transport')
+        expected=_decode_vector_value(domain,comparison['expected'])
+        require(typed.contains(domain,expected),'comparison expectation outside Domain')
+        actual=_decode_vector_value(domain,request['value'])
+        return {'accepted':typed.contains(domain,actual) and typed.same_in_domain(domain,actual,expected)}
     check_keys(request,['relation','value'],where='result membership request')
     context=_result_relation_context(request['relation'])
     carrier=context[0]

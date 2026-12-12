@@ -19,6 +19,7 @@ on:
       - 'tests/test_projection_unused_typed_sibling.py'
       - 'tests/test_explicit_output_frames.py'
       - 'tests/test_result_membership_junit.py'
+      - 'tests/test_fixed_exact_value.py'
   workflow_dispatch:
 
 permissions:
@@ -53,6 +54,7 @@ jobs:
         run: |
           python -m unittest discover -s tests -p test_spec_test_sync_integration.py -k test_same_confirmed_source -v
           python -m unittest discover -s tests -p test_result_membership_junit.py -k test_generated_java -v
+          python -m unittest discover -s tests -p test_fixed_exact_value.py -k test_generated_java_fixed -v
       - name: Execute actual generated JUnit positive and negative cases
         run: |
           python - <<'PY'
