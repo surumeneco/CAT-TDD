@@ -66,7 +66,7 @@ class SharedUnionProjection(unittest.TestCase):
             # This fixture exercises closure with a live, non-finite observation.
             # Vector materialization has a separate observation-binding contract.
 
-    def test_nonfinite_vector_limit_preserved(self):
+    def test_guard_independent_nonfinite_state_vector(self):
         with tempfile.TemporaryDirectory() as td:
             root=Path(td);p,pi,tce,_=fixture(root)
             p.write_text(p.read_text().replace('state.ready | boolean','state.rows | '+DOMAIN),encoding='utf-8')
@@ -74,7 +74,21 @@ class SharedUnionProjection(unittest.TestCase):
             tce.write_text(tce.read_text().replace('state.ready = true','state.rows = '+EXPR.replace('observation.request','input.request')),encoding='utf-8')
             m=c.load(p,pi,tce,allow_partial=True)
             self.assertEqual(m['status'],'confirmed')
-            with self.assertRaisesRegex(c.Blocked, 'cannot enumerate or soundly partition domain/Presence of state.rows'):
-                c.selection_vectors(m)
+            vectors=c.selection_vectors(m)
+            self.assertEqual(vectors,c.selection_vectors(m))
+            cases=c.expand_cases(m,vectors)
+            self.assertEqual({case['source_tce'] for case in cases},{'demo.accept','demo.reject'})
+            for case in cases:
+                rows=case['initial_state']['state.rows']
+                self.assertTrue(rows)
+                self.assertTrue(typed.contains(typed.parse(DOMAIN),rows))
+                accepted=case['input']['input.enabled']
+                expected=[row for row in rows if row['request']!=case['input']['input.request']] if accepted else rows
+                self.assertEqual(case['allowed'][0]['state']['state.rows'],expected)
+            for key,reason in [('coverage_checks','lacks a source-backed finite closure proof'),
+                               ('effect_checks','cannot enumerate or soundly partition domain/Presence of state.rows')]:
+                forged={**m,key:{k:{'result':'unproven'} for k in m[key]}}
+                with self.assertRaisesRegex(c.Blocked,reason):
+                    c.selection_vectors(forged)
 
 if __name__=='__main__':unittest.main()
