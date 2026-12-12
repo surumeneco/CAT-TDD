@@ -147,6 +147,18 @@ def candidates(domain, clauses, definitions=None):
                 values=[v for v in [*literals,*examples,*values] if types.contains(f['domain'],v)]
         return values
 
+    def populated_score(value):
+        # Prefer a small concrete value with no empty nested collections.
+        # This is a search ordering only; it supplies no universal facts.
+        if isinstance(value,list):
+            if not value:return (1,0)
+            scores=[populated_score(v) for v in value]
+            return (sum(x for x,_ in scores),len(value)+sum(y for _,y in scores))
+        if isinstance(value,dict):
+            scores=[populated_score(v) for v in value.values()]
+            return (sum(x for x,_ in scores),sum(y for _,y in scores))
+        return (0,0)
+
     def palette(d, depth=0):
         if depth > 8:
             return []
@@ -217,11 +229,14 @@ def candidates(domain, clauses, definitions=None):
             def child_limit(domain):
                 while domain.get('type')=='reference' and domain.get('resolved'):domain=domain['of']
                 return 16 if domain.get('type')=='sequence' else 8
-            parts = [record_member_palette(f, depth+1)[:child_limit(f['domain'])] for f in required]
+            palettes = [record_member_palette(f, depth+1) for f in required]
+            parts = [p[:child_limit(f['domain'])] for f,p in zip(required,palettes)]
             raw = []
             if all(parts):
                 base = [part[0] for part in parts]
                 raw.append(dict(zip(keys, base)))
+                populated=[min(p,key=populated_score) for p in palettes]
+                if not types.same(base,populated):raw.append(dict(zip(keys,populated)))
                 for j in range(1, max(map(len, parts), default=0)):
                     for i, part in enumerate(parts):
                         if j < len(part):
@@ -284,6 +299,60 @@ def candidates(domain, clauses, definitions=None):
         return palette(domain)
     except (ValueError, TypeError, KeyError, RecursionError):
         return []
+
+
+def presence_only(name, clauses):
+    """Conservative direct Presence-use inventory; never assume opaque calls."""
+    def check(node):
+        if node.get('op')=='call':return False
+        if node.get('op') in ('is-missing','is-present','is-undefined') and node.get('args')==[{'ref':name}]:return True
+        return node.get('ref')!=name and all(check(a) for a in node.get('args',[]))
+    return all(check(c) for c in clauses)
+
+
+def field_candidates(field, clauses, definitions=None):
+    """Legal concrete values for the exact admitted Presence states."""
+    pr=field.get('presence','required')
+    if pr=='required':return candidates(field['domain'],clauses,definitions)
+    if pr=='absent':return [types.MISSING]
+    if pr=='undefined':return [types.UNDEFINED]
+    if pr=='optional':
+        values=candidates(field['domain'],clauses,definitions)
+        return [types.MISSING,values[0]] if values else []
+    return []
+
+
+def direct_presence_predicate(expr,fields):
+    args=expr.get('args',[])
+    return (expr.get('op') in ('is-missing','is-present','is-undefined') and len(args)==1
+            and set(args[0])=={'ref'} and fields.get(args[0]['ref'],{}).get('role')=='input')
+
+
+def direct_nullable_comparison(expr,fields):
+    args=expr.get('args',[])
+    if expr.get('op') not in ('eq','ne') or len(args)!=2:return False
+    for term,constant in (args,args[::-1]):
+        if set(term)!={'ref'} or constant!={'literal':None}:continue
+        f=fields.get(term['ref'],{})
+        d=f.get('domain',{})
+        if f.get('role') in ('input','state','observation') and f.get('presence','required')=='required' and d.get('type')=='nullable':return True
+    return False
+
+
+def _presence_atom_profiles(atoms,fields):
+    grouped={}
+    for key,i in atoms.items():
+        expr=json.loads(key)
+        if direct_presence_predicate(expr,fields):
+            name=expr['args'][0]['ref'];grouped.setdefault(name,[]).append((i,expr['op']))
+    profiles=[]
+    for name,tests in grouped.items():
+        pr=fields[name].get('presence','required')
+        kinds={'required':['is-present'],'optional':['is-missing','is-present'],
+               'absent':['is-missing'],'undefined':['is-undefined']}.get(pr)
+        if kinds is not None:
+            profiles.append(([i for i,_ in tests],{tuple(op==kind for _,op in tests) for kind in kinds}))
+    return profiles
 
 
 def _finite_atom_profiles(atoms,fields):
@@ -578,14 +647,12 @@ def prove(fields, constraints, rules, definitions, total, evaluate, blocked):
     own typed totality checker. No Compiler receipt is an input to this proof.
     """
     clauses = [*constraints, *(r['when'] for r in rules)]
-    from catlib import typed_domain_rule
-    if not any(n.get('op') in ('all-indices', 'any-indices', 'sum-indices', 'min-indices', 'max-indices', 'bytes-equal', 'radix-match', 'set-add')
-               or types.direct_ecma_regex(n,fields) or types.direct_instant_order(n,fields) or types.direct_json_shape(n,fields) or types.direct_utf16_all_in(n,fields) or types.direct_record_tag_comparison(n,fields)
-               or (n.get('op')=='call' and typed_domain_rule.is_typed(definitions.get(n.get('name'),{})))
-               for c in clauses for n in nodes(c)):
-        return None
-    if any(f.get('presence', 'required') != 'required' or f.get('role') not in ('input', 'state', 'observation')
-           for f in fields.values()):
+    # Totality, not an operator allow-list, is the admission boundary for
+    # Boolean abstraction. Nonrequired coordinates are admitted only when
+    # every reference is a Presence test, never as an ordinary value read.
+    if any(f.get('role') not in ('input','state','observation')
+           or (f.get('presence','required')!='required' and
+               not presence_only(n,clauses)) for n,f in fields.items()):
         return None
     def identity(node):
         return json.dumps(node, sort_keys=True, separators=(',', ':'), ensure_ascii=False)
@@ -642,7 +709,7 @@ def prove(fields, constraints, rules, definitions, total, evaluate, blocked):
             atoms,forms=abstraction(mode)
             if len(atoms)>16:continue
             if selected is None:selected=atoms
-            finite_profiles=(_finite_atom_profiles(atoms,fields)+_json_atom_profiles(atoms,fields)
+            finite_profiles=(_finite_atom_profiles(atoms,fields)+_presence_atom_profiles(atoms,fields)+_json_atom_profiles(atoms,fields)
                              +_length_atom_profiles(atoms,fields,definitions,total))
             exact=True
             for row in itertools.product((False,True),repeat=len(atoms)):
@@ -659,7 +726,7 @@ def prove(fields, constraints, rules, definitions, total, evaluate, blocked):
         if selected is None and not closed:return None
         if atom_count is None:atom_count=len(selected)
         names = sorted(fields)
-        dimensions = [candidates(fields[n]['domain'], clauses, definitions) for n in names]
+        dimensions = [field_candidates(fields[n], clauses, definitions) for n in names]
         if not all(dimensions): return None
         visited = set()
         gaps, overlaps = [], []
@@ -678,6 +745,8 @@ def prove(fields, constraints, rules, definitions, total, evaluate, blocked):
         if not closed and not (gaps or overlaps): return None
         if closed and (gaps or overlaps): return None
         def transport(value):
+            if value is types.MISSING:return {'$cat_presence':'missing'}
+            if value is types.UNDEFINED:return {'$cat_presence':'undefined'}
             if type(value) is Fraction: return types.encode_rational(value)
             if type(value) is json_time.InstantValue: return json_time.encode_instant_transport(value)
             if isinstance(value, dict): return {k:transport(v) for k,v in value.items()}

@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from pathlib import Path
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'.cat-system'/'scripts'))
-from cat_compile_v2 import load, selection_vectors, expand_cases
+from cat_compile_v2 import load, selection_vectors, expand_cases, eval_expr
 from cat_model_conformance import validate
 from test_cat_compile_readable import write_v2
 from test_intrinsic_rule_proofs import approve_fixture
@@ -41,7 +41,7 @@ class IntegerReferenceEqualityPartitionTests(unittest.TestCase):
             ('bounded-complete', {'domain':'integer[1..1000000]'}, 'passed', 0, 'confirmed', 'proved'),
             ('overlap', {'negative':'input.version == state.version'}, 'blocked', 2, None, None),
             ('uncovered', {'negative':'false'}, 'blocked', 2, None, None),
-            ('unsupported', {'negative':'input.version + 1 > state.version'}, 'inconclusive', 0, 'draft', 'unproven'),
+            ('arithmetic-overlap', {'negative':'input.version + 1 > state.version'}, 'blocked', 2, None, None),
         ]
         for label, arguments, verdict, code, model_status, coverage in scenarios:
             with self.subTest(case=label), tempfile.TemporaryDirectory() as td:
@@ -108,7 +108,7 @@ class IntegerReferenceEqualityPartitionTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             model=load(*fixture(Path(td),negative='input.version + 1 > state.version'),
                        allow_draft=True,allow_partial=True)
-            self.assertEqual(model['coverage_checks']['submit']['result'],'unproven')
+            self.assert_arithmetic_overlap(model)
         with tempfile.TemporaryDirectory() as td:
             model=load(*fixture(Path(td),negative='false'),
                        allow_draft=True,allow_partial=True)
@@ -179,7 +179,7 @@ class IntegerReferenceEqualityPartitionTests(unittest.TestCase):
             self.assertEqual(result.returncode,2,result.stderr+result.stdout)
             self.assertEqual(json.loads(result.stdout)['status'],'blocked')
 
-    def test_differing_bounded_domains_are_exact_but_arithmetic_remains_unproved(self):
+    def test_differing_bounded_domains_and_concrete_arithmetic_overlap(self):
         with tempfile.TemporaryDirectory() as td:
             p,pi,tce=fixture(Path(td),domain='integer[1..1000000]')
             pi.write_text(pi.read_text(encoding='utf-8').replace(
@@ -193,7 +193,19 @@ class IntegerReferenceEqualityPartitionTests(unittest.TestCase):
             model=load(*fixture(Path(td),domain='integer[1..1000000]',
                                 negative='input.version + 1 > state.version'),
                        allow_draft=True,allow_partial=True)
-            self.assertEqual(model['coverage_checks']['submit']['result'],'unproven')
+            self.assert_arithmetic_overlap(model)
+
+    def assert_arithmetic_overlap(self, model):
+        receipt=model['coverage_checks']['submit']
+        self.assertEqual(receipt['result'],'conflict')
+        self.assertEqual(receipt['proof_method'],'total-predicate-logic/v1')
+        self.assertTrue(receipt['overlaps'])
+        for overlap in receipt['overlaps']:
+            env=overlap['state']
+            self.assertGreaterEqual(env['input.version'],1)
+            self.assertGreaterEqual(env['state.version'],1)
+            self.assertEqual({r['id'] for r in model['rules'] if eval_expr(r['when'],env,{})},
+                             {'demo.accept','demo.reject'})
 
     def test_different_half_infinite_bounds_and_literal_mixture_are_exactly_classified(self):
         with tempfile.TemporaryDirectory() as td:

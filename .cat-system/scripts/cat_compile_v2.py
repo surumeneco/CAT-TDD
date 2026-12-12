@@ -2456,6 +2456,8 @@ def _quantifier_domain(expr,fields,guard):
 
 
 def _total_index_predicate(expr,fields,guard):
+    from catlib import logical_guard
+    if logical_guard.direct_presence_predicate(expr,fields) or logical_guard.direct_nullable_comparison(expr,fields):return True
     if typed.direct_ecma_regex(expr,fields) or typed.direct_json_shape(expr,fields) or typed.direct_utf16_all_in(expr,fields) or typed.direct_utf16_length_order(expr,fields) or typed.direct_record_tag_comparison(expr,fields):return True
     if set(expr)=={'literal'}:return type(expr['literal']) is bool
     if set(expr)=={'ref'}:
@@ -4980,8 +4982,9 @@ def selection_vectors(model, strategy='rule-witness/v1'):
         ordered_values=_ordered_effect_witness_values(model,trigger,fields,guard_names,observed,presence,defs)
         for field_id in variable_ids:
             if logical_mode and field_id in guard_names:
-                require(presence.get(field_id,'required')=='required','logical Guard witness requires readable field')
-                values=logical_guard.candidates(fields[field_id]['domain'],predicates,defs)
+                pr=presence.get(field_id,'required')
+                require(pr=='required' or logical_guard.presence_only(field_id,predicates),'logical Guard witness requires readable field')
+                values=logical_guard.field_candidates({**fields[field_id],'presence':pr},predicates,defs)
                 require(values,'logical Guard witness domain is empty: '+field_id)
                 domains.append(values);continue
             if projected:
