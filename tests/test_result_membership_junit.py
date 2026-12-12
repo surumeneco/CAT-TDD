@@ -119,6 +119,20 @@ public final class Driver {
                 run=subprocess.run(argv,env={**env,'CAT_TEST_MODE':'0','CAT_RESULT_MEMBERSHIP_COMPILER':str(root/'missing.py')},capture_output=True,text=True,timeout=40)
                 self.assertNotEqual(run.returncode,0);self.assertIn('CAT result membership transport',run.stdout+run.stderr)
 
+class ResultMembershipEvidence(unittest.TestCase):
+    def test_transport_failure_is_not_expected_red(self):
+        from catlib import junit_evidence
+        with tempfile.TemporaryDirectory() as td:
+            p=Path(td)/'report.xml'
+            for message,expected in [('CAT result membership transport: evaluator unavailable','error'),
+                                     ('Error: CAT result membership transport: invalid request','error'),
+                                     ('expected false to be true','failed')]:
+                p.write_text('<testsuite><testcase name="case"><failure message="'+message+'"/></testcase></testsuite>',encoding='utf-8')
+                all_cases,named=junit_evidence.report(p,['case'])
+                self.assertEqual(all_cases,named)
+                self.assertEqual(named,{'case':expected})
+
+
 class ResultMembershipVitestStructural(unittest.TestCase):
     def test_actual_vitest_structural_and_rational(self):
         entry=os.environ.get('CAT_SYNC_VITEST_ENTRY')
@@ -170,6 +184,9 @@ export function createDriver(){let state:Record<string,unknown>={};return {
                     if errors:
                         reason='CAT result membership transport' if expected=='transport' else 'expected false to be true'
                         self.assertTrue(all(reason in (f.get('message','')+(f.text or '')) for f in errors),run.stdout+run.stderr)
+                    from catlib import junit_evidence
+                    actual,_=junit_evidence.report(report,[])
+                    self.assertEqual(set(actual.values()),{dict(passed='passed',violation='failed',transport='error')[expected]})
                     self.assertEqual(test.read_text(encoding='utf-8'),source)
 
 

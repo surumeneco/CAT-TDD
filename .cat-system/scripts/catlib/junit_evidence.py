@@ -28,7 +28,13 @@ def report(path, expected_ids):
         if node.find('error') is not None:
             outcomes.append('error')
         elif node.find('failure') is not None:
-            outcomes.append('failed')
+            # Both generated relation renderers identify an evaluator/codec
+            # failure separately from a false membership assertion. Some
+            # runners serialize *all* exceptions as <failure>. Preserve the
+            # distinction for the existing Red and regression evidence gates.
+            failure=node.find('failure')
+            message=failure.get('message','').removeprefix('Error: ')
+            outcomes.append('error' if message.startswith('CAT result membership transport:') else 'failed')
         elif node.find('skipped') is not None:
             outcomes.append('skipped')
         else:
