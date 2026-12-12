@@ -106,12 +106,21 @@ class SequenceEffects(unittest.TestCase):
                 self.assertEqual(closure(root)=='passed',not gap)
                 if not gap:
                     self.assertEqual({len(c['input']['input.request']) for c in expand_cases(m,selection_vectors(m))},{0,50})
-    def test_length_unsupported_comparison(self):
-        from test_projection_unused_typed_sibling import fixture
+    def test_length_comparison_complement_and_concrete_witnesses(self):
+        from test_projection_unused_typed_sibling import fixture,closure
+        from cat_compile_v2 import selection_vectors,expand_cases
         with tempfile.TemporaryDirectory() as td:
             root=Path(td);p,pi,tce=fixture(root,'string',guard='length(input.request) == state.version')
             pi.write_text(pi.read_text(encoding='utf-8').replace('record<version:integer,metadata:string>','sequence<record<id:string,name:string>>'),encoding='utf-8')
-            self.assertEqual(load(p,pi,tce,allow_partial=True)['coverage_checks']['compare']['result'],'unproven')
+            model=load(p,pi,tce,allow_partial=True)
+            self.assertEqual(model['coverage_checks']['compare']['result'],'proved')
+            self.assertEqual(model['coverage_checks']['compare']['proof_method'],'total-predicate-logic/v1')
+            path=root/'Model.json';path.write_text(json.dumps(model),encoding='utf-8')
+            self.assertEqual(validate(p,pi,tce,path)['status'],'passed')
+            self.assertEqual(closure(root),'passed')
+            cases=expand_cases(model,selection_vectors(model))
+            self.assertEqual(len(cases),2)
+            self.assertEqual({len(c['input']['input.request'])==c['initial_state']['state.version'] for c in cases},{True,False})
     def test_independent_rejects_false_positive(self):
         with tempfile.TemporaryDirectory() as td:
             p,pi,tce=self.fixture(Path(td),'sequence_append(input.items,input.item)',item='record<id:string,name:integer>');m=load(p,pi,tce,allow_partial=True)
