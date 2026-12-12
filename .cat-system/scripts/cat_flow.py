@@ -2143,6 +2143,11 @@ def command_work(wpath, w, key, execute=False):
         queue_context['generated_test']={'input':matches[0],'binding_sha256':canonical['binding_sha256']}
     runner_identity=test_technology.identity(cwd,argv,w.get('technologies',[]))
     env=test_technology.execution_environment(os.environ,runner_identity)
+    if check['stage'] in ('red','green','regression','suite-run'):
+        # Same installed evaluator for every adopted renderer; never select a
+        # product-supplied oracle or depend on the test repository's cwd.
+        env['CAT_RESULT_MEMBERSHIP_PYTHON']=sys.executable
+        env['CAT_RESULT_MEMBERSHIP_COMPILER']=str(ROOT/'scripts'/'cat_compile_v2.py')
     runner_observation=None
     started = dt.datetime.now(dt.timezone.utc).isoformat()
     outcome = 'inconclusive'

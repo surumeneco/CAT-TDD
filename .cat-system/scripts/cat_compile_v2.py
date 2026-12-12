@@ -1075,6 +1075,31 @@ def _relation_definitions(predicate, definitions):
     return {k:deepcopy(selected[k]) for k in sorted(selected)}
 
 
+def _result_relation_context(relation):
+    check_keys(relation,['schema','carrier','local','predicate','context','definitions'],where='result membership')
+    require(relation['schema']==RESULT_MEMBERSHIP,'unsupported result membership schema')
+    carrier,key,predicate=relation['carrier'],relation['local'],relation['predicate']
+    typed.validate(carrier)
+    require(type(key) is str and key.startswith('local.') and key[6:].isidentifier(),'invalid result membership binder')
+    definitions=relation['definitions'];context=relation['context']
+    require(type(definitions) is dict and type(context) is dict and key not in context,'invalid result membership scope')
+    require(set(definitions)==set(_relation_definitions(predicate,definitions)), 'result membership definition inventory mismatch')
+    require(set(context)==used_refs(predicate,definitions)-{key},'result membership context inventory mismatch')
+    env={}
+    for name,entry in context.items():
+        check_keys(entry,['domain','value'],where='result membership context')
+        domain=typed.validate(entry['domain'])
+        member=_decode_vector_value(domain,entry['value'])
+        require(typed.contains(domain,member),'result membership context outside Domain')
+        env[name]=member
+    return carrier,key,predicate,definitions,env
+
+
+def _result_relation_matches(context,value):
+    carrier,key,predicate,definitions,env=context
+    return typed.contains(carrier,value) and eval_expr(predicate,{**env,key:value},definitions) is True
+
+
 def result_relation_accept(relation,value):
     """Decide concrete membership with the canonical exact evaluator.
 
@@ -1083,25 +1108,50 @@ def result_relation_accept(relation,value):
     The caller supplies an actual semantic value (not an encoded wire value).
     """
     try:
-        check_keys(relation,['schema','carrier','local','predicate','context','definitions'],where='result membership')
-        require(relation['schema']==RESULT_MEMBERSHIP,'unsupported result membership schema')
-        carrier,key,predicate=relation['carrier'],relation['local'],relation['predicate']
-        typed.validate(carrier)
-        require(type(key) is str and key.startswith('local.') and key[6:].isidentifier(),'invalid result membership binder')
-        definitions=relation['definitions'];context=relation['context']
-        require(type(definitions) is dict and type(context) is dict and key not in context,'invalid result membership scope')
-        require(set(definitions)==set(_relation_definitions(predicate,definitions)), 'result membership definition inventory mismatch')
-        require(set(context)==used_refs(predicate,definitions)-{key},'result membership context inventory mismatch')
-        env={}
-        for name,entry in context.items():
-            check_keys(entry,['domain','value'],where='result membership context')
-            domain=typed.validate(entry['domain'])
-            member=_decode_vector_value(domain,entry['value'])
-            require(typed.contains(domain,member),'result membership context outside Domain')
-            env[name]=member
-        return typed.contains(carrier,value) and eval_expr(predicate,{**env,key:value},definitions) is True
+        return _result_relation_matches(_result_relation_context(relation),value)
     except (Blocked,typed.DomainError,ValueError,TypeError,KeyError,IndexError,ArithmeticError,RecursionError):
         return False
+
+
+def result_membership_runtime_sha256():
+    """Identify the common evaluator and its shared semantic dependencies.
+
+    Generated test identities change if the evaluator changes, not merely if
+    the serialized predicate changes. No runner or product path is embedded.
+    """
+    scripts=Path(__file__).resolve().parent
+    paths=[scripts/'cat_compile_v2.py', *sorted((scripts/'catlib').rglob('*.py'))]
+    inventory=[(p.relative_to(scripts).as_posix(),hashlib.sha256(p.read_bytes()).hexdigest()) for p in paths]
+    return hashlib.sha256(json.dumps(inventory,separators=(',',':')).encode('utf-8')).hexdigest()
+
+
+def result_membership_request(raw, runtime_sha256):
+    """One runner-neutral request over the existing exact CAT value encoding.
+
+    A malformed request, unavailable evaluator or stale runtime is a transport
+    error, not an observed violation of the specification. No witness is used.
+    """
+    require(runtime_sha256==result_membership_runtime_sha256(),'result membership runtime identity mismatch')
+    def unique_object(pairs):
+        obj={}
+        for k,v in pairs:
+            require(k not in obj,'duplicate result membership JSON key')
+            obj[k]=v
+        return obj
+    def invalid_number(token):
+        raise Blocked('non-finite result membership JSON number')
+    def finite_float(token):
+        value=float(token)
+        require(math.isfinite(value),'non-finite result membership JSON number')
+        return value
+    request=decimal_integer.loads(raw,object_pairs_hook=unique_object,parse_constant=invalid_number,parse_float=finite_float)
+    check_keys(request,['relation','value'],where='result membership request')
+    context=_result_relation_context(request['relation'])
+    carrier=context[0]
+    require(not typed.has_semantic_domain(carrier) or _exact_value_kind(carrier),
+            'unsupported exact semantic result value transport')
+    value=_decode_vector_value(carrier,request['value'])
+    return {'accepted':_result_relation_matches(context,value)}
 
 
 def _constructive_result_descriptor(write,fields,env,definitions,guard=None):
@@ -5553,9 +5603,13 @@ def main(argv=None):
     v=sub.add_parser('vectors');v.add_argument('model');v.add_argument('--selection-rule',default='rule-witness/v1');v.add_argument('--process',required=True);v.add_argument('--pi',required=True);v.add_argument('--pi-extra',action='append',default=[]);v.add_argument('--common-rule',action='append',default=[]);v.add_argument('--domain-spec',action='append',default=[]);v.add_argument('--allow-partial',action='store_true');v.add_argument('--tce',action='append',required=True);v.add_argument('--domain-rule');v.add_argument('--allow-draft',action='store_true');v.add_argument('--check',action='store_true');v.add_argument('-o','--output',required=True)
     q=sub.add_parser('queue');q.add_argument('model');q.add_argument('vectors');q.add_argument('--process',required=True);q.add_argument('--pi',required=True);q.add_argument('--pi-extra',action='append',default=[]);q.add_argument('--common-rule',action='append',default=[]);q.add_argument('--domain-spec',action='append',default=[]);q.add_argument('--allow-partial',action='store_true');q.add_argument('--tce',action='append',required=True);q.add_argument('--domain-rule');q.add_argument('--allow-draft',action='store_true');q.add_argument('--check',action='store_true');q.add_argument('-o','--output',required=True)
     t=sub.add_parser('tests');t.add_argument('model');t.add_argument('vectors');t.add_argument('binding');t.add_argument('--queue');t.add_argument('--regression',action='store_true',help='render all canonical vectors after the Queue is complete');t.add_argument('--framework',help='explicit registered renderer; default selects from the binding schema');t.add_argument('--process',required=True);t.add_argument('--pi',required=True);t.add_argument('--pi-extra',action='append',default=[]);t.add_argument('--common-rule',action='append',default=[]);t.add_argument('--domain-spec',action='append',default=[]);t.add_argument('--allow-partial',action='store_true');t.add_argument('--tce',action='append',required=True);t.add_argument('--domain-rule');t.add_argument('--allow-draft',action='store_true');t.add_argument('--check',action='store_true');t.add_argument('-o','--output',required=True)
+    r=sub.add_parser('result-membership',help='evaluate one generated result relation and actual encoded value from stdin');r.add_argument('--runtime-sha256',required=True)
     args=cli.parse_args(argv)
     try:
-        if args.command=='model':
+        if args.command=='result-membership':
+            result=result_membership_request(sys.stdin.buffer.read().decode('utf-8'),args.runtime_sha256)
+            print(json.dumps(result,separators=(',',':')))
+        elif args.command=='model':
             result=load(args.process,[args.pi,*getattr(args,'pi_extra',[])],args.tce,args.domain_rule,args.allow_draft,args.common_rule,args.domain_spec,args.allow_partial)
             write(args.output,_model_content(result,args.output),args.check)
         else:
@@ -5608,7 +5662,7 @@ def main(argv=None):
                         require(args.allow_draft, 'normative test generation requires --queue with exactly one current item')
                     write(args.output,emit_tests(model,vectors,args.binding,args.framework),args.check)
         return 0
-    except (Blocked,TypeError,KeyError,ValueError,FileNotFoundError) as e:
+    except (Blocked,TypeError,KeyError,ValueError,FileNotFoundError,IndexError,ArithmeticError,RecursionError) as e:
         print('BLOCKED: '+str(e),file=sys.stderr);return 2
 
 if __name__=='__main__':raise SystemExit(main())
