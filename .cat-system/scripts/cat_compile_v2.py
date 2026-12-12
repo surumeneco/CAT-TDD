@@ -5047,6 +5047,13 @@ def selection_vectors(model, strategy='rule-witness/v1'):
                     'rule-witness/v1 cannot enumerate or soundly partition domain/Presence of '+field_id)
             require(values,'test-selection domain is empty: '+field_id)
             domains.append(values)
+        # Logical Guard closure already searches only its free coordinates.
+        # Independent coordinates still need legal concrete values for the
+        # selected Effect, but cannot change reachability. Avoid multiplying
+        # the bounded existential search by irrelevant candidate palettes.
+        if logical_mode and independent_witness:
+            domains=[d if name in guard_names else d[:1]
+                     for name,d in zip(variable_ids,domains)]
         combinations=__import__('math').prod(len(x) for x in domains)
         cache=None
         if logical_mode:
