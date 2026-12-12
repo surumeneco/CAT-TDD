@@ -1,0 +1,67 @@
+"""J8: one compositional existence proof, independent of carrier cardinality."""
+import json,tempfile,unittest
+from pathlib import Path
+import cat_compile_v2 as c
+import cat_model_conformance as independent
+import cat_flow
+from catlib import independent_effect_proof as ip, semantic_types as types
+import test_typed_domain_rule as fixture
+
+class SymbolicResultRelation(unittest.TestCase):
+    def proof(self,carrier,source,expr,expected,guard='true',target=None,presence='required'):
+        fields={'input.x':{'id':'input.x','role':'input','presence':presence,'domain':types.parse(source)},
+                'output.value':{'id':'output.value','role':'output','presence':'required','domain':types.parse(target or carrier)}}
+        w={'target':'output.value','expr':c.parse_expr_text(f'result_where("{carrier}", "r", {expr})')}
+        r={'id':'relation','source_artifact':'fixture','trigger':'submit','when':c.parse_expr_text(guard),'allowed':[{'write':[w]}]}
+        proof=next(iter(c._effect_totality_checks([r],fields,{}).values()))
+        self.assertEqual(proof['result']=='proved',expected,proof)
+        self.assertEqual(ip._certifies(r,w,fields,{}, {'input.x':presence}),expected)
+    def test_symbolic_carriers(self):
+        self.proof('integer','integer','local.r >= input.x, input.x',True)
+        self.proof('integer','integer','local.r >= input.x+1, input.x+1',True)
+        self.proof('integer','integer','local.r != 0, input.x',True,guard='input.x != 0')
+        self.proof('integer','integer','local.r >= 0, 0',True)
+        self.proof('sequence<integer>','sequence<integer>','length(local.r) == length(input.x), input.x',True)
+        self.proof('sequence<integer>','integer','all_indices(local.r,"i",sequence_at(local.r,local.i)>=0), []',True)
+        self.proof('record<n:integer>','record<n:integer>','record_get(local.r,"n") == record_get(input.x,"n"), input.x',True)
+    def test_reject_unproved_existence_totality_or_inclusion(self):
+        self.proof('integer','integer','local.r > input.x, input.x',False)
+        self.proof('integer','integer','local.r != 0, input.x',False)
+        self.proof('integer','integer','local.r >= input.x, input.x',False,target='integer[0..]')
+        self.proof('integer','integer','local.r >= input.x, input.x',False,presence='optional')
+        self.proof('integer[0..]','integer','local.r >= 0, input.x',False)
+        self.proof('integer','integer','local.r > input.x+1, input.x+1',False)
+        self.proof('integer','integer','local.r >= 0, local.r',False)
+        self.proof('sequence<integer>','sequence<integer>','sequence_at(local.r,0) == 0, input.x',False)
+        self.proof('sequence<integer>','sequence<integer>','all_indices(local.r,"r",true), input.x',False)
+    def test_typed_calls_under_true_guard(self):
+        fields={'input.x':{'id':'input.x','role':'input','presence':'required','domain':types.parse('integer')},
+                'output.value':{'id':'output.value','role':'output','presence':'required','domain':types.parse('integer')}}
+        defs={'Allowed':{'id':'Allowed','params':['n'],'param_domains':[types.parse('integer')],
+                         'result_domain':types.parse('boolean'),'body':c.parse_expr_text('param.n>=0')}}
+        expr=c.parse_expr_text('result_where("integer", "r", Allowed(local.r) and local.r>=input.x, input.x)')
+        w={'target':'output.value','expr':expr}
+        for guard,expected in [('Allowed(input.x)',True),('not Allowed(input.x)',False),('true',False)]:
+            with self.subTest(guard=guard):
+                r={'id':'relation','source_artifact':'fixture','trigger':'submit','when':c.parse_expr_text(guard),'allowed':[{'write':[w]}]}
+                self.assertEqual(next(iter(c._effect_totality_checks([r],fields,defs).values()))['result']=='proved',expected)
+                self.assertEqual(ip._certifies(r,w,fields,defs,{}),expected)
+        # Witness 2 does not replace all allowed values: 3 is also allowed.
+        self.assertTrue(c.eval_expr(expr['args'][2],{'input.x':2,'local.r':3},defs))
+        self.assertFalse(c.eval_expr(expr['args'][2],{'input.x':2,'local.r':1},defs))
+        with self.assertRaisesRegex(c.Blocked,'vector transport unsupported'):
+            c._constructive_result_descriptor(w,fields,{'input.x':2},defs)
+
+    def test_formal_closure_and_model_not_witness_oracle(self):
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td);p,pi,tce,d=fixture.TypedDomainRule().source(root,'0','integer','integer')
+            tce.write_text(tce.read_text(encoding='utf-8').replace('output.accepted = 0','output.accepted = result_where("integer", "r", local.r >= input.value, input.value)',1),encoding='utf-8')
+            m=c.load(p,pi,tce,d,allow_partial=True)
+            self.assertEqual(m['status'],'confirmed',m.get('effect_checks'))
+            for name,body in [('Model.json',json.dumps(m)),('Model.md',c.render_model_markdown(m))]:
+                f=root/name;f.write_text(body,encoding='utf-8');self.assertEqual(independent.validate(p,pi,tce,f,d)['status'],'passed')
+            work={'id':'demo.work','scope':{'process_ids':['demo.process']},'compilation':{'process':p.name,'pi':pi.name,'tce':tce.name,'domain_rule':d.name,'allow_partial':False,'allow_draft':False}}
+            wp=root/'Work.json';wp.write_text(json.dumps(work),encoding='utf-8');self.assertEqual(cat_flow.conformance_work(wp,work,'process-closure')['status'],'passed')
+            self.assertTrue(any(w['expr'].get('op')=='result-where' for r in m['rules'] for out in r['allowed'] for w in out['write']))
+
+if __name__=='__main__':unittest.main()
