@@ -4952,8 +4952,18 @@ def selection_vectors(model, strategy='rule-witness/v1'):
         guard_names=set().union(*(used_refs(predicate,defs) for predicate in predicates)) if predicates else set()
         from catlib import logical_guard
         logical_mode=model.get('coverage_checks',{}).get(trigger,{}).get('proof_method')==logical_guard.METHOD
+        # Guard-independent coordinates do not need a universal value partition
+        # to select a legal concrete test. Use the existing typed candidate
+        # generator only after closed coverage and all Effects are proved.
+        checks=model.get('effect_checks',{})
+        independent_witness=(model.get('coverage_requirement')=='closed'
+            and model.get('coverage_checks',{}).get(trigger,{}).get('result')=='proved'
+            and all(checks.get(f"{r['source_artifact']}#{r['id']}:{n}:{i}:{w['target']}",{}).get('result')=='proved'
+                for r in rules_here for n,o in enumerate(r['allowed'],1)
+                for i,w in enumerate(o['write'],1)))
         projected=_record_projection_values(fields,variable_ids,predicates,presence,defs,
-            [w['expr'] for r in rules_here for outcome in r['allowed'] for w in outcome['write']])
+            [w['expr'] for r in rules_here for outcome in r['allowed'] for w in outcome['write']],
+            guard_only=independent_witness)
         integer_pair=_integer_reference_equality_values(
             fields,guard_names,predicates,presence,defs)
         integer_range=({} if integer_pair else _integer_reference_range_values(
@@ -4968,15 +4978,6 @@ def selection_vectors(model, strategy='rule-witness/v1'):
         from catlib.semantic_structural_copy import witness_values
         copy_values=witness_values(model,trigger,fields,guard_names,observed,presence)
         ordered_values=_ordered_effect_witness_values(model,trigger,fields,guard_names,observed,presence,defs)
-        # Guard-independent coordinates do not need a universal value partition
-        # to select a legal concrete test. Use the existing typed candidate
-        # generator only after closed coverage and all Effects are proved.
-        checks=model.get('effect_checks',{})
-        independent_witness=(model.get('coverage_requirement')=='closed'
-            and model.get('coverage_checks',{}).get(trigger,{}).get('result')=='proved'
-            and all(checks.get(f"{r['source_artifact']}#{r['id']}:{n}:{i}:{w['target']}",{}).get('result')=='proved'
-                for r in rules_here for n,o in enumerate(r['allowed'],1)
-                for i,w in enumerate(o['write'],1)))
         for field_id in variable_ids:
             if logical_mode and field_id in guard_names:
                 require(presence.get(field_id,'required')=='required','logical Guard witness requires readable field')
@@ -5047,6 +5048,13 @@ def selection_vectors(model, strategy='rule-witness/v1'):
                     'rule-witness/v1 cannot enumerate or soundly partition domain/Presence of '+field_id)
             require(values,'test-selection domain is empty: '+field_id)
             domains.append(values)
+        # Logical Guard closure already searches only its free coordinates.
+        # Independent coordinates still need legal concrete values for the
+        # selected Effect, but cannot change reachability. Avoid multiplying
+        # the bounded existential search by irrelevant candidate palettes.
+        if logical_mode and independent_witness:
+            domains=[d if name in guard_names else d[:1]
+                     for name,d in zip(variable_ids,domains)]
         combinations=__import__('math').prod(len(x) for x in domains)
         cache=None
         if logical_mode:
