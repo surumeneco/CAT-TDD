@@ -87,7 +87,7 @@ class ConstructiveRecordRelation(unittest.TestCase):
 
     def test_vector_transport_refuses_witness_substitution(self):
         write={'target':'output.result','expr':self.expr()}
-        with self.assertRaisesRegex(compiler.Blocked,'record relation vector transport unsupported'):
+        with self.assertRaisesRegex(compiler.Blocked,'constructive relation vector transport unsupported; no witness substitution'):
             compiler._constructive_result_descriptor(write,self.fields,{'input.values':[1,2,3]}, {})
 
     def concrete(self, sequence, predicate=None, witness=None, limit=4096):
