@@ -8,9 +8,9 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / '.cat-system/scripts'))
-from cat_compile_v2 import Blocked, load, render_model_markdown, eval_expr, selection_vectors
+from cat_compile_v2 import Blocked, load, render_model_markdown, eval_expr, selection_vectors, expand_cases, _decode_vector_value
 from cat_model_conformance import validate
-from catlib import semantic_json_instant as json_time
+from catlib import semantic_json_instant as json_time, semantic_types as typed
 from test_scoped_output_presence import artifact
 
 
@@ -100,8 +100,23 @@ class ProjectionTypedSiblingTests(unittest.TestCase):
                 for version in (1,2):
                     env={'input.request':{'version':version,'metadata':value},'state.version':1}
                     self.assertEqual([eval_expr(r['when'],env,{}) for r in model['rules']].count(True),1)
+                vectors=selection_vectors(model)
+                self.assertEqual(vectors,selection_vectors(model))
+                domain=next(f['domain'] for f in model['fields'] if f['id']=='input.request')
+                self.assertEqual(vectors.get('semantic_value_transport'),
+                                 None if sibling=='string' else 'cat-exact-values/v1')
+                cases=expand_cases(model,json.loads(json.dumps(vectors)))
+                self.assertEqual({case['source_tce'] for case in cases},{'equal','different'})
+                for case in cases:
+                    request=_decode_vector_value(domain,case['input']['input.request'])
+                    self.assertTrue(typed.contains(domain,request))
+                    self.assertEqual(case['allowed'][0]['output']['output.answer'],
+                                     request['version']==case['initial_state']['state.version'])
+                # Neither an unproved Effect nor a missing Guard can authorize
+                # the new exact witness transport for an unread special type.
                 if sibling!='string':
-                    with self.assertRaises(Blocked):selection_vectors(model)
+                    forged={**model,'effect_checks':{k:{'result':'unproven'} for k in model['effect_checks']}}
+                    with self.assertRaises(Blocked):selection_vectors(forged)
 
     def test_unbound_or_unknown_value_refused(self):
         for guard in ('input.request.metadata == input.request.metadata','input.request == input.request','input.request.unknown == state.version'):
