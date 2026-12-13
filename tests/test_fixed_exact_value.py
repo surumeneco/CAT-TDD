@@ -291,4 +291,127 @@ export function createDriver(){let state:Record<string,unknown>={};const mode=pr
                     self.assertEqual(set(actual.values()),{'passed' if mode in ('good','alternate') else 'error' if mode=='transport' else 'failed'})
 
 
+
+class ActionExecutionV2(unittest.TestCase):
+    def generate(self,root,framework,framed=False):
+        import cat_model_conformance as independent
+        import cat_flow
+        if framed:
+            from test_explicit_output_frames import fixture as frame_fixture
+            p,pi,tce=frame_fixture(root)
+            p.write_text(p.read_text(encoding='utf-8').replace('## Triggers','| action.effect | demo.target | string |\n## Triggers'),encoding='utf-8')
+            tce.write_text(tce.read_text(encoding='utf-8').replace('output.value = true`','output.value = true; action.effect = result_where("string", "r", local.r != "forbidden", "ok")`'),encoding='utf-8')
+        else:
+            from test_action_result_relations import ActionResultRelations
+            p,pi,tce=ActionResultRelations().build(root,'string','result_where("string", "r", local.r != "forbidden", "ok")')
+            pi.write_text(pi.read_text(encoding='utf-8').replace('| output.accepted | send',
+                '| input.maybe | receive | nullable<integer> | optional |\n| input.omit | receive | boolean | absent |\n| input.undef | receive | boolean | undefined |\n| output.accepted | send'),encoding='utf-8')
+        model=c.load(p,pi,tce);self.assertEqual(model['status'],'confirmed')
+        vectors=c.selection_vectors(model)
+        for name,body in [('Model.json',json.dumps(model)),('Model.md',c.render_model_markdown(model))]:
+            file=root/name;file.write_text(body,encoding='utf-8');self.assertEqual(independent.validate(p,pi,tce,file)['status'],'passed')
+        w={'id':'demo.action','scope':{'process_ids':[model['process']]},'compilation':{'process':p.name,'pi':pi.name,'tce':tce.name,'allow_draft':False}}
+        wp=root/'Work.json';wp.write_text(json.dumps(w),encoding='utf-8');self.assertEqual(cat_flow.conformance_work(wp,w,'process-closure')['status'],'passed')
+        if not framed:
+            # A further legal concrete vector distinguishes null from absence.
+            from copy import deepcopy
+            vector=deepcopy(vectors['cases'][0]);vector['id']+='.present-null';vector['input']['input.maybe']=None;vectors['cases'].append(vector)
+            projected=c.exact_runner_cases(model,vectors,c.expand_cases(model,vectors))
+            self.assertNotIn('input.maybe',projected[0]['input']);self.assertNotIn('input.omit',projected[-1]['input'])
+            self.assertEqual(projected[-1]['input']['input.maybe'],['null']);self.assertEqual(projected[-1]['input']['input.undef'],['undefined'])
+        binding={'schema':c.D,'process':model['process'],'driver':'./driver'} if framework=='vitest' else {
+            'schema':'cat-junit-driver-binding/v1','process':model['process'],'test_package':'probe','test_class':'ActionTest','driver_class':'probe.Driver'}
+        if framed:binding['output_operation_transport']='js-driver-provides/v1' if framework=='vitest' else 'java-driver-provides/v1'
+        binding.update(semantic_value_transport='cat-exact-values/v2',action_transport='cat-driver-actions/v1')
+        path=root/'Binding.json';path.write_text(json.dumps(binding),encoding='utf-8')
+        source=(c.emit_vitest if framework=='vitest' else c.emit_junit)(model,vectors,path)
+        self.assertIn('triggerExecuted',source)
+        self.assertNotIn('driver.trigger(',source)
+        if framed:self.assertIn('flattenProvidedOperations',source)
+        return source
+
+    def test_source_action_presence_and_frames(self):
+        for framework in ('vitest','junit'):
+            for framed in (False,True):
+                with tempfile.TemporaryDirectory() as td:self.generate(Path(td),framework,framed)
+
+    @unittest.skipUnless(shutil.which('javac') and shutil.which('java'),'JDK unavailable')
+    def test_generated_java_fixed_action_v2(self):
+        import re
+        jar=os.environ.get('CAT_SYNC_JUNIT_JAR')
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td);source=self.generate(root,'junit');package=root/'probe';package.mkdir();(package/'Generated.java').write_text(source,encoding='utf-8')
+            name=re.search(r'final class (\w+)',source).group(1)
+            (package/'Driver.java').write_text('''package probe;
+import java.util.*;
+public final class Driver {
+    Map<String,Object> state;
+    private final Sink sink=new Sink();
+    static Object text(String s){return List.of("string",s.codePoints().boxed().toList());}
+    static final class Sink {final List<Map<String,Object>> receipts=new ArrayList<>();
+        void deliver(String target,String value){receipts.add(Map.of("id","action.effect","target",target,"value",text(value)));}}
+    public void prepare(Map<String,Object> s, Map<String,Object> i){
+        if(i.containsKey("input.omit")||!List.of("undefined").equals(i.get("input.undef"))||i.containsKey("input.maybe")&&!List.of("null").equals(i.get("input.maybe")))throw new IllegalStateException("CAT result membership transport: input Presence lost");
+        state=new HashMap<>(s);
+    }
+    public Map<String,Object> observeState(){return new HashMap<>(state);}
+    public Map<String,Object> triggerExecuted(List<String> operations,String trigger,Map<String,Object> i){
+        String mode=System.getenv("CAT_EXACT_MODE");boolean enabled=List.of("boolean",true).equals(i.get("input.enabled"));
+        if(enabled){state.put("state.ready",List.of("boolean",true));
+            if(!mode.equals("missing"))sink.deliver(mode.equals("target")?"other.target":"demo.target",mode.equals("wrong")?"forbidden":mode.equals("alternate")?"different":"ok");
+            if(mode.equals("duplicate"))sink.deliver("demo.target","ok");
+            if(mode.equals("transport"))sink.receipts.add(Map.of("id","action.effect"));
+        }else if(mode.equals("unexpected"))sink.deliver("demo.target","ok");
+        return Map.of("observations",Map.of(),"output",Map.of("output.accepted",List.of("boolean",enabled)),"actions",sink.receipts);
+    }
+}
+''',encoding='utf-8')
+            if not jar:
+                api=root/'org/junit/jupiter/api';api.mkdir(parents=True)
+                (api/'Test.java').write_text('package org.junit.jupiter.api; public @interface Test {}')
+                (api/'DisplayName.java').write_text('package org.junit.jupiter.api; public @interface DisplayName {String value();}')
+                (api/'Assertions.java').write_text('package org.junit.jupiter.api; public final class Assertions { public static void assertTrue(boolean v,String m){if(!v)throw new AssertionError(m);} public static void assertEquals(Object e,Object a,String m){if(!java.util.Objects.equals(e,a))throw new AssertionError(m);} }')
+                (package/'Runner.java').write_text('package probe; public class Runner { public static void main(String[] args) throws Exception {'+''.join('new '+name+'().catCase'+str(i).zfill(4)+'();' for i in range(1,4))+'}}')
+            classes=root/'classes';classes.mkdir()
+            build=subprocess.run(['javac','-encoding','UTF-8',*(['-cp',jar] if jar else []),'-d',str(classes),*map(str,root.rglob('*.java'))],capture_output=True,text=True);self.assertEqual(build.returncode,0,build.stderr)
+            for mode in ('good','alternate','wrong','missing','target','duplicate','unexpected','transport'):
+                report=root/('report-'+mode);argv=['java','-jar',jar,'execute','--class-path',str(classes),'--scan-class-path','--reports-dir',str(report),'--fail-if-no-tests'] if jar else ['java','-cp',str(classes),'probe.Runner']
+                run=subprocess.run(argv,env={**runtime_env(),'CAT_EXACT_MODE':mode},capture_output=True,text=True,timeout=60)
+                self.assertEqual(run.returncode==0,mode in ('good','alternate'),run.stdout+run.stderr)
+                if mode=='transport':self.assertIn('CAT result membership transport',run.stdout+run.stderr)
+                if jar:
+                    from catlib import junit_evidence
+                    actual,_=junit_evidence.report(report/'TEST-junit-jupiter.xml',[])
+                    self.assertEqual(len(actual),3)
+                    self.assertEqual(set(actual.values()),{'passed'} if mode in ('good','alternate') else {'passed','error' if mode=='transport' else 'failed'})
+
+    def test_actual_vitest_fixed_action_v2(self):
+        entry=os.environ.get('CAT_SYNC_VITEST_ENTRY')
+        if not entry:self.skipTest('installed real Vitest runner not supplied')
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td).resolve();test=root/'action.test.ts';test.write_text(self.generate(root,'vitest'),encoding='utf-8')
+            (root/'node_modules').symlink_to(Path(entry).resolve().parent.parent,target_is_directory=True)
+            (root/'driver.ts').write_text('''class Sink {receipts: Record<string,unknown>[]=[];deliver(target:string,value:string){this.receipts.push({id:'action.effect',target,value:['string',Array.from(value).map(x=>x.codePointAt(0))]});}}
+export function createDriver(){let state:Record<string,unknown>={};const mode=process.env.CAT_EXACT_MODE,sink=new Sink();return {
+    semanticValueTransport:'cat-exact-values/v2',actionTransport:'cat-driver-actions/v1',
+    async prepare(before:Record<string,unknown>,input:Record<string,unknown>){
+        if(Object.hasOwn(input,'input.omit')||JSON.stringify(input['input.undef'])!=='["undefined"]'||Object.hasOwn(input,'input.maybe')&&JSON.stringify(input['input.maybe'])!=='["null"]')throw new Error('CAT result membership transport: input Presence lost');
+        state=before;},
+    async observeState(){return structuredClone(state);},
+    async triggerExecuted(operations:string[],trigger:string,input:Record<string,unknown>){
+        const enabled=JSON.stringify(input['input.enabled'])==='["boolean",true]';
+        if(enabled){state['state.ready']=['boolean',true];if(mode!=='missing')sink.deliver(mode==='target'?'other.target':'demo.target',mode==='wrong'?'forbidden':mode==='alternate'?'different':'ok');if(mode==='duplicate')sink.deliver('demo.target','ok');if(mode==='transport')sink.receipts.push({id:'action.effect'});}
+        else if(mode==='unexpected')sink.deliver('demo.target','ok');
+        return {observations:{},output:{'output.accepted':['boolean',enabled]},actions:sink.receipts};
+    }
+};}
+''',encoding='utf-8')
+            from catlib import junit_evidence
+            for mode in ('good','alternate','wrong','missing','target','duplicate','unexpected','transport'):
+                report=root/'result.xml';run=subprocess.run(['node',entry,'run',test.name,'--reporter=junit','--outputFile='+str(report)],cwd=root,env={**runtime_env(),'CAT_EXACT_MODE':mode},capture_output=True,text=True,timeout=60)
+                self.assertEqual(run.returncode==0,mode in ('good','alternate'),run.stdout+run.stderr)
+                actual,_=junit_evidence.report(report,[]);self.assertEqual(len(actual),3)
+                self.assertEqual(set(actual.values()),{'passed'} if mode in ('good','alternate') else {'passed','error' if mode=='transport' else 'failed'})
+
+
 if __name__=='__main__':unittest.main()

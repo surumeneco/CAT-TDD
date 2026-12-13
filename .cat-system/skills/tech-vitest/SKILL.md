@@ -24,4 +24,6 @@ Workの`checks`に、現行Vitestの対象テストを実行し`{report}`へJUni
 実装適合の採用技術制約は `cat_test_technology.py` が全current-itemの独立Queue証拠と、再生成したテスト、Driver/Binding、宣言入力、実runner/HEAD・named JUnitの一致を確認する場合に限り充足できる。単なる成功終了やQueue doneを証明として扱わない。
 
 
-`semantic_value_transport: "cat-exact-values/v2"` は明示の共通厳密runner搬送。既存field-ID mapと操作frameを維持し各field値を可逆treeにする。整数/binary64、code point/surrogate、再帰構造を区別し、固定等値と許容所属は共通評価器で検査する。値形式・エラー契約は [機械的変換](../../../.cat-system/docs/機械的変換.md) の共通厳密runner搬送を参照。Driverは実観測からtreeを構成し、期待値を流用しない。undefined Presence・実作用の未対応を維持する。VitestのDriverは `semanticValueTransport` を同版として宣言する。
+`semantic_value_transport: "cat-exact-values/v2"` は明示の共通厳密runner搬送。既存field-ID mapと操作frameを維持し各field値を可逆treeにする。整数/binary64、code point/surrogate、再帰構造を区別し、固定等値と許容所属は共通評価器で検査する。値形式・エラー契約は [機械的変換](../../../.cat-system/docs/機械的変換.md) の共通厳密runner搬送を参照。Driverは実観測からtreeを構成し、期待値を流用しない。有効なinput Presenceがundefinedなら `['undefined']`、欠落はkeyなし、nullは `['null']` とする。一般の値／結果のundefinedは受理しない。VitestのDriverは `semanticValueTransport` を同版として宣言する。
+
+`action_transport: "cat-driver-actions/v1"` を明示した既存Driverは `triggerExecuted(operations, trigger, input)` で同一実行の `output`、`observations`、`actions` を返す。各実作用は `{id, target, value}`（valueは共通tree）。作用と状態・PI出力を同じ許容Outcomeで検査する。宣言された観測も既存搬送でカバーし、期待値の転記で実観測を代用しない。VitestのDriverは `actionTransport` に同版を宣言する。

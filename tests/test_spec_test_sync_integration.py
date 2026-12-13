@@ -42,6 +42,91 @@ def real_runner_fixture(root, framework):
     return argv,driver,before,after
 
 
+def add_exact_action_source(process, pi, tce):
+    """Extend the synthetic fixture, keeping the canonical vector selector in charge."""
+    process.write_text(process.read_text(encoding='utf-8').replace(
+        '## Triggers', '| action.effect | demo.target | string |\n## Triggers'), encoding='utf-8')
+    pi.write_text(pi.read_text(encoding='utf-8').replace(
+        '| output.accepted | send', '| input.omit | receive | boolean | absent |\n'
+        '| input.undef | receive | boolean | undefined |\n| output.accepted | send'), encoding='utf-8')
+    tce.write_text(tce.read_text(encoding='utf-8').replace('output.accepted = true`',
+        'output.accepted = true; action.effect = result_where("string", "r", local.r != "forbidden", "ok")`'), encoding='utf-8')
+
+
+def exact_action_subject(root, framework, driver):
+    """Observe actual deliveries from a subject, not the expected action in the Source."""
+    (root/'src').mkdir(exist_ok=True)
+    if framework == 'vitest':
+        production=root/'src/subject.ts'
+        correct="""export class Subject {
+  deliveries: {target: string, value: string}[] = [];
+  constructor(private ready: boolean) {}
+  submit(enabled: boolean) {
+    if (enabled) { this.ready=true; this.deliveries.push({target:'demo.target',value:"different"}); }
+    return enabled;
+  }
+  observe() { return this.ready; }
+}
+"""
+        driver.write_text("""import {Subject} from '../../src/subject';
+const bool=(value:boolean)=>['boolean',value];
+const text=(value:string)=>['string',Array.from(value,x=>x.codePointAt(0))];
+export function createDriver() {
+  let subject: Subject;
+  return {
+    semanticValueTransport:'cat-exact-values/v2', actionTransport:'cat-driver-actions/v1',
+    async prepare(before:Record<string,unknown>,input:Record<string,unknown>) {
+      if(Object.hasOwn(input,'input.omit') || JSON.stringify(input['input.undef'])!=='["undefined"]')
+        throw new Error('CAT result membership transport: input Presence lost');
+      subject = new Subject(JSON.stringify(before['state.ready'])==='["boolean",true]');
+    },
+    async observeState() { return {'state.ready': bool(subject.observe())}; },
+    async triggerExecuted(_operations:string[],_trigger:string,input:Record<string,unknown>) {
+      const accepted=subject.submit(JSON.stringify(input['input.enabled'])==='["boolean",true]');
+      return {output:{'output.accepted':bool(accepted)},observations:{},actions:subject.deliveries.map(
+        d=>({id:'action.effect',target:d.target,value:text(d.value)}))};
+    },
+  };
+}
+""",encoding='utf-8')
+    else:
+        production=root/'src/Subject.java'
+        correct="""package cat.generated;
+import java.util.*;
+public class Subject {
+  public record Delivery(String target,String value) {}
+  private boolean ready;
+  public final List<Delivery> deliveries=new ArrayList<>();
+  public Subject(boolean ready) { this.ready=ready; }
+  public boolean submit(boolean enabled) {
+    if(enabled) { ready=true; deliveries.add(new Delivery("demo.target","different")); }
+    return enabled;
+  }
+  public boolean observe() { return ready; }
+}
+"""
+        driver.write_text("""package cat.generated;
+import java.util.*;
+public class SyncDriver {
+  private Subject subject;
+  static List<Object> bool(boolean value){return List.of("boolean",value);}
+  static Object text(String value){return List.of("string",value.codePoints().boxed().toList());}
+  public void prepare(Map<String,Object> before,Map<String,Object> input){
+    if(input.containsKey("input.omit")||!List.of("undefined").equals(input.get("input.undef")))
+      throw new IllegalStateException("CAT result membership transport: input Presence lost");
+    subject=new Subject(bool(true).equals(before.get("state.ready")));
+  }
+  public Map<String,Object> observeState(){return Map.of("state.ready",bool(subject.observe()));}
+  public Map<String,Object> triggerExecuted(List<String> operations,String trigger,Map<String,Object> input){
+    boolean accepted=subject.submit(bool(true).equals(input.get("input.enabled")));
+    return Map.of("output",Map.of("output.accepted",bool(accepted)),"observations",Map.of(),
+      "actions",subject.deliveries.stream().map(d->Map.of("id","action.effect","target",d.target(),"value",text(d.value()))).toList());
+  }
+}
+""",encoding='utf-8')
+    return production, correct
+
+
 class ConfirmedSyncIntegration(unittest.TestCase):
     def test_confirmed_process_generates_all_rule_tests_without_red_queue(self):
         self.assert_suite('vitest')
@@ -385,7 +470,19 @@ public class SyncDriver {
     def test_same_confirmed_source_tdd_final_regression_real_junit(self):
         self.assert_final_regression('junit')
 
-    def assert_final_regression(self,framework):
+    def test_confirmed_process_exact_action_regression_real_vitest(self):
+        self.assert_final_regression('vitest',exact_action=True)
+
+    def test_same_confirmed_source_exact_action_regression_real_junit(self):
+        self.assert_final_regression('junit',exact_action=True)
+
+    def test_confirmed_process_exact_action_suite_real_vitest(self):
+        self.assert_suite('vitest',exact_action=True)
+
+    def test_same_confirmed_source_exact_action_suite_real_junit(self):
+        self.assert_suite('junit',exact_action=True)
+
+    def assert_final_regression(self,framework,exact_action=False):
         # This is a synthetic Confirmed source and a real application subject.
         # The thin Driver only delegates; the oracle remains in generated code.
         with tempfile.TemporaryDirectory() as directory:
@@ -449,8 +546,12 @@ public class SyncDriver {
                 self.assertEqual(runner.read_text(encoding='utf-8').count(old),1)
                 runner.write_text(runner.read_text(encoding='utf-8').replace(old,old+" + sorted((root/'src').glob('*.java'))"),encoding='utf-8')
                 runner_inputs=[runner.name]
+            if exact_action:
+                production,correct=exact_action_subject(root,framework,driver)
+                binding.update(semantic_value_transport='cat-exact-values/v2',action_transport='cat-driver-actions/v1')
             production.write_text(correct.replace(needle,'return false;'),encoding='utf-8')
             process,pi,tce=write_v2(root,False)
+            if exact_action:add_exact_action_source(process,pi,tce)
             for source in (process,pi,tce):
                 source.write_text(source.read_text(encoding='utf-8').replace('status: draft','status: confirmed').replace(
                     "decision_ref: ''",'decision_ref: https://example.org/synthetic-test-only'),encoding='utf-8')
@@ -561,6 +662,19 @@ public class SyncDriver {
             good=cat_flow.command_work(wp,work,'final-regression',True)
             self.assertEqual(good['verdict'],'passed',good)
             self.assertEqual(good['observed_targets'],{t:'passed' for t in targets},good)
+            if exact_action:
+                # The wrong action value alone invalidates the same outcome;
+                # the output and state remain unchanged. The historical Green
+                # receipts must not authorize this changed production source.
+                production.write_text(correct.replace('"different"','"forbidden"'),encoding='utf-8')
+                bad_action=cat_flow.command_work(wp,work,'final-regression',True)
+                self.assertEqual(bad_action['verdict'],'blocked',bad_action)
+                self.assertEqual(bad_action['observed_targets'],{targets[0]:'failed',targets[1]:'passed'},bad_action)
+                self.assertEqual(gate('implementation-conformance')['tce_test_evidence']['status'],'blocked')
+                handoff=cat_flow.handoff_work(wp,work,'implementation')
+                production.write_text(correct.replace('"different"','"another"'),encoding='utf-8')
+                self.assertEqual(cat_flow.guard_work(wp,work,'implementation','finish')['status'],'passed')
+                self.assertEqual(cat_flow.command_work(wp,work,'final-regression',True)['verdict'],'passed')
             result=gate('implementation-conformance')
             self.assertEqual(result['tce_test_evidence']['status'],'passed',result)
             self.assertEqual(result['tce_test_evidence']['verified'],2,result)
@@ -588,10 +702,11 @@ public class SyncDriver {
                 path.write_bytes(original)
             self.assertEqual(history,{p:p.read_bytes() for p in history})
 
-    def assert_suite(self, framework):
+    def assert_suite(self, framework, exact_action=False):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             process, pi, tce = write_v2(root, False)
+            if exact_action:add_exact_action_source(process,pi,tce)
             for source in (process, pi, tce):
                 txt = source.read_text(encoding="utf-8")
                 txt = txt.replace("status: draft", "status: confirmed")
@@ -610,6 +725,7 @@ public class SyncDriver {
                        {"schema": "cat-junit-driver-binding/v1", "process": "demo.process",
                         "test_package": "cat.generated", "test_class": "SyncTest",
                         "driver_class": "cat.generated.SyncDriver"})
+            if exact_action:binding.update(semantic_value_transport='cat-exact-values/v2',action_transport='cat-driver-actions/v1')
             (root / "binding.json").write_text(json.dumps(binding), encoding="utf-8")
             work = {
                 "schema": "cat-work/v1", "id": "demo.sync", "entry": "confirmed-spec",
@@ -637,6 +753,14 @@ public class SyncDriver {
             command = ("from pathlib import Path;import sys;"
                        "Path(sys.argv[1]).write_text(" + repr(suite_xml) + ")")
             real = real_runner_fixture(root, framework)
+            if exact_action and real:
+                production,correct=exact_action_subject(root,framework,real[1])
+                production.write_text(correct,encoding='utf-8')
+                if framework=='junit':
+                    runner=root/'run_junit_fixture.py'
+                    old="sources = sorted((root/'tests/generated').glob('*.java'))"
+                    self.assertIn(old,runner.read_text(encoding='utf-8'))
+                    runner.write_text(runner.read_text(encoding='utf-8').replace(old,old+" + sorted((root/'src').glob('*.java'))"),encoding='utf-8')
             work["repositories"] = [{"name": "app", "path": str(root),
                                       "allowed_paths": ["tests/generated/*", ".cat-flow/*"]}]
             work["checks"] = [{
@@ -646,6 +770,9 @@ public class SyncDriver {
                 "test_ids": list(report_ids.values())}]
             if real:
                 work['checks'][0]['input_paths']=[real[1].relative_to(root).as_posix()]
+                if exact_action:
+                    work['checks'][0]['input_paths'].append(production.relative_to(root).as_posix())
+                    if framework=='junit':work['checks'][0]['input_paths'].append('run_junit_fixture.py')
             workpath = root / "Work.json"
             workpath.write_text(json.dumps(work), encoding="utf-8")
             self.assertEqual(cat_flow.validate(work), [])
@@ -676,6 +803,10 @@ public class SyncDriver {
                 if framework == "junit":
                     self.assertIn("final class " + p.stem + " {", content)
                 self.assertTrue(any(case["id"] in content for case in vectors["cases"]))
+            if exact_action:
+                # No generated/fabricated XML is accepted as real runner evidence.
+                self.assertTrue(all('triggerExecuted' in path.read_text(encoding='utf-8') for path in generated))
+                if not real:self.skipTest('canonical exact-action suite plan/sync/verify passed; real runner unavailable')
             self.assertEqual(sync_main(["run", *args, "--check-id", "suite"]), 0)
             self.assertEqual(sync_main(["report", *args]), 0)
             execution = json.loads((root / ".cat-flow/evidence/test-suite-execution.json").read_text())
@@ -701,6 +832,21 @@ public class SyncDriver {
             self.assertEqual(sync_main(["report", *args]),2)
             report_path.write_text(json.dumps(execution),encoding='utf-8')
             self.assertEqual(sync_main(["report", *args]),0)
+            if exact_action:
+                # A true subject-side action violation (not a malformed report)
+                # fails only the enabled cases and invalidates earlier evidence.
+                production.write_text(correct.replace('"different"','"forbidden"'),encoding='utf-8')
+                self.assertEqual(sync_main(["report",*args]),2)
+                self.assertEqual(sync_main(["run",*args,"--check-id","suite"]),2)
+                failed=json.loads(report_path.read_bytes())
+                self.assertEqual(failed['test_execution']['status'],'test-execution-failed')
+                self.assertEqual(failed['test_execution']['observed_targets'],
+                    {report_ids[v['id']]:'failed' if v['input']['input.enabled'] else 'passed' for v in vectors['cases']})
+                production.write_text(correct.replace('"different"','"another"'),encoding='utf-8')
+                self.assertEqual(sync_main(["run",*args,"--check-id","suite"]),0)
+                self.assertEqual(sync_main(["report",*args]),0)
+                self.assertFalse((root/'TDD/Queue').exists())
+                return
             if real:
                 _,driver,before,after=real
                 original=driver.read_text(encoding='utf-8')

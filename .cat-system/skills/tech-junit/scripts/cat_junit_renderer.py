@@ -232,12 +232,14 @@ def render_junit(model, cases, binding, runtime_sha256=None, exact_fields=None):
                     + ' actions=' + ','.join(sorted(scope['actions'])))
         lines.insert(2, '// CAPABILITIES NOT VERIFIED (PI input/output only): ' + declared)
     uses_observations=any('observations' in c for c in cases)
+    uses_actions=binding.get('action_transport')=='cat-driver-actions/v1'
+    action_targets={f['id']:f['target'] for f in model['fields'] if f['role']=='action'} if uses_actions else {}
     uses_frames=any('output_operation' in c or 'output_operations' in c for c in cases)
     if uses_observations and binding.get('observation_transport')!='java-driver-observed/v1':
         raise ValueError('JUnit renderer cannot transport observed test environment witnesses')
     if uses_frames and binding.get('output_operation_transport')!='java-driver-provides/v1':
         raise ValueError('JUnit renderer cannot transmit output operation identity')
-    if uses_observations or uses_frames:
+    if uses_observations or uses_frames or uses_actions:
         lines.extend([
             "    private static Map<String,Object> fieldRecord(Object value) {",
             "        assertTrue(value instanceof Map<?,?>, \"CAT observed frame must be a field record\");",
@@ -282,6 +284,27 @@ def render_junit(model, cases, binding, runtime_sha256=None, exact_fields=None):
             "        return result.get(\"output\");",
             "    }",
         ])
+    if uses_actions:
+        lines.extend([
+            '    private static final Map<String,Object> actionTargets = '+_map(action_targets)+';',
+            r"""    private static Map<String,Object> executionResult(Object raw,Map<String,Object> expected) {
+        if(!(raw instanceof Map<?,?> value)||!value.keySet().equals(java.util.Set.of("output","observations","actions"))||!(value.get("observations") instanceof Map<?,?>))throw transport("invalid action execution receipt");
+        Map<String,Object> result=fieldRecord(raw);
+        assertTrue(fixedMapEqual(fieldRecord(result.get("observations")),expected),"CAT observed coordinates differ");
+        return result;
+    }
+    private static Map<String,Object> mergeActions(Map<String,Object> output,Object raw) {
+        if(!(raw instanceof List<?> rows))throw transport("invalid action observation");
+        Map<String,Object> result=new java.util.HashMap<>(output);
+        assertTrue(java.util.Collections.disjoint(output.keySet(),actionTargets.keySet()),"CAT action value in PI output");
+        java.util.Set<String> ids=new java.util.HashSet<>();
+        for(Object row:rows){
+            if(!(row instanceof Map<?,?> entry)||!entry.keySet().equals(java.util.Set.of("id","target","value"))||!(entry.get("id") instanceof String id)||!(entry.get("target") instanceof String target))throw transport("invalid action observation");
+            assertTrue(actionTargets.containsKey(id)&&java.util.Objects.equals(actionTargets.get(id),target)&&ids.add(id),"CAT unexpected or duplicate actual action/target");
+            result.put(id,entry.get("value"));
+        }
+        return result;
+    }""",])
     seen = set()
     for i, c in enumerate(cases, 1):
         if c['id'] in seen:
@@ -326,6 +349,17 @@ def render_junit(model, cases, binding, runtime_sha256=None, exact_fields=None):
             output_lines=["        Map<String,Object> output = flattenProvidedOperations(driver.triggerProvidedOperations(" + _list(operations) + ", " + _quote(c['trigger']) + ", input), " + frame_fields + ");"]
         else:
             output_lines=["        Map<String,Object> output = driver.trigger(" + _quote(c['trigger']) + ", input);"]
+        if uses_actions:
+            if 'observations' not in c:observation_lines=['        Map<String,Object> expectedObservations = Map.of();']
+            output_lines=[
+                '        Map<String,Object> execution = executionResult(driver.triggerExecuted('+_list(operations)+', '+_quote(c['trigger'])+', input),expectedObservations);',
+                *(['        Object actualOutput = execution.get("output");',
+                   '        Map<String,List<String>> actualFields = selectedFields(actualOutput, '+frame_fields+');',
+                   '        Map<String,Object> piOutput = flattenProvidedOperations(actualOutput, actualFields);'] if explicit else
+                  ['        Map<String,Object> piOutput = flattenProvidedOperations(execution.get("output"), '+frame_fields+');'] if framed_case else
+                  ['        Map<String,Object> piOutput = fieldRecord(execution.get("output"));']),
+                '        Map<String,Object> output = mergeActions(piOutput,execution.get("actions"));',
+            ]
         lines.extend([
             "",
             "    @Test",
@@ -369,17 +403,19 @@ def emit(model, vectors, binding, compiler):
     _check_observation_transport=compiler._check_observation_transport
     expand_cases=compiler.expand_cases
     check_keys(binding,['schema','process','test_package','test_class','driver_class'],
-               optional=('capability_scope','output_operation_transport','observation_transport','semantic_value_transport'), where='JUnit driver binding')
+               optional=('capability_scope','output_operation_transport','observation_transport','semantic_value_transport','action_transport'), where='JUnit driver binding')
     require(binding['schema']=='cat-junit-driver-binding/v1'
             and binding['process']==model['process'], 'JUnit driver binding incompatible')
     observations=[f['id'] for f in model['fields'] if f['role']=='observation']
     actions=[f['id'] for f in model['fields'] if f['role']=='action']
     capability_scope=binding.get('capability_scope')
+    acted=compiler._check_action_transport(model,binding)
     observed=_check_observation_transport(model,binding,'java-driver-observed/v1')
+    require(not acted or observed or not observations,'action execution requires all declared observations to be covered')
     transport=binding.get('output_operation_transport')
     require(transport in (None,'java-driver-provides/v1'),'unsupported JUnit output-operation transport binding')
     framed=transport=='java-driver-provides/v1'
-    if not observed and (observations or actions):
+    if not observed and not acted and (observations or actions):
         # The scalar driver tests only the declared PI inputs/outputs.
         # Process observation/action capabilities must be explicitly listed
         # as NOT TESTED, never silently dropped or claimed as verified.
@@ -402,7 +438,7 @@ def emit(model, vectors, binding, compiler):
     # An explicitly excluded Process observation/action is NOT transported
     # by the scalar PI-only test; its Domain must not reject generation.
     tested_fields=[f for f in model['fields']
-                   if f['role'] in ('input','state','output')]
+                   if f['role'] in ('input','state','output') or (acted and f['role']=='action')]
     cases=expand_cases(model,vectors)
     cases=[{**case,'allowed':[{**alt,**({'relations':{k:compiler.result_membership_descriptor(r)
              for k,r in alt['relations'].items()}} if alt.get('relations') else {})}
@@ -418,7 +454,7 @@ def emit(model, vectors, binding, compiler):
     require(binding.get('semantic_value_transport') in (None,'cat-exact-values/v1',runner_value.VERSION),
             'unsupported JUnit semantic value transport')
     for key,r in relations:
-        require(key in {f['id'] for f in tested_fields if f['role']=='output'},
+        require(key in {f['id'] for f in tested_fields if f['role']=='output' or (acted and f['role']=='action')},
                 'JUnit general result relation requires actual PI output observation')
         require(r.get('schema')==compiler.RESULT_MEMBERSHIP,
                 'JUnit renderer cannot transport unknown constructive result relation')
@@ -446,13 +482,13 @@ def emit(model, vectors, binding, compiler):
     require(all(f['domain']['type'] in ('boolean','enum','integer') for f in scalar_fields)
             and all(f.get('presence','required')=='required' or
                      (framed and f['role']=='output' and f.get('presence') in ('optional','absent')) or
-                     (exact_runner and f['role']=='input' and f.get('presence') in ('optional','absent'))
+                     (exact_runner and f['role']=='input' and f.get('presence') in ('optional','absent','undefined'))
                     for f in tested_fields),
             'JUnit scalar renderer supports only required boolean/enum/integer fields outside relational outputs')
     field_roles={f['id']:f['role'] for f in model['fields']}
     require(not model.get('operation_presence') or (all(
             (framed and field_roles[item['field']]=='output' and item['presence'] in ('required','optional','absent')) or
-            (exact_runner and field_roles[item['field']]=='input' and item['presence'] in ('required','optional','absent'))
+            (exact_runner and field_roles[item['field']]=='input' and item['presence'] in ('required','optional','absent','undefined'))
             for item in model['operation_presence'])),
             'JUnit scalar renderer does not carry unsupported operation-scoped Presence')
     require(observed or not any('observations' in c for c in cases),
