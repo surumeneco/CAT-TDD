@@ -57,9 +57,9 @@ def _data_literal(value):
     if type(value) is int and not -(2**63)<=value<=2**63-1:
         from catlib import decimal_integer
         return 'new java.math.BigInteger('+_quote(decimal_integer.format_int(value))+')'
-    if isinstance(value,list):return 'java.util.Arrays.asList('+', '.join(_data_literal(v) for v in value)+')'
+    if isinstance(value,list):return 'java.util.Arrays.asList('+', '.join('(Object)'+_data_literal(v) for v in value)+')'
     if isinstance(value,dict):
-        return 'dataMap('+', '.join(_quote(k)+', '+_data_literal(v) for k,v in sorted(value.items()))+')'
+        return 'dataMap('+', '.join(_data_literal(k)+', '+_data_literal(v) for k,v in sorted(value.items()))+')'
     if isinstance(value,str) and any(ord(c)>0xffff or 0xd800<=ord(c)<=0xdfff for c in value):
         raise ValueError('JUnit exact data input has ambiguous Unicode transport')
     return _scalar(value)
@@ -75,7 +75,7 @@ def _list(values):
     return "List.of(" + ", ".join(_quote(value) for value in values) + ")"
 
 
-def render_junit(model, cases, binding, runtime_sha256=None):
+def render_junit(model, cases, binding, runtime_sha256=None, exact_fields=None):
     """Return deterministic UTF-8 Java test source; never infer a runtime adapter."""
     package = binding.get("test_package")
     name = binding.get("test_class")
@@ -107,7 +107,8 @@ def render_junit(model, cases, binding, runtime_sha256=None):
         "        return alternatives.stream().anyMatch(x -> x.state().equals(state) && x.output().equals(output));",
         "    }",
     ]
-    general=any(a.get('relations') for c in cases for a in c['allowed'])
+    exact_fields=exact_fields or {}
+    general=bool(exact_fields) or any(a.get('relations') for c in cases for a in c['allowed'])
     if general:
         if not runtime_sha256:
             raise ValueError('JUnit result membership requires canonical runtime identity')
@@ -149,12 +150,11 @@ def render_junit(model, cases, binding, runtime_sha256=None):
             throw transport("value is not losslessly representable");
         } finally {active.remove(value);}
     }
-    private static boolean relationAccept(Object value,String encoded) {
+    private static boolean commonAccept(Object value,String kind,String descriptor) {
         String python=System.getenv("CAT_RESULT_MEMBERSHIP_PYTHON"), compiler=System.getenv("CAT_RESULT_MEMBERSHIP_COMPILER");
         if (python==null || compiler==null) throw transport("canonical runtime environment missing");
         var utf8=java.nio.charset.StandardCharsets.UTF_8;
-        String relation=new String(java.util.Base64.getDecoder().decode(encoded),utf8);
-        String request="{\"relation\":"+relation+",\"value\":"+valueJSON(value,java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>()))+"}";
+        String request="{\""+kind+"\":"+descriptor+",\"value\":"+valueJSON(value,java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>()))+"}";
         Process process=null;
         try {
             process=new ProcessBuilder(python,"-E","-s",compiler,"result-membership","--runtime-sha256",__RUNTIME__).redirectError(ProcessBuilder.Redirect.INHERIT).start();
@@ -167,6 +167,12 @@ def render_junit(model, cases, binding, runtime_sha256=None):
         } catch(java.io.IOException e){throw transport(e.toString());}
           catch(InterruptedException e){Thread.currentThread().interrupt();throw transport(e.toString());}
         finally {if(process!=null && process.isAlive())process.destroyForcibly();}
+    }
+    private static String descriptor(String encoded) {
+        return new String(java.util.Base64.getDecoder().decode(encoded),java.nio.charset.StandardCharsets.UTF_8);
+    }
+    private static boolean relationAccept(Object value,String encoded) {
+        return commonAccept(value,"relation",descriptor(encoded));
     }
     private static boolean accepts(Map<String,Object> state, Map<String,Object> output, List<Allowed> alternatives) {
         IllegalStateException transportFailure=null;
@@ -181,9 +187,32 @@ def render_junit(model, cases, binding, runtime_sha256=None):
         if(transportFailure!=null)throw transportFailure;
         return false;
     }""".replace('__RUNTIME__',_quote(runtime_sha256)).splitlines()
-    exact_inputs={f['id'] for f in model['fields'] if f['role']=='input' and
-                  f['domain']['type'] not in ('boolean','integer','enum')} if binding.get('semantic_value_transport')=='cat-exact-values/v1' else set()
-    if exact_inputs:
+    def descriptor_text(value):
+        from catlib import decimal_integer
+        raw=decimal_integer.dumps(value,ensure_ascii=True,sort_keys=True,separators=(',',':'),allow_nan=False)
+        encoded=base64.b64encode(raw.encode('ascii')).decode('ascii')
+        parts=[_quote(encoded[i:i+16000]) for i in range(0,len(encoded),16000)]
+        return parts[0] if len(parts)==1 else 'String.join("", '+', '.join(parts)+')'
+    if exact_fields:
+        lines.extend([
+            '    private static final Map<String,String> exactDomains = '+_nested_map(exact_fields,descriptor_text)+';',
+            r'''    private static boolean fixedEqual(String id,Object actual,Object expected) {
+        if(!exactDomains.containsKey(id))return java.util.Objects.equals(actual,expected);
+        String comparison="{\"domain\":"+descriptor(exactDomains.get(id))+",\"expected\":"+valueJSON(expected,java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>()))+"}";
+        return commonAccept(actual,"comparison",comparison);
+    }
+    private static boolean fixedMapEqual(Map<String,Object> actual,Map<String,Object> expected) {
+        return actual.keySet().equals(expected.keySet()) && expected.entrySet().stream().allMatch(e->fixedEqual(e.getKey(),actual.get(e.getKey()),e.getValue()));
+    }''',
+        ])
+        # Evaluate fixed values under the same alternative/error boundary as relations.
+        index=next(i for i,line in enumerate(lines) if 'if(!x.state().equals(state)' in line)
+        lines[index:index+2]=[
+            '            if(!keys.equals(output.keySet())) continue;',
+            '            try {',
+            '                if(!fixedMapEqual(state,x.state())||!x.output().entrySet().stream().allMatch(e->fixedEqual(e.getKey(),output.get(e.getKey()),e.getValue())))continue;',
+        ]
+    if exact_fields:
         lines.extend([
             '    private static Map<String,Object> dataMap(Object... entries) {',
             '        Map<String,Object> result=new java.util.LinkedHashMap<>();',
@@ -191,10 +220,8 @@ def render_junit(model, cases, binding, runtime_sha256=None):
             '        return result;',
             '    }',
         ])
-    def input_map(values):
-        if not exact_inputs.intersection(values):return _map(values)
-        return 'dataMap('+', '.join(_quote(k)+', '+(_data_literal(v) if k in exact_inputs else _scalar(v))
-                                   for k,v in sorted(values.items()))+')'
+    def data_map(values):
+        return _data_literal(values) if exact_fields else _map(values)
     scope = binding.get('capability_scope')
     if scope is not None:
         # These Process capabilities are deliberately OUT OF TEST SCOPE:
@@ -249,7 +276,7 @@ def render_junit(model, cases, binding, runtime_sha256=None):
             "    private static Object observedResult(Object value, Map<String,Object> expected) {",
             "        Map<String,Object> result = fieldRecord(value);",
             "        assertEquals(java.util.Set.of(\"observations\",\"output\"),result.keySet(),\"CAT observed result shape mismatch\");",
-            "        assertEquals(expected,fieldRecord(result.get(\"observations\")),\"CAT observed coordinates differ\");",
+            ("        assertTrue(fixedMapEqual(fieldRecord(result.get(\"observations\")),expected),\"CAT observed coordinates differ\");" if exact_fields else "        assertEquals(expected,fieldRecord(result.get(\"observations\")),\"CAT observed coordinates differ\");"),
             "        return result.get(\"output\");",
             "    }",
         ])
@@ -262,16 +289,10 @@ def render_junit(model, cases, binding, runtime_sha256=None):
         if not isinstance(allowed, list) or not allowed:
             raise ValueError("CAT case lacks allowed outcomes")
         def relation_text(relation):
-            from catlib import decimal_integer
             if relation.get('schema')!='cat-result-membership/v1':
                 raise ValueError('JUnit renderer cannot transport unknown constructive result relation')
-            # Preserve exact source descriptor, including integers beyond Long;
-            # avoid Java's Unicode preprocessing and constant-pool size limit.
-            raw=decimal_integer.dumps(relation,ensure_ascii=True,sort_keys=True,separators=(',',':'),allow_nan=False)
-            encoded=base64.b64encode(raw.encode('ascii')).decode('ascii')
-            parts=[_quote(encoded[i:i+16000]) for i in range(0,len(encoded),16000)]
-            return parts[0] if len(parts)==1 else 'String.join("", '+', '.join(parts)+')'
-        alt_values=["new Allowed(" + _map(a['state']) + ", " + _map(a['output']) +
+            return descriptor_text(relation)
+        alt_values=["new Allowed(" + data_map(a['state']) + ", " + data_map(a['output']) +
                     (", " + _nested_map(a.get('relations',{}),relation_text) if general else '') + ")" for a in allowed]
         alternatives=", ".join(alt_values)
         operations=c.get('output_operations') or ([c['output_operation']] if 'output_operation' in c else [])
@@ -285,8 +306,8 @@ def render_junit(model, cases, binding, runtime_sha256=None):
             scope={f['id']:json.loads(f['source'].removeprefix('same-execution-observation '))
                    for f in model['fields'] if f['id'] in c['observations']}
             observation_lines=[
-                "        Map<String,Object> expectedObservations = " + _map(c['observations']) + ";",
-                "        driver.prepareObservations(" + _nested_map(scope,_map) + ", expectedObservations);",
+                "        Map<String,Object> expectedObservations = " + data_map(c['observations']) + ";",
+                "        driver.prepareObservations(" + _nested_map(scope,_map) + ", " + (data_map(c['observations']) if exact_fields else "expectedObservations") + ");",
             ]
             output_lines=[
                 "        Object actualOutput = observedResult(driver.triggerObserved(" + _list(operations) + ", " + _quote(c['trigger']) + ", input),expectedObservations);",
@@ -310,11 +331,11 @@ def render_junit(model, cases, binding, runtime_sha256=None):
             "    public void " + _method_name(i) + "() throws Exception {",
             "        // Source TCE: " + c['source_tce'],
             "        " + driver + " driver = new " + driver + "();",
-            "        Map<String,Object> pre = " + _map(c['initial_state']) + ";",
-            "        Map<String,Object> input = " + input_map(c['input']) + ";",
-            "        driver.prepare(pre, input);",
+            "        Map<String,Object> pre = " + data_map(c['initial_state']) + ";",
+            "        Map<String,Object> input = " + data_map(c['input']) + ";",
+            "        driver.prepare(" + (data_map(c['initial_state']) if exact_fields else "pre") + ", input);",
             *observation_lines,
-            "        assertEquals(pre, driver.observeState(), \"CAT precondition drift\");",
+            ("        assertTrue(fixedMapEqual(driver.observeState(),pre), \"CAT precondition drift\");" if exact_fields else "        assertEquals(pre, driver.observeState(), \"CAT precondition drift\");"),
             *output_lines,
             "        Map<String,Object> after = driver.observeState();",
             *(["        List<Allowed> allowed = new java.util.ArrayList<>();"] + [
@@ -404,15 +425,14 @@ def emit(model, vectors, binding, compiler):
         require(not (typed.has_rational_domain(carrier) or typed.has_semantic_domain(carrier)) or
                 binding.get('semantic_value_transport')=='cat-exact-values/v1',
                 'JUnit exact result relation requires explicit cat-exact-values/v1 transport')
-    exact_inputs={f['id'] for f in tested_fields if f['role']=='input' and
-                  (typed.has_rational_domain(f['domain']) or typed.has_semantic_domain(f['domain']))}
-    require(not exact_inputs or (binding.get('semantic_value_transport')=='cat-exact-values/v1'
-                and vectors.get('semantic_value_transport')=='cat-exact-values/v1'
-                and all(not typed._has_domain(f['domain'],{'real','bytes'}) and
-                        (not typed.has_semantic_domain(f['domain']) or compiler._exact_value_kind(f['domain']))
-                        for f in tested_fields if f['id'] in exact_inputs)),
-            'JUnit exact input requires supported cat-exact-values/v1 transport')
-    scalar_fields=[f for f in tested_fields if f['id'] not in exact_inputs and
+    exact_fields={f['id']:f['domain'] for f in model['fields']
+                  if f in tested_fields or (observed and f['role']=='observation')} if binding.get('semantic_value_transport')=='cat-exact-values/v1' else {}
+    require(not exact_fields or (all(not typed._has_domain(d,{'real'}) and
+                 (not typed.has_semantic_domain(d) or compiler._exact_value_kind(d)) for d in exact_fields.values())
+                and (not any(typed.has_rational_domain(d) or typed.has_semantic_domain(d) for d in exact_fields.values())
+                     or vectors.get('semantic_value_transport')=='cat-exact-values/v1')),
+            'JUnit exact values require supported cat-exact-values/v1 transport')
+    scalar_fields=[f for f in tested_fields if f['id'] not in exact_fields and
                    (f['role']!='output' or f['id'] not in relational_only)]
     require(not any(typed.has_rational_domain(f['domain']) for f in scalar_fields),
             'JUnit renderer requires an explicit rational technology transport; unsupported')
@@ -432,7 +452,7 @@ def emit(model, vectors, binding, compiler):
             'JUnit renderer cannot transport observed test environment witnesses')
     require(framed or not any('output_operation' in c or 'output_operations' in c for c in cases),
             'JUnit scalar renderer cannot carry output-operation identity')
-    return render_junit(model,cases,binding,compiler.result_membership_runtime_sha256() if relations else None)
+    return render_junit(model,cases,binding,compiler.result_membership_runtime_sha256() if relations or exact_fields else None,exact_fields)
 
 
 def _method_name(index):

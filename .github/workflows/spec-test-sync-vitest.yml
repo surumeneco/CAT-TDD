@@ -25,6 +25,7 @@ on:
       - 'tests/test_utf16_character_set.py'
       - 'tests/test_tagged_record_projection.py'
       - 'tests/test_result_membership_junit.py'
+      - 'tests/test_fixed_exact_value.py'
   workflow_dispatch:
 
 permissions:
@@ -77,6 +78,7 @@ jobs:
           python -m unittest discover -s tests -p test_tagged_record_projection.py -v
           python -m unittest discover -s tests -p test_result_membership_transport.py -k test_actual_vitest -v
           python -m unittest discover -s tests -p test_result_membership_junit.py -k test_actual_vitest_structural -v
+          python -m unittest discover -s tests -p test_fixed_exact_value.py -k test_actual_vitest_fixed -v
       - name: Verify generated tests accept conforming implementation
         working-directory: .cat-vitest-smoke
         run: |
