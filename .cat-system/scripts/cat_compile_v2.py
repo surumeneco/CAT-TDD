@@ -4589,8 +4589,8 @@ def _vector_input_value(domain,presence,payload,name,exact_values=False):
 def exact_runner_cases(model,vectors,cases):
     """Encode generated concrete values without changing model/vector identity.
 
-    Non-value input Presence has its own existing operation-aware contract.
-    Refuse it here rather than confusing an undefined sentinel with a value.
+    Non-value input Presence uses its existing operation-aware contract;
+    an undefined coordinate is an explicit tag, not an ordinary record.
     """
     from catlib import runner_value
     fields={f['id']:f for f in model['fields']}
@@ -4598,11 +4598,11 @@ def exact_runner_cases(model,vectors,cases):
     for vector,case in zip(vectors['cases'],cases,strict=True):
         require(vector['id']==case['id'],'exact runner vector/case identity mismatch')
         operation=_vector_operation(model,vector)
-        require(not any(_vector_field_presence(model,operation,fields[k])=='undefined' for k in case['input']),
-                'exact runner transport does not implement undefined Presence')
         def encode_map(values):
             return {k:runner_value.encode(v) for k,v in values.items()}
-        projected={**case,'input':encode_map(case['input']),'initial_state':encode_map(case['initial_state'])}
+        inputs={k:(['undefined'] if _vector_field_presence(model,operation,fields[k])=='undefined'
+                    else runner_value.encode(v)) for k,v in case['input'].items()}
+        projected={**case,'input':inputs,'initial_state':encode_map(case['initial_state'])}
         if 'observations' in case:projected['observations']=encode_map(case['observations'])
         projected['allowed']=[{**alt,'state':encode_map(alt['state']),'output':encode_map(alt['output']),
             **({'relations':{k:result_membership_descriptor(r) for k,r in alt['relations'].items()}} if alt.get('relations') else {})}
@@ -5251,6 +5251,22 @@ def selection_vectors(model, strategy='rule-witness/v1'):
                 allocated.add(identifier);vectors['cases'].append(candidate)
     return vectors
 
+ACTION_TRANSPORT='cat-driver-actions/v1'
+
+
+def _check_action_transport(model,binding):
+    """Only explicit same-execution observation of declared external effects."""
+    from catlib import runner_value
+    transport=binding.get('action_transport')
+    require(transport in (None,ACTION_TRANSPORT),'unsupported action transport binding')
+    if transport is None:return False
+    require(binding.get('semantic_value_transport')==runner_value.VERSION,
+            'action transport requires exact runner values')
+    require(binding.get('capability_scope') is None,'action transport cannot exclude capabilities')
+    require(any(f['role']=='action' for f in model['fields']),'action transport requires declared action capability')
+    return True
+
+
 def _check_observation_transport(model, binding, expected):
     """Admit only proved finite trigger-entry observations to a test adapter.
 
@@ -5262,7 +5278,7 @@ def _check_observation_transport(model, binding, expected):
     if transport is None:return False
     fields={f['id']:f for f in model['fields']}
     observations={f['id'] for f in fields.values() if f['role']=='observation'}
-    require(observations and not any(f['role']=='action' for f in fields.values()),
+    require(observations and (binding.get('action_transport')==ACTION_TRANSPORT or not any(f['role']=='action' for f in fields.values())),
             'observation transport requires finite observations and no unsupported action capabilities')
     inventory=set()
     for trigger in model['triggers']:

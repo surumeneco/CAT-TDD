@@ -73,6 +73,8 @@ function exactInstant(a: unknown,b: unknown): boolean {
 
 def render_vitest(model, cases, binding, runtime_sha256=None, fixed_exact=None):
     uses_observations=any('observations' in case for case in cases)
+    uses_actions=binding.get('action_transport')=='cat-driver-actions/v1'
+    action_targets={f['id']:f['target'] for f in model['fields'] if f['role']=='action'}
     relations=[r for c in cases for a in c['allowed'] for r in a.get('relations',{}).values()]
     uses_relations=bool(relations)
     from catlib import runner_value
@@ -353,6 +355,33 @@ function commonValueAccept(value:unknown,kind:string,descriptor:string):boolean 
             "}",
             "",
         ]
+    if uses_actions:
+        lines[-1:-1]=[r"""const actionTargets: Record<string,string> = __TARGETS__;
+function executionResult(value: unknown, expected: Record<string,unknown>): {output:unknown,actions:unknown} {
+  const malformed=()=>{throw new Error('CAT result membership transport: invalid action execution receipt');};
+  const record=(v:unknown): v is Record<string,unknown> => v!==null && typeof v==='object' && !Array.isArray(v);
+  const own=(v:object,id:string)=>Object.prototype.hasOwnProperty.call(v,id);
+  if(!record(value)||Object.keys(value).length!==3||!['output','observations','actions'].every(k=>own(value,k)))return malformed();
+  if(!record(value.observations))return malformed();
+  const observed=value.observations;
+  expect(Object.keys(observed).sort()).toEqual(Object.keys(expected).sort());
+  for(const id of Object.keys(expected))expect(equalCATValue(id,observed[id],expected[id],[])).toBe(true);
+  return {output:value.output,actions:value.actions};
+}
+function mergeActions(output: Record<string,unknown>, raw:unknown): Record<string,unknown> {
+  const malformed=()=>{throw new Error('CAT result membership transport: invalid action observation');};
+  if(output===null||typeof output!=='object'||Array.isArray(output)||!Array.isArray(raw))return malformed();
+  const own=(v:object,id:string)=>Object.prototype.hasOwnProperty.call(v,id);
+  const values: Array<[string,unknown]>=[];
+  const ids=new Set<string>();
+  for(const row of raw){
+    if(!row||typeof row!=='object'||Array.isArray(row)||Object.keys(row).length!==3||!['id','target','value'].every(k=>own(row,k))||typeof row.id!=='string'||typeof row.target!=='string')return malformed();
+    expect(own(actionTargets,row.id)&&actionTargets[row.id]===row.target&&!ids.has(row.id)).toBe(true);
+    ids.add(row.id);values.push([row.id,row.value]);
+  }
+  expect(Object.keys(output).some(id=>own(actionTargets,id))).toBe(false);
+  return Object.fromEntries([...Object.entries(output),...values]);
+}""".replace('__TARGETS__',_ts(action_targets)), '']
     declared=[f["id"] for f in model["fields"] if f["role"]=="state"]
     def is_set_domain(domain):
         # A source-bound named alias and nullable wrapper preserve the same
@@ -365,7 +394,7 @@ function commonValueAccept(value:unknown,kind:string,descriptor:string):boolean 
                 domain=domain['of']
         return domain.get('type')=='set'
     set_fields=[f["id"] for f in model["fields"] if f["role"]=="state" and is_set_domain(f["domain"])]
-    output_set_fields=[f["id"] for f in model["fields"] if f["role"]=="output" and is_set_domain(f["domain"])]
+    output_set_fields=[f["id"] for f in model["fields"] if f["role"] in ("output","action") and is_set_domain(f["domain"])]
     for c in cases:
         alt=[{"state":a["state"],"output":a["output"],**({"operations":a["output_operations"]} if explicit else {}),**({"relations":{k:(decimal_integer.dumps(runner_value.encode(r) if exact_runner else r,ensure_ascii=True,sort_keys=True,separators=(",",":"),allow_nan=False) if r in general else r) for k,r in a["relations"].items()}} if a.get("relations") else {})} for a in c["allowed"]]
         undefined_fields=sorted(
@@ -421,7 +450,7 @@ function commonValueAccept(value:unknown,kind:string,descriptor:string):boolean 
             observation_lines=[
                 '    expect((driver as {observationTransport?: string}).observationTransport).toBe("js-driver-observed/v1")',
                 '    expect(typeof (driver as {prepareObservations?: unknown}).prepareObservations).toBe("function")',
-                '    expect(typeof (driver as {triggerObserved?: unknown}).triggerObserved).toBe("function")',
+                *([] if uses_actions else ['    expect(typeof (driver as {triggerObserved?: unknown}).triggerObserved).toBe("function")']),
                 '    const expectedObservations = ' + _ts(c['observations']) + ' as Record<string,unknown>',
                 '    await (driver as {prepareObservations:(scope: Record<string,unknown>, values: Record<string,unknown>) => Promise<void>}).prepareObservations(' + _ts(scope) + ', structuredClone(expectedObservations))',
             ]
@@ -435,6 +464,18 @@ function commonValueAccept(value:unknown,kind:string,descriptor:string):boolean 
                    '    const output = flattenProvidedOperations(actualOutput, selectedFields(actualOperations, inventory))'] if explicit else
                   [('    const output = flattenProvidedOperations(actualOutput, ' + _ts(fields) + ')' if framed_case else
                    '    const output = actualOutput as Record<string,unknown>')]),
+            ]
+        if uses_actions:
+            if 'observations' not in c:observation_lines=['    const expectedObservations: Record<string,unknown> = {}']
+            output_lines=[
+                '    expect((driver as {actionTransport?: string}).actionTransport).toBe("cat-driver-actions/v1")',
+                '    const execution = executionResult(await (driver as {triggerExecuted:(operations:string[], trigger:string, input:Record<string,unknown>)=>Promise<unknown>}).triggerExecuted('+_ts(provide_operations)+','+_ts(c['trigger'])+',input),expectedObservations)',
+                *(['    const inventory = '+_ts(fields)+' as Record<string,string[]>',
+                   '    const actualOperations = observedOperationIDs(execution.output, inventory)',
+                   '    const piOutput = flattenProvidedOperations(execution.output, selectedFields(actualOperations, inventory))'] if explicit else
+                  ['    const piOutput = flattenProvidedOperations(execution.output, '+_ts(fields)+')'] if framed_case else
+                  ['    const piOutput = execution.output as Record<string,unknown>']),
+                '    const output = mergeActions(piOutput,execution.actions)',
             ]
         lines.extend([
             "  it(" + _ts(c["id"]) + ", async () => {",
@@ -469,31 +510,33 @@ def emit(model, vectors, binding, compiler):
     expand_cases=compiler.expand_cases
     Blocked=compiler.Blocked
     check_keys(binding,['schema','process','driver'],
-               optional=('undefined_transport','output_operation_transport','observation_transport','semantic_value_transport','bytes_transport'),
+               optional=('undefined_transport','output_operation_transport','observation_transport','semantic_value_transport','bytes_transport','action_transport'),
                where='driver binding')
     require(binding['schema']=='cat-test-driver/v2' and binding['process']==model['process'],'driver binding incompatible')
     rational=[f for f in model.get('fields',[]) if typed.has_rational_domain(f['domain'])]
     semantic=[f for f in model.get('fields',[]) if typed.has_semantic_domain(f['domain'])]
     require(binding.get('semantic_value_transport') in (None,'cat-exact-values/v1',runner_value.VERSION), 'unsupported semantic value transport')
     require(not semantic or (binding.get('semantic_value_transport') in ('cat-exact-values/v1',runner_value.VERSION) and all(
-            f['role'] in ('input','state','output','observation') and _exact_value_kind(f['domain']) for f in semantic)),
+            f['role'] in ('input','state','output','observation','action') and _exact_value_kind(f['domain']) for f in semantic)),
             'Vitest renderer requires explicit JSON/instant binding for supported recursive fields')
     require(exact_runner or semantic or rational or binding.get('semantic_value_transport') is None, 'semantic transport requires semantic fields')
     require(not semantic or vectors.get('semantic_value_transport')=='cat-exact-values/v1',
             'exact semantic driver requires explicitly tagged vectors; regenerate or convert vectors explicitly')
     require(isinstance(binding['driver'],str) and binding['driver'].startswith('./') and not '..' in Path(binding['driver']).parts,
             'driver must be an explicit local relative module')
+    acted=compiler._check_action_transport(model,binding)
     observed=_check_observation_transport(model,binding,'js-driver-observed/v1')
-    require(observed or not any(f['role'] in ('observation','action') for f in model['fields']),
+    require((observed or not any(f['role']=='observation' for f in model['fields'])) and
+            (acted or not any(f['role']=='action' for f in model['fields'])),
             'test-code generation for explicit observation/action capabilities requires a technology binding extension; TestModel remains valid')
     cases=expand_cases(model,vectors)
     require(not rational or (binding.get('semantic_value_transport') in ('cat-exact-values/v1',runner_value.VERSION)
                 and vectors.get('semantic_value_transport')=='cat-exact-values/v1'
-                and all(f['role'] in ('input','state','output','observation') and
+                and all(f['role'] in ('input','state','output','observation','action') and
                         (exact_runner or not typed._has_domain(f['domain'],{'real','bytes'})) and
                         (not typed.has_semantic_domain(f['domain']) or _exact_value_kind(f['domain'])) for f in rational)),
             'Vitest renderer requires explicit supported rational transport')
-    fixed_exact={f['id']:f['domain'] for f in (model['fields'] if exact_runner else rational) if f['role'] in ('state','output','observation')}
+    fixed_exact={f['id']:f['domain'] for f in (model['fields'] if exact_runner else rational) if f['role'] in ('state','output','observation','action')}
     if exact_runner:
         require(binding.get('undefined_transport') is None,'exact runner transport cannot combine undefined binding')
         cases=compiler.exact_runner_cases(model,vectors,cases)
@@ -507,6 +550,8 @@ def emit(model, vectors, binding, compiler):
     transport=binding.get('output_operation_transport')
     if transport not in (None,'js-driver-provide/v1','js-driver-provides/v1'):
         raise Blocked('unsupported output-operation transport binding')
+    if acted and uses_output_operation:
+        require(transport=='js-driver-provides/v1','action observation with operation frames requires js-driver-provides/v1')
     if multiple and transport!='js-driver-provides/v1':
         raise Blocked('Vitest renderer requires multi-output-operation identity transport')
     if observed and any('observations' in c and ('output_operation' in c or 'output_operations' in c) for c in cases):
