@@ -414,4 +414,151 @@ export function createDriver(){let state:Record<string,unknown>={};const mode=pr
                 self.assertEqual(set(actual.values()),{'passed'} if mode in ('good','alternate') else {'passed','error' if mode=='transport' else 'failed'})
 
 
+class CombinedExecutionV2(unittest.TestCase):
+    """Existing observation, operation-frame, Presence and action contracts compose."""
+    MODES=('good','alternate','wrong-action','missing-action','wrong-target','extra-action',
+           'wrong-owner','missing-output','wrong-observation','wrong-state','inactive-output')
+
+    def generate(self, root, framework):
+        from test_multi_owner_output_presence import build, run_gate
+        from cat_model_conformance import validate
+        p,pis,tce,rule=build(root,'positive')
+        origin={'trigger':'first','pi':'probe.presence.pi','operation':'request_first',
+                'peer':'probe.caller','cut':'trigger-entry','source':'synthetic.received-result'}
+        scope={**{k:origin[k] for k in ('trigger','pi','operation','peer')},'when':'true',
+               'fields':['state.anchor'],'observations':['observation.received'],
+               'relation':'after.state.anchor == observation.received'}
+        p.write_text(p.read_text(encoding='utf8').replace(
+            '| ID | Source | Domain |\n| --- | --- | --- |',
+            '| ID | Source | Domain | Available on |\n| --- | --- | --- | --- |\n'
+            '| observation.received | same-execution-observation '+json.dumps(origin,separators=(',',':'))+' | boolean | first |').replace(
+            '## Triggers','| action.effect | demo.target | string |\n## Triggers'),encoding='utf8')
+        body=tce.read_text(encoding='utf8').replace('output.answer = true; output.notice = false',
+            'state.anchor = observation.received; output.answer = observation.received; '
+            'output.notice = not observation.received; action.effect = result_where("string", "r", local.r != "forbidden", "ok")')
+        first=next(line for line in body.splitlines() if line.startswith('| first.reply |'))
+        tce.write_text(body.replace(first,first.replace('first.reply','first.false').replace('`true`','`not observation.received`')+'\n'+
+            first.replace('first.reply','first.true').replace('`true`','`observation.received`')),encoding='utf8')
+        rule.write_text(rule.read_text(encoding='utf8')+'| relation.rule | observed-transition-relation '+
+            json.dumps(scope,separators=(',',':'))+' | @cat:observed-transition-relation/v1 | cat:intrinsic-model/v1 |\n',encoding='utf8')
+        model=c.load(p,pis,tce,domain_specs=[rule]);self.assertEqual(model['status'],'confirmed')
+        gate=run_gate(root);self.assertEqual(gate.returncode,0,gate.stderr);self.assertEqual(json.loads(gate.stdout)['status'],'passed')
+        for name,body in [('Model.json',json.dumps(model)),('Model.md',c.render_model_markdown(model))]:
+            path=root/name;path.write_text(body,encoding='utf8');self.assertEqual(validate(p,pis,tce,path,domain_specs=[rule])['status'],'passed')
+        vectors=c.selection_vectors(model)
+        self.assertEqual({x['observations']['observation.received'] for x in vectors['cases'] if x['trigger']=='first'},{False,True})
+        self.assertEqual(len(vectors['cases']),3)
+        mb=json.dumps(model).encode();vb=json.dumps(vectors).encode()
+        c.validate_queue(c.make_queue(model,vectors,mb,vb),model,vectors,mb,vb)
+        binding={'schema':c.D,'process':model['process'],'driver':'./driver'} if framework=='vitest' else {
+            'schema':'cat-junit-driver-binding/v1','process':model['process'],'test_package':'probe',
+            'test_class':'CombinedTest','driver_class':'probe.Driver'}
+        prefix='js' if framework=='vitest' else 'java'
+        binding.update(semantic_value_transport='cat-exact-values/v2',action_transport='cat-driver-actions/v1',
+                       observation_transport=prefix+'-driver-observed/v1',output_operation_transport=prefix+'-driver-provides/v1')
+        bp=root/'Binding.json';bp.write_text(json.dumps(binding),encoding='utf8')
+        return (c.emit_vitest if framework=='vitest' else c.emit_junit)(model,vectors,bp)
+
+    def test_combined_source_generation(self):
+        for framework in ('junit','vitest'):
+            with self.subTest(framework=framework),tempfile.TemporaryDirectory() as td:
+                self.assertIn('triggerExecuted',self.generate(Path(td),framework))
+
+    def check_receipt(self, report, mode):
+        from catlib import junit_evidence
+        actual,_=junit_evidence.report(report,[])
+        self.assertEqual(len(actual),3)
+        expected=0 if mode in ('good','alternate') else 1 if mode=='inactive-output' else 2
+        self.assertEqual(list(actual.values()).count('failed'),expected,actual)
+        self.assertEqual(list(actual.values()).count('passed'),3-expected,actual)
+
+    @unittest.skipUnless(shutil.which('javac') and shutil.which('java'),'JDK unavailable')
+    def test_generated_java_fixed_combined_execution_v2(self):
+        import re
+        jar=os.environ.get('CAT_SYNC_JUNIT_JAR')
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td);source=self.generate(root,'junit');package=root/'probe';package.mkdir()
+            (package/'Generated.java').write_text(source,encoding='utf8');name=re.search(r'final class (\w+)',source).group(1)
+            (package/'Driver.java').write_text('''package probe;
+import java.util.*;
+public class Driver {
+    static List<Object> bool(boolean v){return List.of("boolean",v);}
+    static Object text(String v){return List.of("string",v.codePoints().boxed().toList());}
+    static final class Provider {boolean value; boolean read(){return value;}}
+    static final class Sink {final List<Map<String,Object>> deliveries=new ArrayList<>();
+        void deliver(String target,String value){deliveries.add(Map.of("id","action.effect","target",target,"value",text(value)));}}
+    final Provider provider=new Provider();final Sink sink=new Sink();boolean anchor,called;
+    public void prepare(Map<String,Object> s,Map<String,Object> i){anchor=bool(true).equals(s.get("state.anchor"));}
+    public void prepareObservations(Map<String,Object> scope,Map<String,Object> v){provider.value=bool(true).equals(v.get("observation.received"));}
+    public Map<String,Object> observeState(){return Map.of("state.anchor",bool(anchor));}
+    public Map<String,Object> triggerExecuted(List<String> operations,String trigger,Map<String,Object> input){
+        if(called)throw new IllegalStateException("executed twice");called=true;
+        String mode=System.getenv("CAT_COMBINED_MODE");
+        if(trigger.equals("second"))return Map.of("output",Map.of("reply_second",mode.equals("inactive-output")?Map.of("output.answer",bool(false)):Map.of()),"observations",Map.of(),"actions",List.of());
+        boolean value=provider.read();anchor=mode.equals("wrong-state")?!value:value;
+        if(!mode.equals("missing-action"))sink.deliver(mode.equals("wrong-target")?"other.target":"demo.target",mode.equals("wrong-action")?"forbidden":mode.equals("alternate")?"another":"ok");
+        if(mode.equals("extra-action"))sink.deliver("demo.target","ok");
+        Map<String,Object> output=new HashMap<>();
+        output.put("reply_first",Map.of(mode.equals("wrong-owner")?"output.notice":"output.answer",bool(value)));
+        if(!mode.equals("missing-output"))output.put("publish",Map.of("output.notice",bool(!value)));
+        return Map.of("output",output,"observations",Map.of("observation.received",bool(mode.equals("wrong-observation")?!value:value)),"actions",sink.deliveries);
+    }
+}
+''',encoding='utf8')
+            if not jar:
+                api=root/'org/junit/jupiter/api';api.mkdir(parents=True)
+                (api/'Test.java').write_text('package org.junit.jupiter.api; public @interface Test {}')
+                (api/'DisplayName.java').write_text('package org.junit.jupiter.api; public @interface DisplayName {String value();}')
+                (api/'Assertions.java').write_text('package org.junit.jupiter.api; public final class Assertions { public static void assertTrue(boolean v,String m){if(!v)throw new AssertionError(m);} public static void assertEquals(Object e,Object a,String m){if(!java.util.Objects.equals(e,a))throw new AssertionError(m);} }')
+                (package/'Runner.java').write_text('package probe; public class Runner { public static void main(String[] args) throws Exception {'+
+                    ''.join('try {new '+name+'().catCase'+str(i).zfill(4)+'();System.out.println("passed");} catch(AssertionError e){System.out.println("failed");}' for i in range(1,4))+'}}')
+            classes=root/'classes';classes.mkdir()
+            build=subprocess.run(['javac','-encoding','UTF-8',*(['-cp',jar] if jar else []),'-d',str(classes),*map(str,root.rglob('*.java'))],capture_output=True,text=True)
+            self.assertEqual(build.returncode,0,build.stderr)
+            for mode in self.MODES:
+                with self.subTest(mode=mode):
+                    report=root/('report-'+mode);argv=['java','-jar',jar,'execute','--class-path',str(classes),'--scan-class-path','--reports-dir',str(report),'--fail-if-no-tests'] if jar else ['java','-cp',str(classes),'probe.Runner']
+                    run=subprocess.run(argv,env={**runtime_env(),'CAT_COMBINED_MODE':mode},capture_output=True,text=True,timeout=60)
+                    if jar:
+                        self.assertEqual(run.returncode==0,mode in ('good','alternate'),run.stdout+run.stderr)
+                        self.check_receipt(report/'TEST-junit-jupiter.xml',mode)
+                    else:
+                        self.assertEqual(run.returncode,0,run.stderr)
+                        self.assertEqual(run.stdout.splitlines(),['passed']*3 if mode in ('good','alternate') else ['passed','passed','failed'] if mode=='inactive-output' else ['failed','failed','passed'],run.stdout)
+
+    def test_actual_vitest_fixed_combined_execution_v2(self):
+        entry=os.environ.get('CAT_SYNC_VITEST_ENTRY')
+        if not entry:self.skipTest('installed real Vitest runner not supplied')
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td).resolve();test=root/'combined.test.ts';test.write_text(self.generate(root,'vitest'),encoding='utf8')
+            (root/'node_modules').symlink_to(Path(entry).resolve().parent.parent,target_is_directory=True)
+            (root/'driver.ts').write_text('''const bool=(v:boolean)=>['boolean',v];
+const text=(v:string)=>['string',Array.from(v,x=>x.codePointAt(0))];
+class Provider {value=false;read(){return this.value;}}
+class Sink {deliveries: Record<string,unknown>[]=[];deliver(target:string,value:string){this.deliveries.push({id:'action.effect',target,value:text(value)});}}
+export function createDriver(){const provider=new Provider(),sink=new Sink(),mode=process.env.CAT_COMBINED_MODE;let anchor=false,called=false;return {
+    semanticValueTransport:'cat-exact-values/v2',actionTransport:'cat-driver-actions/v1',
+    observationTransport:'js-driver-observed/v1',outputOperationTransport:'js-driver-provides/v1',
+    async prepare(s:Record<string,unknown>,i:Record<string,unknown>){anchor=JSON.stringify(s['state.anchor'])==='["boolean",true]';},
+    async prepareObservations(scope:Record<string,unknown>,v:Record<string,unknown>){provider.value=JSON.stringify(v['observation.received'])==='["boolean",true]';},
+    async observeState(){return {'state.anchor':bool(anchor)};},
+    async triggerExecuted(operations:string[],trigger:string,input:Record<string,unknown>){
+        if(called)throw new Error('executed twice');called=true;
+        if(trigger==='second')return {output:{reply_second:mode==='inactive-output'?{'output.answer':bool(false)}:{}},observations:{},actions:[]};
+        const value=provider.read();anchor=mode==='wrong-state'?!value:value;
+        if(mode!=='missing-action')sink.deliver(mode==='wrong-target'?'other.target':'demo.target',mode==='wrong-action'?'forbidden':mode==='alternate'?'another':'ok');
+        if(mode==='extra-action')sink.deliver('demo.target','ok');
+        const output:Record<string,unknown>={reply_first:{[mode==='wrong-owner'?'output.notice':'output.answer']:bool(value)}};
+        if(mode!=='missing-output')output.publish={'output.notice':bool(!value)};
+        return {output,observations:{'observation.received':bool(mode==='wrong-observation'?!value:value)},actions:sink.deliveries};
+    }
+};}
+''',encoding='utf8')
+            for mode in self.MODES:
+                with self.subTest(mode=mode):
+                    report=root/'result.xml';report.unlink(missing_ok=True)
+                    run=subprocess.run(['node',entry,'run',test.name,'--reporter=junit','--outputFile='+str(report)],cwd=root,env={**runtime_env(),'CAT_COMBINED_MODE':mode},capture_output=True,text=True,timeout=60)
+                    self.assertEqual(run.returncode==0,mode in ('good','alternate'),run.stdout+run.stderr)
+                    self.check_receipt(report,mode)
+
 if __name__=='__main__':unittest.main()
