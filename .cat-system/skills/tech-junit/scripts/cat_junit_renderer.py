@@ -233,7 +233,7 @@ def render_junit(model, cases, binding, runtime_sha256=None, exact_fields=None):
         lines.insert(2, '// CAPABILITIES NOT VERIFIED (PI input/output only): ' + declared)
     uses_observations=any('observations' in c for c in cases)
     uses_actions=binding.get('action_transport')=='cat-driver-actions/v1'
-    action_targets={f['id']:f['target'] for f in model['fields'] if f['role']=='action'}
+    action_targets={f['id']:f['target'] for f in model['fields'] if f['role']=='action'} if uses_actions else {}
     uses_frames=any('output_operation' in c or 'output_operations' in c for c in cases)
     if uses_observations and binding.get('observation_transport')!='java-driver-observed/v1':
         raise ValueError('JUnit renderer cannot transport observed test environment witnesses')

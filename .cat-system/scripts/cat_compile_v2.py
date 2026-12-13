@@ -5263,7 +5263,10 @@ def _check_action_transport(model,binding):
     require(binding.get('semantic_value_transport')==runner_value.VERSION,
             'action transport requires exact runner values')
     require(binding.get('capability_scope') is None,'action transport cannot exclude capabilities')
-    require(any(f['role']=='action' for f in model['fields']),'action transport requires declared action capability')
+    actions=[f for f in model['fields'] if f['role']=='action']
+    require(actions,'action transport requires declared action capability')
+    require(all(isinstance(f.get('target'),str) and f['target'] for f in actions),
+            'action transport requires declared action targets')
     return True
 
 

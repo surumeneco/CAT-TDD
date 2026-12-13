@@ -74,7 +74,7 @@ function exactInstant(a: unknown,b: unknown): boolean {
 def render_vitest(model, cases, binding, runtime_sha256=None, fixed_exact=None):
     uses_observations=any('observations' in case for case in cases)
     uses_actions=binding.get('action_transport')=='cat-driver-actions/v1'
-    action_targets={f['id']:f['target'] for f in model['fields'] if f['role']=='action'}
+    action_targets={f['id']:f['target'] for f in model['fields'] if f['role']=='action'} if uses_actions else {}
     relations=[r for c in cases for a in c['allowed'] for r in a.get('relations',{}).values()]
     uses_relations=bool(relations)
     from catlib import runner_value
