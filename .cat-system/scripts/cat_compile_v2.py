@@ -1159,19 +1159,25 @@ def result_membership_request(raw, runtime_sha256):
         require(math.isfinite(value),'non-finite result membership JSON number')
         return value
     request=decimal_integer.loads(raw,object_pairs_hook=unique_object,parse_constant=invalid_number,parse_float=finite_float)
+    from catlib import runner_value
+    exact_runner = type(request) is dict and 'transport' in request
+    if exact_runner:
+        require(request.pop('transport')==runner_value.VERSION, 'unsupported exact runner transport')
+        require('value' in request, 'exact runner value missing')
+        request['value']=runner_value.decode(request['value'])
     if type(request) is dict and set(request)=={'comparison','value'}:
         comparison=request['comparison']
         check_keys(comparison,['domain','expected'],where='typed value comparison')
-        domain=typed.validate(comparison['domain'])
-        require(not typed._has_domain(domain,{'real'}),'unsupported exact real comparison transport')
+        domain=typed.validate(runner_value.decode(comparison['domain']) if exact_runner else comparison['domain'])
+        require(exact_runner or not typed._has_domain(domain,{'real'}),'unsupported exact real comparison transport')
         require(not typed.has_semantic_domain(domain) or _exact_value_kind(domain),
                 'unsupported exact semantic comparison transport')
-        expected=_decode_vector_value(domain,comparison['expected'])
+        expected=_decode_vector_value(domain,runner_value.decode(comparison['expected']) if exact_runner else comparison['expected'])
         require(typed.contains(domain,expected),'comparison expectation outside Domain')
         actual=_decode_vector_value(domain,request['value'])
         return {'accepted':typed.contains(domain,actual) and typed.same_in_domain(domain,actual,expected)}
     check_keys(request,['relation','value'],where='result membership request')
-    context=_result_relation_context(request['relation'])
+    context=_result_relation_context(runner_value.decode(request['relation']) if exact_runner else request['relation'])
     carrier=context[0]
     require(not typed.has_semantic_domain(carrier) or _exact_value_kind(carrier),
             'unsupported exact semantic result value transport')
@@ -4578,6 +4584,31 @@ def _vector_input_value(domain,presence,payload,name,exact_values=False):
     require(in_domain(domain,value), 'input out of domain '+name)
     return value
 
+
+
+def exact_runner_cases(model,vectors,cases):
+    """Encode generated concrete values without changing model/vector identity.
+
+    Non-value input Presence has its own existing operation-aware contract.
+    Refuse it here rather than confusing an undefined sentinel with a value.
+    """
+    from catlib import runner_value
+    fields={f['id']:f for f in model['fields']}
+    result=[]
+    for vector,case in zip(vectors['cases'],cases,strict=True):
+        require(vector['id']==case['id'],'exact runner vector/case identity mismatch')
+        operation=_vector_operation(model,vector)
+        require(not any(_vector_field_presence(model,operation,fields[k])=='undefined' for k in case['input']),
+                'exact runner transport does not implement undefined Presence')
+        def encode_map(values):
+            return {k:runner_value.encode(v) for k,v in values.items()}
+        projected={**case,'input':encode_map(case['input']),'initial_state':encode_map(case['initial_state'])}
+        if 'observations' in case:projected['observations']=encode_map(case['observations'])
+        projected['allowed']=[{**alt,'state':encode_map(alt['state']),'output':encode_map(alt['output']),
+            **({'relations':{k:result_membership_descriptor(r) for k,r in alt['relations'].items()}} if alt.get('relations') else {})}
+            for alt in case['allowed']]
+        result.append(projected)
+    return result
 
 
 def _explicit_vector_frames(model,fields,rule):

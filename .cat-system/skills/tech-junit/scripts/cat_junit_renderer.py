@@ -77,6 +77,8 @@ def _list(values):
 
 def render_junit(model, cases, binding, runtime_sha256=None, exact_fields=None):
     """Return deterministic UTF-8 Java test source; never infer a runtime adapter."""
+    from catlib import runner_value
+    exact_runner=binding.get("semantic_value_transport")==runner_value.VERSION
     package = binding.get("test_package")
     name = binding.get("test_class")
     driver = binding.get("driver_class")
@@ -154,7 +156,7 @@ def render_junit(model, cases, binding, runtime_sha256=None, exact_fields=None):
         String python=System.getenv("CAT_RESULT_MEMBERSHIP_PYTHON"), compiler=System.getenv("CAT_RESULT_MEMBERSHIP_COMPILER");
         if (python==null || compiler==null) throw transport("canonical runtime environment missing");
         var utf8=java.nio.charset.StandardCharsets.UTF_8;
-        String request="{\""+kind+"\":"+descriptor+",\"value\":"+valueJSON(value,java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>()))+"}";
+        String request="{"+__WIRE__+"\""+kind+"\":"+descriptor+",\"value\":"+valueJSON(value,java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>()))+"}";
         Process process=null;
         try {
             process=new ProcessBuilder(python,"-E","-s",compiler,"result-membership","--runtime-sha256",__RUNTIME__).redirectError(ProcessBuilder.Redirect.INHERIT).start();
@@ -186,7 +188,7 @@ def render_junit(model, cases, binding, runtime_sha256=None, exact_fields=None):
         }
         if(transportFailure!=null)throw transportFailure;
         return false;
-    }""".replace('__RUNTIME__',_quote(runtime_sha256)).splitlines()
+    }""".replace('__RUNTIME__',_quote(runtime_sha256)).replace('__WIRE__',_quote('\"transport\":\"'+runner_value.VERSION+'\",' if exact_runner else '')).splitlines()
     def descriptor_text(value):
         from catlib import decimal_integer
         raw=decimal_integer.dumps(value,ensure_ascii=True,sort_keys=True,separators=(',',':'),allow_nan=False)
@@ -195,7 +197,7 @@ def render_junit(model, cases, binding, runtime_sha256=None, exact_fields=None):
         return parts[0] if len(parts)==1 else 'String.join("", '+', '.join(parts)+')'
     if exact_fields:
         lines.extend([
-            '    private static final Map<String,String> exactDomains = '+_nested_map(exact_fields,descriptor_text)+';',
+            '    private static final Map<String,String> exactDomains = '+_nested_map(exact_fields,lambda d:descriptor_text(runner_value.encode(d) if exact_runner else d))+';',
             r'''    private static boolean fixedEqual(String id,Object actual,Object expected) {
         if(!exactDomains.containsKey(id))return java.util.Objects.equals(actual,expected);
         String comparison="{\"domain\":"+descriptor(exactDomains.get(id))+",\"expected\":"+valueJSON(expected,java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>()))+"}";
@@ -291,7 +293,7 @@ def render_junit(model, cases, binding, runtime_sha256=None, exact_fields=None):
         def relation_text(relation):
             if relation.get('schema')!='cat-result-membership/v1':
                 raise ValueError('JUnit renderer cannot transport unknown constructive result relation')
-            return descriptor_text(relation)
+            return descriptor_text(runner_value.encode(relation) if exact_runner else relation)
         alt_values=["new Allowed(" + data_map(a['state']) + ", " + data_map(a['output']) +
                     (", " + _nested_map(a.get('relations',{}),relation_text) if general else '') + ")" for a in allowed]
         alternatives=", ".join(alt_values)
@@ -359,6 +361,8 @@ def suite_filename(binding, identity):
 
 
 def emit(model, vectors, binding, compiler):
+    from catlib import runner_value
+    exact_runner=binding.get('semantic_value_transport')==runner_value.VERSION
     check_keys=compiler.check_keys
     require=compiler.require
     typed=compiler.typed
@@ -403,6 +407,7 @@ def emit(model, vectors, binding, compiler):
     cases=[{**case,'allowed':[{**alt,**({'relations':{k:compiler.result_membership_descriptor(r)
              for k,r in alt['relations'].items()}} if alt.get('relations') else {})}
              for alt in case['allowed']]} for case in cases]
+    if exact_runner:cases=compiler.exact_runner_cases(model,vectors,cases)
     relations=[(key,r) for case in cases for alternative in case['allowed']
                for key,r in alternative.get('relations',{}).items()]
     # Fixed values retain the legacy transport contract. A field represented
@@ -410,7 +415,7 @@ def emit(model, vectors, binding, compiler):
     # its actual data carrier need not be a scalar Long.
     fixed={k for case in cases for alt in case['allowed'] for k in alt['output']}
     relational_only={k for k,r in relations}-fixed
-    require(binding.get('semantic_value_transport') in (None,'cat-exact-values/v1'),
+    require(binding.get('semantic_value_transport') in (None,'cat-exact-values/v1',runner_value.VERSION),
             'unsupported JUnit semantic value transport')
     for key,r in relations:
         require(key in {f['id'] for f in tested_fields if f['role']=='output'},
@@ -418,16 +423,16 @@ def emit(model, vectors, binding, compiler):
         require(r.get('schema')==compiler.RESULT_MEMBERSHIP,
                 'JUnit renderer cannot transport unknown constructive result relation')
         carrier=r['carrier']
-        require(not typed._has_domain(carrier,{'real'}),
+        require(exact_runner or not typed._has_domain(carrier,{'real'}),
                 'JUnit general result relation requires supported exact carrier')
         require(not typed.has_semantic_domain(carrier) or compiler._exact_value_kind(carrier),
                 'JUnit general result relation requires supported recursive exact carrier')
         require(not (typed.has_rational_domain(carrier) or typed.has_semantic_domain(carrier)) or
-                binding.get('semantic_value_transport')=='cat-exact-values/v1',
+                binding.get('semantic_value_transport') in ('cat-exact-values/v1',runner_value.VERSION),
                 'JUnit exact result relation requires explicit cat-exact-values/v1 transport')
     exact_fields={f['id']:f['domain'] for f in model['fields']
-                  if f in tested_fields or (observed and f['role']=='observation')} if binding.get('semantic_value_transport')=='cat-exact-values/v1' else {}
-    require(not exact_fields or (all(not typed._has_domain(d,{'real'}) and
+                  if f in tested_fields or (observed and f['role']=='observation')} if binding.get('semantic_value_transport') in ('cat-exact-values/v1',runner_value.VERSION) else {}
+    require(not exact_fields or (all((exact_runner or not typed._has_domain(d,{'real'})) and
                  (not typed.has_semantic_domain(d) or compiler._exact_value_kind(d)) for d in exact_fields.values())
                 and (not any(typed.has_rational_domain(d) or typed.has_semantic_domain(d) for d in exact_fields.values())
                      or vectors.get('semantic_value_transport')=='cat-exact-values/v1')),
@@ -440,12 +445,14 @@ def emit(model, vectors, binding, compiler):
             'JUnit renderer requires explicit structured/instant transport binding')
     require(all(f['domain']['type'] in ('boolean','enum','integer') for f in scalar_fields)
             and all(f.get('presence','required')=='required' or
-                     (framed and f['role']=='output' and f.get('presence') in ('optional','absent'))
+                     (framed and f['role']=='output' and f.get('presence') in ('optional','absent')) or
+                     (exact_runner and f['role']=='input' and f.get('presence') in ('optional','absent'))
                     for f in tested_fields),
             'JUnit scalar renderer supports only required boolean/enum/integer fields outside relational outputs')
     field_roles={f['id']:f['role'] for f in model['fields']}
-    require(not model.get('operation_presence') or (framed and all(
-            field_roles[item['field']]=='output' and item['presence'] in ('required','optional','absent')
+    require(not model.get('operation_presence') or (all(
+            (framed and field_roles[item['field']]=='output' and item['presence'] in ('required','optional','absent')) or
+            (exact_runner and field_roles[item['field']]=='input' and item['presence'] in ('required','optional','absent'))
             for item in model['operation_presence'])),
             'JUnit scalar renderer does not carry unsupported operation-scoped Presence')
     require(observed or not any('observations' in c for c in cases),
