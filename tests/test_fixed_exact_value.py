@@ -209,7 +209,7 @@ class ExactRunnerV2(unittest.TestCase):
                     self.generate(Path(td),framework,relational)
 
     @unittest.skipUnless(shutil.which('javac') and shutil.which('java'),'JDK unavailable')
-    def test_generated_java_v2(self):
+    def test_generated_java_fixed_and_relations_v2(self):
         import re
         jar=os.environ.get('CAT_SYNC_JUNIT_JAR')
         for relational in (False,True):
@@ -262,7 +262,7 @@ public final class Driver {
                         actual,_=junit_evidence.report(report/'TEST-junit-jupiter.xml',[])
                         self.assertEqual(set(actual.values()),{'passed' if mode in ('good','alternate') else 'error' if mode=='transport' else 'failed'})
 
-    def test_actual_vitest_v2(self):
+    def test_actual_vitest_fixed_and_relations_v2(self):
         entry=os.environ.get('CAT_SYNC_VITEST_ENTRY')
         if not entry:self.skipTest('installed real Vitest runner not supplied')
         for relational in (False,True):
