@@ -75,6 +75,8 @@ def render_vitest(model, cases, binding, runtime_sha256=None, fixed_exact=None):
     uses_observations=any('observations' in case for case in cases)
     relations=[r for c in cases for a in c['allowed'] for r in a.get('relations',{}).values()]
     uses_relations=bool(relations)
+    from catlib import runner_value
+    exact_runner=binding.get('semantic_value_transport')==runner_value.VERSION
     general=[r for r in relations if r.get('schema')=='cat-result-membership/v1']
     fixed_exact=fixed_exact or {}
     if uses_observations and binding.get('observation_transport')!='js-driver-observed/v1':
@@ -114,7 +116,7 @@ def render_vitest(model, cases, binding, runtime_sha256=None, fixed_exact=None):
             raise ValueError('Vitest renderer cannot transport unknown constructive result membership')
         if general and not runtime_sha256:
             raise ValueError('Vitest renderer cannot transport general constructive result membership without canonical runtime identity')
-        if any(r.get('carrier')=={'type':'bytes'} for c in cases for a in c['allowed'] for r in a.get('relations',{}).values()) and binding.get('bytes_transport')!='js-driver-octets/v1':
+        if any(r.get('carrier')=={'type':'bytes'} for c in cases for a in c['allowed'] for r in a.get('relations',{}).values()) and not exact_runner and binding.get('bytes_transport')!='js-driver-octets/v1':
             raise ValueError('constructive bytes relation requires explicit js-driver-octets/v1 transport')
         # JS strings collapse some distinct Python surrogate representations.
         # Restrict concrete comparison operands to ASCII until an explicit
@@ -220,7 +222,7 @@ function accept(after: Record<string,unknown>, output: Record<string,unknown>, a
 function commonValueAccept(value:unknown,kind:string,descriptor:string):boolean {
   const python=process.env.CAT_RESULT_MEMBERSHIP_PYTHON, compiler=process.env.CAT_RESULT_MEMBERSHIP_COMPILER;
   if(!python||!compiler)throw new Error('CAT result membership transport: canonical runtime environment missing');
-  const request='{"'+kind+'":'+descriptor+',"value":'+resultValueJSON(value)+'}';
+  const request='{'+__WIRE__+'"'+kind+'":'+descriptor+',"value":'+resultValueJSON(value)+'}';
   const p=spawnSync(python,['-E','-s',compiler,'result-membership','--runtime-sha256',__RUNTIME__],
     {input:request,encoding:'utf8',windowsHide:true});
   if(p.error||p.status!==0)throw new Error('CAT result membership transport: evaluator unavailable or rejected request: '+(p.error??p.stderr));
@@ -228,7 +230,7 @@ function commonValueAccept(value:unknown,kind:string,descriptor:string):boolean 
   if(result==='{"accepted":true}')return true;
   if(result==='{"accepted":false}')return false;
   throw new Error('CAT result membership transport: invalid evaluator response');
-}""".replace('__RUNTIME__',_ts(runtime_sha256))
+}""".replace('__RUNTIME__',_ts(runtime_sha256)).replace('__WIRE__',_ts('\"transport\":\"'+runner_value.VERSION+'\",' if exact_runner else ''))
         if uses_relations:
             index=next(i for i,line in enumerate(lines) if line.startswith('type ResultPredicate'))
             if general:
@@ -252,7 +254,7 @@ function commonValueAccept(value:unknown,kind:string,descriptor:string):boolean 
         if fixed_exact:
             # Domain descriptors are text: arbitrary integer bounds must not
             # be converted to binary64 on their way into the shared evaluator.
-            encoded={k:decimal_integer.dumps(d,ensure_ascii=True,sort_keys=True,separators=(',',':')) for k,d in fixed_exact.items()}
+            encoded={k:decimal_integer.dumps(runner_value.encode(d) if exact_runner else d,ensure_ascii=True,sort_keys=True,separators=(',',':')) for k,d in fixed_exact.items()}
             lines[index]='const fixedExactDomains: Record<string,string> = '+_ts(encoded)+'\n'+lines[index]
             equal_index=lines.index('  if (setFields.includes(id) && Array.isArray(observed) && Array.isArray(expected)) return sameCATSet(observed,expected);')
             lines[equal_index:equal_index]=["  if(Object.prototype.hasOwnProperty.call(fixedExactDomains,id))return commonValueAccept(observed,'comparison','{\"domain\":'+fixedExactDomains[id]+',\"expected\":'+resultValueJSON(expected)+'}');"]
@@ -365,7 +367,7 @@ function commonValueAccept(value:unknown,kind:string,descriptor:string):boolean 
     set_fields=[f["id"] for f in model["fields"] if f["role"]=="state" and is_set_domain(f["domain"])]
     output_set_fields=[f["id"] for f in model["fields"] if f["role"]=="output" and is_set_domain(f["domain"])]
     for c in cases:
-        alt=[{"state":a["state"],"output":a["output"],**({"operations":a["output_operations"]} if explicit else {}),**({"relations":{k:(decimal_integer.dumps(r,ensure_ascii=True,sort_keys=True,separators=(",",":"),allow_nan=False) if r in general else r) for k,r in a["relations"].items()}} if a.get("relations") else {})} for a in c["allowed"]]
+        alt=[{"state":a["state"],"output":a["output"],**({"operations":a["output_operations"]} if explicit else {}),**({"relations":{k:(decimal_integer.dumps(runner_value.encode(r) if exact_runner else r,ensure_ascii=True,sort_keys=True,separators=(",",":"),allow_nan=False) if r in general else r) for k,r in a["relations"].items()}} if a.get("relations") else {})} for a in c["allowed"]]
         undefined_fields=sorted(
             id_ for id_,v in c['input'].items() if v=={'$cat_presence':'undefined'})
         if undefined_fields:
@@ -438,7 +440,7 @@ function commonValueAccept(value:unknown,kind:string,descriptor:string):boolean 
             "  it(" + _ts(c["id"]) + ", async () => {",
             "    // TCE: " + c["source_tce"],
             "    const driver = createDriver()",
-            *(['    expect((driver as {semanticValueTransport?: string}).semanticValueTransport).toBe("cat-exact-values/v1")'] if binding.get('semantic_value_transport')=='cat-exact-values/v1' else []),
+            *(['    expect((driver as {semanticValueTransport?: string}).semanticValueTransport).toBe('+_ts(binding['semantic_value_transport'])+')'] if binding.get('semantic_value_transport') else []),
             "    const pre = " + _ts(c["initial_state"]) + " as Record<string,unknown>",
             *input_lines,
             "    await driver.prepare(structuredClone(pre), structuredClone(input))",
@@ -457,6 +459,8 @@ function commonValueAccept(value:unknown,kind:string,descriptor:string):boolean 
 
 # Binding-specific validation formerly performed by the common compiler.
 def emit(model, vectors, binding, compiler):
+    from catlib import runner_value
+    exact_runner=binding.get('semantic_value_transport')==runner_value.VERSION
     check_keys=compiler.check_keys
     require=compiler.require
     typed=compiler.typed
@@ -470,11 +474,11 @@ def emit(model, vectors, binding, compiler):
     require(binding['schema']=='cat-test-driver/v2' and binding['process']==model['process'],'driver binding incompatible')
     rational=[f for f in model.get('fields',[]) if typed.has_rational_domain(f['domain'])]
     semantic=[f for f in model.get('fields',[]) if typed.has_semantic_domain(f['domain'])]
-    require(binding.get('semantic_value_transport') in (None,'cat-exact-values/v1'), 'unsupported semantic value transport')
-    require(not semantic or (binding.get('semantic_value_transport')=='cat-exact-values/v1' and all(
+    require(binding.get('semantic_value_transport') in (None,'cat-exact-values/v1',runner_value.VERSION), 'unsupported semantic value transport')
+    require(not semantic or (binding.get('semantic_value_transport') in ('cat-exact-values/v1',runner_value.VERSION) and all(
             f['role'] in ('input','state','output','observation') and _exact_value_kind(f['domain']) for f in semantic)),
             'Vitest renderer requires explicit JSON/instant binding for supported recursive fields')
-    require(semantic or rational or binding.get('semantic_value_transport') is None, 'semantic transport requires semantic fields')
+    require(exact_runner or semantic or rational or binding.get('semantic_value_transport') is None, 'semantic transport requires semantic fields')
     require(not semantic or vectors.get('semantic_value_transport')=='cat-exact-values/v1',
             'exact semantic driver requires explicitly tagged vectors; regenerate or convert vectors explicitly')
     require(isinstance(binding['driver'],str) and binding['driver'].startswith('./') and not '..' in Path(binding['driver']).parts,
@@ -483,17 +487,20 @@ def emit(model, vectors, binding, compiler):
     require(observed or not any(f['role'] in ('observation','action') for f in model['fields']),
             'test-code generation for explicit observation/action capabilities requires a technology binding extension; TestModel remains valid')
     cases=expand_cases(model,vectors)
-    require(not rational or (binding.get('semantic_value_transport')=='cat-exact-values/v1'
+    require(not rational or (binding.get('semantic_value_transport') in ('cat-exact-values/v1',runner_value.VERSION)
                 and vectors.get('semantic_value_transport')=='cat-exact-values/v1'
                 and all(f['role'] in ('input','state','output','observation') and
-                        not typed._has_domain(f['domain'],{'real','bytes'}) and
+                        (exact_runner or not typed._has_domain(f['domain'],{'real','bytes'})) and
                         (not typed.has_semantic_domain(f['domain']) or _exact_value_kind(f['domain'])) for f in rational)),
             'Vitest renderer requires explicit supported rational transport')
-    fixed_exact={f['id']:f['domain'] for f in rational if f['role'] in ('state','output','observation')}
+    fixed_exact={f['id']:f['domain'] for f in (model['fields'] if exact_runner else rational) if f['role'] in ('state','output','observation')}
+    if exact_runner:
+        require(binding.get('undefined_transport') is None,'exact runner transport cannot combine undefined binding')
+        cases=compiler.exact_runner_cases(model,vectors,cases)
     byte_relations=any(r.get('carrier')=={'type':'bytes'} for case in cases
                        for alternative in case['allowed'] for r in alternative.get('relations',{}).values())
     require(binding.get('bytes_transport') in (None,'js-driver-octets/v1'),'unsupported bytes transport binding')
-    require(not byte_relations or binding.get('bytes_transport')=='js-driver-octets/v1',
+    require(exact_runner or not byte_relations or binding.get('bytes_transport')=='js-driver-octets/v1',
             'constructive bytes relation requires explicit js-driver-octets/v1 transport')
     uses_output_operation=any('output_operation' in x or 'output_operations' in x for x in cases)
     multiple=any('output_operations' in x for x in cases)
@@ -531,11 +538,11 @@ def emit(model, vectors, binding, compiler):
              if r.get('schema')==compiler.RESULT_MEMBERSHIP]
     for r in general:
         carrier=r['carrier']
-        require(not typed._has_domain(carrier,{'real'}),
+        require(exact_runner or not typed._has_domain(carrier,{'real'}),
                 'general result membership requires exact real transport; JS Number is ambiguous')
         require(not typed.has_semantic_domain(carrier) or _exact_value_kind(carrier),
                 'general result membership requires supported exact semantic carrier')
-        require(not typed._has_domain(carrier,{'bytes'}) or binding.get('bytes_transport')=='js-driver-octets/v1',
+        require(exact_runner or not typed._has_domain(carrier,{'bytes'}) or binding.get('bytes_transport')=='js-driver-octets/v1',
                 'general bytes membership requires explicit octet transport')
     return render_vitest(model,cases,binding,compiler.result_membership_runtime_sha256() if general or fixed_exact else None,fixed_exact)
 

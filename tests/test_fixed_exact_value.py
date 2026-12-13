@@ -157,4 +157,138 @@ export function createDriver(){let state:Record<string,unknown>={};return {
                 self.assertEqual(set(actual.values()),{'passed' if mode=='direct' else 'error' if mode=='transport' else 'failed'})
 
 
+
+class ExactRunnerV2(unittest.TestCase):
+    def test_codec_and_canonical_evaluator(self):
+        from catlib import runner_value as wire
+        for value in (0,1,1.0,-0.0,5e-324,1.7976931348623157e308,10**5000,
+                      '🐈','\ud83d\udc08','\ud800',None,False,[],{},
+                      {'🐈':[1,1.0], '\ud83d\udc08':{'$cat_presence':'undefined'}}):
+            encoded=wire.encode(value)
+            self.assertEqual(wire.encode(wire.decode(json.loads(json.dumps(encoded)))),encoded)
+        for carrier,expected,actual,accepted in [
+            ('real',1.0,1,False),('real',1.0,1.0,True),
+            ('real',10**5000,10**5000,True),('real',10**5000,10**5000+1,False),
+            ('string','🐈','\ud83d\udc08',False),('string','\ud800','\ud800',True),
+            ('record<n:real,s:string>',{'n':1.0,'s':'🐈'},{'n':1.0,'s':'🐈'},True),
+            ('record<n:real,s:string>',{'n':1.0,'s':'🐈'},{'n':1,'s':'🐈'},False),
+            ('set<real>',[1,1.0],[1.0,1],True),('nullable<string>',None,'',False),
+        ]:
+            packet={'transport':wire.VERSION,'comparison':{'domain':wire.encode(typed.parse(carrier)),
+                    'expected':wire.encode(expected)},'value':wire.encode(actual)}
+            self.assertEqual(c.result_membership_request(json.dumps(packet),c.result_membership_runtime_sha256()),{'accepted':accepted})
+        descriptor={'schema':c.RESULT_MEMBERSHIP,'carrier':{'type':'real'},'local':'local.r',
+                    'predicate':{'literal':True},'context':{},'definitions':{}}
+        for actual,accepted in [(1,True),(1.0,True),(10**5000,True),(False,False)]:
+            packet={'transport':wire.VERSION,'relation':wire.encode(descriptor),'value':wire.encode(actual)}
+            self.assertEqual(c.result_membership_request(json.dumps(packet),c.result_membership_runtime_sha256()),{'accepted':accepted})
+        for bad in (['integer','01'],['integer','-0'],['binary64','7ff0000000000000'],
+                    ['string',[0x110000]],['string',[True]],['record',[[[97],['null']],[[97],['null']]]],
+                    ['null',0],['undefined'],['boolean',1]):
+            packet={'transport':wire.VERSION,'relation':wire.encode(descriptor),'value':bad}
+            run=subprocess.run([sys.executable,str(ROOT/'scripts/cat_compile_v2.py'),'result-membership','--runtime-sha256',c.result_membership_runtime_sha256()],input=json.dumps(packet),text=True,capture_output=True)
+            self.assertEqual(run.returncode,2,run.stderr);self.assertEqual(run.stdout,'')
+
+    def generate(self,root,framework,relational):
+        if relational:
+            from test_result_membership_junit import fixture as relation_fixture
+            model,vectors=relation_fixture(root,'string','local.r != "🐈"','""')
+        else:
+            model,vectors=fixture(root,'record<n:real,s:string>','{"n":1.0,"s":"🐈"}')
+        binding={'schema':c.D,'process':model['process'],'driver':'./driver'} if framework=='vitest' else {
+            'schema':'cat-junit-driver-binding/v1','process':model['process'],'test_package':'probe','test_class':'ExactTest','driver_class':'probe.Driver'}
+        binding['semantic_value_transport']='cat-exact-values/v2';path=root/'Binding.json';path.write_text(json.dumps(binding),encoding='utf-8')
+        emit=c.emit_vitest if framework=='vitest' else c.emit_junit
+        source=emit(model,vectors,path);self.assertEqual(source,emit(model,vectors,path));self.assertIn(c.result_membership_runtime_sha256(),source)
+        return source
+
+    def test_generation_both_renderers(self):
+        for framework in ('vitest','junit'):
+            for relational in (False,True):
+                with tempfile.TemporaryDirectory() as td:
+                    self.generate(Path(td),framework,relational)
+
+    @unittest.skipUnless(shutil.which('javac') and shutil.which('java'),'JDK unavailable')
+    def test_generated_java_fixed_and_relations_v2(self):
+        import re
+        jar=os.environ.get('CAT_SYNC_JUNIT_JAR')
+        for relational in (False,True):
+            with self.subTest(relational=relational),tempfile.TemporaryDirectory() as td:
+                root=Path(td);source=self.generate(root,'junit',relational)
+                package=root/'probe';package.mkdir();(package/'Generated.java').write_text(source,encoding='utf-8')
+                name=re.search(r'final class (\w+)',source).group(1)
+                body='''package probe;
+import java.util.*;
+public final class Driver {
+    Map<String,Object> state;
+    static Object string(int... points){List<Integer> p=new ArrayList<>();for(int x:points)p.add(x);return List.of("string",p);}
+    public void prepare(Map<String,Object> s, Map<String,Object> i){state=new HashMap<>(s);}
+    public Map<String,Object> observeState(){return new HashMap<>(state);}
+    public Map<String,Object> trigger(String t,Map<String,Object> i){
+        String mode=System.getenv("CAT_EXACT_MODE");
+        if(List.of("boolean",true).equals(i.get("input.enabled")))state.put("state.ready",List.of("boolean",true));
+        Object out;
+        if(RELATIONAL){
+            out=mode.equals("wrong")?string(128008):mode.equals("transport")?List.of("string",List.of(-1)):mode.equals("alternate")?string(0xd83d,0xdc08):string(65);
+        } else {
+            Object n=mode.equals("wrong")?List.of("integer","1"):List.of("binary64","3ff0000000000000");
+            out=List.of("record",List.of(List.of(List.of(115),string(128008)),List.of(List.of(110),n)));
+            state.put("state.q",out);
+            if(mode.equals("transport"))out=List.of("binary64","oops");
+        }
+        return Map.of("output.accepted",out);
+    }
+}
+'''.replace('RELATIONAL',str(relational).lower())
+                (package/'Driver.java').write_text(body,encoding='utf-8')
+                if not jar:
+                    # Direct generated-method execution; no claim of a JUnit Platform run.
+                    api=root/'org/junit/jupiter/api';api.mkdir(parents=True)
+                    (api/'Test.java').write_text('package org.junit.jupiter.api; public @interface Test {}')
+                    (api/'DisplayName.java').write_text('package org.junit.jupiter.api; public @interface DisplayName {String value();}')
+                    (api/'Assertions.java').write_text('package org.junit.jupiter.api; public final class Assertions { public static void assertTrue(boolean v,String m){if(!v)throw new AssertionError(m);} public static void assertEquals(Object e,Object a,String m){if(!java.util.Objects.equals(e,a))throw new AssertionError(m);} }')
+                    (package/'Runner.java').write_text('package probe; public class Runner { public static void main(String[] args) throws Exception {new '+name+'().catCase0001();new '+name+'().catCase0002();}}')
+                classes=root/'classes';classes.mkdir()
+                build=subprocess.run(['javac','-encoding','UTF-8',*(['-cp',jar] if jar else []),'-d',str(classes),*map(str,root.rglob('*.java'))],capture_output=True,text=True)
+                self.assertEqual(build.returncode,0,build.stderr)
+                for mode in ('good','alternate','wrong','transport'):
+                    report=root/('report-'+mode)
+                    argv=['java','-jar',jar,'execute','--class-path',str(classes),'--scan-class-path','--reports-dir',str(report),'--fail-if-no-tests'] if jar else ['java','-cp',str(classes),'probe.Runner']
+                    run=subprocess.run(argv,env={**runtime_env(),'CAT_EXACT_MODE':mode},capture_output=True,text=True,timeout=60)
+                    self.assertEqual(run.returncode==0,mode in ('good','alternate'),run.stdout+run.stderr)
+                    if mode=='transport':self.assertIn('CAT result membership transport',run.stdout+run.stderr)
+                    if jar:
+                        from catlib import junit_evidence
+                        actual,_=junit_evidence.report(report/'TEST-junit-jupiter.xml',[])
+                        self.assertEqual(set(actual.values()),{'passed' if mode in ('good','alternate') else 'error' if mode=='transport' else 'failed'})
+
+    def test_actual_vitest_fixed_and_relations_v2(self):
+        entry=os.environ.get('CAT_SYNC_VITEST_ENTRY')
+        if not entry:self.skipTest('installed real Vitest runner not supplied')
+        for relational in (False,True):
+            with self.subTest(relational=relational),tempfile.TemporaryDirectory() as td:
+                root=Path(td).resolve();test=root/'exact.test.ts';test.write_text(self.generate(root,'vitest',relational),encoding='utf-8')
+                (root/'node_modules').symlink_to(Path(entry).resolve().parent.parent,target_is_directory=True)
+                (root/'driver.ts').write_text('''const string=(...points:number[])=>['string',points];
+export function createDriver(){let state:Record<string,unknown>={};const mode=process.env.CAT_EXACT_MODE;return {
+    semanticValueTransport:'cat-exact-values/v2',
+    async prepare(before:Record<string,unknown>){state=before;},
+    async observeState(){return structuredClone(state);},
+    async trigger(id:string,input:Record<string,unknown>){
+        if(JSON.stringify(input['input.enabled'])==='["boolean",true]')state['state.ready']=['boolean',true];
+        let out:unknown;
+        if(RELATIONAL)out=mode==='wrong'?string(128008):mode==='transport'?string(-1):mode==='alternate'?string(0xd83d,0xdc08):string(65);
+        else {out=['record',[[[115],string(128008)],[[110],mode==='wrong'?['integer','1']:['binary64','3ff0000000000000']]]];state['state.q']=out;if(mode==='transport')out=['binary64','oops'];}
+        return {'output.accepted':out};
+    }
+};}
+'''.replace('RELATIONAL',str(relational).lower()),encoding='utf-8')
+                from catlib import junit_evidence
+                for mode in ('good','alternate','wrong','transport'):
+                    report=root/'result.xml';run=subprocess.run(['node',entry,'run',test.name,'--reporter=junit','--outputFile='+str(report)],cwd=root,env={**runtime_env(),'CAT_EXACT_MODE':mode},capture_output=True,text=True,timeout=60)
+                    self.assertEqual(run.returncode==0,mode in ('good','alternate'),run.stdout+run.stderr)
+                    actual,_=junit_evidence.report(report,[])
+                    self.assertEqual(set(actual.values()),{'passed' if mode in ('good','alternate') else 'error' if mode=='transport' else 'failed'})
+
+
 if __name__=='__main__':unittest.main()
