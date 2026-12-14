@@ -22,7 +22,7 @@ Workの`Compilation / Conformance binding`は`cat-typescript-conformance-binding
 - `interface_symbols`: 既存の候補対応（symbol → PI operation ID）。能力閉集合の証明に全symbol/PIの一致を要求しない。単独でPI適合を証明しない。
 - `return_record_fields`（任意）: `typed-data-functions/v1` で実境界が加工されない戻りrecordである場合のみ、symbol → {実キー: 所有PIのsend field ID} を宣言する。既存の `interface_symbols` が一意のprovide operationを指し、所有PIの全send fieldを重複なく対応させる。単なるDTO・射影・未確認の対応には指定しない。
 - `capabilities`: 能力class → Process Observation/Action ID は候補対応に留める。既存の限定値フローが実際の由来・作用先を抽出できる場合は、具体的な由来/対象と仕様上の能力の明示対応を同じmapに指定できる（例：`"clock:Date.now": "観測.現在時刻"`、`"random:Math.random": "観測.乱数"`、`"network:https://example.org/audit": "作用.監査通知"`）。実際の対応が確定した場合のみ指定する。Sourceを技術名・URLで記述させるものではない。class一致、宣言IDの存在、自由文の類似だけでは証明しない。
-- `input_parameter_fields`（任意）: 同じ限定profileの実callableが、同一PIのaccept operationの全受信fieldを加工せず位置引数で受け取る場合の明示対応。symbol → {"operation":"accept operation ID","fields":["位置順のfield ID", ...]}。Stateなし、単一Trigger、PI constraintなし、全fieldがrequiredかつ正確な有限Domain、普通データの全直積128組以下の場合に限り、現行SourceのDomainから全入力環境を導出する。TS型・テストsample・未知の入力対応からは導出しない。
+- `input_parameter_fields`（任意）: 同じ限定profileの実callableが、同一PIのaccept operationの全受信fieldを加工せず位置引数で受け取る場合の明示対応。symbol → {"operation":"accept operation ID","fields":["位置順のfield ID", ...]}。Stateなし、単一Trigger・一意accept、全fieldがrequiredかつ正確な有限Domain、普通データの全直積128組以下の場合に限り、現行SourceのDomainから全入力環境を導出する。単一PIかつ入力だけに依存するPI constraintは、CAT本体の式型検査・参照検査・評価を共用して全合法組を抽出する。評価不能・空集合・出力依存・複数PIの制約は正の有限入力証明に使用しない。TS型・テストsample・未知の入力対応からは導出しない。
 
 未宣言のPI/Observation/Action IDを明示対応先として指定した不正なbindingは`blocked`。export/API名の有無、未対応の候補、wildcardは診断に限り、それだけで規範違反・合格にしない。`checks`の`candidate`は未確認の抽出結果であり、個別の`interface.*`/`capability.*` coverageを与えない。public entrypointは検査対象source内でなければならない。実境界・由来・意味対応が未証明なら当該義務は`inconclusive`。
 
