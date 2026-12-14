@@ -671,7 +671,8 @@ def inspect(repo, binding_path, process_path, pi_path, pi_extras=()):
             # Only complete unconstrained callable flows can close actual
             # usage. Finite legal rows may establish an individual use, never
             # exclude other inputs or an unresolved external result.
-            if (complete_roots and all(accounted(f) for f in flows)
+            if (complete_roots and set(identities.values())==capability_refs
+                    and all(accounted(f) for f in flows)
                     and (not analysis or analysis.get('status')!='passed')):
                 analysis={'contract':TYPED_DATA_CONTRACT,'status':'passed',
                           'proof_method':'complete-direct-callable-flows/v1',
