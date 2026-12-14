@@ -212,6 +212,53 @@ class TypedDataCapabilityTest(unittest.TestCase):
             self.assertNotIn('interface.reply',r['covered_obligation_ids'],r)
         finally: pi.write_text(PI,encoding='utf-8')
 
+    def test_nonempty_capability_identity_composition(self):
+        process=self.root/'Process.md'
+        bp=self.root/'binding.json'
+        # Semantic source names stay independent of the concrete technology.
+        source=PROCESS.replace('## 作用能力','| 観測.時刻 | システム時刻 | 整数 |\n\n## 作用能力')
+        source=source.replace('## 起点','| 作用.監査 | 監査通知先 | 真偽 |\n| 作用.通知 | 利用者通知先 | 真偽 |\n\n## 起点')
+        exact={'clock:Date.now':'観測.時刻','network:https://example.org/audit':'作用.監査',
+               'network:https://example.org/notify':'作用.通知'}
+        allowed={'capability.観測.時刻','capability.作用.監査','capability.作用.通知'}
+        complete=allowed|{'capability.closed-set'}
+        try:
+            process.write_text(source,encoding='utf-8')
+            cases=[
+                ("export function check(){fetch('https://example.org/audit');fetch('https://example.org/notify');return Date.now();}",exact,complete),
+                ("function send(url:string){void fetch(url);} export function check(){const a='https://example.org/audit';send(a);send('https://example.org/notify');return Date.now();}",exact,complete),
+                ("export function check(){fetch('https://example.org/other');fetch('https://example.org/notify');return Date.now();}",exact,allowed-{'capability.作用.監査'}),
+                ("export function check(){return Date.now();}",exact,{'capability.観測.時刻','capability.closed-set'}),
+                ("export function check(){return {stamp:Date.now(),response:fetch('https://example.org/audit')};}",exact,{'capability.観測.時刻','capability.作用.監査'}),
+                ("export function check(a:boolean){if(a)fetch('https://example.org/audit');return Date.now();}",exact,set()),
+                ("export function check(){fetch('https://example.org/audit');return Date.now();}",
+                 {'clock':'観測.時刻','network':'作用.監査'},set()),
+            ]
+            for code,mapping,expected in cases:
+                with self.subTest(code=code,mapping=mapping):
+                    self.observe(code)
+                    binding=json.loads(bp.read_text(encoding='utf-8'))
+                    binding['capabilities']=mapping;bp.write_text(json.dumps(binding),encoding='utf-8')
+                    result=inspector.inspect(self.repo,bp,process,self.root/'PI.md')
+                    self.assertEqual(set(result['covered_obligation_ids']),expected,result)
+                    self.assertEqual({'capability.'+p['semantic_ref'] for p in result['capability_identity_proofs']},
+                                     expected-{'capability.closed-set'},result)
+                    self.assertFalse(result['refuted_obligation_ids'],result)
+                    if expected==complete:
+                        repo={'name':'app','path':str(self.repo),'production_paths':['api.ts','record.ts']}
+                        out=inspector.inspect_work(self.root/'Work.json',{'repositories':[repo]},self.repo,bp,
+                            repository=repo,technologies={'TypeScript'},
+                            sources={'process':str(process),'pis':[str(self.root/'PI.md')]})[0]
+                        self.assertFalse(out['covered_obligation_ids'],out)
+            self.observe('export function check(){return Date.now();}')
+            binding=json.loads(bp.read_text(encoding='utf-8'))
+            binding['capabilities']={'clock:Date.now':'作用.監査'};bp.write_text(json.dumps(binding),encoding='utf-8')
+            rejected=inspector.inspect(self.repo,bp,process,self.root/'PI.md')
+            self.assertEqual(rejected['status'],'blocked',rejected)
+            self.assertFalse(rejected['covered_obligation_ids'],rejected)
+        finally:
+            process.write_text(PROCESS,encoding='utf-8')
+
     def test_data_functions(self):
         for code in [
             'export function check<T>(items:readonly T[],i:number):T[]{const copy=[...items];if(!Number.isInteger(i)||i<0||i+1>=copy.length)return copy;[copy[i],copy[i+1]]=[copy[i+1]!,copy[i]!];return copy;}',
