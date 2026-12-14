@@ -570,6 +570,89 @@ try {
             server.shutdown();server.server_close();thread.join(timeout=5)
             process.write_text(PROCESS,encoding='utf-8')
 
+    def test_conservative_scope_closure_preserves_independent_exact_input_witnesses(self):
+        # A single real subject takes two independent input paths, using
+        # actual clock data or RNG control to make a real peer request.
+        # Exact legal input rows prove use; the ordinary-input overapprox
+        # closes the possible capability set without fabricating witnesses.
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        from threading import Thread
+        from queue import Queue
+        received=Queue()
+        class Peer(BaseHTTPRequestHandler):
+            def do_POST(self):
+                body=self.rfile.read(int(self.headers['Content-Length']))
+                received.put((self.path,body))
+                self.send_response(200);self.end_headers()
+            def log_message(self,*args):pass
+        server=ThreadingHTTPServer(('127.0.0.1',0),Peer)
+        thread=Thread(target=server.serve_forever,daemon=True);thread.start()
+        process=self.root/'Process.md';pi=self.root/'PI.md';bp=self.root/'binding.json';api=self.repo/'api.ts'
+        url='http://127.0.0.1:'+str(server.server_port)
+        source=PROCESS.replace('## 作用能力','| 観測.時刻 | システム時計 | 整数 |\n| 観測.乱数 | システム乱数 | 実数 |\n\n## 作用能力')
+        source=source.replace('## 起点','| 作用.監査 | 監査通知先 | 真偽 |\n| 作用.通知 | 利用者通知先 | 真偽 |\n\n## 起点')
+        mapping={'clock:Date.now':'観測.時刻','random:Math.random':'観測.乱数',
+                 'network:'+url+'/audit':'作用.監査','network:'+url+'/notify':'作用.通知'}
+        clock='capability.観測.時刻';random='capability.観測.乱数';audit='capability.作用.監査';notify='capability.作用.通知'
+        correct=("export function check(a:boolean){if(a){fetch("+json.dumps(url+'/audit')+
+                 ",{method:'POST',body:String(Date.now())});return {result:true};}"+
+                 "const body=Math.random()<0.5?'yes':'no';fetch("+json.dumps(url+'/notify')+
+                 ",{method:'POST',body});return {result:false};}")
+        try:
+            process.write_text(source,encoding='utf-8')
+            pi.write_text(PI.replace('| check | 受付 | 判定 |',
+                '| check | 受付 | 判定 |\n| reply | 提供 | — |'),encoding='utf-8')
+            self.observe(correct)
+            binding=json.loads(bp.read_bytes())
+            binding.update(capabilities=mapping,interface_symbols={'check':'reply'},
+                           return_record_fields={'check':{'result':'出力.結果'}},
+                           input_parameter_fields={'check':{'operation':'check','fields':['入力.値']}})
+            bp.write_text(json.dumps(binding),encoding='utf-8')
+            repository={'name':'app','path':str(self.repo),'production_paths':['api.ts']}
+            work={'repositories':[repository]}
+            def gate():
+                return inspector.inspect_work(self.root/'Work.json',work,self.repo,bp,
+                    repository=repository,technologies={'TypeScript'},
+                    sources={'process':str(process),'pis':[str(pi)]})[0]
+            result=gate()
+            self.assertEqual(set(result['covered_obligation_ids'])-{ 'interface.reply'},
+                {clock,random,audit,notify,'capability.closed-set'},result)
+            self.assertEqual(result['capability_analysis']['proof_method'],'conservative-ordinary-paths/v1',result)
+            self.assertTrue(all('input_values' in p for p in result['capability_identity_proofs']),result)
+            self.assertEqual(result['source_discovery']['possible_callable_flows'][0]['path_count'],3,result)
+            actual=subprocess.run(['node','--experimental-strip-types','--input-type=module','-e',
+                "import {check} from './api.ts'; console.log(JSON.stringify([check(true),check(false)]));"],
+                cwd=self.repo,text=True,capture_output=True,timeout=20,check=True)
+            self.assertEqual(json.loads(actual.stdout),[{'result':True},{'result':False}])
+            deliveries=dict(received.get(timeout=5) for _ in range(2))
+            self.assertEqual(set(deliveries),{'/audit','/notify'})
+            self.assertTrue(deliveries['/audit'].isdigit(),deliveries)
+            self.assertIn(deliveries['/notify'],(b'yes',b'no'))
+            # A third technically possible input path is not excluded by
+            # two legal PI values. The overapprox may prevent closure but
+            # must not falsely refute a concrete obligation.
+            extra=correct.replace('if(a){','if(a===true){').replace(
+                "const body=Math.random()", "if(a!==false){fetch("+json.dumps(url+'/undeclared')+");return {result:false};}const body=Math.random()")
+            api.write_text(extra,encoding='utf-8')
+            r=gate()
+            self.assertNotIn('capability.closed-set',r['covered_obligation_ids'],r)
+            self.assertFalse(r['refuted_obligation_ids'],r)
+            self.assertTrue({clock,random,audit,notify}<=set(r['covered_obligation_ids']),r)
+            # Incomplete analysis is not a complete upper bound.
+            api.write_text(correct.replace('if(a){','if(a){Math.abs(-1);'),encoding='utf-8')
+            self.assertNotIn('capability.closed-set',gate()['covered_obligation_ids'])
+            # Removing the exact legal-input binding removes the individual
+            # witnesses, not the conservative closure proof.
+            api.write_text(correct,encoding='utf-8')
+            binding.pop('input_parameter_fields');bp.write_text(json.dumps(binding),encoding='utf-8')
+            r=gate()
+            self.assertEqual(r['covered_obligation_ids'],['capability.closed-set'],r)
+            self.assertFalse(r['capability_identity_proofs'],r)
+        finally:
+            server.shutdown();server.server_close();thread.join(timeout=5)
+            process.write_text(PROCESS,encoding='utf-8')
+            pi.write_text(PI,encoding='utf-8')
+
     def test_actual_network_argument_and_response_value_flow(self):
         process=self.root/'Process.md';bp=self.root/'binding.json'
         source=PROCESS.replace('## 作用能力','| 観測.時刻 | システム時計 | 整数 |\n| 観測.乱数 | システム乱数 | 実数 |\n| 観測.応答 | 外部応答 | 真偽 |\n\n## 作用能力')
