@@ -146,7 +146,10 @@ class ConfirmedSyncIntegration(unittest.TestCase):
     def test_same_confirmed_source_prepared_connection_real_junit(self):
         self.assert_prepared_connection('junit')
 
-    def assert_prepared_connection(self,framework):
+    def test_confirmed_process_direct_connection_real_vitest(self):
+        self.assert_prepared_connection('vitest',direct=True)
+
+    def assert_prepared_connection(self,framework,direct=False):
         # A thin driver delegates to the actual application dispatch boundary.
         # Before new TDD, that application has an existing ping operation but
         # no submit implementation. Missing submit output is a real semantic
@@ -162,7 +165,19 @@ class ConfirmedSyncIntegration(unittest.TestCase):
                 argv,driver,_,_=real
                 driver.unlink()
                 (root/'src').mkdir()
-                if framework=='vitest':
+                if direct:
+                    production=root/'src/subject.ts'
+                    baseline='export function submit(enabled:boolean){return {};}'
+                    correct='export function submit(enabled:boolean){return {accepted:enabled};}'
+                    alternative='export function submit(enabled:boolean){return {accepted:enabled===true};}'
+                    incorrect='export function submit(enabled:boolean){return {accepted:!enabled};}'
+                    adapter=None
+                    binding={'schema':compiler.D,'process':'demo.process','driver':'../../src/subject.ts',
+                             'direct_callable':{'export':'submit','parameters':['input.enabled'],
+                                                'return_fields':{'accepted':'output.accepted'}}}
+                    generated='tests/generated/current.test.ts'
+                    runner_inputs=[]
+                elif framework=='vitest':
                     production=root/'src/subject.ts'
                     baseline="""export class Subject {
   constructor(private ready: boolean) {}
@@ -237,9 +252,13 @@ public class SyncDriver {
                     runner_inputs=[runner.name]
                 self.assertNotEqual(incorrect,correct)
                 self.assertNotEqual(alternative,correct)
-                self.assertNotIn('submit',baseline)
+                if not direct:
+                    self.assertNotIn('submit',baseline)
                 production.write_text(baseline if mode=='spec-implementation' else correct,encoding='utf-8')
                 process,pi,tce=write_v2(root,False)
+                if direct:
+                    process.write_text(process.read_text(encoding='utf-8').replace('| state.ready | boolean |\\n',''),encoding='utf-8')
+                    tce.write_text(tce.read_text(encoding='utf-8').replace('state.ready = true; ',''),encoding='utf-8')
                 for source in (process,pi,tce):
                     source.write_text(source.read_text(encoding='utf-8').replace(
                         'status: draft','status: confirmed').replace(
@@ -258,7 +277,7 @@ public class SyncDriver {
                       'technologies':['Vitest' if framework=='vitest' else 'JUnit'],
                       'repositories':[{'name':'app','path':str(root),'allowed_paths':['src/**','tests/**','.cat-flow/*'],
                                        'production_paths':['src/**'],'test_paths':['tests/**'],
-                                       'test_support_paths':[binding_rel,driver_rel]}],
+                                       'test_support_paths':[binding_rel] if direct else [binding_rel,driver_rel]}],
                       'checks':[],'gates':[],
                       'compilation':{'schema':'cat-compile/v2','process':process.name,'pi':pi.name,'tce':tce.name,
                                      'model':'Model.json','vectors':'Vectors.json','binding':binding_rel,'allow_draft':False}}
@@ -278,7 +297,7 @@ public class SyncDriver {
                 name,row=cat_flow.test_renderers.select(cat_flow.ROOT,binding,technologies=work['technologies'])
                 renderer,_=cat_flow.test_renderers.load(cat_flow.ROOT,name,row)
                 ids=[renderer.suite_report_id(model,binding,v['id']) for v in vectors['cases']]
-                inputs=[driver_rel,binding_rel,production.relative_to(root).as_posix(),*runner_inputs]
+                inputs=[*([] if direct else [driver_rel]),binding_rel,production.relative_to(root).as_posix(),*runner_inputs]
                 if mode=='spec-implementation':
                     for stage in ('red','green'):
                         work['checks'].append({'id':stage,'stage':stage,'runner':'junit','cwd':'@repo:app',
@@ -297,9 +316,15 @@ public class SyncDriver {
                 result=cat_flow.handoff_work(wp,work,'test-preparation')
                 self.assertEqual(result['guard']['status'],'passed')
                 bp.write_bytes(cat_flow.json_bytes(binding))
-                driver.write_text(adapter,encoding='utf-8')
+                if not direct:
+                    driver.write_text(adapter,encoding='utf-8')
+                else:
+                    # A test-support module cannot replace the actual source.
+                    false_binding={**binding,'driver':'./driver.ts'}
+                    with self.assertRaisesRegex(cat_flow.Blocked,'production scope'):
+                        cat_flow.direct_callable_source(wp,work,false_binding,root/generated)
                 self.assertEqual(cat_flow.guard_work(wp,work,'test-preparation','finish')['status'],'passed')
-                pinned={p:sha(p.read_bytes()) for p in (bp,driver,root/'Model.json',root/'Vectors.json')}
+                pinned={p:sha(p.read_bytes()) for p in (bp,root/'Model.json',root/'Vectors.json',*(() if direct else (driver,)))}
                 if mode=='spec-implementation':
                     for phase in ('queue','tests'):
                         result=cat_flow.compile_work(wp,work,phase,False)
@@ -350,6 +375,8 @@ public class SyncDriver {
                     self.assertEqual(sync_main(['run',*args,'--check-id','suite']),2)
                     self.assertFalse((root/'Queue.json').exists())
                 self.assertEqual(pinned,{p:sha(p.read_bytes()) for p in pinned})
+                if direct:
+                    self.assertFalse(driver.exists(),'direct generation must not require a handwritten Driver')
 
     def assert_current_item_tdd(self, framework):
         # Use exactly the existing real runner and Confirmed source fixture.

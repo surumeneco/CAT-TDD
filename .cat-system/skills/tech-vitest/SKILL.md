@@ -17,6 +17,10 @@ description: "Generate, run and review Vitest unit or integration tests from app
 
 一般 `cat-result-membership/v1` の判定はCAT共通Python評価器を呼び出し、Renderer・Driverに述語評価を再実装しない。正規Workのred/green/regression/suite-runは `CAT_RESULT_MEMBERSHIP_PYTHON` と `CAT_RESULT_MEMBERSHIP_COMPILER` を現行Runtimeに設定する。単独実行では同一版のPython/Compilerを明示する必要がある。生成テストが保持するRuntime digestの不一致や搬送不能を期待Redとして扱わない。実観測値は既存の厳密CAT値表現に従い、安全整数Number/BigInt・密な配列・データrecord等を可逆に搬送する。realや曖昧なUnicode等の非可逆搬送は拒否し、製品の値域を縮小しない。 有理数は `cat-exact-values/v1` の既存タグ付き表現を明示し、入力・状態・固定出力・一般関係出力・対応済み観測を搬送する。固定値は共通評価器の `comparison` で型付き等値を検査する。既存の限定文字列/bytes関係と固定値照合を維持する。
 
+### 直接生成（既存Driverを必要としない場合）
+
+同じ `cat-test-driver/v2` Bindingの任意 `direct_callable` は、実装の実callableと仕様のPI fieldが明示的に対応する単一Trigger・stateless・通常データ境界だけに使う。`driver` は生成テストから実production moduleへの拡張子付き相対path、`direct_callable` は `{"export":"submit","parameters":["input.enabled"],"return_fields":{"accepted":"output.accepted"}}` のような実export・引数順・実record key→PI field IDの完全対応。既存の実装抽出と仕様を照合してAIが対応を決める。export名から意味を推定しない。生成器は実moduleを直接importし、実引数を渡し、実record全体を対応付けて既存Oracleに渡す。余剰key・欠落・誤値は正規assertionで拒否し、欠落module/exportは接続エラーであり期待Redとしない。手書きDriverを要求しない。実production scope外・test supportへの接続はWorkで拒否し、実行Checkには対象sourceを明示inputとして束縛する。state/観測/作用・operation frame・特殊carrierが必要な場合は既存Driver/搬送を利用する。これは新しい技術Skillや実装方式の強制ではない。
+
 ## JUnit evidence adapter
 
 Workの`checks`に、現行Vitestの対象テストを実行し`{report}`へJUnit XMLを書き出す**実際に検証したargv配列**を定義する。`cat_flow.py run --id <check-id> --execute`はテスト名を一意照合し、欠損・skip・error・対象外失敗を区別する。Redにおける失敗理由の同一性は機械だけでは確定しない。実WebAppで実行する場合はDocker/DB fixture・本番データ非破壊を正本文書とTESTING.mdで確認する。

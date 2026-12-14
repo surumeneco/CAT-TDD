@@ -87,7 +87,7 @@ def render_vitest(model, cases, binding, runtime_sha256=None, fixed_exact=None):
         "// Deterministically generated from a symbolic CAT v2 model and explicit test vectors.",
         "// Draft/evidence oracles are NOT user-confirmed specifications." if model["status"] != "confirmed" else "// Based on confirmed CAT specification; implementation still requires testing.",
         "import {describe,it,expect} from 'vitest'",
-        "import {createDriver} from " + _ts(binding["driver"]),
+        ("import * as catDirectModule from " if 'direct_callable' in binding else "import {createDriver} from ") + _ts(binding["driver"]),
         "import {isDeepStrictEqual} from 'node:util'",
         "",
         "function sameCATSet(observed: unknown, expected: unknown): boolean {",
@@ -112,6 +112,25 @@ def render_vitest(model, cases, binding, runtime_sha256=None, fixed_exact=None):
         "",
         "describe(" + _ts(suite_name(model)) + ", () => {",
     ]
+    if 'direct_callable' in binding:
+        direct=binding['direct_callable']
+        # This generated connection has no access to allowed results. Its
+        # only behavior is actual invocation and lossless PI key mapping.
+        lines[5:5]=[
+            "const catDirectInvoke = (catDirectModule as Record<string,unknown>)[" + _ts(direct['export']) + "]",
+            "if (typeof catDirectInvoke !== 'function') throw new Error('CAT direct callable connection missing')",
+            "const catDirectParameters = " + _ts(direct['parameters']),
+            "const catDirectFields = " + _ts(direct['return_fields']) + " as Record<string,string>",
+            "function createDriver() { return {",
+            "  async prepare() {}, async observeState() { return {}; },",
+            "  async trigger(_trigger:string,input:Record<string,unknown>) {",
+            "    const actual = await (catDirectInvoke as (...args:unknown[])=>unknown)(...catDirectParameters.map(id=>input[id]));",
+            "    expect(actual !== null && typeof actual === 'object' && !Array.isArray(actual)).toBe(true);",
+            "    const entries=Object.entries(actual as Record<string,unknown>);",
+            "    expect(entries.every(([key])=>Object.prototype.hasOwnProperty.call(catDirectFields,key))).toBe(true);",
+            "    return Object.fromEntries(entries.map(([key,value])=>[catDirectFields[key],value]));",
+            "  } }; }","",
+        ]
     if uses_relations:
         if any(r not in general and ('schema' in r or r.get('carrier') not in ({'type':'string'},{'type':'bytes'}))
                for r in relations):
@@ -510,7 +529,7 @@ def emit(model, vectors, binding, compiler):
     expand_cases=compiler.expand_cases
     Blocked=compiler.Blocked
     check_keys(binding,['schema','process','driver'],
-               optional=('undefined_transport','output_operation_transport','observation_transport','semantic_value_transport','bytes_transport','action_transport'),
+               optional=('undefined_transport','output_operation_transport','observation_transport','semantic_value_transport','bytes_transport','action_transport','direct_callable'),
                where='driver binding')
     require(binding['schema']=='cat-test-driver/v2' and binding['process']==model['process'],'driver binding incompatible')
     rational=[f for f in model.get('fields',[]) if typed.has_rational_domain(f['domain'])]
@@ -522,14 +541,45 @@ def emit(model, vectors, binding, compiler):
     require(exact_runner or semantic or rational or binding.get('semantic_value_transport') is None, 'semantic transport requires semantic fields')
     require(not semantic or vectors.get('semantic_value_transport')=='cat-exact-values/v1',
             'exact semantic driver requires explicitly tagged vectors; regenerate or convert vectors explicitly')
-    require(isinstance(binding['driver'],str) and binding['driver'].startswith('./') and not '..' in Path(binding['driver']).parts,
-            'driver must be an explicit local relative module')
+    if 'direct_callable' in binding:
+        module=binding['driver']
+        direct=binding['direct_callable']
+        require(isinstance(module,str) and module.startswith(('./','../'))
+                and not any(c in module for c in ('\\\\',':','?','#','*','[',']'))
+                and all(module.split('/')) and Path(module).suffix in ('.ts','.tsx','.mts','.cts','.js','.mjs','.cjs'),
+                'direct callable requires an exact relative source module path')
+        check_keys(direct,['export','parameters','return_fields'],where='direct callable')
+        require(isinstance(direct['export'],str) and direct['export']
+                and isinstance(direct['parameters'],list) and all(isinstance(x,str) for x in direct['parameters'])
+                and isinstance(direct['return_fields'],dict)
+                and all(isinstance(k,str) and k and isinstance(v,str) for k,v in direct['return_fields'].items()),
+                'invalid direct callable field mapping')
+        fields=model['fields']
+        inputs={f['id'] for f in fields if f['role']=='input'}
+        outputs={f['id'] for f in fields if f['role']=='output'}
+        require(not any(f['role'] not in ('input','output') for f in fields)
+                and len(model.get('triggers',[]))==1
+                and all(f.get('presence','required')=='required' for f in fields if f['role']=='input')
+                and not any(key in binding for key in ('undefined_transport','output_operation_transport','observation_transport',
+                                                       'semantic_value_transport','bytes_transport','action_transport')),
+                'direct callable only covers single-trigger stateless ordinary-data PI; use the existing Driver otherwise')
+        require(set(direct['parameters'])==inputs and len(direct['parameters'])==len(inputs)
+                and set(direct['return_fields'].values())==outputs and len(direct['return_fields'])==len(outputs),
+                'direct callable requires complete one-to-one PI input and output correspondence')
+    else:
+        require(isinstance(binding['driver'],str) and binding['driver'].startswith('./') and not '..' in Path(binding['driver']).parts,
+                'driver must be an explicit local relative module')
     acted=compiler._check_action_transport(model,binding)
     observed=_check_observation_transport(model,binding,'js-driver-observed/v1')
     require((observed or not any(f['role']=='observation' for f in model['fields'])) and
             (acted or not any(f['role']=='action' for f in model['fields'])),
             'test-code generation for explicit observation/action capabilities requires a technology binding extension; TestModel remains valid')
     cases=expand_cases(model,vectors)
+    if 'direct_callable' in binding:
+        require(all(set(c['input'])==set(binding['direct_callable']['parameters'])
+                    and 'output_operation' not in c and 'output_operations' not in c
+                    and 'observations' not in c for c in cases),
+                'direct callable cannot project or synthesize a framed/partial/observed execution')
     require(not rational or (binding.get('semantic_value_transport') in ('cat-exact-values/v1',runner_value.VERSION)
                 and vectors.get('semantic_value_transport')=='cat-exact-values/v1'
                 and all(f['role'] in ('input','state','output','observation','action') and

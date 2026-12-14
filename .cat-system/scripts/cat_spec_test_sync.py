@@ -135,7 +135,7 @@ def run_tests(root, argv, timeout):
 
 
 
-def run_declared_check(work_path, work, root, selected_ids, check_id):
+def run_declared_check(work_path, work, root, selected_ids, check_id, direct_outputs=()):
     """Run a Work-declared JUnit check, not an arbitrary caller-supplied command."""
     check = next((item for item in work["checks"] if item["id"] == check_id), None)
     if not check or check["stage"] != "suite-run" or check["runner"] != "junit":
@@ -148,6 +148,10 @@ def run_declared_check(work_path, work, root, selected_ids, check_id):
     declared_root = cat_flow.resolve_dir(work_path, work, check["cwd"])
     if declared_root.resolve(strict=True) != root.resolve(strict=True):
         raise Blocked("declared suite-run repository does not match pinned target")
+    if direct_outputs:
+        binding=cat_flow.read_json(cat_flow.compilation_path(work_path,work,work['compilation'],'binding',True))
+        for output in direct_outputs:
+            cat_flow.direct_callable_source(work_path,work,binding,output,check)
     if cat_flow.route(work, "suite-run")["status"] != "ready":
         raise Blocked("suite-run stage is not ready")
     executed = cat_flow.command_work(work_path, work, check_id, True)
@@ -180,6 +184,10 @@ def execute(args):
     if len(declared) != 1:
         raise Blocked("target repository must be uniquely declared by Work")
     desired, rendered, inputs, report_ids = render_suite(work_path, work, args.prefix)
+    binding=cat_flow.read_json(cat_flow.compilation_path(work_path,work,work['compilation'],'binding',True))
+    direct_outputs=[root/item["path"] for item in desired] if 'direct_callable' in binding else []
+    for output in direct_outputs:
+        cat_flow.direct_callable_source(work_path,work,binding,output)
     owned_paths = [item["path"] for item in desired]
     owned_paths += [args.manifest]
     if args.phase in ("run", "report"):
@@ -210,7 +218,7 @@ def execute(args):
     if args.phase == "run":
         if not args.check_id:
             raise Blocked("run requires --check-id for a declared Work JUnit check")
-        execution = run_declared_check(work_path, work, root, list(report_ids.values()), args.check_id)
+        execution = run_declared_check(work_path, work, root, list(report_ids.values()), args.check_id, direct_outputs)
         # Revalidate the already rendered suite against current disk/manifest;
         # do not rerender all vectors merely to check freshness.
         repo_sha(root, args.repo_revision)
@@ -239,6 +247,8 @@ def execute(args):
     if (not check or len(check.get('test_ids', [])) != len(report_ids)
             or set(check.get('test_ids', [])) != set(report_ids.values())):
         raise Blocked("unknown or wrong-target suite-run check in stored report")
+    for output in direct_outputs:
+        cat_flow.direct_callable_source(work_path,work,binding,output,check)
     expected = work_path.parent / ".cat-flow" / "evidence" / (check_id + ".json")
     if not expected.is_file() or digest(expected.read_bytes()) != record["test_execution"].get("work_evidence_sha256"):
         raise Blocked("declared JUnit evidence was replaced or removed")
