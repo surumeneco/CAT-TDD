@@ -579,13 +579,19 @@ class TypedDataCapabilityTest(unittest.TestCase):
             "export function check(url:string){fetch(url);return true;}",
             "export function check(){fetch('not-an-absolute-url');return true;}",
             "function fetch(url:string){return url;} export function check(){return fetch('https://example.org/api');}",
-            "export const check=async()=>Date.now();",
             "let stamp=()=>Date.now();export const check=()=>stamp();",
             "const stamp=()=>Date.now();export const check=()=>{stamp();return true;};",
         ]:
             with self.subTest(code=code):
                 r=self.observe(code)
                 self.assertFalse(any(v['kind'] in ('action','observation') for v in r['violations']),r)
+        # A resolved async root's actual returned value depends on the clock.
+        # The unresolved rejection path prevents a positive closure proof,
+        # but does not erase this concrete counterexample.
+        r=self.observe("export const check=async()=>Date.now();")
+        self.assertEqual(r['status'],'blocked',r)
+        self.assertIn('capability.closed-set',r['refuted_obligation_ids'],r)
+        self.assertTrue(any(v['kind']=='observation' for v in r['violations']),r)
         # No implicit mapping: an unbound exported helper does not establish an actual Process operation.
         r=self.observe("export function check(){fetch('https://example.org/api');return true;}",mapping={})
         self.assertFalse(r['violations'],r)
