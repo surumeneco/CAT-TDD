@@ -22,7 +22,7 @@ PACKAGE = Path(__file__).resolve().parents[3]
 if PACKAGE.name in ('.github', '.agents', '.claude'):
     PACKAGE = PACKAGE.parent / '.cat-system'
 sys.path.insert(0, str(PACKAGE / 'scripts'))
-from cat_compile_v2 import Blocked, read_artifact, inspect_expr, eval_expr, used_refs, _bind_member_refs
+from cat_compile_v2 import Blocked, read_artifact, inspect_expr, eval_expr, used_refs, _bind_member_refs, _presence_cases
 from catlib import semantic_types, runner_value
 
 
@@ -446,18 +446,18 @@ def finite_callable_inputs(binding, process, pi_docs, interface_symbols):
         for field in field_ids:
             declaration=fields[field]
             presence=overrides.get(field,declaration['presence'])
-            if presence not in ('required','optional','absent') or (presence!='required' and field in entry['fields']):
+            # Reuse the canonical operation-aware finite Presence space.
+            # Only record leaves may be omitted; explicit undefined retains
+            # its key or positional argument.
+            if presence in ('optional','absent') and field in entry['fields']:
                 break
-            if presence=='absent':
-                values=[semantic_types.MISSING]
-            else:
-                try:
-                    values=semantic_types.finite_values(declaration['domain'],128)
-                except semantic_types.DomainError:
-                    break
-                if not values or not all(ordinary_exact_value(v) for v in values):
-                    break
-                if presence=='optional':values=[semantic_types.MISSING,*values]
+            try:
+                values=_presence_cases(declaration['domain'],presence,128)
+            except semantic_types.DomainError:
+                break
+            if not values or not all(v is semantic_types.MISSING or v is semantic_types.UNDEFINED
+                                     or ordinary_exact_value(v) for v in values):
+                break
             capacity*=len(values)
             if capacity>128:
                 break
@@ -484,8 +484,24 @@ def finite_callable_inputs(binding, process, pi_docs, interface_symbols):
                     continue
             # An empty legal set does not prove a callable boundary.
             if tuples:
-                result[symbol]=[runner_value.pack_arguments(entry['fields'],
-                    {k:v for k,v in zip(field_ids,values) if v is not semantic_types.MISSING}) for values in tuples]
+                # Interpret the existing CAT wire marker only at the Source
+                # argument leaves with undefined Presence, never by spelling
+                # alone inside an ordinary record value.
+                undefined_paths=[]
+                def collect_paths(node,path):
+                    if isinstance(node,str):
+                        if overrides.get(node,fields[node]['presence'])=='undefined':
+                            undefined_paths.append(path)
+                    else:
+                        for key,child in node.items():
+                            collect_paths(child,[*path,key])
+                for index,node in enumerate(entry['fields']):
+                    collect_paths(node,[index])
+                result[symbol]={'undefined_paths':undefined_paths,
+                    'cases':[runner_value.pack_arguments(entry['fields'],
+                    {k:({'$cat_presence':'undefined'} if v is semantic_types.UNDEFINED else v)
+                     for k,v in zip(field_ids,values) if v is not semantic_types.MISSING})
+                    for values in tuples]}
     return result
 
 
@@ -712,14 +728,16 @@ def inspect(repo, binding_path, process_path, pi_path, pi_extras=()):
             finite={}
             for f in discovery.get('finite_callable_flows',[]):
                 symbol=f.get('symbol')
-                candidates=flow_inputs.get(symbol,[])
+                candidate=flow_inputs.get(symbol,{})
+                candidates=candidate.get('cases',[])
                 if (root_key(f) in root_ids and sum(e['symbol']==symbol for e in roots)==1
+                        and f.get('input_undefined_paths',[])==candidate.get('undefined_paths',[])
                         and sum(semantic_types.same(f.get('input_values'),v) for v in candidates)==1):
                     finite.setdefault(symbol,[]).append(f)
             complete_finite={symbol for symbol,rows in finite.items()
-                             if len(rows)==len(flow_inputs[symbol]) and all(
+                             if len(rows)==len(flow_inputs[symbol]['cases']) and all(
                                  sum(semantic_types.same(row['input_values'],v) for row in rows)==1
-                                 for v in flow_inputs[symbol])}
+                                 for v in flow_inputs[symbol]['cases'])}
             finite_rows=[row for symbol,rows in finite.items() for row in rows
                          if sum(semantic_types.same(row['input_values'],v['input_values']) for v in rows)==1]
             # Finite PI tuples do not prove that an actual JS caller rejects
@@ -753,7 +771,7 @@ def inspect(repo, binding_path, process_path, pi_path, pi_extras=()):
                     for used in flow[entries]:
                         proof={'module':flow['module'],'symbol':flow['symbol'],'function_id':flow['function_id'],
                                'method':flow['method'],**used,
-                               **({'input_values':flow['input_values']} if 'input_values' in flow else {})}
+                               **{k:flow[k] for k in ('input_values','input_undefined_paths') if k in flow}}
                         if not declared:
                             violations.append({'kind':kind,'item':used['capability'],
                                 'semantic_ref':interface_symbols[flow['symbol']], 'reason':reason,
@@ -836,7 +854,7 @@ def inspect(repo, binding_path, process_path, pi_path, pi_extras=()):
                     proof = {'method': record['method'], 'module': record['module'],
                              'symbol': symbol, 'function_id': record['function_id'], 'site': record['site'],
                              'pi': pi_id, 'operation': op, 'key': key, 'mismatch': mismatch,
-                             **{k:record[k] for k in ('input_values','control_branch','carrier','carrier_site') if k in record}}
+                             **{k:record[k] for k in ('input_values','input_undefined_paths','control_branch','carrier','carrier_site') if k in record}}
                     if field is not None:
                         proof['field'] = field
                     if predicate is not None:
@@ -903,7 +921,7 @@ def inspect(repo, binding_path, process_path, pi_path, pi_extras=()):
                                           'symbol':symbol,'function_id':record['function_id'],
                                           'site':record['site'],'pi':pi_id,'operation':op,
                                           'fields':record['fields'],
-                                          **{k:record[k] for k in ('input_values','control_branch','carrier','carrier_site') if k in record}})
+                                          **{k:record[k] for k in ('input_values','input_undefined_paths','control_branch','carrier','carrier_site') if k in record}})
             for op,counts in record_coverage.items():
                 symbols={s for s,target in interface_symbols.items() if target==op}
                 if (set(counts)==symbols and all(
