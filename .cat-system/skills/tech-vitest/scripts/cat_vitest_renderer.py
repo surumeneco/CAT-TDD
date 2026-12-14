@@ -71,16 +71,6 @@ function exactInstant(a: unknown,b: unknown): boolean {
 }"""
 
 
-def effective_input_presence(model, vector, compiler):
-    """Reuse the compiler's actual trigger/operation binding and Presence."""
-    bindings=compiler._input_operation_bindings(model.get('pi_operations',[]),vector['trigger'])
-    operation=compiler._vector_operation(model,vector)
-    if operation is not None:
-        bindings[operation['source_pi']]=operation
-    return {f['id']:compiler._trigger_input_presence(f,bindings,model.get('operation_presence',[]))
-            for f in model['fields'] if f['role']=='input'}
-
-
 def render_vitest(model, cases, binding, runtime_sha256=None, fixed_exact=None, undefined_by_case=None):
     undefined_by_case=undefined_by_case or {}
     uses_observations=any('observations' in case for case in cases)
@@ -663,7 +653,7 @@ def emit(model, vectors, binding, compiler):
     cases=expand_cases(model,vectors)
     # expand_cases validates the actual active input set and every value.
     # Do not reimpose default field Presence on an operation-specific vector.
-    presence_by_case={v['id']:effective_input_presence(model,v,compiler) for v in vectors['cases']}
+    presence_by_case={v['id']:compiler._vector_input_context(model,v)[2] for v in vectors['cases']}
     undefined_by_case={c['id']:sorted(k for k in c['input'] if presence_by_case[c['id']][k]=='undefined')
                        for c in cases} if not exact_runner else {}
     if 'direct_callable' in binding:
@@ -815,7 +805,7 @@ def connection_candidate(wpath, work, prefix='tests/generated/'):
     # Use the canonical operation-aware Source Presence, not the spelling
     # of a value or a fabricated marker, to select existing JS transport.
     if any(presence=='undefined' and field in v['input']
-           for v in vectors['cases'] for field,presence in effective_input_presence(model,v,flow.compiler).items()):
+           for v in vectors['cases'] for field,presence in flow.compiler._vector_input_context(model,v)[2].items()):
         binding['undefined_transport']='js-undefined/v1'
     require(flow.direct_callable_source(wpath,work,binding,output)==source and source.is_file(),
             'candidate does not resolve to actual scoped production source')
