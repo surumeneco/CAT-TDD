@@ -9,6 +9,7 @@ on:
       - '.cat-system/scripts/cat_flow.py'
       - 'tests/test_service_technology_independent.py'
       - 'tests/test_test_technology.py'
+      - 'tests/test_implementation_named_checks.py'
   workflow_dispatch:
 
 permissions:
@@ -74,4 +75,6 @@ jobs:
       - name: Verify independent real browser evidence and freshness
         env:
           CAT_TEST_PLAYWRIGHT_MODULES: ${{ github.workspace }}/.cat-browser-smoke/node_modules
-        run: python -m unittest discover -s tests -p test_test_technology.py -k test_real_independent_browser_check_and_freshness -v
+        run: |
+          python -m unittest discover -s tests -p test_test_technology.py -k test_real_independent_browser_check_and_freshness -v
+          python -m unittest discover -s tests -p test_implementation_named_checks.py -k test_real_browser_domain_check_on_scoped_product -v
