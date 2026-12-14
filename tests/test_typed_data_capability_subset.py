@@ -158,6 +158,39 @@ class TypedDataCapabilityTest(unittest.TestCase):
                         self.assertEqual(r['interface_record_proofs'][0]['operation'],'reply')
         finally: pi.write_text(PI,encoding='utf-8')
 
+    def test_constrained_source_input_partition_uses_canonical_pi_predicates(self):
+        pi=self.root/'PI.md';bp=self.root/'binding.json'
+        source=(PI.replace('| 出力.結果 |','| 入力.条件 | 受信 | 真偽 | 必須 |\n| 出力.結果 |')
+                .replace('| check | 受付 | 判定 |','| check | 受付 | 判定 |\n| reply | 提供 | — |'))
+        binding={'schema':'cat-typescript-conformance-binding/v1','repository':'app',
+                 'source_globs':['api.ts'],'public_entrypoints':['api.ts'],
+                 'interface_symbols':{'check':'reply'},'capabilities':{},
+                 'capability_analysis':'typed-data-functions/v1',
+                 'return_record_fields':{'check':{'result':'出力.結果'}},
+                 'input_parameter_fields':{'check':{'operation':'check','fields':['入力.値','入力.条件']}}}
+        (self.repo/'package-lock.json').write_text(json.dumps({'packages':{'node_modules/typescript':{'version':self.version}}}))
+        try:
+            bp.write_text(json.dumps(binding),encoding='utf-8')
+            for constraint,code,covered,refuted in [
+                ('入力.値 == 入力.条件','export function check(a:boolean,b:boolean){return a===b?{result:a}:{result:false,extra:1};}',True,False),
+                ('入力.値 == 入力.条件','export function check(a:boolean,b:boolean){return a===b?{result:a,extra:1}:{result:false};}',False,True),
+                ('入力.値 != 入力.値','export function check(a:boolean,b:boolean){return {result:a};}',False,False),
+                ('入力.値 == 出力.結果','export function check(a:boolean,b:boolean){return {result:a};}',False,False),
+                ('','export function check(a:boolean,b:boolean){return a===b?{result:a}:{result:false,extra:1};}',False,True),
+            ]:
+                with self.subTest(constraint=constraint,code=code):
+                    pi.write_text(source+(' | '+constraint+' |\n' if constraint else ''),encoding='utf-8')
+                    (self.repo/'api.ts').write_text(code,encoding='utf-8')
+                    result=inspector.inspect(self.repo,bp,self.root/'Process.md',pi)
+                    self.assertEqual('interface.reply' in result['covered_obligation_ids'],covered,result)
+                    self.assertEqual('interface.reply' in result['refuted_obligation_ids'],refuted,result)
+                    if covered:
+                        rows=result['source_discovery']['finite_callable_flows']
+                        self.assertEqual(sorted(row['input_values'] for row in rows),[[False,False],[True,True]],result)
+                    self.assertNotIn('interface-set.closed',result['covered_obligation_ids'],result)
+        finally:
+            pi.write_text(PI,encoding='utf-8')
+
     def test_finite_source_input_partition_composes_existing_value_flow(self):
         pi=self.root/'PI.md'; bp=self.root/'binding.json'
         source=PI.replace('| check | 受付 | 判定 |', '| check | 受付 | 判定 |\n| reply | 提供 | — |')
