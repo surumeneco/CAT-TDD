@@ -43,7 +43,7 @@ def source_paths(work_path, work):
     return paths, tces, domain
 
 
-def render_suite(work_path, work, prefix):
+def render_suite(work_path, work, prefix, report_ids=None):
     paths, tces, domain = source_paths(work_path, work)
     model = compiler.load(paths["process"], paths.get("pis") or [paths["pi"]],
                           tces, domain, False,
@@ -74,13 +74,18 @@ def render_suite(work_path, work, prefix):
     if not vectors["cases"]:
         raise Blocked("no selected test vectors")
     rendered, desired = {}, []
+    binding, renderer, _ = compiler.resolve_test_renderer(paths["binding"], framework="vitest", technologies=work.get("technologies"))
 
     for vector in vectors["cases"]:
         identity = vector["id"]
+        if report_ids is not None:
+            report_ids[identity] = renderer.suite_report_id(model, binding, identity)
         safe = re.sub(r"[^a-z0-9]+", "_", identity.lower()).strip("_")[:40] or "vector"
         name = prefix + "cat_" + safe + "_" + hashlib.sha256(identity.encode()).hexdigest()[:12] + ".test.ts"
         subset = {"schema": vectors["schema"], "process": vectors["process"],
                   "cases": [vector]}
+        if "semantic_value_transport" in vectors:
+            subset["semantic_value_transport"] = vectors["semantic_value_transport"]
         case = compiler.expand_cases(model, subset)[0]
         data = compiler.emit_vitest(model, subset, paths["binding"]).encode("utf-8")
         if name in rendered:
@@ -130,13 +135,15 @@ def run_tests(root, argv, timeout):
 
 
 
-def run_declared_check(work_path, work, root, selected_ids, check_id):
+def run_declared_check(work_path, work, root, selected_ids, check_id, report_ids=None):
     """Run a Work-declared JUnit check, not an arbitrary caller-supplied command."""
     check = next((item for item in work["checks"] if item["id"] == check_id), None)
     if not check or check["stage"] != "suite-run" or check["runner"] != "junit":
         raise Blocked("suite-run requires a declared JUnit check in Work")
     ids = check.get("test_ids", [])
-    if len(ids) != len(set(ids)) or set(ids) != set(selected_ids):
+    expected = set(selected_ids)
+    canonical = set(report_ids.values()) if report_ids is not None else expected
+    if len(ids) != len(set(ids)) or set(ids) not in (expected, canonical):
         raise Blocked("declared JUnit test IDs differ from the generated suite")
     if not check["cwd"].startswith("@repo:"):
         raise Blocked("suite runner must execute in a declared target repository")
@@ -168,7 +175,8 @@ def execute(args):
     ]
     if len(declared) != 1:
         raise Blocked("target repository must be uniquely declared by Work")
-    desired, rendered, inputs = render_suite(work_path, work, args.prefix)
+    report_ids = {}
+    desired, rendered, inputs = render_suite(work_path, work, args.prefix, report_ids)
     owned_paths = [item["path"] for item in desired]
     owned_paths += [args.manifest]
     if args.phase in ("run", "report"):
@@ -202,7 +210,7 @@ def execute(args):
         outcome = {**verified, "repo_revision": args.repo_revision,
                    "test_execution": run_declared_check(
                        work_path, work, root,
-                       [item["test_id"] for item in desired], args.check_id)}
+                       [item["test_id"] for item in desired], args.check_id, report_ids)}
         atomic_write(evidence_path, encoded(outcome))
         return outcome
     record = json.loads(evidence_path.read_text(encoding="utf-8"))

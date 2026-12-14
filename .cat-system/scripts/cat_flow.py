@@ -1114,28 +1114,8 @@ def handoff_work(wpath,w,stage,conditional=None):
             'stale_inputs':stale,'next_permitted_action':r['executor'],
             'route_status':r['status'],'conditional_key':conditional,'guard':guard}
 def junit_report(path, expected_ids):
-    root = ET.parse(path).getroot()
-    cases = root.findall('.//testcase')
-    require(cases, 'JUnit report contains no testcase')
-    by_name = {}
-    for x in cases:
-        key = x.get('name', '')
-        # no ambiguous test name matching; required IDs must match uniquely
-        by_name.setdefault(key, []).append(x)
-    require(len(set(expected_ids)) == len(expected_ids), 'duplicate target IDs in Work')
-    require(all(len(by_name.get(t, [])) == 1 for t in expected_ids),
-            'each required JUnit test name must occur exactly once')
-    def outcome(x):
-        if x.find('error') is not None:
-            return 'error'
-        if x.find('failure') is not None:
-            return 'failed'
-        if x.find('skipped') is not None:
-            return 'skipped'
-        return 'passed'
-    all_outcomes = {x.get('name', ''): outcome(x) for x in cases}
-    target = {t: outcome(by_name[t][0]) for t in expected_ids}
-    return all_outcomes, target
+    from catlib import junit_evidence
+    return junit_evidence.report(path, expected_ids)
 
 
 def _git_context_fingerprint(cwd):
@@ -1233,6 +1213,11 @@ def command_work(wpath, w, key, execute=False):
     env=os.environ.copy()
     if runner_identity and 'playwright' in runner_identity:
         env['DEBUG']='pw:browser'
+    if check['stage'] in ('red','green','regression','suite-run'):
+        # Same installed evaluator for every adopted renderer; never select a
+        # product-supplied oracle or depend on the test repository's cwd.
+        env['CAT_RESULT_MEMBERSHIP_PYTHON']=sys.executable
+        env['CAT_RESULT_MEMBERSHIP_COMPILER']=str(ROOT/'scripts'/'cat_compile_v2.py')
     runner_observation=None
     started = dt.datetime.now(dt.timezone.utc).isoformat()
     outcome = 'inconclusive'
