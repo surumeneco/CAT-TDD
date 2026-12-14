@@ -415,6 +415,7 @@ try {
                 if(boolean(right)&&left?.kind==='observation')left=condition(left,n.left);
                 if(boolean(left)&&right?.kind==='observation')right=condition(right,n.right);
                 if(possibleChoices!==null&&left&&right&&
+                   ['unknown','literal'].includes(left.kind)&&['unknown','literal'].includes(right.kind)&&
                    (left.kind==='unknown'||right.kind==='unknown'))return possibleDecision();
                 if(left?.kind!=='literal'||right?.kind!=='literal')return null;
                 return literal(op===ts.SyntaxKind.EqualsEqualsEqualsToken?left.value===right.value:left.value!==right.value);
