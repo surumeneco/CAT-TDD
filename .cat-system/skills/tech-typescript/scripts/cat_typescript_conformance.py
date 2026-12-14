@@ -374,6 +374,28 @@ def ordinary_exact_value(value):
     return value is None or type(value) is bool or type(value) is int and abs(value)<=9007199254740991
 
 
+def pi_constraint_partition(pi):
+    """Respect the existing PI ownership and input/result cut separation."""
+    fields={f['id']:f for f in pi.get('fields',[])}
+    receive={k for k,f in fields.items() if f['direction']=='receive'}
+    send={k for k,f in fields.items() if f['direction']=='send'}
+    inputs,results=[],[]
+    unresolved=False
+    for expr in deepcopy(pi.get('constraints',[])):
+        try:
+            _bind_member_refs(expr,fields)
+            refs=used_refs(expr,{})
+            if refs<=receive:
+                inputs.append(expr)
+            elif refs<=send:
+                results.append(expr)
+            else:
+                unresolved=True
+        except (ValueError,KeyError,TypeError,ArithmeticError):
+            unresolved=True
+    return inputs,results,unresolved
+
+
 def finite_callable_inputs(binding, process, pi_docs, interface_symbols):
     """Exact legal tuples for explicitly mapped, raw required input boundaries.
 
@@ -410,7 +432,9 @@ def finite_callable_inputs(binding, process, pi_docs, interface_symbols):
         if (process.get('state_fields') or len(triggers)!=1 or len(accepts)!=1
                 or accepts[0]['trigger']!=triggers[0]['id']):
             continue
-        constraints=deepcopy(pi.get('constraints',[]))
+        constraints,_,unresolved=pi_constraint_partition(pi)
+        if unresolved:
+            continue
         if constraints and (len(pi_docs)!=1 or set(process.get('interfaces',[]))!={pif['id']}):
             continue
         dimensions=[]
@@ -529,6 +553,7 @@ def inspect(repo, binding_path, process_path, pi_path, pi_extras=()):
     return_fields = binding.get('return_record_fields', {})
     require(isinstance(return_fields, dict), 'return_record_fields must map symbols to complete provided PI field mappings')
     mapped_records = {}
+    record_constraints = {}
     if return_fields:
         require(binding.get('capability_analysis') == TYPED_DATA_CONTRACT,
                 'return_record_fields requires the typed-data profile')
@@ -547,6 +572,7 @@ def inspect(repo, binding_path, process_path, pi_path, pi_extras=()):
             overrides = {e['field']: e['presence'] for e in pi.get('operation_presence', [])
                          if e['operation'] == op}
             mapped_records[symbol] = (pif['id'], op, mapping, fields, overrides)
+            record_constraints[symbol]=pi_constraint_partition(pi)
 
     flow_inputs=finite_callable_inputs(binding,process,pi_docs,interface_symbols)
     observed_exports = set()
@@ -761,18 +787,26 @@ def inspect(repo, binding_path, process_path, pi_path, pi_extras=()):
                         matching[0]['module'] != record['module']):
                     continue
                 pi_id, op, mapping, fields, overrides = mapped_records[symbol]
+                input_predicates,result_predicates,unresolved=record_constraints[symbol]
+                # A constrained input requires evidence of a legal execution.
+                # Do not use the unrestricted fallback for an empty or unproved partition.
+                if input_predicates and 'input_values' not in record:
+                    incomplete_records.add(symbol)
+                    continue
                 returned = {f['key']: f for f in record['fields']}
                 # Presence and value containment share the same exact facts
                 # for positive and negative decisions. Unknown values are not
                 # accepted from TypeScript annotations or samples.
                 complete = set(returned) <= set(mapping)
-                def refute(key, mismatch, field=None):
+                def refute(key, mismatch, field=None, predicate=None):
                     proof = {'method': record['method'], 'module': record['module'],
                              'symbol': symbol, 'function_id': record['function_id'], 'site': record['site'],
                              'pi': pi_id, 'operation': op, 'key': key, 'mismatch': mismatch,
                              **{k:record[k] for k in ('input_values','control_branch') if k in record}}
                     if field is not None:
                         proof['field'] = field
+                    if predicate is not None:
+                        proof['predicate'] = predicate
                     violations.append({'kind': 'interface', 'item': key, 'semantic_ref': op,
                                        'reason': 'direct unprojected return record contradicts provided PI: ' + mismatch,
                                        'proof': proof})
@@ -803,6 +837,28 @@ def inspect(repo, binding_path, process_path, pi_path, pi_extras=()):
                             refute(key, state if presence != 'undefined' else 'forbidden-value', field)
                     else:
                         complete=False
+                # Individual fields are not the whole PI state space. Check
+                # all result-only predicates against the same exact raw record.
+                # Mixed/unresolved cuts cannot be silently interpreted as a
+                # synchronous request/response relation.
+                if complete and result_predicates:
+                    scoped={k:{**f,'presence':overrides.get(k,f['presence'])}
+                            for k,f in fields.items()}
+                    env={field:returned[key]['value'] if key in returned else semantic_types.MISSING
+                         for key,field in mapping.items()}
+                    for index,expr in enumerate(result_predicates,1):
+                        try:
+                            require(inspect_expr(expr,scoped,{})=='boolean','PI result predicate must be boolean')
+                            verdict=eval_expr(expr,env,{})
+                            require(type(verdict) is bool,'PI result predicate must evaluate to boolean')
+                        except (ValueError,KeyError,TypeError,ArithmeticError):
+                            complete=False
+                            continue
+                        if not verdict:
+                            complete=False
+                            refute('result-constraint:'+str(index),'pi-result-constraint',predicate=expr)
+                if unresolved:
+                    complete=False
                 # Positive coverage requires complete declared callable scope;
                 # a second candidate with no proved boundary cannot stand in
                 # for the mapped operation. Negative evidence remains local.
