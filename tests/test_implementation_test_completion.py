@@ -124,6 +124,39 @@ class ImplementationTestCompletion(unittest.TestCase):
             self.assertEqual(result['status'],'blocked',result)
             self.assertIn('canonical Queue vector',result['reason'])
 
+    def test_invalid_green_retains_independent_refutation(self):
+        # This isolated aggregation fixture exercises actual Queue receipt
+        # verification and the real obligation aggregator. It does not
+        # assert an external runner or product conformance pass.
+        for field,value in (('work_id','another.work'),('stage','regression'),
+                            ('observed_targets',{'unrelated':'passed'})):
+            with self.subTest(field=field), tempfile.TemporaryDirectory() as td:
+                wp,w,m,v=self.prepare(Path(td));self.queue(wp,m,v,len(v['cases']))
+                skeleton=wp.parent/'Obligations.json'
+                document=json.loads(skeleton.read_bytes())
+                interface=next(i for i in document['items'] if i['category']=='interface')
+                interface.update(method='technology-inspector:public-interface')
+                skeleton.write_bytes(json_bytes(document))
+                ep=wp.parent/'.cat-flow'/'evidence'/'green-0.json'
+                receipt=json.loads(ep.read_bytes());receipt[field]=value
+                ep.write_bytes(json_bytes(receipt))
+                refutation={'technology':'TypeScript','status':'blocked',
+                            'refuted_obligation_ids':['interface']}
+                with patch.object(cat_flow,'technology_conformance',
+                                  return_value={'status':'blocked','reason':'fixture contradiction',
+                                                'results':[refutation]}):
+                    result=self.gate(wp,w)
+                self.assertEqual(result['status'],'blocked',result)
+                self.assertEqual(result['reason'],'one or more implementation obligations failed',result)
+                self.assertEqual(result['tce_test_evidence']['status'],'blocked',result)
+                self.assertIn('Queue Green evidence invalid',result['tce_test_evidence']['reason'])
+                self.assertEqual(result['tce_test_evidence']['verified'],0)
+                evaluated=json.loads(Path(result['evaluated_obligations']).read_bytes())
+                by={i['id']:i for i in evaluated['items']}
+                self.assertEqual(by['interface']['status'],'failed',evaluated)
+                self.assertEqual(evaluated['tce_test_evidence'],result['tce_test_evidence'])
+                self.assertEqual(by['domain']['status'],'passed',evaluated)
+
     def test_canonical_markdown_model_supports_target_and_final_gate(self):
         with tempfile.TemporaryDirectory() as td:
             wp,w,m,v=self.prepare(Path(td),'.md')
