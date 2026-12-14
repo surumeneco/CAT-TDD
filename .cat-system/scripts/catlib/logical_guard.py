@@ -597,7 +597,15 @@ def _definition_partition(clauses, constraint_count, definitions, *, fields=None
             # A substituted argument is scoped where it was evaluated, not
             # captured by a binder introduced inside the called definition.
             return intern(('binder',op,depth,tuple(outer),inner))
-        return intern(('op',op,tuple(key(a,parameters,locals_,depth,active) for a in args)))
+        operands=tuple(key(a,parameters,locals_,depth,active) for a in args)
+        # A total stable sort is an ordered permutation of the same input.
+        # The graph preserves lexical identity even across typed definitions;
+        # the callers prove argument Domains and totality before this theorem.
+        if op=='ordered-permutation' and len(operands)==4:
+            candidate,source,carrier,keys=operands
+            if graph[candidate]==('op','stable-sort-by',(source,keys)):
+                return intern(('literal','true'))
+        return intern(('op',op,operands))
     roots=[key(c,{}, {},0,frozenset()) for c in clauses]
     atoms={}
     def formula(i):

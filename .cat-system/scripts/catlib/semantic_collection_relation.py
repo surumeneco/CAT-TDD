@@ -1,9 +1,9 @@
 """Exact collection result relations, not implementation algorithms.
 
-A limited profile for a required, same-cut sequence/set of resolved records.
-Selection is equality of a declared required scalar member; ordering is a
-stable permutation by a declared required integer key. The length is unbounded
-in the symbolic proof. No external observation or business predicate is guessed.
+Pure selection and ordering of resolved record collections. The legacy
+intrinsic profile remains bounded; typed expressions additionally support
+explicit lexicographic order and the set of all ordered permutations.
+No external observation, collation, tie-break or business predicate is guessed.
 """
 from __future__ import annotations
 import json
@@ -12,6 +12,7 @@ from catlib import semantic_types as typed, semantic_structural_copy as copy_rel
 TOKEN='@cat:collection-relation/v1'
 PREFIX='collection-relation '
 OPERATORS=('filter-by','stable-sort-by')
+PURE_OPERATORS=OPERATORS+('ordered-permutation',)
 
 
 def _unwrap(domain):
@@ -20,11 +21,119 @@ def _unwrap(domain):
     return domain
 
 
+def _key_spec(keys):
+    """An explicit ordered list of (member, direction, null policy) triples."""
+    if (type(keys) is not list or not keys or len(keys)%3
+            or any(type(x) is not str or not x for x in keys)):
+        raise ValueError('ordering requires explicit key triples')
+    spec=list(zip(keys[::3],keys[1::3],keys[2::3]))
+    if (len({k for k,_,_ in spec})!=len(spec) or any(
+            direction not in ('asc','desc') or nulls not in ('required','first','last')
+            for _,direction,nulls in spec)):
+        raise ValueError('invalid ordering key, direction or null policy')
+    return spec
+
+
+def _sequence_domain(node,fields):
+    from catlib import typed_domain_rule
+    if set(node)=={'ref'}:
+        f=fields.get(node['ref'],{})
+        if f.get('role') not in ('input','state','observation') or f.get('presence','required')!='required':return None
+        d=f['domain']
+    elif node.get('op')=='stable-sort-by':
+        d=operator_domain(node,fields)
+    else:return None
+    if d is None or not typed_domain_rule.supported(d):return None
+    typed.validate(d)
+    return d if _unwrap(d).get('type')=='sequence' else None
+
+
+def _ordered_domain(domain,keys):
+    if domain is None:return False
+    record=_unwrap(_unwrap(domain)['element'])
+    if record.get('type')!='record' or not record.get('resolved'):return False
+    members={m['id']:m for m in record['fields'] if m['presence']=='required'}
+    for key,_,nulls in _key_spec(keys):
+        if key not in members:return False
+        d=_unwrap(members[key]['domain'])
+        if d['type']=='nullable':
+            if nulls=='required':return False
+            d=_unwrap(d['of'])
+        elif nulls!='required':return False
+        if d['type'] not in ('integer','instant'):return False
+    return True
+
+
+def _equality_total(domain):
+    """Only admit row Domains with unambiguous total typed equality.
+
+    A union with pairwise distinct physical carrier families is disjoint;
+    overlapping alternatives are not assigned an invented equality rule.
+    """
+    d=_unwrap(domain);kind=d['type']
+    if kind in ('integer','boolean','string','instant','json','rational','null','bytes','enum'):return True
+    if kind=='nullable':return _equality_total(d['of'])
+    if kind in ('sequence','set'):return _equality_total(d['element'])
+    if kind=='record':return d.get('resolved') is True and all(_equality_total(f['domain']) for f in d['fields'])
+    if kind=='union':
+        def families(arm):
+            arm=_unwrap(arm);t=arm['type']
+            if t=='nullable':return families(arm['of'])|{'NoneType'}
+            if t=='union':return set().union(*(families(a) for a in arm['variants']))
+            if t=='enum':return {type(v).__name__ for v in arm['values']}
+            if t=='json':return {'NoneType','bool','int','float','str','list','dict','Decimal'}
+            if t=='bytes':return {'bytes','bytearray','list'}
+            return {{'integer':'int','boolean':'bool','string':'str','null':'NoneType',
+                     'sequence':'list','set':'list','record':'dict','instant':'InstantValue',
+                     'rational':'Fraction'}.get(t,t)}
+        seen=set()
+        for a in d['variants']:
+            f=families(a)
+            if seen&f or not _equality_total(a):return False
+            seen.update(f)
+        return True
+    return False
+
+
+def _ordered_permutation_domain(expr,fields):
+    args=expr['args']
+    if len(args)!=4 or set(args[2])!={'literal'} or set(args[3])!={'literal'}:return None
+    if type(args[2]['literal']) is not str:return None
+    declared=typed.parse(args[2]['literal']);typed.validate(declared)
+    if declared.get('type')!='sequence' or not _equality_total(declared):return None
+    left,right=(_sequence_domain(a,fields) for a in args[:2])
+    if (left is None or right is None or not _ordered_domain(declared,args[3]['literal'])
+            or semantic_subtyping.subset(left,declared) is not True
+            or semantic_subtyping.subset(right,declared) is not True):return None
+    return {'type':'boolean'}
+
+
+def _compare_rows(a,b,spec):
+    from catlib.semantic_json_instant import InstantValue
+    for key,direction,nulls in spec:
+        x,y=a[key],b[key]
+        if x is None or y is None:
+            if nulls=='required':raise ValueError('null at a required ordering key')
+            if x is y:continue
+            return (-1 if x is None else 1)*(1 if nulls=='first' else -1)
+        if type(x) is not type(y) or type(x) not in (int,InstantValue):
+            raise ValueError('ordering requires exact integer or instant values')
+        if x==y:continue
+        return (-1 if x<y else 1)*(1 if direction=='asc' else -1)
+    return 0
+
+
 def operator_domain(expr,fields):
     """Return the exact result Domain for this total pure expression, or None."""
     try:
         op=expr['op'];args=expr['args']
-        if op not in OPERATORS or set(expr)!={'op','args'} or len(args)!=3:return None
+        if op not in PURE_OPERATORS or set(expr)!={'op','args'}:return None
+        if op=='ordered-permutation':return _ordered_permutation_domain(expr,fields)
+        if op=='stable-sort-by' and len(args)==2:
+            if set(args[1])!={'literal'}:return None
+            d=_sequence_domain(args[0],fields)
+            return d if _ordered_domain(d,args[1]['literal']) else None
+        if len(args)!=3:return None
         if set(args[0])!={'ref'} or set(args[1])!={'literal'}:return None
         if set(args[2])!={'literal'} and not (op=='filter-by' and set(args[2])=={'ref'}):return None
         f=fields[args[0]['ref']]
@@ -57,6 +166,34 @@ def operator_domain(expr,fields):
 
 
 def evaluate(op,values):
+    if op=='ordered-permutation':
+        candidate,source,carrier,keys=values
+        d=typed.parse(carrier);typed.validate(d);spec=_key_spec(keys)
+        if d.get('type')!='sequence' or not _ordered_domain(d,keys) or not _equality_total(d):raise ValueError('invalid ordered permutation Domain')
+        if not typed.contains(d,candidate) or not typed.contains(d,source) or len(candidate)!=len(source):return False
+        if any(_compare_rows(a,b,spec)>0 for a,b in zip(candidate,candidate[1:])):return False
+        # Multiset equality with declared typed element equality; do not
+        # collapse duplicates or compare just keys. Ties permit every order.
+        unmatched=list(source)
+        for row in candidate:
+            i=next((i for i,other in enumerate(unmatched) if typed.same_in_domain(d['element'],row,other)),None)
+            if i is None:return False
+            unmatched.pop(i)
+        return not unmatched
+    if op=='stable-sort-by' and len(values)==2:
+        from functools import cmp_to_key
+        from catlib.semantic_json_instant import InstantValue
+        collection,keys=values;spec=_key_spec(keys)
+        if type(collection) is not list or any(type(x) is not dict for x in collection):raise ValueError('ordering requires a record sequence')
+        # Validate every key, including singleton sequences where sorting
+        # would otherwise never invoke a comparator.
+        for row in collection:
+            for key,_,nulls in spec:
+                if key not in row:raise ValueError('missing ordering member')
+                value=row[key]
+                if (value is None and nulls=='required' or value is not None and type(value) not in (int,InstantValue)):
+                    raise ValueError('invalid ordering member value')
+        return sorted(collection,key=cmp_to_key(lambda a,b:_compare_rows(a,b,spec)))
     collection,key,value=values
     if type(collection) is not list or type(key) is not str or any(type(x) is not dict or key not in x for x in collection):
         raise ValueError('invalid collection relation operands')
@@ -77,7 +214,7 @@ def resolve(scope,fields,pi_docs,invariants=()):
         if set(expression)=={'ref'}:post,expression=expression,post
         if set(post)!={'ref'} or not post['ref'].startswith('after.'):return None
         target=post['ref'][6:]
-        if spec['fields']!=[target] or operator_domain(expression,fields) is None:return None
+        if spec['fields']!=[target] or expression.get('op') not in OPERATORS or len(expression.get('args',[]))!=3 or operator_domain(expression,fields) is None:return None
         source=expression['args'][0]['ref']
         # Reuse only static Scope/type resolution, never a copy certificate.
         same_scope={**spec,'relation':f'after.{target} == {source}'}

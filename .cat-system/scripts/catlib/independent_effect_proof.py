@@ -752,6 +752,9 @@ def _index_predicate(expr,fields,guard):
     op,args=expr['op'],expr['args']
     if op in ('is-missing','is-undefined','is-present') and len(args)==1 and args[0].get('op')=='record-get':
         return _independent_presence_member(args[0],fields) is not None
+    if op=='ordered-permutation':
+        from catlib.semantic_collection_relation import operator_domain
+        return operator_domain(expr,fields)=={'type':'boolean'}
     if op=='radix-match':return _independent_radix_domain(expr,fields,guard)=={'type':'boolean'}
     if op=='bytes-equal':return _octet_expression(expr,fields,guard)=={'type':'boolean'}
     if op=='member':
@@ -917,7 +920,7 @@ def _symbolic(expr, target, fields, guard=None):
                 pending.extend(node['args'])
             else:return False
         return True
-    if op in ('filter-by','stable-sort-by'):
+    if op in ('filter-by','stable-sort-by','ordered-permutation'):
         from catlib.semantic_collection_relation import operator_domain
         source=operator_domain(expr,fields)
         return source is not None and subtyping.subset(source,target) is True
@@ -1253,7 +1256,7 @@ def _certifies(rule,write,fields,definitions,presence_map,limit=4096):
             member=matches[0]['domain']
             while member.get('type')=='reference' and member.get('resolved'):member=member['of']
             return subtyping.subset(member,domain) is True
-        if expr.get('op') in ('filter-by','stable-sort-by'):
+        if expr.get('op') in ('filter-by','stable-sort-by','ordered-permutation'):
             # Preserve the original direct-operator scope before narrowing.
             return _symbolic(expr,domain,fields,rule['when'])
         guarded={ref:{**field,'domain':_guard_domain(field['domain'],rule['when'],ref)} for ref,field in fields.items()}

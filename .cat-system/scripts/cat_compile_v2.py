@@ -51,7 +51,7 @@ OPS = {'eq','ne','lt','le','gt','ge','and','or','not','add','sub','mul',
        'radix-match','radix-decode','radix-encode',
        'bytes-equal','bytes-octets','octets-bytes','sequence-slice','sequence-concat','partition-offsets','sequence-flatten',
        'div','mod','rational','floor','abs','length','utf16-length','utf16-all-in','ecma-regex-test','ascii-lower','concat','to-int','set-add','set-remove','sequence-at','sequence-append','sequence-swap','sequence-replace-member','record-value','call',
-       'json-kind-is','json-has-member','json-member-kind-is','json-member-equals','is-missing','is-undefined','is-present','member','record-get','filter-by','stable-sort-by','sum-indices','all-indices','any-indices','min-indices','max-indices','filter-map-indices'}
+       'json-kind-is','json-has-member','json-member-kind-is','json-member-equals','is-missing','is-undefined','is-present','member','record-get','filter-by','stable-sort-by','ordered-permutation','sum-indices','all-indices','any-indices','min-indices','max-indices','filter-map-indices'}
 
 _PRESENT_GUARD_VALUE=object()
 
@@ -285,7 +285,7 @@ def parse_expr_text(text, params=()):
              'concat':'concat','set_add':'set-add','set_remove':'set-remove','sequence_at':'sequence-at','record_get':'record-get','sequence_append':'sequence-append','sequence_swap':'sequence-swap','sequence_replace_member':'sequence-replace-member','not_fn':'not',
              'is_missing':'is-missing','is_undefined':'is-undefined','is_present':'is-present',
              'json_kind_is':'json-kind-is','json_has_member':'json-has-member','json_member_kind_is':'json-member-kind-is','json_member_equals':'json-member-equals',
-             'filter_by':'filter-by','stable_sort_by':'stable-sort-by','sum_indices':'sum-indices','filter_map_indices':'filter-map-indices','min_indices':'min-indices','max_indices':'max-indices','all_indices':'all-indices','any_indices':'any-indices','result_where':'result-where'}
+             'filter_by':'filter-by','stable_sort_by':'stable-sort-by','ordered_permutation':'ordered-permutation','sum_indices':'sum-indices','filter_map_indices':'filter-map-indices','min_indices':'min-indices','max_indices':'max-indices','all_indices':'all-indices','any_indices':'any-indices','result_where':'result-where'}
     compare={ast.Eq:'eq',ast.NotEq:'ne',ast.Lt:'lt',ast.LtE:'le',ast.Gt:'gt',ast.GtE:'ge'}
     binary={ast.Add:'add',ast.Sub:'sub',ast.Mult:'mul',ast.Div:'div',ast.Mod:'mod'}
     def cv(n):
@@ -1220,7 +1220,7 @@ def _constructive_result_descriptor(write,fields,env,definitions,guard=None):
         try:
             encoded=decimal_integer.loads(decimal_integer.dumps(_encode_vector_value(domain,member),allow_nan=False))
             decoded=_decode_vector_value(domain,encoded)
-            require(typed.same(member,decoded),'result membership context changes semantic value')
+            require(typed.same_in_domain(domain,member,decoded),'result membership context changes semantic value')
         except (typed.DomainError,ValueError,TypeError,KeyError,RecursionError) as exc:
             raise Blocked('result membership requires exact context transport') from exc
         context[name]={'domain':deepcopy(domain),'value':encoded}
@@ -1379,7 +1379,7 @@ def inspect_expr(expr, fields, definitions, params=(), stack=()):
         require(domain is not None,'sequence-at requires a declared sequence and an integer index')
         while domain.get('type')=='reference' and domain.get('resolved'):domain=domain['of']
         return domain['type']
-    if op in collection_relation.OPERATORS:
+    if op in collection_relation.PURE_OPERATORS:
         result=collection_relation.operator_domain(expr,fields)
         require(result is not None,'unsupported or ill-typed collection relation')
         return result['type']
@@ -1746,7 +1746,7 @@ def eval_expr(expr, env, definitions, params=None):
     if op=='octets-bytes':
         require(len(xs)==1 and type(xs[0]) is list,'octets_bytes requires a sequence')
         return list(typed.octet_values(xs[0]))
-    if op in collection_relation.OPERATORS:return collection_relation.evaluate(op,xs)
+    if op in collection_relation.PURE_OPERATORS:return collection_relation.evaluate(op,xs)
     if op in ('member','record-get'):
         require(len(xs)==2 and isinstance(xs[0],dict) and isinstance(xs[1],str) and xs[1] in xs[0]
                 and xs[0][xs[1]] is not typed.MISSING and xs[0][xs[1]] is not typed.UNDEFINED,
@@ -2547,6 +2547,7 @@ def _total_index_predicate(expr,fields,guard):
     op,args=expr.get('op'),expr.get('args',[])
     if op in ('is-missing','is-undefined','is-present') and len(args)==1 and args[0].get('op')=='record-get':
         return _direct_presence_member(args[0],fields) is not None
+    if op=='ordered-permutation':return collection_relation.operator_domain(expr,fields)=={'type':'boolean'}
     if op=='radix-match':return _radix_domain(expr,fields,guard,prove=True)=={'type':'boolean'}
     if op=='bytes-equal':return _bytes_expression_domain(expr,fields,guard,prove=True)=={'type':'boolean'}
     if op=='member':
@@ -2673,7 +2674,7 @@ def _symbolic_effect_containment(expr, target_domain, fields, guard=None):
         if source.get('role') in ('input','state','observation') and source.get('domain',{}).get('type')=='string':
             return semantic_subtyping.subset({'type':'integer','min':0},target_domain) is True
         return None
-    if op in collection_relation.OPERATORS:
+    if op in collection_relation.PURE_OPERATORS:
         domain=collection_relation.operator_domain(expr,fields)
         return domain is not None and semantic_subtyping.subset(domain,target_domain) is True
     if op=='member':
@@ -3949,7 +3950,7 @@ def load(process_path,pi_path,tce_path,domain_path=None,allow_draft=False,common
                                     typed.same(source_domain,target_domain['of'])))
                         require(inclusion is True,
                                 f'Effect {e["target"]}: type mismatch, {produced} -> {expected}')
-                    elif expression.get('op') in collection_relation.OPERATORS:
+                    elif expression.get('op') in collection_relation.PURE_OPERATORS:
                         require(semantic_subtyping.subset(collection_relation.operator_domain(expression,fields),target_domain) is True,
                                 f'Effect {e["target"]}: collection Domain mismatch')
                     elif expression.get('op')=='record-get':
@@ -5483,7 +5484,7 @@ def format_expr(expr, params=(), language='en'):
     funcs_en={'partition-offsets':'partition_offsets','sequence-flatten':'sequence_flatten','radix-match':'radix_match','radix-decode':'radix_decode','radix-encode':'radix_encode','sequence-slice':'sequence_slice','sequence-concat':'sequence_concat','bytes-equal':'bytes_equal','bytes-octets':'bytes_octets','octets-bytes':'octets_bytes','result-where':'result_where','all-indices':'all_indices','any-indices':'any_indices','sum-indices':'sum_indices','filter-map-indices':'filter_map_indices','min-indices':'min_indices','max-indices':'max_indices','rational':'rational','floor':'floor','abs':'abs','length':'length','utf16-length':'utf16_length','concat':'concat','to-int':'to_int','set-add':'set_add','set-remove':'set_remove','sequence-at':'sequence_at','record-get':'record_get','sequence-append':'sequence_append','sequence-swap':'sequence_swap','sequence-replace-member':'sequence_replace_member'}
     funcs_ja={'partition-offsets':'区画境界','sequence-flatten':'列平坦化','radix-match':'基数一致','radix-decode':'基数復号','radix-encode':'基数符号化','sequence-slice':'列区間','sequence-concat':'列連結','bytes-equal':'バイト列等値','bytes-octets':'オクテット列','octets-bytes':'バイト列化','result-where':'結果関係','all-indices':'添字全称','any-indices':'添字存在','sum-indices':'添字総和','filter-map-indices':'添字内包','min-indices':'添字最小','max-indices':'添字最大','rational':'有理数','floor':'floor','abs':'abs','length':'長さ','utf16-length':'UTF16長','concat':'連結','to-int':'整数化','set-add':'集合追加','set-remove':'集合削除','sequence-at':'列参照','record-get':'項目参照','sequence-append':'列追加','sequence-swap':'列交換','sequence-replace-member':'列項目更新'}
     if op=='call':return expr['name']+'('+', '.join(args)+')'
-    if op in collection_relation.OPERATORS or op in json_time.JSON_SHAPE_OPERATORS or op in ('utf16-all-in','ecma-regex-test','ascii-lower'):return op.replace('-','_')+'('+', '.join(args)+')'
+    if op in collection_relation.PURE_OPERATORS or op in json_time.JSON_SHAPE_OPERATORS or op in ('utf16-all-in','ecma-regex-test','ascii-lower'):return op.replace('-','_')+'('+', '.join(args)+')'
     funcs=funcs_ja if language=='ja' else funcs_en
     if op in funcs:return funcs[op]+'('+', '.join(args)+')'
     raise Blocked('unknown expression for rendering '+op)
