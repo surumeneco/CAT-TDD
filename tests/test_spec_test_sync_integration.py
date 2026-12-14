@@ -499,7 +499,8 @@ public class SyncDriver {
                         # invalid. Neither sender-returned status nor a
                         # synthesized expected action can turn this green.
                         for bad in (correct.replace("'different'","'forbidden'"),
-                                    correct.replace("if(enabled) {","if(false) {"),
+                                    correct.replace("const response=await fetch(this.endpoint+'/audit',{method:'POST',body:'different'});",
+                                                    "const response={ok:true};"),
                                     correct.replace("if(!response.ok) throw new Error('peer rejected delivery');",
                                                     "await fetch(this.endpoint+'/audit',{method:'POST',body:'different'});")):
                             self.assertNotEqual(bad,correct)
