@@ -259,6 +259,54 @@ class TypedDataCapabilityTest(unittest.TestCase):
         finally:
             process.write_text(PROCESS,encoding='utf-8')
 
+    def test_resolved_control_dependency_composes_value_flow(self):
+        process=self.root/'Process.md'
+        bp=self.root/'binding.json'
+        source=PROCESS.replace('## 作用能力','| 観測.乱数 | システム乱数 | 実数 |\n\n## 作用能力')
+        source=source.replace('## 起点','| 作用.監査 | 監査通知先 | 真偽 |\n| 作用.通知 | 利用者通知先 | 真偽 |\n\n## 起点')
+        mapping={'random:Math.random':'観測.乱数','network:https://example.org/audit':'作用.監査',
+                 'network:https://example.org/notify':'作用.通知'}
+        obs={'capability.観測.乱数'};audit={'capability.作用.監査'};notify={'capability.作用.通知'}
+        closed={'capability.closed-set'}
+        cases=[
+            ('export function check(){return Math.random()<0.5;}',obs|closed),
+            ('export function check(){return Math.random()<0.5?{result:true}:{result:false};}',obs|closed),
+            ('function compare(n:number,limit:number){return n>=limit;} export function check(){const n=Math.random(); const limit=0.4; const chosen=compare(n,limit); if(chosen){return true;}return false;}',obs|closed),
+            ('export function check(){return Math.random()<0.5?{a:true,b:false}:{b:false,a:true};}',closed),
+            ("export function check(){if(Math.random()<0.5) fetch('https://example.org/audit');else fetch('https://example.org/notify');return true;}",obs|audit|notify|closed),
+            ("export function check(){if(Math.random()<0.5) fetch('https://example.org/audit');else fetch('https://example.org/audit');return true;}",audit|closed),
+            ("export function check(){if(Math.random()<0.5) fetch('https://example.org/audit');}",obs|audit|closed),
+            ('export function check(){const unused=Math.random()<0.5;return true;}',closed),
+            ('export function check(){return Math.random()<0.5 ? Math.random()<0.25 : false;}',set()),
+            ('export function check(a:boolean){return Math.random()<0.5?a:false;}',set()),
+            ('export function check(){return Math.random()<1;}',set()),
+            ('export function check(){return Math.random()>0.9999999999999999;}',set()),
+            ('export function check(){return Date.now()>0;}',set()),
+            ("export function check(){return Math.random()<0.5 ? fetch('https://example.org/audit') : null;}",set()),
+        ]
+        try:
+            process.write_text(source,encoding='utf-8')
+            for code,expected in cases:
+                with self.subTest(code=code):
+                    self.observe(code)
+                    binding=json.loads(bp.read_text(encoding='utf-8'))
+                    binding['capabilities']=mapping;bp.write_text(json.dumps(binding),encoding='utf-8')
+                    r=inspector.inspect(self.repo,bp,process,self.root/'PI.md')
+                    self.assertEqual(set(r['covered_obligation_ids']),expected,r)
+                    self.assertFalse(r['refuted_obligation_ids'],r)
+                    if obs<=expected:
+                        self.assertTrue(any(p.get('dependency')=='control' for p in r['capability_identity_proofs']),r)
+                    self.assertFalse(r['interface_record_proofs'],r)
+        finally:
+            process.write_text(PROCESS,encoding='utf-8')
+        same=self.observe('export function check(){return Math.random()<0.5?{a:true,b:false}:{b:false,a:true};}')
+        self.assertEqual(set(same['covered_obligation_ids']),closed,same)
+        self.assertFalse(same['refuted_obligation_ids'],same)
+        differing=self.observe('export function check(){return Math.random()<0.5?true:false;}')
+        self.assertEqual(differing['status'],'blocked',differing)
+        self.assertEqual(differing['refuted_obligation_ids'],['capability.closed-set'],differing)
+        self.assertTrue(any(v.get('proof',{}).get('dependency')=='control' for v in differing['violations']),differing)
+
     def test_data_functions(self):
         for code in [
             'export function check<T>(items:readonly T[],i:number):T[]{const copy=[...items];if(!Number.isInteger(i)||i<0||i+1>=copy.length)return copy;[copy[i],copy[i+1]]=[copy[i+1]!,copy[i]!];return copy;}',

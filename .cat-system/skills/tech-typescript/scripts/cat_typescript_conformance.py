@@ -635,16 +635,17 @@ def inspect(repo, binding_path, process_path, pi_path, pi_extras=()):
                         and sum(e['symbol']==flow['symbol'] for e in roots)==1)
             for declared, key, entries, method, kind, reason in (
                     (observations, 'direct_return_flows', 'observations', 'direct-return-identity/v1', 'observation',
-                     'declared callable directly returns an external observation; closed Process declares none'),
+                     'declared callable depends on an external observation; closed Process declares none'),
                     (actions, 'direct_action_calls', 'actions', 'direct-network-invocation/v1', 'action',
                      'declared callable directly invokes an external destination; closed Process declares none')):
                 for flow in discovery.get(key,[])+[
-                        {**row,'method':method} for row in finite_rows if row[entries]]:
-                    if not mapped_root(flow) or flow.get('method')!=method:
+                        {**row,'method':'resolved-control-dependency/v1' if row.get('control_dependency') else method}
+                        for row in finite_rows if row[entries]]:
+                    if not mapped_root(flow) or flow.get('method') not in (method,'resolved-control-dependency/v1'):
                         continue
                     for used in flow[entries]:
                         proof={'module':flow['module'],'symbol':flow['symbol'],'function_id':flow['function_id'],
-                               'method':method,**used,
+                               'method':flow['method'],**used,
                                **({'input_values':flow['input_values']} if 'input_values' in flow else {})}
                         if not declared:
                             violations.append({'kind':kind,'item':used['capability'],
@@ -783,7 +784,8 @@ def inspect(repo, binding_path, process_path, pi_path, pi_extras=()):
         'refuted_obligation_ids': sorted({
             'capability.closed-set' if v['kind'] in ('observation', 'action') else 'interface.' + v['semantic_ref']
             for v in violations if v.get('proof', {}).get('method') in
-            ('direct-return-identity/v1', 'direct-network-invocation/v1', 'direct-return-record/v1')}),
+            ('direct-return-identity/v1', 'direct-network-invocation/v1', 'direct-return-record/v1',
+             'resolved-control-dependency/v1')}),
         **({'capability_analysis': analysis} if analysis is not None else {}),
         **({'source_discovery': discovery} if discovery is not None else {}),
     }
