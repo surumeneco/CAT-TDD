@@ -257,7 +257,7 @@ public class SyncDriver {
                 production.write_text(baseline if mode=='spec-implementation' else correct,encoding='utf-8')
                 process,pi,tce=write_v2(root,False)
                 if direct:
-                    process.write_text(process.read_text(encoding='utf-8').replace('| state.ready | boolean |\\n',''),encoding='utf-8')
+                    process.write_text(process.read_text(encoding='utf-8').replace('| state.ready | boolean |\n',''),encoding='utf-8')
                     tce.write_text(tce.read_text(encoding='utf-8').replace('state.ready = true; ',''),encoding='utf-8')
                 for source in (process,pi,tce):
                     source.write_text(source.read_text(encoding='utf-8').replace(
@@ -323,7 +323,8 @@ public class SyncDriver {
                     false_binding={**binding,'driver':'./driver.ts'}
                     with self.assertRaisesRegex(cat_flow.Blocked,'production scope'):
                         cat_flow.direct_callable_source(wp,work,false_binding,root/generated)
-                self.assertEqual(cat_flow.guard_work(wp,work,'test-preparation','finish')['status'],'passed')
+                finished=cat_flow.guard_work(wp,work,'test-preparation','finish')
+                self.assertEqual(finished['status'],'passed',finished)
                 pinned={p:sha(p.read_bytes()) for p in (bp,root/'Model.json',root/'Vectors.json',*(() if direct else (driver,)))}
                 if mode=='spec-implementation':
                     for phase in ('queue','tests'):

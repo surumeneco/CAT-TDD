@@ -158,6 +158,60 @@ class TypedDataCapabilityTest(unittest.TestCase):
                         self.assertEqual(r['interface_record_proofs'][0]['operation'],'reply')
         finally: pi.write_text(PI,encoding='utf-8')
 
+    def test_finite_source_input_partition_composes_existing_value_flow(self):
+        pi=self.root/'PI.md'; bp=self.root/'binding.json'
+        source=PI.replace('| check | 受付 | 判定 |', '| check | 受付 | 判定 |\n| reply | 提供 | — |')
+        binding={'schema':'cat-typescript-conformance-binding/v1','repository':'app',
+                 'source_globs':['api.ts'],'public_entrypoints':['api.ts'],
+                 'interface_symbols':{'check':'reply'},'capabilities':{},
+                 'capability_analysis':'typed-data-functions/v1',
+                 'return_record_fields':{'check':{'result':'出力.結果'}},
+                 'input_parameter_fields':{'check':{'operation':'check','fields':['入力.値']}}}
+        (self.repo/'package-lock.json').write_text(json.dumps({'packages':{'node_modules/typescript':{'version':self.version}}}))
+        try:
+            pi.write_text(source,encoding='utf-8');bp.write_text(json.dumps(binding),encoding='utf-8')
+            for code,covered,refuted in [
+                ('export function check(a:boolean){return {result:a};}',True,set()),
+                ('function wrap(x:boolean){return {result:x};} export function check(a:boolean){if(!a)return wrap(false);return wrap(true);}',True,set()),
+                ('export function check(a:boolean){return a?{result:true,extra:1}:{result:false};}',False,{'interface.reply'}),
+                ('export function check(a:boolean){return a?{result:"wrong"}:{result:false};}',False,{'interface.reply'}),
+                ('export function check(a:boolean){return a?{result:Date.now()}:{result:false};}',False,{'capability.closed-set'}),
+                ('export function check(a:boolean){const unused=Date.now();return {result:a};}',True,set()),
+                ('export function check(a:boolean){return a?{result:true}:{result:Math.abs(-1)};}',False,set()),
+            ]:
+                with self.subTest(code=code):
+                    (self.repo/'api.ts').write_text(code,encoding='utf-8')
+                    r=inspector.inspect(self.repo,bp,self.root/'Process.md',pi)
+                    self.assertEqual('interface.reply' in r['covered_obligation_ids'],covered,r)
+                    self.assertEqual(set(r['refuted_obligation_ids']),refuted,r)
+                    self.assertNotIn('interface-set.closed',r['covered_obligation_ids'])
+                    if covered:
+                        self.assertEqual({tuple(p['input_values']) for p in r['interface_record_proofs']},{(False,),(True,)})
+                        self.assertIn('capability.closed-set',r['covered_obligation_ids'])
+                    if refuted:
+                        self.assertTrue(any(v['proof'].get('input_values')==[True] for v in r['violations']),r)
+            # Proving the declared legal rows does not prove that an invalid
+            # runtime caller cannot exercise a different capability.
+            (self.repo/'api.ts').write_text('export function check(a:boolean){if(a===true||a===false)return {result:a};void fetch("https://example.org/api");return {result:false};}',encoding='utf-8')
+            r=inspector.inspect(self.repo,bp,self.root/'Process.md',pi)
+            self.assertIn('interface.reply',r['covered_obligation_ids'],r)
+            self.assertNotIn('capability.closed-set',r['covered_obligation_ids'],r)
+            # Same source/implementation without the explicit raw argument
+            # correspondence cannot establish reachability or output coverage.
+            binding.pop('input_parameter_fields');bp.write_text(json.dumps(binding),encoding='utf-8')
+            (self.repo/'api.ts').write_text('export function check(a:boolean){return a?{result:Date.now()}:{result:false};}',encoding='utf-8')
+            r=inspector.inspect(self.repo,bp,self.root/'Process.md',pi)
+            self.assertFalse(r['refuted_obligation_ids'],r)
+            self.assertNotIn('interface.reply',r['covered_obligation_ids'],r)
+            # Unbounded inputs must not be replaced with sampled concrete values.
+            binding['input_parameter_fields']={'check':{'operation':'check','fields':['入力.値']}}
+            bp.write_text(json.dumps(binding),encoding='utf-8')
+            pi.write_text(source.replace('| 入力.値 | 受信 | 真偽 | 必須 |','| 入力.値 | 受信 | 整数 | 必須 |'),encoding='utf-8')
+            (self.repo/'api.ts').write_text('export function check(a:number){return {result:a};}',encoding='utf-8')
+            r=inspector.inspect(self.repo,bp,self.root/'Process.md',pi)
+            self.assertNotIn('interface.reply',r['covered_obligation_ids'],r)
+        finally: pi.write_text(PI,encoding='utf-8')
+
     def test_data_functions(self):
         for code in [
             'export function check<T>(items:readonly T[],i:number):T[]{const copy=[...items];if(!Number.isInteger(i)||i<0||i+1>=copy.length)return copy;[copy[i],copy[i+1]]=[copy[i+1]!,copy[i]!];return copy;}',
