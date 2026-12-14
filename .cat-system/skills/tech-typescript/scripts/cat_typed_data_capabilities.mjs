@@ -388,8 +388,22 @@ try {
         return true;
       }
       if(!collect(value))return null;
-      const record=value.kind==='record'?{site:value.site,fields:[...value.fields].map(([key,member])=>
-        member.kind==='literal'?{key,value:member.value}:{key})}:null;
+      function exact(member){
+        if(--budget<0)return undefined;
+        if(member.kind==='literal')return member.value;
+        if(!['record','array'].includes(member.kind))return undefined;
+        const values=[];
+        for(const [key,child] of member.fields){
+          const result=exact(child);
+          if(result===undefined)return undefined;
+          values.push([key,result]);
+        }
+        return member.kind==='record'?Object.fromEntries(values):values.map(([,v])=>v);
+      }
+      const record=value.kind==='record'?{site:value.site,fields:[...value.fields].map(([key,member])=>{
+        const result=exact(member);
+        return result===undefined?{key}:{key,value:result};
+      })}:null;
       return {module:root.module,symbol:root.symbol,function_id:root.function_id,observations,actions,record};
     }
     return exports.map(rootFlow).filter(Boolean);
@@ -403,6 +417,7 @@ try {
     .map(({observations,actions,record,...f})=>({...f,...record,method:'direct-return-record/v1'}));
   source_discovery={status:'candidate',scope:'compiler-resolved exports and calls in explicit source files; direct function paths only',
     source_files:files.map(relative),source_sha256:hashes,exports,calls,direct_return_flows,direct_action_calls,direct_return_records,configuration,
+    complete_callable_flows:callableFlows.map(({record,...flow})=>flow),
     compiler:{version:ts.version,sha256:digest(compiler)},
     limitations:['language exports are not semantic Interfaces','signature resolution is not dynamic dispatch proof',
       'direct paths alone do not prove feasible execution or dataflow relevance','direct return identity and network invocation proofs assume ordinary data and unmodified standard intrinsics','unresolved and indirect paths are not covered',

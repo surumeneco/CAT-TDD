@@ -348,7 +348,25 @@ def direct_scalar_domain(domain):
         return direct_scalar_domain(domain['of'])
     if kind == 'union':
         return all(direct_scalar_domain(d) for d in domain['variants'])
+    if kind == 'reference':
+        return domain.get('resolved') is True and direct_scalar_domain(domain['of'])
+    if kind == 'sequence':
+        return direct_scalar_domain(domain['element'])
+    if kind == 'record':
+        return domain.get('resolved') is True and all(direct_scalar_domain(f['domain']) for f in domain['fields'])
     return kind in ('boolean', 'string', 'integer', 'real', 'enum', 'null')
+
+
+def ordinary_exact_value(value):
+    # No implicit conversion of JS carrier-specific objects, Unicode strings,
+    # or rounded numbers. Exact constructed records/arrays compose recursively.
+    if type(value) is str:
+        return value.isascii()
+    if type(value) is list:
+        return all(ordinary_exact_value(v) for v in value)
+    if type(value) is dict:
+        return all(k.isascii() and ordinary_exact_value(v) for k,v in value.items())
+    return value is None or type(value) in (bool,int)
 
 
 def inspect(repo, binding_path, process_path, pi_path, pi_extras=()):
@@ -494,13 +512,41 @@ def inspect(repo, binding_path, process_path, pi_path, pi_extras=()):
     # refutations. Each contradiction has its own normative premise: a closed
     # observation set, a closed action set, or the mapped PI return record.
     # A declaration in one category cannot suppress a proof in another.
-    # No general export-to-PI correspondence or positive coverage is inferred.
+    # A complete exact output record may establish containment at an explicitly
+    # mapped provide boundary. Other interface and capability meanings remain
+    # independent; a language export is not itself an interface.
+    covered=set()
+    record_coverage={}
+    record_proofs=[]
     if (not violations and binding.get('capability_analysis')==TYPED_DATA_CONTRACT
             and process.get('closed_world') is True
             and isinstance(discovery,dict) and discovery.get('status')=='candidate'):
         actual={p.relative_to(repo).as_posix() for p in sources}
         declared=[Path(p).as_posix() for p in source_globs]
         if len(declared)==len(set(declared)) and set(declared)==actual=={Path(p).as_posix() for p in entrypoints}:
+            # Reuse the same successful value flows for the empty capability
+            # set. Every exported runtime root must be inspected; no candidate,
+            # unknown path, or partially analyzed module can complete the set.
+            roots=discovery.get('exports',[])
+            flows=discovery.get('complete_callable_flows',[])
+            def root_key(row):
+                return (row.get('module'),row.get('symbol'),row.get('function_id'))
+            root_ids={root_key(e) for e in roots}
+            flow_ids={root_key(f) for f in flows}
+            if (not observations and not actions and not capabilities and roots
+                    and all(e.get('function_id') for e in roots)
+                    and len(root_ids)==len(roots)==len(flow_ids)==len(flows)
+                    and root_ids==flow_ids
+                    and all(not f['observations'] and not f['actions'] for f in flows)
+                    and (not analysis or analysis.get('status')!='passed')):
+                analysis={'contract':TYPED_DATA_CONTRACT,'status':'passed',
+                          'proof_method':'complete-direct-callable-flows/v1',
+                          'scope':'all selected runtime callable roots, ordinary data and unmodified standard intrinsics',
+                          'source_sha256':discovery['source_sha256'],
+                          'analyzed_source_files':sorted(actual),'compiler':discovery['compiler'],
+                          'export_candidates':[{'symbol':e['symbol'],'path':e['module'],
+                                                'line':e['declaration']['line'],'column':e['declaration']['column']}
+                                               for e in roots]}
             for declared, key, entries, method, kind, reason in (
                     (observations, 'direct_return_flows', 'observations', 'direct-return-identity/v1', 'observation',
                      'declared callable directly returns an external observation; closed Process declares none'),
@@ -535,6 +581,10 @@ def inspect(repo, binding_path, process_path, pi_path, pi_extras=()):
                     continue
                 pi_id, op, mapping, fields, overrides = mapped_records[symbol]
                 returned = {f['key']: f for f in record['fields']}
+                # Presence and value containment share the same exact facts
+                # for positive and negative decisions. Unknown values are not
+                # accepted from TypeScript annotations or samples.
+                complete = set(returned) <= set(mapping)
                 def refute(key, mismatch, field=None):
                     proof = {'method': record['method'], 'module': record['module'],
                              'symbol': symbol, 'function_id': record['function_id'], 'site': record['site'],
@@ -551,17 +601,40 @@ def inspect(repo, binding_path, process_path, pi_path, pi_extras=()):
                     presence = overrides.get(field, declaration['presence'])
                     if key not in returned:
                         if presence in ('required', 'undefined'):
+                            complete=False
                             refute(key, 'missing-field', field)
                     elif presence == 'absent':
+                        complete=False
                         refute(key, 'forbidden-field', field)
                     elif 'value' in returned[key] and direct_scalar_domain(declaration['domain']):
                         value = returned[key]['value']
-                        if isinstance(value, str) and not value.isascii():
+                        if not ordinary_exact_value(value):
+                            complete=False
                             continue
-                        state, valid = semantic_types.check_presence(declaration['domain'], presence, value)
+                        try:
+                            state, valid = semantic_types.check_presence(declaration['domain'], presence, value)
+                        except semantic_types.DomainError:
+                            complete=False
+                            continue
                         if not valid:
+                            complete=False
                             refute(key, state if presence != 'undefined' else 'forbidden-value', field)
-    covered = set()
+                    else:
+                        complete=False
+                # Positive coverage requires complete declared callable scope;
+                # a second candidate with no proved boundary cannot stand in
+                # for the mapped operation. Negative evidence remains local.
+                if complete and set(interface_symbols)=={e['symbol'] for e in roots}:
+                    record_coverage.setdefault(op,set()).add(symbol)
+                    record_proofs.append({'method':record['method'],'module':record['module'],
+                                          'symbol':symbol,'function_id':record['function_id'],
+                                          'site':record['site'],'pi':pi_id,'operation':op,
+                                          'fields':record['fields']})
+            for op,symbols in record_coverage.items():
+                if symbols=={s for s,target in interface_symbols.items() if target==op}:
+                    covered.add('interface.'+op)
+    if violations:
+        covered.clear()
     if not violations and analysis and analysis['status'] == 'passed':
         covered.add('capability.closed-set')
     # Existing exact pure-module profiles prove their bounded capability set,
@@ -579,6 +652,7 @@ def inspect(repo, binding_path, process_path, pi_path, pi_extras=()):
         'source_files': [str(x.relative_to(repo)) for x in sources],
         'public_exports': sorted(observed_exports),
         'covered_obligation_ids': sorted(covered),
+        'interface_record_proofs': [p for p in record_proofs if 'interface.'+p['operation'] in covered],
         # Only the actual bounded contradiction above can refute closure;
         # lexical candidates and malformed bindings do not prove a violation.
         'refuted_obligation_ids': sorted({
@@ -637,6 +711,21 @@ def inspect_work(wpath, work, repo, binding_path, *, repository, technologies, s
             payload['status']='inconclusive'
             payload.setdefault('incomplete',[]).append(
                 'bounded capability proof does not cover the declared Work production scope')
+    if payload.get('interface_record_proofs'):
+        discovery=payload.get('source_discovery',{})
+        inspected=set(discovery.get('source_files',[]))
+        production=repository.get('production_paths',[])
+        complete=(bool(production) and {Path(raw).as_posix() for raw in production}==inspected
+                  and not any(r['name']!=repository['name'] and
+                              (r.get('production_paths') or r.get('allowed_paths'))
+                              for r in work.get('repositories',[])))
+        if not complete:
+            removed={'interface.'+p['operation'] for p in payload['interface_record_proofs']}
+            payload['covered_obligation_ids']=[x for x in payload['covered_obligation_ids'] if x not in removed]
+            payload['interface_record_proofs']=[]
+            if payload['status']=='passed' and not payload['covered_obligation_ids']:
+                payload['status']='inconclusive'
+            payload.setdefault('incomplete',[]).append('return-record proof does not cover the declared Work production scope')
     # Export already measured dependency hashes to the common Gate. Both
     # bounded proof and actual-project discovery may contribute; disagreement
     # is an input change, not an invitation to replace the older digest.
