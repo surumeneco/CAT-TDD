@@ -186,8 +186,8 @@ try {
       // branch executes, that the value influences behavior or that PI matches.
       if(ts.isPropertyAccessExpression(expr)&&lib(callee)&&lib(symbolAt(expr.expression))){
         const base=symbolAt(expr.expression)?.getName(), member=callee?.getName();
-        if(base==='Date'&&member==='now') call.capability_candidate='clock';
-        if(base==='Math'&&member==='random') call.capability_candidate='random';
+        if(base==='Date'&&member==='now'){call.capability_candidate='clock';call.capability_identity='clock:Date.now';}
+        if(base==='Math'&&member==='random'){call.capability_candidate='random';call.capability_identity='random:Math.random';}
       }
       if(ts.isNewExpression(n)&&lib(callee)&&callee?.getName()==='Date'&&
          (n.arguments?.length??0)===0) call.capability_candidate='clock';
@@ -355,7 +355,7 @@ try {
             if(!call) return null;
             if(n.arguments.length===0&&ts.isPropertyAccessExpression(n.expression)&&!n.expression.questionDotToken&&
                ['clock','random'].includes(call.capability_candidate)&&call.origin==='standard-library')
-              return {kind:'observation',capability:call.capability_candidate,site:call.site,call_path:[]};
+              return {kind:'observation',capability:call.capability_candidate,identity:call.capability_identity,site:call.site,call_path:[]};
             // A definite invocation needs a known exact destination, which
             // can be obtained through the same immutable data flow.
             if(call.origin==='standard-library'&&call.capability_candidate==='network'&&
@@ -366,8 +366,8 @@ try {
               let url;
               try{url=new URL(target);}catch{return null;}
               if(!/^https?:\/\//i.test(target)||!['http:','https:'].includes(url.protocol)||url.username||url.password) return null;
-              actions.push({capability:'network',target,site:call.site,call_path:callPath});
-              return unknown;
+              actions.push({capability:'network',identity:'network:'+target,target,site:call.site,call_path:callPath});
+              return {kind:'external-result'};
             }
             if(call.resolution!=='direct-local-function') return null;
             const actual=n.arguments.map(flow);
@@ -419,11 +419,14 @@ try {
       const value=functionFlow(fn,args);
       if(value===null)return null;
       const observations=[];
+      let external_result_observed=false;
       function collect(member,return_path=[]){
         if(--budget<0)return false;
         if(member.kind==='observation'){
           const {kind,...observation}=member;
           observations.push({...observation,return_path});
+        }else if(member.kind==='external-result'){
+          external_result_observed=true;
         }else if(member.kind==='record'||member.kind==='array'){
           for(const [field,child] of member.fields)if(!collect(child,[...return_path,field]))return false;
         }
@@ -446,7 +449,7 @@ try {
         const result=exact(member);
         return result===undefined?{key}:{key,value:result};
       })}:null;
-      return {module:root.module,symbol:root.symbol,function_id:root.function_id,observations,actions,record,
+      return {module:root.module,symbol:root.symbol,function_id:root.function_id,observations,actions,record,external_result_observed,
               ...(inputValues===null?{}:{input_values:inputValues})};
     }
     const defaults=exports.map(root=>rootFlow(root)).filter(Boolean);
