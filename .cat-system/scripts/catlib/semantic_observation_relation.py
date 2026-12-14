@@ -8,6 +8,36 @@ PREFIX='observation-relation '
 LIMIT=4096
 
 
+def source_binding(field, trigger, operations, boundaries):
+    """Validate the declared observation coordinate, not its actual Provider.
+
+    The Source/Model validator owns preservation of these declarations.
+    A value relation need not be a direct copy just to use this binding.
+    """
+    import json
+    from catlib import peer_binding
+    def unique(pairs):
+        out={}
+        for key,value in pairs:
+            if key in out:raise ValueError('duplicate observation binding key')
+            out[key]=value
+        return out
+    try:
+        if field.get('role')!='observation' or field.get('available_on')!=[trigger]:return None
+        origin=field.get('source','');prefix='same-execution-observation '
+        if not origin.startswith(prefix):return None
+        binding=json.loads(origin[len(prefix):],object_pairs_hook=unique)
+        if (type(binding) is not dict or set(binding)!={'trigger','pi','operation','peer','cut','source'}
+                or binding['trigger']!=trigger or binding['cut']!='trigger-entry'
+                or any(type(v) is not str or not v.strip() for v in binding.values())):return None
+        accept=[op for op in operations if op.get('direction')=='accept' and op.get('trigger')==trigger]
+        if len(accept)!=1 or accept[0].get('id')!=binding['operation'] or accept[0].get('source_pi')!=binding['pi']:return None
+        boundary=[b for b in boundaries if b.get('artifact')==binding['pi']]
+        if len(boundary)!=1 or peer_binding.match_operation(boundary[0].get('peers',[boundary[0].get('peer')]),accept[0].get('peer'),binding['peer'])!='static':return None
+        return binding
+    except (ValueError,TypeError,KeyError,AttributeError):return None
+
+
 def candidates(documents,process,fields,triggers,confirmed):
     from cat_compile_v2 import Blocked,parse_expr_text,inspect_expr,used_refs
     result={}

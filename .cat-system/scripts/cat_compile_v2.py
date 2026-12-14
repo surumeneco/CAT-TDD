@@ -33,6 +33,8 @@ from catlib import semantic_string_partition
 from catlib import decimal_integer
 from catlib import peer_binding
 from catlib import typed_domain_rule
+from catlib import test_renderers
+from catlib.common import Blocked as RuntimeBlocked
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -48,8 +50,8 @@ SAFE_INT = 9007199254740991
 OPS = {'eq','ne','lt','le','gt','ge','and','or','not','add','sub','mul',
        'radix-match','radix-decode','radix-encode',
        'bytes-equal','bytes-octets','octets-bytes','sequence-slice','sequence-concat','partition-offsets','sequence-flatten',
-       'div','mod','rational','floor','abs','length','utf16-length','concat','to-int','set-add','set-remove','sequence-at','sequence-append','sequence-swap','sequence-replace-member','record-value','call',
-       'is-missing','is-undefined','is-present','member','record-get','filter-by','stable-sort-by','sum-indices','all-indices','any-indices','min-indices','max-indices','filter-map-indices'}
+       'div','mod','rational','floor','abs','length','utf16-length','utf16-all-in','ecma-regex-test','ascii-lower','concat','to-int','set-add','set-remove','sequence-at','sequence-append','sequence-swap','sequence-replace-member','record-value','call',
+       'json-kind-is','json-has-member','json-member-kind-is','json-member-equals','is-missing','is-undefined','is-present','member','record-get','filter-by','stable-sort-by','ordered-permutation','sum-indices','all-indices','any-indices','min-indices','max-indices','filter-map-indices'}
 
 _PRESENT_GUARD_VALUE=object()
 
@@ -279,10 +281,11 @@ def parse_expr_text(text, params=()):
     text=_normalize_expr_language(_unquote_code(text))
     try:root=ast.parse(text,mode='eval').body
     except SyntaxError as exc:raise Blocked('invalid CAT expression '+repr(text)) from exc
-    builtin={'partition_offsets':'partition-offsets','sequence_flatten':'sequence-flatten','radix_match':'radix-match','radix_decode':'radix-decode','radix_encode':'radix-encode','sequence_slice':'sequence-slice','sequence_concat':'sequence-concat','bytes_equal':'bytes-equal','bytes_octets':'bytes-octets','octets_bytes':'octets-bytes','rational':'rational','length':'length','len':'length','utf16_length':'utf16-length','abs':'abs','floor':'floor','to_int':'to-int',
+    builtin={'partition_offsets':'partition-offsets','sequence_flatten':'sequence-flatten','radix_match':'radix-match','radix_decode':'radix-decode','radix_encode':'radix-encode','sequence_slice':'sequence-slice','sequence_concat':'sequence-concat','bytes_equal':'bytes-equal','bytes_octets':'bytes-octets','octets_bytes':'octets-bytes','rational':'rational','length':'length','len':'length','utf16_length':'utf16-length','utf16_all_in':'utf16-all-in','ecma_regex_test':'ecma-regex-test','ascii_lower':'ascii-lower','abs':'abs','floor':'floor','to_int':'to-int',
              'concat':'concat','set_add':'set-add','set_remove':'set-remove','sequence_at':'sequence-at','record_get':'record-get','sequence_append':'sequence-append','sequence_swap':'sequence-swap','sequence_replace_member':'sequence-replace-member','not_fn':'not',
              'is_missing':'is-missing','is_undefined':'is-undefined','is_present':'is-present',
-             'filter_by':'filter-by','stable_sort_by':'stable-sort-by','sum_indices':'sum-indices','filter_map_indices':'filter-map-indices','min_indices':'min-indices','max_indices':'max-indices','all_indices':'all-indices','any_indices':'any-indices','result_where':'result-where'}
+             'json_kind_is':'json-kind-is','json_has_member':'json-has-member','json_member_kind_is':'json-member-kind-is','json_member_equals':'json-member-equals',
+             'filter_by':'filter-by','stable_sort_by':'stable-sort-by','ordered_permutation':'ordered-permutation','sum_indices':'sum-indices','filter_map_indices':'filter-map-indices','min_indices':'min-indices','max_indices':'max-indices','all_indices':'all-indices','any_indices':'any-indices','result_where':'result-where'}
     compare={ast.Eq:'eq',ast.NotEq:'ne',ast.Lt:'lt',ast.LtE:'le',ast.Gt:'gt',ast.GtE:'ge'}
     binary={ast.Add:'add',ast.Sub:'sub',ast.Mult:'mul',ast.Div:'div',ast.Mod:'mod'}
     def cv(n):
@@ -546,7 +549,7 @@ def _readable_spec_v2(path, kind, fm):
                             'body':parse_expr_text(_cell(row,'Expression','Body','expression','body','式'),names)}
                 if precondition_text not in ('','-','—'):
                     definition['precondition']=parse_expr_text(precondition_text,names)
-                try:typed_domain_rule.signature(definition)
+                try:typed_domain_rule.signature(definition,defer_resolution=True)
                 except (ValueError,typed.DomainError) as exc:raise Blocked(str(exc)) from exc
                 require(parse_expr_text(ident_text+'()').get('op')=='call','typed DomainRule ID collides with builtin')
             else:
@@ -708,8 +711,8 @@ def _member_domain(expr,fields):
     require(set(expr)=={'op','args'} and len(args)==2 and set(args[0])=={'ref'}
             and set(args[1])=={'literal'} and isinstance(args[1]['literal'],str),'invalid member projection')
     parent=fields.get(args[0]['ref'])
-    require(parent and parent['role']=='input' and parent.get('presence','required')=='required',
-            'member projection requires declared required PI input record')
+    require(parent and parent['role']=='input', 'member projection requires declared PI input record')
+    require(parent.get('presence','required')=='required', 'member projection reads nonrequired PI input record')
     record=_record_shape(parent['domain'])
     require(record is not None,'member projection requires resolved record')
     member=next((f for f in record['fields'] if f['id']==args[1]['literal']),None)
@@ -735,18 +738,26 @@ def _bind_member_refs(expr,fields):
 
 
 def _member_parents(expr):
+    if expr.get('op')=='result-where' and len(expr.get('args',[])) in (3,4):
+        _,name,predicate,*witness=expr['args']
+        if set(name)=={'literal'} and type(name['literal']) is str:
+            return (_member_parents(predicate)-{'local.'+name['literal']}) | set().union(*(_member_parents(w) for w in witness))
     if expr.get('op')=='member':return {expr['args'][0]['ref']}
     if expr.get('op')=='record-get' and len(expr.get('args',[]))==2 and set(expr['args'][0])=={'ref'}:
         return {expr['args'][0]['ref']}
     return set().union(*(_member_parents(a) for a in expr.get('args',[]))) if expr.get('args') else set()
 
 
-def _comparison_value_refs(expr, definitions):
+def _comparison_value_refs(expr, definitions, fields):
     # A validated scalar member reads its own Domain, not the parent record's
     # sibling values. Keep used_refs unchanged for provenance and ownership.
-    if expr.get('op')=='member':return set()
+    if expr.get('op')=='member' or typed.direct_record_tag_domain(expr,fields):return set()
+    if expr.get('op')=='record-get':
+        domain=_record_get_domain(expr,fields)
+        if domain is not None and domain.get('type') in ('integer','real','rational','boolean','string','enum'):
+            return set()
     if 'ref' in expr or expr.get('op')=='call':return used_refs(expr,definitions)
-    return set().union(*(_comparison_value_refs(a,definitions) for a in expr.get('args',[])))
+    return set().union(*(_comparison_value_refs(a,definitions,fields) for a in expr.get('args',[])))
 
 
 def _index_scope(expr,fields):
@@ -805,10 +816,8 @@ def _index_scope(expr,fields):
 def _index_source_total(source,fields,guard):
     # Prove eager evaluation of a derived source before adding any local
     # index/length premise. Empty results cannot hide a partial source.
-    if source.get('op') in ('record-get','bytes-octets','sequence-slice','sequence-concat','partition-offsets','sequence-flatten','filter-map-indices'):
-        d=_bytes_expression_domain(source,fields,guard,prove=True)
-        return d is not None and d.get('type')=='sequence'
-    return True  # Existing direct required source checks in _index_scope.
+    d=_bytes_expression_domain(source,fields,guard,prove=True)
+    return d is not None and d.get('type')=='sequence'
 
 
 def _sum_indices_domain(expr,fields,guard):
@@ -882,7 +891,7 @@ def _filter_map_contains(expr,target,fields,guard):
     except (Blocked,typed.DomainError,KeyError,TypeError,ValueError):return False
 
 
-def _result_relation_scope(expr,fields,definitions):
+def _result_relation_scope(expr,fields,definitions,rule_symbolic=None,*,guard=None):
     """Typed candidate carrier, distinct from the receiving output Domain."""
     require(set(expr)=={'op','args'} and expr['op']=='result-where'
             and len(expr['args']) in (3,4),'result_where requires carrier, local name, predicate and optional witness')
@@ -897,17 +906,38 @@ def _result_relation_scope(expr,fields,definitions):
         domain=typed.parse(carrier['literal']);typed.validate(domain)
     except typed.DomainError as exc:raise Blocked('invalid result_where carrier Domain') from exc
     require(not _unresolved_domain(domain),'unresolved result_where carrier Domain')
+    forbidden={'result-where'}
+    def check_names(node):
+        if node.get('op')=='call':
+            require(node.get('name') in definitions,'unknown DomainRule '+str(node.get('name')))
+        for arg in node.get('args',[]):check_names(arg)
+    check_names(predicate)
     def safe(node):
-        return (node.get('op') not in ('call','result-where','sum-indices','all-indices','any-indices','min-indices','max-indices','filter-map-indices')
-                and all(safe(a) for a in node.get('args',[])))
+        if node.get('op')=='call' and not typed_domain_rule.is_typed(definitions[node['name']]):return False
+        return node.get('op') not in forbidden and all(safe(a) for a in node.get('args',[]))
     require(safe(predicate),'unsupported nested binder or call in result_where')
-    scoped={**fields,key:{'id':key,'role':'state','domain':domain,'presence':'required'}}
-    require(inspect_expr(predicate,scoped,definitions)=='boolean','result_where predicate must be boolean')
+    # The synthetic record is a lexical result coordinate, not a PI field.
+    # Use the same required-record projection checks as for a readable PI.
+    scoped={**fields,key:{'id':key,'role':'input','domain':domain,'presence':'required'}}
+    if typed_domain_rule.has_call(predicate,definitions):
+        # Prove the actual predicate under the active Guard and lexical
+        # candidate Domain. Enumerate/evaluate its original AST below.
+        try:proved=typed_domain_rule.prove_predicate(predicate,fields,definitions,
+                    rule_symbolic or _typed_rule_symbolic,inspect_expr,
+                    guard=guard,result_binding=(key,domain))
+        except (ValueError,typed.DomainError,KeyError,TypeError) as exc:raise Blocked(str(exc)) from exc
+        require(proved,'result_where typed DomainRule predicate totality or Boolean Domain unproved')
+    else:require(inspect_expr(predicate,scoped,definitions)=='boolean','result_where predicate must be boolean')
     require(all(fields.get(r,{}).get('role') in ('input','state','observation')
                 for r in used_refs(predicate,definitions)-{key}), 'result_where reads unavailable field')
     if len(expr['args'])==4:
-        require(domain in ({'type':'string'},{'type':'bytes'}),'constructive result_where requires an unformatted string or bytes carrier')
-        require(inspect_expr(expr['args'][3],fields,definitions)==domain['type'], 'constructive witness must have the declared carrier type')
+        witness=expr['args'][3]
+        check_names(witness)
+        require(safe(witness),'unsupported nested relation or untyped call in constructive witness')
+        require(all(fields.get(r,{}).get('role') in ('input','state','observation') for r in used_refs(witness,definitions)),
+                'constructive witness reads unavailable field')
+        if not typed_domain_rule.has_call(witness,definitions):
+            inspect_expr(witness,fields,definitions)
     return domain,key,predicate
 
 
@@ -983,30 +1013,247 @@ def _constructive_bytes_relation(expr,fields,definitions):
     return carrier,key,predicate,witness
 
 
-def _constructive_relation(expr,fields,definitions):
-    carrier,_,_=_result_relation_scope(expr,fields,definitions)
+def _legacy_constructive_relation(expr,fields,definitions,guard=None):
+    carrier,key,predicate=_result_relation_scope(expr,fields,definitions,guard=guard)
+    require(carrier.get('type')=='record' or carrier in ({'type':'string'},{'type':'bytes'}),
+            'outside existing constructive relation fragment')
+    if carrier['type']=='record':
+        from catlib.semantic_rotation_witness import zero_offset_source, nonempty
+        witness=expr['args'][3]
+        require(all(fields.get(ref,{}).get('presence','required')=='required'
+                    for ref in used_refs(expr,definitions)), 'constructive record relation reads nonrequired field')
+        require(_symbolic_effect_containment(witness,carrier,fields,guard) is True,
+                'constructive record witness totality or carrier inclusion unproved')
+        scoped={**fields,key:{'id':key,'role':'input','domain':carrier,'presence':'required'}}
+        require(_total_index_predicate(predicate,scoped,guard),'constructive record predicate totality unproved')
+        source=zero_offset_source(predicate,key,witness)
+        require(source is not None,'unsupported constructive record existence proof')
+        # A strict singleton slice has length one only after its own bounds
+        # and source totality have been proved (not from AST shape alone).
+        domain=_bytes_expression_domain(source,fields,guard,prove=True)
+        require(domain is not None and domain.get('type')=='sequence' and nonempty(source,lambda seq:
+                _sequence_at_proved_domain({'op':'sequence-at','args':[seq,{'literal':0}]},fields,guard) is not None),
+                'constructive record existential source nonemptiness unproved')
+        return carrier,key,predicate,witness
     return (_constructive_bytes_relation(expr,fields,definitions) if carrier['type']=='bytes'
             else _constructive_string_relation(expr,fields,definitions))
 
 
-def _constructive_result_descriptor(write,fields,env,definitions):
+def _constructive_relation(expr,fields,definitions,guard=None):
+    try:
+        return _legacy_constructive_relation(expr,fields,definitions,guard)
+    except (Blocked,typed.DomainError,ValueError,TypeError,KeyError,IndexError,ArithmeticError):
+        pass
+    from catlib import semantic_constructive_relation
+    carrier,key,predicate=_result_relation_scope(expr,fields,definitions,guard=guard)
+    witness=expr['args'][3]
+    require(semantic_constructive_relation.prove(carrier,key,predicate,witness,fields,definitions,guard,
+                _typed_rule_symbolic,inspect_expr,eval_expr,used_refs,Blocked),
+            'constructive relation predicate totality, witness containment or existence unproved')
+    return carrier,key,predicate,witness
+
+
+RESULT_MEMBERSHIP = 'cat-result-membership/v1'
+
+
+def _relation_definitions(predicate, definitions):
+    """Only the transitive typed definitions referenced by the predicate."""
+    selected={}
+    def visit(node):
+        require(type(node) is dict,'invalid result membership expression node')
+        if node.get('op')=='call':
+            name=node['name']
+            if name not in selected:
+                definition=definitions[name]
+                require(typed_domain_rule.is_typed(definition),'result membership requires a typed definition')
+                typed_domain_rule.signature(definition)
+                selected[name]=definition
+                visit(definition['body'])
+                if 'precondition' in definition:visit(definition['precondition'])
+        for arg in node.get('args',[]):visit(arg)
+    visit(predicate)
+    return {k:deepcopy(selected[k]) for k in sorted(selected)}
+
+
+def result_membership_descriptor(relation):
+    """Lift the existing closed string/bytes descriptor to the common schema.
+
+    The old descriptor already substitutes all free context references during
+    Case generation. Retain its predicate; do not choose a concrete witness.
+    Other schemas are not interchangeable.
+    """
+    if (type(relation) is dict and set(relation)=={'carrier','local','predicate'}
+            and relation['carrier'] in ({'type':'string'},{'type':'bytes'})):
+        relation={**relation,'schema':RESULT_MEMBERSHIP,'context':{},'definitions':{}}
+    _result_relation_context(relation)
+    return relation
+
+
+def _result_relation_context(relation):
+    check_keys(relation,['schema','carrier','local','predicate','context','definitions'],where='result membership')
+    require(relation['schema']==RESULT_MEMBERSHIP,'unsupported result membership schema')
+    carrier,key,predicate=relation['carrier'],relation['local'],relation['predicate']
+    typed.validate(carrier)
+    require(type(key) is str and key.startswith('local.') and key[6:].isidentifier(),'invalid result membership binder')
+    definitions=relation['definitions'];context=relation['context']
+    require(type(definitions) is dict and type(context) is dict and key not in context,'invalid result membership scope')
+    require(set(definitions)==set(_relation_definitions(predicate,definitions)), 'result membership definition inventory mismatch')
+    require(set(context)==used_refs(predicate,definitions)-{key},'result membership context inventory mismatch')
+    env={}
+    for name,entry in context.items():
+        check_keys(entry,['domain','value'],where='result membership context')
+        domain=typed.validate(entry['domain'])
+        member=_decode_vector_value(domain,entry['value'])
+        require(typed.contains(domain,member),'result membership context outside Domain')
+        env[name]=member
+    return carrier,key,predicate,definitions,env
+
+
+def _result_relation_matches(context,value):
+    carrier,key,predicate,definitions,env=context
+    return typed.contains(carrier,value) and eval_expr(predicate,{**env,key:value},definitions) is True
+
+
+def result_relation_accept(relation,value):
+    """Decide concrete membership with the canonical exact evaluator.
+
+    The relation is generated from a conformed Model, not proof supplied by
+    the implementation. Never replace its predicate by an existence witness.
+    The caller supplies an actual semantic value (not an encoded wire value).
+    """
+    try:
+        return _result_relation_matches(_result_relation_context(relation),value)
+    except (Blocked,typed.DomainError,ValueError,TypeError,KeyError,IndexError,ArithmeticError,RecursionError):
+        return False
+
+
+def result_membership_runtime_sha256():
+    """Identify the common evaluator and its shared semantic dependencies.
+
+    Generated test identities change if the evaluator changes, not merely if
+    the serialized predicate changes. No runner or product path is embedded.
+    """
+    scripts=Path(__file__).resolve().parent
+    paths=[scripts/'cat_compile_v2.py', *sorted((scripts/'catlib').rglob('*.py'))]
+    inventory=[(p.relative_to(scripts).as_posix(),hashlib.sha256(p.read_bytes()).hexdigest()) for p in paths]
+    return hashlib.sha256(json.dumps(inventory,separators=(',',':')).encode('utf-8')).hexdigest()
+
+
+def result_membership_request(raw, runtime_sha256):
+    """One runner-neutral request over the existing exact CAT value encoding.
+
+    A malformed request, unavailable evaluator or stale runtime is a transport
+    error, not an observed violation of the specification. No witness is used.
+    """
+    require(runtime_sha256==result_membership_runtime_sha256(),'result membership runtime identity mismatch')
+    def unique_object(pairs):
+        obj={}
+        for k,v in pairs:
+            require(k not in obj,'duplicate result membership JSON key')
+            obj[k]=v
+        return obj
+    def invalid_number(token):
+        raise Blocked('non-finite result membership JSON number')
+    def finite_float(token):
+        value=float(token)
+        require(math.isfinite(value),'non-finite result membership JSON number')
+        return value
+    request=decimal_integer.loads(raw,object_pairs_hook=unique_object,parse_constant=invalid_number,parse_float=finite_float)
+    from catlib import runner_value
+    exact_runner = type(request) is dict and 'transport' in request
+    if exact_runner:
+        require(request.pop('transport')==runner_value.VERSION, 'unsupported exact runner transport')
+        require('value' in request, 'exact runner value missing')
+        request['value']=runner_value.decode(request['value'])
+    if type(request) is dict and set(request)=={'comparison','value'}:
+        comparison=request['comparison']
+        check_keys(comparison,['domain','expected'],where='typed value comparison')
+        domain=typed.validate(runner_value.decode(comparison['domain']) if exact_runner else comparison['domain'])
+        require(exact_runner or not typed._has_domain(domain,{'real'}),'unsupported exact real comparison transport')
+        require(not typed.has_semantic_domain(domain) or _exact_value_kind(domain),
+                'unsupported exact semantic comparison transport')
+        expected=_decode_vector_value(domain,runner_value.decode(comparison['expected']) if exact_runner else comparison['expected'])
+        require(typed.contains(domain,expected),'comparison expectation outside Domain')
+        actual=_decode_vector_value(domain,request['value'])
+        return {'accepted':typed.contains(domain,actual) and typed.same_in_domain(domain,actual,expected)}
+    check_keys(request,['relation','value'],where='result membership request')
+    context=_result_relation_context(runner_value.decode(request['relation']) if exact_runner else request['relation'])
+    carrier=context[0]
+    require(not typed.has_semantic_domain(carrier) or _exact_value_kind(carrier),
+            'unsupported exact semantic result value transport')
+    value=_decode_vector_value(carrier,request['value'])
+    return {'accepted':_result_relation_matches(context,value)}
+
+
+def _constructive_result_descriptor(write,fields,env,definitions,guard=None):
     expr=write['expr']
-    require(fields[write['target']]['role']=='output','constructive relation requires output target')
-    # Here env contains actual selected input/state witnesses; the global proof
-    # is separately checked on Source and the operation-scoped field inventory.
-    concrete_fields={k:{**v,'presence':'required'} if k in env else v for k,v in fields.items()}
-    carrier,key,predicate,witness=_constructive_relation(expr,concrete_fields,definitions)
-    require(semantic_subtyping.subset(carrier,fields[write['target']]['domain']) is True,'constructive result carrier is outside output Domain')
+    require(fields[write['target']]['role'] in ('output','action'),'constructive relation requires output or action target')
+    from catlib import semantic_constructive_relation
+    carrier,key,predicate,witness=_constructive_relation(expr,fields,definitions,guard)
+    require(semantic_constructive_relation.includes(carrier,key,predicate,fields[write['target']]['domain'],guard,_guarded_source_domain,fields,definitions),
+            'constructive result inclusion in output Domain unproved')
+    require(key not in env and (guard is None or eval_expr(guard,env,definitions) is True),
+            'constructive relation requires active Guard and separate result binder')
     value=eval_expr(witness,env,definitions)
     require(typed.contains(carrier,value) and eval_expr(predicate,{**env,key:value},definitions) is True,'constructive witness invalid for selected context')
-    def bind(node):
-        if set(node)=={'ref'} and node['ref']!=key or carrier['type']=='bytes' and node.get('op')=='octets-bytes':
-            v=eval_expr(node,env,definitions)
-            require(typed.contains(carrier,v),'invalid constructive relation context')
-            return {'literal':list(typed.octet_values(v)) if carrier['type']=='bytes' else v}
-        if 'args' in node:return {**node,'args':[bind(a) for a in node['args']]}
-        return deepcopy(node)
-    return {'carrier':carrier,'local':key,'predicate':bind(predicate)}
+    # Preserve the existing renderer descriptor for its already supported
+    # closed string/bytes equality fragment. General membership retains the
+    # original AST, exact selected coordinates, and lexical definition DAG.
+    if carrier in ({'type':'string'},{'type':'bytes'}):
+        try:
+            _legacy_constructive_relation(expr,fields,definitions,guard)
+        except (Blocked,typed.DomainError,ValueError,TypeError,KeyError,IndexError,ArithmeticError):
+            pass
+        else:
+            def bind(node):
+                if set(node)=={'ref'} and node['ref']!=key or carrier['type']=='bytes' and node.get('op')=='octets-bytes':
+                    v=eval_expr(node,env,definitions)
+                    require(typed.contains(carrier,v),'invalid constructive relation context')
+                    return {'literal':list(typed.octet_values(v)) if carrier['type']=='bytes' else v}
+                if 'args' in node:return {**node,'args':[bind(a) for a in node['args']]}
+                return deepcopy(node)
+            return {'carrier':carrier,'local':key,'predicate':bind(predicate)}
+    context={}
+    for name in sorted(used_refs(predicate,definitions)-{key}):
+        domain=fields[name]['domain'];member=env[name]
+        require(typed.contains(domain,member),'result membership context outside Domain')
+        try:
+            encoded=decimal_integer.loads(decimal_integer.dumps(_encode_vector_value(domain,member),allow_nan=False))
+            decoded=_decode_vector_value(domain,encoded)
+            require(typed.same_in_domain(domain,member,decoded),'result membership context changes semantic value')
+        except (typed.DomainError,ValueError,TypeError,KeyError,RecursionError) as exc:
+            raise Blocked('result membership requires exact context transport') from exc
+        context[name]={'domain':deepcopy(domain),'value':encoded}
+    relation={'schema':RESULT_MEMBERSHIP,'carrier':deepcopy(carrier),'local':key,
+              'predicate':deepcopy(predicate),'context':context,'definitions':_relation_definitions(predicate,definitions)}
+    try:
+        transported=decimal_integer.loads(decimal_integer.dumps(relation,allow_nan=False))
+        require(typed.same(relation,transported),'result membership transport changes AST, Domain or scope')
+    except (ValueError,TypeError,RecursionError) as exc:
+        raise Blocked('result membership requires exact relation transport') from exc
+    require(result_relation_accept(transported,value),'result membership transport does not preserve witness membership')
+    return transported
+
+
+def _constructive_record_values(write,fields,env,definitions,guard,limit=4096):
+    """Expand a proved, fully determining cyclic relation for one concrete input."""
+    from catlib.semantic_rotation_witness import rotation_pattern, concrete_values
+    expr=write['expr']
+    require(fields[write['target']]['role'] in ('output','action'),'constructive relation requires output or action target')
+    scope={k:{**v,'presence':'required'} if k in env else v for k,v in fields.items()}
+    carrier,key,predicate,witness=_legacy_constructive_relation(expr,scope,definitions,guard)
+    require(carrier.get('type')=='record' and semantic_subtyping.subset(carrier,fields[write['target']]['domain']) is True,
+            'constructive record carrier is outside target Domain')
+    require(eval_expr(guard,env,definitions) is True,'constructive record vector Guard is not active')
+    chosen=eval_expr(witness,env,definitions)
+    require(typed.contains(carrier,chosen) and eval_expr(predicate,{**env,key:chosen},definitions) is True,
+            'constructive record witness invalid for selected context')
+    pattern=rotation_pattern(predicate,key,witness)
+    require(pattern is not None,'constructive record vector relation not proved')
+    source=eval_expr(pattern[0],env,definitions)
+    values=concrete_values(carrier,pattern,source,limit)
+    require(bool(values),'constructive record vector transport unsupported or exceeds capacity; no witness substitution')
+    return values
 
 
 def result_values(expr,env,definitions,limit=4096):
@@ -1039,12 +1286,13 @@ def effect_assignments(outcome,env,definitions,selected_targets=None):
 
 def _finite_result_relation_check(rule,write,fields,definitions,limit):
     try:
-        require(fields[write['target']]['role']=='output','result_where requires output target')
+        require(fields[write['target']]['role'] in ('output','action'),'result_where requires output or action target')
         if len(write['expr'].get('args',[]))==4:
-            carrier,_,_,_=_constructive_relation(write['expr'],fields,definitions)
-            require(semantic_subtyping.subset(carrier,fields[write['target']]['domain']) is True,'constructive result carrier is outside output Domain')
+            from catlib import semantic_constructive_relation
+            carrier,key,predicate,_=_constructive_relation(write['expr'],fields,definitions,rule['when'])
+            require(semantic_constructive_relation.includes(carrier,key,predicate,fields[write['target']]['domain'],rule['when'],_guarded_source_domain,fields,definitions),'constructive result inclusion in output Domain unproved')
             return {'result':'proved','proof_method':'constructive-'+carrier['type']+'-result-relation/v1'}
-        carrier,_,_=_result_relation_scope(write['expr'],fields,definitions)
+        carrier,_,_=_result_relation_scope(write['expr'],fields,definitions,guard=rule['when'])
         candidates=typed.finite_values(carrier,limit)
         require(bool(candidates),'result_where carrier not finite within proof capacity')
         refs=sorted(used_refs(rule['when'],definitions)|used_refs(write['expr'],definitions))
@@ -1101,6 +1349,18 @@ def inspect_expr(expr, fields, definitions, params=(), stack=()):
     if op=='filter-map-indices':
         _filter_map_scope(expr,fields)
         return 'sequence'
+    if op=='ecma-regex-test':
+        require(typed.direct_ecma_regex(expr,fields),'ecma_regex_test requires a required direct string and admitted literal ECMAScript pattern/flags')
+        return 'boolean'
+    if op=='ascii-lower':
+        require(typed.direct_ascii_lower(expr,fields),'ascii_lower requires a required direct string')
+        return 'string'
+    if op=='utf16-all-in':
+        require(typed.direct_utf16_all_in(expr,fields),'utf16_all_in requires a required direct string and literal UTF-16 unit list')
+        return 'boolean'
+    if op in json_time.JSON_SHAPE_OPERATORS:
+        require(typed.direct_json_shape(expr,fields),'JSON shape predicate requires a required direct JSON reference or declared JSON member of a JSON-compatible record and literal key/kind')
+        return 'boolean'
     if op=='member':return _member_domain(expr,fields)['type']
     if op=='record-get':
         domain=_record_get_domain(expr,fields)
@@ -1119,7 +1379,7 @@ def inspect_expr(expr, fields, definitions, params=(), stack=()):
         require(domain is not None,'sequence-at requires a declared sequence and an integer index')
         while domain.get('type')=='reference' and domain.get('resolved'):domain=domain['of']
         return domain['type']
-    if op in collection_relation.OPERATORS:
+    if op in collection_relation.PURE_OPERATORS:
         result=collection_relation.operator_domain(expr,fields)
         require(result is not None,'unsupported or ill-typed collection relation')
         return result['type']
@@ -1165,7 +1425,7 @@ def inspect_expr(expr, fields, definitions, params=(), stack=()):
         if 'rational' in types:types_are({'integer','rational'})
         if any(_member_parents(a) for a in args):
             def comparable(a,t):
-                d=_member_domain(a,fields) if a.get('op')=='member' else fields.get(a.get('ref'),{}).get('domain',{})
+                d=(_member_domain(a,fields) if a.get('op')=='member' else _record_get_domain(a,fields) if a.get('op')=='record-get' else fields.get(a.get('ref'),{}).get('domain',{}))
                 if d and d.get('type')=='enum':
                     kinds={literal_type(x) for x in d['values']}
                     require(len(kinds)==1,'heterogeneous enum member comparison unsupported')
@@ -1173,12 +1433,18 @@ def inspect_expr(expr, fields, definitions, params=(), stack=()):
                 return t
             require(comparable(args[0],types[0])==comparable(args[1],types[1]) or set(types)=={'integer','rational'},'member comparison type mismatch')
         require(not any(ref in fields and typed.has_semantic_domain(fields[ref]['domain'])
-                        for ref in _comparison_value_refs(expr,definitions)),
+                        for ref in _comparison_value_refs(expr,definitions,fields)),
                 'typed JSON/instant expression requires explicit domain binding')
         return 'boolean'
     if op in ('lt','le','gt','ge'):
+        if typed.direct_instant_order(expr,fields):return 'boolean'
         types_are({'integer','rational'} if 'rational' in types else {'integer','real'})
-        if any(_member_parents(a) for a in args):require(types[0]==types[1] or set(types)=={'integer','rational'},'member comparison type mismatch')
+        parents=set().union(*(_member_parents(a) for a in args))
+        if parents:
+            result_literal_bound=(all(fields.get(parent,{}).get('_pi_result_type_scope') is True for parent in parents)
+                                  and set(types)=={'integer','real'}
+                                  and set(args[types.index('integer')])=={'literal'})
+            require(types[0]==types[1] or set(types)=={'integer','rational'} or result_literal_bound,'member comparison type mismatch')
         return 'boolean'
     if op in ('and','or','not'):types_are({'boolean'});return 'boolean'
     if op=='rational':
@@ -1315,7 +1581,7 @@ def _linear_order_values(fields,names,predicates,presence,definitions):
 def _copy_semantic_value(value):
     # Python deepcopy otherwise creates a new object() for a nested
     # Presence sentinel, losing its identity in record/sequence values.
-    return deepcopy(value,{id(typed.MISSING):typed.MISSING,id(typed.UNDEFINED):typed.UNDEFINED})
+    return typed.copy_value(value)
 
 
 def eval_expr(expr, env, definitions, params=None):
@@ -1424,6 +1690,21 @@ def eval_expr(expr, env, definitions, params=None):
         return {'lt':lambda:left<right,'le':lambda:left<=right,
                 'gt':lambda:left>right,'ge':lambda:left>=right}[op]()
     xs=[eval_expr(x,env,definitions,params) for x in expr['args']]
+    if op in ('ecma-regex-test','ascii-lower'):
+        from catlib import semantic_lexical as lexical
+        if op=='ascii-lower':
+            require(len(xs)==1 and type(xs[0]) is str,'ascii_lower requires one string')
+            return lexical.ascii_lower(xs[0])
+        grammar=lexical.expression_profile(expr['args'])
+        require(grammar is not None and type(xs[0]) is str,'inadmissible ECMAScript lexical predicate')
+        return lexical.matches(grammar,xs[0])
+    if op=='utf16-all-in':
+        require(len(xs)==2 and type(xs[0]) is str and typed.utf16_alphabet(xs[1]),'utf16_all_in requires a string and UTF-16 unit list')
+        alphabet=set(xs[1]);raw=xs[0].encode('utf-16-le',errors='surrogatepass')
+        return all(raw[i]+256*raw[i+1] in alphabet for i in range(0,len(raw),2))
+    if op in json_time.JSON_SHAPE_OPERATORS:
+        try:return json_time.json_shape_predicate(op,xs)
+        except json_time.BindingError as exc:raise Blocked(str(exc)) from exc
     if op in ('radix-match','radix-decode','radix-encode'):
         from catlib import semantic_radix as radix
         p=radix.profile(op,expr['args'])
@@ -1465,7 +1746,7 @@ def eval_expr(expr, env, definitions, params=None):
     if op=='octets-bytes':
         require(len(xs)==1 and type(xs[0]) is list,'octets_bytes requires a sequence')
         return list(typed.octet_values(xs[0]))
-    if op in collection_relation.OPERATORS:return collection_relation.evaluate(op,xs)
+    if op in collection_relation.PURE_OPERATORS:return collection_relation.evaluate(op,xs)
     if op in ('member','record-get'):
         require(len(xs)==2 and isinstance(xs[0],dict) and isinstance(xs[1],str) and xs[1] in xs[0]
                 and xs[0][xs[1]] is not typed.MISSING and xs[0][xs[1]] is not typed.UNDEFINED,
@@ -1479,6 +1760,9 @@ def eval_expr(expr, env, definitions, params=None):
             except (ValueError,typed.DomainError) as exc:raise Blocked(str(exc)) from exc
         return eval_expr(f['body'],env,definitions,dict(zip(f['params'],xs)))
     try:
+        if op in ('lt','le','gt','ge') and any(type(x) is json_time.InstantValue for x in xs):
+            order=typed.compare_in_domain({'type':'instant'},*xs)
+            return {'lt':order<0,'le':order<=0,'gt':order>0,'ge':order>=0}[op]
         if op=='rational':
             require(len(xs)==2 and all(type(x) is int for x in xs) and xs[1]!=0,'rational requires two integers and nonzero denominator')
             return Fraction(xs[0],xs[1])
@@ -1494,6 +1778,14 @@ def eval_expr(expr, env, definitions, params=None):
                 return result
             if op=='div':return Fraction(xs[0])/Fraction(xs[1])
             # floor, abs and ordered comparisons use exact Fraction operators below.
+        if op in ('eq','ne'):
+            for added,original in (expr['args'],expr['args'][::-1]):
+                if (added.get('op')=='set-add' and len(added.get('args',[]))==2
+                        and set(original)=={'ref'} and added['args'][0]==original
+                        and set(added['args'][1])=={'ref'} and all(type(x) is list for x in xs)
+                        and any(all(type(v) is kind for x in xs for v in x) for kind in (str,int))):
+                    equal=set(xs[0])==set(xs[1])
+                    return equal if op=='eq' else not equal
         if op=='eq':return same_value(xs[0],xs[1])
         if op=='ne':return not same_value(xs[0],xs[1])
         if op=='lt':return xs[0]<xs[1]
@@ -1815,6 +2107,36 @@ def _bounded_numeric_domain(expr,fields,guard,target=None):
                    or (p.get('op')=='lt' and key(p.get('args'))==key([b,a]))
                    for p in conjuncts):return None
         return nr.ordered_integer_difference(derive(a),derive(b),divisor)
+    def ordered_quotient(args):
+        if len(args)!=2:return None
+        top,bottom=args;scale=1
+        if top.get('op')=='mul' and len(top.get('args',[]))==2:
+            left,right=top['args']
+            if set(right)=={'literal'}:left,right=right,left
+            if set(left)!={'literal'} or type(left['literal']) is not int:return None
+            scale=left['literal'];top=right
+        if top.get('op')!='sub' or len(top.get('args',[]))!=2:return None
+        numerator=top['args']
+        denominator=bottom['args'] if bottom.get('op')=='sub' and len(bottom.get('args',[]))==2 else [bottom,{'literal':0}]
+        bounds={}
+        for node in numerator+denominator:
+            if set(node)=={'ref'}:
+                f=fields.get(node['ref'],{})
+                if f.get('presence','required')!='required':return None
+            elif node.get('op')!='member' and not (set(node)=={'literal'} and type(node['literal']) is int):return None
+            d=derive(node)
+            if d is None or d[0]!='integer':return None
+            bounds[key(node)]=d
+        orders=[]
+        for part in conjuncts:
+            op,p=part.get('op'),part.get('args',[])
+            if op not in ('eq','lt','le','gt','ge') or len(p)!=2:continue
+            a,b=map(key,p)
+            if op in ('gt','ge'):a,b=b,a
+            if a in bounds and b in bounds:
+                orders.append((a,b,op in ('lt','gt')))
+                if op=='eq':orders.append((b,a,False))
+        return nr.ordered_integer_quotient(bounds,orders,tuple(map(key,numerator)),tuple(map(key,denominator)),scale)
     def derive(node):
         if set(node)=={'literal'}:
             x=node['literal']
@@ -1838,6 +2160,9 @@ def _bounded_numeric_domain(expr,fields,guard,target=None):
             return remember(node,d) if d else None
         if op=='sub':
             ordered=ordered_difference(args)
+            if ordered is not None:return ordered
+        if op=='div':
+            ordered=ordered_quotient(args)
             if ordered is not None:return ordered
         # combine checks a bounded nonzero divisor and finite result.
         result=nr.combine(op,[derive(a) for a in args])
@@ -1895,6 +2220,13 @@ def _sequence_at_proved_domain(expr,fields,guard):
     if index.get('op')=='mod' and index.get('args',[])[1:]==[length]:
         return element if _modulo_proved_domain(index,fields,guard) is not None else None
     if not _integer_term_total(index,fields,guard):return None
+    # A nonempty sequence admits length(s)-1, without enumerating lengths.
+    # Reuse the strict half-open integer bound proof after source totality.
+    if index=={'op':'sub','args':[length,{'literal':1}]}:
+        from catlib.semantic_slice_bounds import slice_in_range
+        if (_bytes_expression_domain(owner,fields,guard,prove=True) is not None
+                and slice_in_range(owner,index,length,guard,lambda term:0 if term==length else None)):
+            return element
     if set(index)=={'literal'}:bounds={'min':index['literal'],'max':index['literal']}
     elif set(index)=={'ref'}:bounds=fields[index['ref']]['domain']
     elif index.get('op')=='member':bounds=_member_domain(index,fields)
@@ -2111,7 +2443,8 @@ def _bytes_expression_domain(expr,fields,guard=None,*,prove=False):
                 if a.get('op')=='length':
                     # Only called after integer-term totality established.
                     return 0
-                t=_bytes_expression_domain(a,fields,guard,prove=True)
+                t=(_sequence_at_proved_domain(a,fields,guard) if a.get('op')=='sequence-at'
+                   else _bytes_expression_domain(a,fields,guard,prove=True))
                 return t.get('min') if t and t.get('type')=='integer' else None
             if not slice_in_range(source,start,end,guard,integer_min):return None
         return d
@@ -2126,6 +2459,15 @@ def _bytes_expression_domain(expr,fields,guard=None,*,prove=False):
     return None
 
 
+def _guard_selects_tag(guard, term, tag):
+    op=guard.get('op');args=guard.get('args',[])
+    if op=='and':return any(_guard_selects_tag(a,term,tag) for a in args)
+    if op=='or':return bool(args) and all(_guard_selects_tag(a,term,tag) for a in args)
+    if op=='not' and len(args)==1 and args[0].get('op')=='ne':
+        op='eq';args=args[0]['args']
+    return op=='eq' and args in ([term,{'literal':tag}],[{'literal':tag},term])
+
+
 def _record_get_domain(expr,fields,guard=None,*,prove=False):
     """Type projection, or proof of total projection on the current Guard."""
     args=expr.get('args',[])
@@ -2134,16 +2476,43 @@ def _record_get_domain(expr,fields,guard=None,*,prove=False):
     if set(key)!={'literal'} or type(key['literal']) is not str:return None
     if set(base)=={'ref'}:
         field=fields.get(base['ref'],{})
-        if field.get('role')!='input' or field.get('presence','required')!='required':return None
+        if (field.get('role') not in ('input','observation') and not (field.get('role')=='output' and field.get('_pi_result_type_scope') is True)) or field.get('presence','required')!='required':return None
         domain=field['domain']
     elif base.get('op')=='record-get':domain=_record_get_domain(base,fields,guard,prove=prove)
     elif base.get('op')=='sequence-at':
         domain=(_sequence_at_proved_domain(base,fields,guard) if prove else _sequence_at_element_domain(base,fields))
     else:return None
-    shape=_record_shape(domain) if domain is not None else None
-    if shape is None:return None
-    member=next((m for m in shape['fields'] if m['id']==key['literal']),None)
-    if member is None:return None
+    while domain is not None and domain.get('type')=='reference' and domain.get('resolved'):domain=domain['of']
+    if domain is None:return None
+    if domain.get('type')=='union':
+        # The type of a projection is the union of its declared member
+        # types, not a requirement that all arms have identical types.
+        # Totality is separate: restrict alternatives only using a true
+        # discriminator comparison of this exact, already-readable base.
+        arms=typed.union_arms(domain)
+        if any(_record_shape(arm) is None for arm in arms):return None
+        if prove:
+            for name,choices in typed.tagged_record_discriminators(domain).items():
+                selected=[arm for tag,arm in choices.items()
+                          if _guard_selects_tag(guard or {},{'op':'record-get','args':[base,{'literal':name}]},tag)]
+                if len(selected)>1:return None
+                if selected:arms=[arm for arm in arms if typed.same(arm,selected[0])]
+        members=[]
+        for arm in arms:
+            shape=_record_shape(arm)
+            candidate=next((m for m in shape['fields'] if m['id']==key['literal'] and m['presence']=='required'),None)
+            if candidate is None:
+                if prove:return None
+                continue
+            members.append(candidate['domain'])
+        result=typed.union_of_domains(members)
+        if result is None:return None
+        member={'presence':'required','domain':result}
+    else:
+        shape=_record_shape(domain)
+        if shape is None:return None
+        member=next((m for m in shape['fields'] if m['id']==key['literal']),None)
+        if member is None:return None
     if member['presence']!='required':
         # Only a declared optional member of a required direct PI record.
         # Nested optional/sequence-index presence is deliberately outside
@@ -2152,7 +2521,7 @@ def _record_get_domain(expr,fields,guard=None,*,prove=False):
         if prove and not _guard_member_present(expr,guard or {}):return None
     domain=member['domain']
     while domain.get('type')=='reference' and domain.get('resolved'):domain=domain['of']
-    if domain.get('type') not in ('integer','real','rational','boolean','string','record','sequence','bytes') or _unresolved_domain(domain):return None
+    if domain.get('type') not in ('integer','real','rational','boolean','string','enum','record','sequence','bytes','union') or _unresolved_domain(domain):return None
     return domain
 
 
@@ -2168,6 +2537,9 @@ def _quantifier_domain(expr,fields,guard):
 
 
 def _total_index_predicate(expr,fields,guard):
+    from catlib import logical_guard
+    if logical_guard.direct_presence_predicate(expr,fields) or logical_guard.direct_nullable_comparison(expr,fields):return True
+    if typed.direct_ecma_regex(expr,fields) or typed.direct_json_shape(expr,fields) or typed.direct_utf16_all_in(expr,fields) or typed.direct_utf16_length_order(expr,fields) or typed.direct_record_tag_comparison(expr,fields):return True
     if set(expr)=={'literal'}:return type(expr['literal']) is bool
     if set(expr)=={'ref'}:
         f=fields.get(expr['ref'],{})
@@ -2175,6 +2547,7 @@ def _total_index_predicate(expr,fields,guard):
     op,args=expr.get('op'),expr.get('args',[])
     if op in ('is-missing','is-undefined','is-present') and len(args)==1 and args[0].get('op')=='record-get':
         return _direct_presence_member(args[0],fields) is not None
+    if op=='ordered-permutation':return collection_relation.operator_domain(expr,fields)=={'type':'boolean'}
     if op=='radix-match':return _radix_domain(expr,fields,guard,prove=True)=={'type':'boolean'}
     if op=='bytes-equal':return _bytes_expression_domain(expr,fields,guard,prove=True)=={'type':'boolean'}
     if op=='member':
@@ -2195,6 +2568,17 @@ def _total_index_predicate(expr,fields,guard):
             premise={'op':'and','args':[premise,assumption]}
         return True
     if op in ('eq','ne','lt','le','gt','ge') and len(args)==2:
+        if typed.direct_instant_order(expr,fields):return True
+        if op in ('eq','ne'):
+            for added,original in (args,args[::-1]):
+                parts=added.get('args',[])
+                if (added.get('op')=='set-add' and len(parts)==2 and parts[0]==original
+                        and all(set(a)=={'ref'} for a in parts)):
+                    collection,item=(fields.get(a['ref'],{}) for a in parts)
+                    if all(f.get('role') in ('input','state','observation') and f.get('presence','required')=='required' for f in (collection,item)):
+                        domain=collection.get('domain',{}); element=domain.get('element',{}); value=item.get('domain',{})
+                        if (domain.get('type')=='set' and element.get('type') in ('integer','string')
+                                and element.get('type')==value.get('type') and semantic_subtyping.subset(value,element) is True):return True
         def exact_numeric(term):
             return (_integer_term_total(term,fields,guard) or
                     _rational_expression_domain(term,fields,guard) in ({'type':'integer'},{'type':'rational'}))
@@ -2207,12 +2591,25 @@ def _total_index_predicate(expr,fields,guard):
             elif a.get('op')=='member':
                 try:d=_member_domain(a,fields)
                 except Blocked:return False
+            elif a.get('op')=='record-get':
+                d=_record_get_domain(a,fields,guard,prove=True) or {}
             else:return False
             while d.get('type')=='reference' and d.get('resolved'):d=d['of']
             return d.get('type')=='string' or (d.get('type')=='enum' and
                     all(type(v) in (str,int,float,bool,type(None)) for v in d['values']))
+        def string_value(term):
+            if set(term)=={'literal'}:return type(term['literal']) is str
+            if set(term)=={'ref'}:
+                field=fields.get(term['ref'],{})
+                if field.get('role') not in ('input','state','observation') or field.get('presence','required')!='required':return False
+                domain=field.get('domain',{})
+            elif term.get('op')=='record-get':domain=_record_get_domain(term,fields,guard,prove=True) or {}
+            else:return False
+            while domain.get('type')=='reference' and domain.get('resolved'):domain=domain['of']
+            return domain.get('type')=='string' or (domain.get('type')=='enum' and all(type(v) is str for v in domain['values']))
         return (all(exact_numeric(a) for a in args) or op in ('eq','ne') and
                 (all(_total_index_predicate(a,fields,guard) for a in args)
+                 or all(string_value(a) for a in args)
                  or any(scalar_equality(a,b) for a,b in (args,args[::-1]))))
     return False
 
@@ -2232,6 +2629,7 @@ def _symbolic_effect_containment(expr, target_domain, fields, guard=None):
     None means this fragment cannot establish the proof.
     """
     if target_domain.get('type')=='boolean' and _total_index_predicate(expr,fields,guard):return True
+    if typed.direct_ascii_lower(expr,fields):return semantic_subtyping.subset({'type':'string'},target_domain) is True
     rational_domain=_rational_expression_domain(expr,fields,guard)
     if rational_domain is not None:return semantic_subtyping.subset(rational_domain,target_domain) is True
     numeric_domain=_bounded_numeric_domain(expr,fields,guard,target_domain)
@@ -2244,6 +2642,17 @@ def _symbolic_effect_containment(expr, target_domain, fields, guard=None):
     if op in ('bytes-equal','bytes-octets','octets-bytes','sequence-slice','sequence-concat','partition-offsets','sequence-flatten'):
         d=_bytes_expression_domain(expr,fields,guard,prove=True)
         return d is not None and semantic_subtyping.subset(d,target_domain) is True
+    if op=='concat':
+        def total_string(node):
+            if set(node)=={'literal'}:return type(node['literal']) is str
+            if set(node)=={'ref'}:
+                field=fields.get(node['ref'],{})
+                return (field.get('role') in ('input','state','observation')
+                        and field.get('presence','required')=='required'
+                        and field.get('domain',{}).get('type')=='string')
+            return (set(node)=={'op','args'} and node['op']=='concat'
+                    and len(node['args'])>=2 and all(total_string(x) for x in node['args']))
+        return total_string(expr) and semantic_subtyping.subset({'type':'string'},target_domain) is True
     if op=='filter-map-indices':return _filter_map_contains(expr,target_domain,fields,guard)
     if op in ('all-indices','any-indices'):
         d=_quantifier_domain(expr,fields,guard)
@@ -2265,7 +2674,7 @@ def _symbolic_effect_containment(expr, target_domain, fields, guard=None):
         if source.get('role') in ('input','state','observation') and source.get('domain',{}).get('type')=='string':
             return semantic_subtyping.subset({'type':'integer','min':0},target_domain) is True
         return None
-    if op in collection_relation.OPERATORS:
+    if op in collection_relation.PURE_OPERATORS:
         domain=collection_relation.operator_domain(expr,fields)
         return domain is not None and semantic_subtyping.subset(domain,target_domain) is True
     if op=='member':
@@ -2299,35 +2708,11 @@ def _symbolic_effect_containment(expr, target_domain, fields, guard=None):
         if set(node)=={'literal'}:return typed.contains(domain,node['literal'])
         if set(node)=={'ref'}:
             f=fields.get(node['ref'],{})
-            return f.get('role') in ('input','state','observation') and semantic_subtyping.subset(f['domain'],domain) is True
-        if domain.get('type')=='boolean' and _total_index_predicate(node,fields,guard):return True
-        rational_domain=_rational_expression_domain(node,fields,guard)
-        if rational_domain is not None:return semantic_subtyping.subset(rational_domain,domain) is True
-        numeric_domain=_bounded_numeric_domain(node,fields,guard,domain)
-        if numeric_domain is not None and semantic_subtyping.subset(numeric_domain,domain) is True:return True
-        if node.get('op') in ('radix-match','radix-decode','radix-encode'):
-            d=_radix_domain(node,fields,guard,prove=True)
-            return d is not None and semantic_subtyping.subset(d,domain) is True
-        if node.get('op') in ('bytes-equal','bytes-octets','octets-bytes','sequence-slice','sequence-concat','partition-offsets','sequence-flatten'):
-            d=_bytes_expression_domain(node,fields,guard,prove=True)
-            return d is not None and semantic_subtyping.subset(d,domain) is True
-        if node.get('op')=='filter-map-indices':return _filter_map_contains(node,domain,fields,guard)
-        if node.get('op') in ('all-indices','any-indices'):
-            d=_quantifier_domain(node,fields,guard)
-            return d is not None and semantic_subtyping.subset(d,domain) is True
-        if node.get('op') in ('min-indices','max-indices'):
-            d=_extreme_indices_domain(node,fields,guard)
-            return d is not None and semantic_subtyping.subset(d,domain) is True
-        if node.get('op') in ('mod','sum-indices'):
-            d=(_modulo_proved_domain(node,fields,guard) if node['op']=='mod' else _sum_indices_domain(node,fields,guard))
-            return d is not None and semantic_subtyping.subset(d,domain) is True
-        if node.get('op')=='record-get':
-            projected=_record_get_domain(node,fields,guard,prove=True)
-            return projected is not None and semantic_subtyping.subset(projected,domain) is True
-        if node.get('op')=='sequence-at':
-            element=_sequence_at_proved_domain(node,fields,guard)
-            return element is not None and semantic_subtyping.subset(element,domain) is True
-        if node.get('op')!='record-value':return False
+            return (f.get('role') in ('input','state','observation') and
+                    (f.get('presence','required')=='required' or _guard_guarantees_present(guard or {},node['ref'])) and
+                    semantic_subtyping.subset(_guarded_source_domain(f['domain'],guard or {},node['ref']),domain) is True)
+        if node.get('op')!='record-value':
+            return _symbolic_effect_containment(node,domain,fields,guard) is True
         while domain.get('type')=='reference' and domain.get('resolved'):domain=domain['of']
         if domain.get('type')=='union':
             return any(constructed_value_fits(node,variant) for variant in domain['variants'])
@@ -2343,15 +2728,21 @@ def _symbolic_effect_containment(expr, target_domain, fields, guard=None):
             elif presence in ('required','undefined'):return False
         return True
     if op=='record-value':return constructed_value_fits(expr,target_domain)
-    if op in ('sequence-append','sequence-swap','sequence-replace-member'):
-        if len(args)!={'sequence-append':2,'sequence-swap':3,'sequence-replace-member':4}[op] or set(args[0])!={'ref'}:return None
+    if op=='sequence-append':
+        # Append preserves the source elements and contributes exactly one
+        # value. Both operands must prove containment recursively; an empty
+        # sequence literal has no invented element Domain.
+        target=typed.resolved_domain(target_domain)
+        return (len(args)==2 and target.get('type')=='sequence' and not _unresolved_domain(target)
+                and constructed_value_fits(args[0],target)
+                and constructed_value_fits(args[1],target['element']))
+    if op in ('sequence-swap','sequence-replace-member'):
+        if len(args)!={'sequence-swap':3,'sequence-replace-member':4}[op] or set(args[0])!={'ref'}:return None
         source=fields.get(args[0]['ref'],{})
         if source.get('role') not in ('input','state','observation'):return None
         collection=source['domain']
         if collection.get('type')!='sequence' or target_domain.get('type')!='sequence':return None
         if semantic_subtyping.subset(collection,target_domain) is not True:return None
-        if op=='sequence-append':
-            return constructed_value_fits(args[1],target_domain['element'])
         def integer_index(node):
             if set(node)=={'literal'}:return type(node['literal']) is int
             if set(node)=={'ref'}:
@@ -2401,6 +2792,23 @@ def _symbolic_effect_containment(expr, target_domain, fields, guard=None):
     return None
 
 
+def _proof_input_environment(fields,trigger,pi_operations,operation_presence):
+    """Use the effective Operation Presence for all expression proof entries."""
+    accepted=[op for op in pi_operations
+              if op['direction']=='accept' and op.get('trigger')==trigger]
+    bindings=_input_operation_bindings(pi_operations,trigger)
+    def input_presence(field):
+        if len(accepted)>1:
+            # Every possible accepted Operation must guarantee readability.
+            return ('required' if all(
+                op['source_pi']==field.get('source_pi') and
+                _presence_for_field(field,op,operation_presence)=='required'
+                for op in accepted) else 'optional')
+        return _trigger_input_presence(field,bindings,operation_presence)
+    return {key:({**field,'presence':input_presence(field)}
+                 if field['role']=='input' else field) for key,field in fields.items()}
+
+
 def _effect_totality_checks(rules, fields, definitions, max_combinations=4096,
                              pi_operations=(), operation_presence=()):
     """Prove Effect target containment separately from Guard closure.
@@ -2415,26 +2823,7 @@ def _effect_totality_checks(rules, fields, definitions, max_combinations=4096,
     checks={}
     declared_fields=fields
     for rule in rules:
-        # A Guard with ambiguous accepted Operations is already unproven.
-        # For Effect input reads, nevertheless inspect *every* such Operation:
-        # silently falling back to the base PI Presence can produce a false
-        # positive Effect proof that the independent Source audit rejects.
-        accepted=[op for op in pi_operations
-                  if op['direction']=='accept' and op.get('trigger')==rule['trigger']]
-        bindings=_input_operation_bindings(pi_operations,rule['trigger'])
-        def input_presence(field):
-            if len(accepted)>1:
-                # The referenced PI input must be available under every
-                # candidate accepted Operation. A different owning PI or any
-                # optional/absent/undefined override prevents positive proof.
-                return ('required' if all(
-                    op['source_pi']==field.get('source_pi') and
-                    _presence_for_field(field,op,operation_presence)=='required'
-                    for op in accepted) else 'optional')
-            return _trigger_input_presence(field,bindings,operation_presence)
-        fields={key:({**field,'presence':input_presence(field)}
-                     if field['role']=='input' else field)
-                for key,field in declared_fields.items()}
+        fields=_proof_input_environment(declared_fields,rule['trigger'],pi_operations,operation_presence)
         for outcome_number,outcome in enumerate(rule['allowed'],1):
             for write_number,write in enumerate(outcome['write'],1):
                 target=write['target'];expr=write['expr']
@@ -2442,6 +2831,9 @@ def _effect_totality_checks(rules, fields, definitions, max_combinations=4096,
                 domain=fields[target]['domain']
                 if _unresolved_domain(domain):
                     checks[ident]={'result':'unproven','reason':'Effect target Domain unresolved'}
+                    continue
+                if expr.get('op')=='result-where':
+                    checks[ident]=_finite_result_relation_check(rule,write,fields,definitions,max_combinations)
                     continue
                 if typed_domain_rule.has_call(expr,definitions):
                     try:
@@ -2451,9 +2843,6 @@ def _effect_totality_checks(rules, fields, definitions, max_combinations=4096,
                         proved=False
                     checks[ident]=({'result':'proved','proof_method':'typed-domain-rule-structural/v1'} if proved else
                                    {'result':'unproven','reason':'typed DomainRule Effect totality or Domain inclusion unproved'})
-                    continue
-                if expr.get('op')=='result-where':
-                    checks[ident]=_finite_result_relation_check(rule,write,fields,definitions,max_combinations)
                     continue
                 if 'literal' in expr:
                     checks[ident]={'result':'proved'}  # checked against full Domain during parsing
@@ -2610,6 +2999,16 @@ def _integer_reference_range_values(fields, names, predicates, input_presence, d
         if op not in ('eq','ne','lt','le','gt','ge') or not isinstance(args,list) or len(args)!=2:
             return False
         left,right=args
+        # A comparison of exact integer x-y with the literal integer zero
+        # depends only on the weak order of x and y. Keep Source AST intact;
+        # only admit it to the existing complete rank palette.
+        for difference,zero in ((left,right),(right,left)):
+            if (set(zero)=={'literal'} and type(zero['literal']) is int and zero['literal']==0
+                    and difference.get('op')=='sub' and len(difference.get('args',[]))==2):
+                terms=difference['args']
+                if all(set(term)=={'ref'} and term['ref'] in group for term in terms):
+                    saw_reference_pair=True
+                    return True
         if (all(isinstance(a,dict) and set(a)=={'ref'} and a['ref'] in group for a in args)
                 and left['ref']!=right['ref']):
             saw_reference_pair=True
@@ -2760,9 +3159,11 @@ def _record_projection_values(fields,names,predicates,presence,definitions,membe
             a,b=args[0]['args']
             if (a['ref'],b['literal']) not in presence_pairs:raise Blocked('unresolved member Presence')
             return {**node,'args':[{'ref':keys[a['ref'],b['literal']]}]}
-        if node.get('op')=='member':
+        if node.get('op')=='member' or node.get('op')=='record-get':
+            if node.get('op')=='record-get' and _direct_presence_member(node,fields) is None:
+                raise Blocked('not a direct member projection')
             parent,mid=node['args'][0]['ref'],node['args'][1]['literal']
-            if (parent,mid) not in keys:raise Blocked('projection not in required member scope')
+            if (parent,mid) not in keys:raise Blocked('projection not in declared member scope')
             return {'ref':keys[parent,mid]}
         if node.get('ref') in parents or node.get('op')=='call':raise Blocked('whole record or opaque call in projection partition')
         return ({**node,'args':[rewrite(a) for a in node['args']]} if 'args' in node else node)
@@ -2834,6 +3235,33 @@ def _record_projection_values(fields,names,predicates,presence,definitions,membe
             # representatives witness nonempty unread sibling Domains only.
             if domain.get('type')=='json':candidates=[{} if domain['root']=='object' else None]
             elif domain.get('type')=='instant':candidates=[json_time.decode_offset_datetime('1970-01-01T00:00:00Z')]
+        if candidates is None and pr=='optional' and name in {keys[p] for p in presence_pairs}:
+            # The present-value partition ignores only Presence predicates on
+            # this exact coordinate. Reassemble missing separately and evaluate
+            # the unchanged Source AST, including ordered short circuit reads.
+            def present_clause(node):
+                if node.get('op') in ('is-present','is-missing','is-undefined') and node.get('args')==[{'ref':name}]:
+                    return {'literal':node['op']=='is-present'}
+                return {**node,'args':[present_clause(c) for c in node['args']]} if 'args' in node else node
+            present_clauses=[present_clause(c) for c in clauses]
+            present=semantic_interval_partition.real_partition_values(domain,name,present_clauses)
+            if present is not None and guard_only:
+                # Exact real cells may split equality boundaries even when
+                # the actual strict/non-strict predicates agree. Keep one
+                # representative of each observed unary atom profile.
+                def atoms(node):
+                    if node.get('op') in ('and','or','not'):
+                        return [a for child in node['args'] for a in atoms(child)]
+                    return [node] if name in used_refs(node,definitions) else []
+                tests=[a for clause in present_clauses for a in atoms(clause)]
+                distinct={}
+                for value in present:
+                    signature=tuple(eval_expr(a,{name:value},definitions) for a in tests)
+                    distinct.setdefault(signature,value)
+                present=list(distinct.values())
+            if present is None:
+                present=semantic_string_partition.single_radix_partition_values(domain,name,present_clauses)
+            if present is not None:candidates=[typed.MISSING,*present]
         if candidates is None and pr=='required':
             for solver in (semantic_interval_partition.integer_partition_values,semantic_string_partition.string_partition_values,semantic_interval_partition.real_partition_values,semantic_interval_partition.rational_partition_values):
                 candidates=solver(domain,name,clauses,allow_unused=name not in used)
@@ -2904,6 +3332,97 @@ def _proved_guard_invariants(documents, fields, process, rules, checks, confirme
                 if preserves:proved[rule['id']]=expr
             except (Blocked,KeyError,TypeError,ValueError,ArithmeticError):continue
     return proved
+
+
+def _inspect_tagged_pi_result_constraint(expr, fields, operations, overrides, definitions):
+    """Type-check a provided Union predicate, not a Guard or result proof.
+
+    The admitted short-circuit form is tag != literal OR predicate. Every
+    variant must declare a distinct required singleton string enum tag. Only
+    the selected variant reads the right operand. Keep the original AST and
+    all result obligations; a typed predicate does not prove every Effect.
+    """
+    if expr.get('op')!='or' or len(expr.get('args',[]))!=2:return False
+    selector,body=expr['args']
+    if selector.get('op')!='ne' or len(selector.get('args',[]))!=2:return False
+    tag,literal=selector['args']
+    if set(tag)=={'literal'}:tag,literal=literal,tag
+    if tag.get('op')!='record-get' or len(tag.get('args',[]))!=2:return False
+    ref,key=tag['args']
+    if set(ref)!={'ref'} or set(key)!={'literal'} or type(key['literal']) is not str:return False
+    if set(literal)!={'literal'} or type(literal['literal']) is not str:return False
+    field=fields.get(ref['ref'],{})
+    if field.get('role')!='output':return False
+    domain=field.get('domain',{})
+    while domain.get('type')=='reference' and domain.get('resolved'):domain=domain['of']
+    if domain.get('type')!='union':return False
+    require(used_refs(expr,definitions)=={ref['ref']},'tagged PI result constraint must reference its own output only')
+    require(len(operations)==1 and operations[0]['direction']=='provide' and operations[0].get('trigger'),
+            'tagged PI result constraint requires one explicit provide Operation')
+    require(_presence_for_field(field,operations[0],overrides)=='required',
+            'tagged PI result constraint requires result Presence required')
+    tags={}
+    for variant in domain['variants']:
+        shape=_record_shape(variant)
+        require(shape is not None,'tagged PI result constraint requires resolved record variants')
+        members=[m for m in shape['fields'] if m['id']==key['literal']]
+        require(len(members)==1 and members[0]['presence']=='required','tagged PI result constraint requires required tag in all variants')
+        d=members[0]['domain']
+        while d.get('type')=='reference' and d.get('resolved'):d=d['of']
+        values=d.get('values',[])
+        require(d.get('type')=='enum' and len(values)==1 and type(values[0]) is str and values[0] not in tags,
+                'tagged PI result constraint requires distinct singleton string enum tags')
+        tags[values[0]]=shape
+    require(literal['literal'] in tags,'tagged PI result constraint selects undeclared variant')
+    # Only the type inspection uses this scope. No output is available to a
+    # TCE Guard, no original field or Domain is narrowed, and no proof is made.
+    scope={ref['ref']:{**field,'domain':tags[literal['literal']],'presence':'required','_pi_result_type_scope':True}}
+    require(inspect_expr(body,scope,definitions)=='boolean','tagged PI result constraint body must be boolean')
+    return True
+
+
+def _prove_tagged_pi_result_constraint(item,fields,operations,overrides,rules,definitions,effect_checks,explicit_frames):
+    """Prove all declared writes on the single explicit result Operation."""
+    from catlib import semantic_result_pi as result_pi
+    from catlib import semantic_radix as radix
+    predicate=item['expr'];owner=item['source_pi']
+    owned={k:f for k,f in fields.items() if f.get('source_pi')==owner}
+    ops=[op for op in operations if op['source_pi']==owner]
+    if item['reason']!='non-input result relation' or any(f['source_pi']==owner for f in explicit_frames):return False
+    if not _inspect_tagged_pi_result_constraint(predicate,owned,ops,overrides,definitions):return False
+    ref=result_pi.selector(predicate)[0];trigger=ops[0]['trigger']
+    # An explicit provide cut must not be inferred from an unrelated write.
+    selected=[r for r in rules if r['trigger']==trigger]
+    if not selected or any(w['target']==ref for r in rules if r['trigger']!=trigger
+                           for out in r['allowed'] for w in out['write']):return False
+    for rule in selected:
+        if not rule['allowed']:return False
+        accepted=[o for o in operations if o['direction']=='accept' and o.get('trigger')==trigger]
+        if len(accepted)>1:return False
+        bindings=_input_operation_bindings(operations,trigger)
+        scoped={k:({**f,'presence':_trigger_input_presence(f,bindings,overrides)} if f['role']=='input' else f)
+                for k,f in fields.items()}
+        scoped=_guarded_effect_fields(scoped,rule['when'])
+        for n,outcome in enumerate(rule['allowed'],1):
+            matches=[(k,w) for k,w in enumerate(outcome['write'],1) if w['target']==ref]
+            if len(matches)!=1:return False
+            k,write=matches[0]
+            ident=f"{rule['source_artifact']}#{rule['id']}:{n}:{k}:{ref}"
+            if effect_checks.get(ident,{}).get('result')!='proved':return False
+            atoms=result_pi.atoms(predicate,write['expr'])
+            if atoms is None:return False
+            for kind,term,*params in atoms:
+                if kind=='numeric':
+                    d=_bounded_numeric_domain(term,scoped,rule['when'])
+                    if not result_pi.numeric_inclusion(d,*params):return False
+                elif kind=='radix':
+                    profile=params[0]
+                    if set(term)=={'literal'}:
+                        if not radix.matches(profile,term['literal']):return False
+                    elif not (result_pi.encoded_grammar_inclusion(term,profile)
+                              and _radix_domain(term,scoped,rule['when'],prove=True)=={'type':'string'}):return False
+                else:return False
+    return True
 
 
 def _active_pi_constraints(model, trigger):
@@ -2995,7 +3514,9 @@ def _provided_output_frames(fields,operations,overrides,trigger):
     if len(candidates)>1 and any(op.get('trigger')!=trigger for op in candidates):
         return None
     # Overrides of explicitly distinct response Triggers belong to those
-    # fresh frames. Reject accept, unscoped, unknown or ambiguous operations.
+    # fresh frames. A declared absent send field on an explicit accept
+    # operation belongs to the request, not the later result frame.
+    # Other accept overrides and ambiguous/unscoped operations remain unproved.
     for item in overrides:
         field=fields[item['field']]
         operation=frames.get(field.get('source_pi'))
@@ -3003,6 +3524,9 @@ def _provided_output_frames(fields,operations,overrides,trigger):
             continue
         other=[op for op in operations if op['id']==item['operation']
                and op['source_pi']==operation['source_pi']]
+        if len(other)==1 and (other[0]['direction']=='accept'
+                and other[0].get('trigger') is not None and item['presence']=='absent'):
+            continue
         if (len(other)!=1 or other[0]['direction']!='provide'
                 or other[0].get('trigger') in (None,trigger)):
             return None
@@ -3315,23 +3839,29 @@ def load(process_path,pi_path,tce_path,domain_path=None,allow_draft=False,common
             require(isinstance(d['params'],list),'DomainRule params array required')
             for param in d['params']:
                 (semantic_ident(param,'DomainRule param',False) if contract=='markdown-v2' else ident(param,'DomainRule param'))
-            unique(d['params'],'DomainRule params');definitions[d['id']]=d
+            unique(d['params'],'DomainRule params')
+            try:definitions[d['id']]=typed_domain_rule.resolve_signature(d,resolve_domain_types)
+            except (ValueError,typed.DomainError) as exc:raise Blocked(str(exc)) from exc
         try:typed_domain_rule.verify_definitions(definitions,_typed_rule_symbolic,inspect_expr)
         except (ValueError,typed.DomainError) as exc:raise Blocked(str(exc)) from exc
         for d in definitions.values():
             if typed_domain_rule.is_typed(d):continue
             require(not _member_parents(d['body']),'record member projections must be bound directly in PI/TCE, not hidden in DomainRule')
             inspect_expr(d['body'],fields,definitions,d['params'])
-    for predicate in constraints:
-        if contract=='markdown-v2':_bind_member_refs(predicate,pi_fields)
+    for owner, predicate in pi_constraint_sources:
+        if contract=='markdown-v2':
+            owned={key:field for key,field in pi_fields.items() if field['source_pi']==owner}
+            operations=[op for op in pi_operations if op['source_pi']==owner]
+            if _inspect_tagged_pi_result_constraint(predicate,owned,operations,operation_presence,definitions):continue
+            _bind_member_refs(predicate,pi_fields)
         else:require(not _member_parents(predicate),'record projection requires markdown-v2 Source')
         require(inspect_expr(predicate,pi_fields,definitions)=='boolean','PI constraint must be boolean')
 
     # A flattened inventory is retained for old source/model readers, but
     # normative Guard-space evaluation is bound to the owning PI's accept
     # operations. A provide-only constraint describes a later result, not an
-    # unobserved input at request start; it stays unproved until a result-time
-    # relation verifier is supplied. No name-based or product-specific rules.
+    # unobserved input at request start. The separately scoped result proof
+    # below may discharge the obligation, without making it an input Guard.
     pi_constraint_scopes=[]
     unbound_pi_constraints=[]
     for pi_id, predicate in pi_constraint_sources:
@@ -3365,13 +3895,14 @@ def load(process_path,pi_path,tce_path,domain_path=None,allow_draft=False,common
             check_keys(r,['id','trigger','when','allowed'],where='TCE behavior')
             (semantic_ident(r['id'],'TCE behavior id') if contract=='markdown-v2' else ident(r['id'],'TCE rule id'))
             require(r['trigger'] in {t['id'] for t in p['triggers']},'undeclared trigger '+str(r['trigger']))
-            if contract=='markdown-v2':_bind_member_refs(r['when'],fields)
+            scoped=_proof_input_environment(fields,r['trigger'],pi_operations,operation_presence)
+            if contract=='markdown-v2':_bind_member_refs(r['when'],scoped)
             else:require(not _member_parents(r['when']),'record projection requires markdown-v2 Source')
             if typed_domain_rule.has_call(r['when'],definitions):
-                try:proved=typed_domain_rule.prove_predicate(r['when'],fields,definitions,_typed_rule_symbolic,inspect_expr)
+                try:proved=typed_domain_rule.prove_predicate(r['when'],scoped,definitions,_typed_rule_symbolic,inspect_expr)
                 except (ValueError,typed.DomainError,KeyError,TypeError):proved=False
                 require(proved,'typed DomainRule Guard totality or Boolean Domain unproved')
-            else:require(inspect_expr(r['when'],fields,definitions)=='boolean','TCE condition must be boolean')
+            else:require(inspect_expr(r['when'],scoped,definitions)=='boolean','TCE condition must be boolean')
             require(not any(fields[x]['role'] in ('output','action') for x in used_refs(r['when'],definitions)),'Condition reads non-observable output/action')
             require(isinstance(r['allowed'],list) and r['allowed'],'allowed results must be nonempty')
             outcomes=[]
@@ -3381,20 +3912,22 @@ def load(process_path,pi_path,tce_path,domain_path=None,allow_draft=False,common
                 for e in outcome['write']:
                     check_keys(e,['target','expr'],where='Effect')
                     require(e['target'] in fields and fields[e['target']]['role'] in ('state','output','action'),'Effect target not declared/actuable '+str(e['target']))
-                    if contract=='markdown-v2':_bind_member_refs(e['expr'],fields)
+                    if contract=='markdown-v2':_bind_member_refs(e['expr'],scoped)
                     else:require(not _member_parents(e['expr']),'record projection requires markdown-v2 Source')
                     if e['expr'].get('op')=='result-where':
-                        require(contract=='markdown-v2' and fields[e['target']]['role']=='output',
-                                'result_where requires a markdown-v2 output Effect')
+                        require(contract=='markdown-v2' and fields[e['target']]['role'] in ('output','action'),
+                                'result_where requires a markdown-v2 output or action Effect')
                         require(sum(w['expr'].get('op')=='result-where' for w in outcome['write'])==1,
                                 'only one result relation per Outcome is supported')
-                        _result_relation_scope(e['expr'],fields,definitions)
+                        _result_relation_scope(e['expr'],scoped,definitions,guard=r['when'])
                         targets.append(e['target']);continue
                     if typed_domain_rule.has_call(e['expr'],definitions):
-                        require(e['expr'].get('op')=='call' and typed_domain_rule.is_typed(definitions.get(e['expr'].get('name'),{})),
-                                'typed DomainRule initially requires direct Effect invocation')
-                        produced=definitions[e['expr']['name']]['result_domain']['type']
-                    else:produced=inspect_expr(e['expr'],fields,definitions)
+                        # Type/totality/inclusion of the entire composed Effect
+                        # are checked together by the typed expression proof
+                        # on its actual Operation/Guard; unproved remains Draft.
+                        # Never treat its declared target as the inferred type.
+                        targets.append(e['target']);continue
+                    produced=inspect_expr(e['expr'],scoped,definitions)
                     expected=fields[e['target']]['domain']['type']
                     # Direct references preserve their full declared Domain, not only
                     # the top-level type. Python == would equate enum true with 1.
@@ -3417,12 +3950,20 @@ def load(process_path,pi_path,tce_path,domain_path=None,allow_draft=False,common
                                     typed.same(source_domain,target_domain['of'])))
                         require(inclusion is True,
                                 f'Effect {e["target"]}: type mismatch, {produced} -> {expected}')
-                    elif expression.get('op') in collection_relation.OPERATORS:
+                    elif expression.get('op') in collection_relation.PURE_OPERATORS:
                         require(semantic_subtyping.subset(collection_relation.operator_domain(expression,fields),target_domain) is True,
                                 f'Effect {e["target"]}: collection Domain mismatch')
                     elif expression.get('op')=='record-get':
-                        require(semantic_subtyping.subset(_record_get_domain(expression,fields),target_domain) is True,
-                                f'Effect {e["target"]}: projected member Domain mismatch')
+                        included=semantic_subtyping.subset(_record_get_domain(expression,fields),target_domain) is True
+                        if not included:
+                            # A broad projection type may narrow under this Rule's
+                            # actual Guard and Operation. Use the same totality and
+                            # inclusion proof as the subsequent Effect checks.
+                            candidate={**r,'source_artifact':tce_fm['id'],'allowed':[{'write':[e]}]}
+                            proof=_effect_totality_checks([candidate],fields,definitions,
+                                pi_operations=pi_operations,operation_presence=operation_presence)
+                            included=next(iter(proof.values()))['result']=='proved'
+                        require(included,f'Effect {e["target"]}: projected member Domain mismatch')
                     elif expression.get('op')=='sequence-at':
                         require(semantic_subtyping.subset(_sequence_at_element_domain(expression,fields),target_domain) is True,
                                 f'Effect {e["target"]}: sequence element Domain mismatch')
@@ -3459,6 +4000,9 @@ def load(process_path,pi_path,tce_path,domain_path=None,allow_draft=False,common
                         expr=e['expr']
                         if 'literal' in expr:
                             require(in_domain(fields[e['target']]['domain'],expr['literal']),'enum literal not in Effect target domain')
+                        elif expr.get('op')=='record-get':
+                            # The full projection inclusion was checked above.
+                            pass
                         elif expr.get('op')=='sequence-at':
                             require(semantic_subtyping.subset(_sequence_at_element_domain(expr,fields),fields[e['target']]['domain']) is True,
                                     'sequence element enum not subset of effect enum')
@@ -3495,6 +4039,7 @@ def load(process_path,pi_path,tce_path,domain_path=None,allow_draft=False,common
                 continue  # The existing ambiguous-Operation audit fails closed.
             input_owners=_input_operation_bindings(pi_operations,rule['trigger'])
             for parent in member_parents:
+                if fields[parent]['role']=='observation':continue
                 require(len(accepted)==1 and accepted[0]['source_pi']==fields[parent].get('source_pi') and
                         _trigger_input_presence(fields[parent],input_owners,operation_presence)=='required',
                         'member projection parent unavailable or nonrequired on this Operation')
@@ -3534,6 +4079,9 @@ def load(process_path,pi_path,tce_path,domain_path=None,allow_draft=False,common
     explicit_frames=declarations(pi_docs)
     try:validate_declarations(explicit_frames,fields,pi_operations,operation_presence,rules,p['triggers'])
     except ValueError as exc:raise Blocked(str(exc)) from exc
+    unbound_pi_constraints=[item for item in unbound_pi_constraints
+        if not _prove_tagged_pi_result_constraint(item,fields,pi_operations,operation_presence,
+                                                 rules,definitions,effect_checks,explicit_frames)]
     intrinsic_proofs=semantic_intrinsic_rules.evaluate(
         rule_docs,list(fields.values()),p['triggers'],rules,pi_operations,
         operation_presence,effect_checks,guard_invariants,transition_proofs,observation_proof_ids,explicit_frames)
@@ -4039,6 +4587,31 @@ def _vector_input_value(domain,presence,payload,name,exact_values=False):
 
 
 
+def exact_runner_cases(model,vectors,cases):
+    """Encode generated concrete values without changing model/vector identity.
+
+    Non-value input Presence uses its existing operation-aware contract;
+    an undefined coordinate is an explicit tag, not an ordinary record.
+    """
+    from catlib import runner_value
+    fields={f['id']:f for f in model['fields']}
+    result=[]
+    for vector,case in zip(vectors['cases'],cases,strict=True):
+        require(vector['id']==case['id'],'exact runner vector/case identity mismatch')
+        operation=_vector_operation(model,vector)
+        def encode_map(values):
+            return {k:runner_value.encode(v) for k,v in values.items()}
+        inputs={k:(['undefined'] if _vector_field_presence(model,operation,fields[k])=='undefined'
+                    else runner_value.encode(v)) for k,v in case['input'].items()}
+        projected={**case,'input':inputs,'initial_state':encode_map(case['initial_state'])}
+        if 'observations' in case:projected['observations']=encode_map(case['observations'])
+        projected['allowed']=[{**alt,'state':encode_map(alt['state']),'output':encode_map(alt['output']),
+            **({'relations':{k:result_membership_descriptor(r) for k,r in alt['relations'].items()}} if alt.get('relations') else {})}
+            for alt in case['allowed']]
+        result.append(projected)
+    return result
+
+
 def _explicit_vector_frames(model,fields,rule):
     from catlib.output_frame_contract import active_frames, declared_owners
     rows=model['output_frames']; owners=declared_owners(rows)
@@ -4091,11 +4664,11 @@ def _vector_output_operations(model,test,fields,rule=None):
     return {op['source_pi']:op}
 
 
-def _vector_observation_context(model, trigger, fields):
+def _vector_observation_context(model, trigger, fields, *, source_bindings=True):
     """Concrete test environment witnesses, not caller input or runtime evidence.
 
     Normative CLI independently checks the model against Source before selection.
-    Retain the approved finite trigger-entry scope and proved restrictions here.
+    Retain the approved trigger-entry scope and proved restrictions here.
     """
     from catlib import semantic_transition_relation as relation
     from catlib import semantic_observation_relation as observation
@@ -4146,18 +4719,14 @@ def _vector_observation_context(model, trigger, fields):
                 field=fields.get(name,{})
                 require(field.get('role')=='observation' and field.get('available_on')==[trigger] and field['domain']['type'] in ('boolean','enum'),
                         'unsupported observation witness domain or availability '+name)
-                origin=field.get('source','');prefix='same-execution-observation '
-                require(origin.startswith(prefix),'observation witness lacks explicit source '+name)
-                try:binding=json.loads(origin[len(prefix):],object_pairs_hook=relation._unique_object)
-                except (ValueError,TypeError) as e:raise Blocked('invalid observation source') from e
-                require(isinstance(binding,dict) and set(binding)==required|{'cut','source'}
-                        and all(binding[k]==spec[k] for k in required) and binding['cut']=='trigger-entry'
-                        and isinstance(binding['source'],str) and binding['source'].strip(),
+                binding=observation.source_binding(field,trigger,model.get('pi_operations',[]),model.get('pi_boundaries',[]))
+                require(binding is not None and all(binding[k]==spec[k] for k in required),
                         'observation witness source scope mismatch '+name)
                 inventory.add(name)
-        elif token==copy_relation.TOKEN:
-            require(scope.startswith(copy_relation.PREFIX),'invalid structural copy scope')
-            spec=json.loads(scope[len(copy_relation.PREFIX):],object_pairs_hook=relation._unique_object)
+        elif token in (copy_relation.TOKEN,collection_relation.TOKEN):
+            prefix=copy_relation.PREFIX if token==copy_relation.TOKEN else collection_relation.PREFIX
+            require(scope.startswith(prefix),'invalid structural relation scope')
+            spec=json.loads(scope[len(prefix):],object_pairs_hook=relation._unique_object)
             if spec.get('trigger')!=trigger:continue
             names={n for n in used_refs(parse_expr_text(spec['relation']),defs) if fields.get(n,{}).get('role')=='observation'}
             if names:
@@ -4165,10 +4734,9 @@ def _vector_observation_context(model, trigger, fields):
                 for name in names:
                     field=fields[name]
                     require(field.get('available_on')==[trigger] and copy_relation._supported_value(field['domain']), 'unsupported structural observation')
-                    origin=field.get('source','');prefix='same-execution-observation '
-                    require(origin.startswith(prefix),'missing structural observation binding')
-                    bind=json.loads(origin[len(prefix):],object_pairs_hook=relation._unique_object)
-                    require(set(bind)=={'trigger','pi','operation','peer','cut','source'} and all(bind[k]==spec[k] for k in ('trigger','pi','operation','peer')) and bind['cut']=='trigger-entry' and isinstance(bind['source'],str) and bind['source'].strip(),'structural observation binding mismatch')
+                    bind=observation.source_binding(field,trigger,model.get('pi_operations',[]),model.get('pi_boundaries',[]))
+                    require(bind is not None and all(bind[k]==spec[k] for k in ('trigger','pi','operation','peer')),
+                            'structural observation binding mismatch')
                     inventory.add(name)
         elif token==observation.TOKEN:
             require(scope.startswith(observation.PREFIX),'invalid observation constraint scope')
@@ -4186,6 +4754,27 @@ def _vector_observation_context(model, trigger, fields):
             exprs.extend(w['expr'] for out in row['allowed'] for w in out['write'])
     refs=set().union(*(used_refs(expr,defs) for expr in exprs)) if exprs else set()
     needed={n for n in refs if fields.get(n,{}).get('role')=='observation'}
+    # A Source-bound observation is a coordinate, not an equality-profile
+    # result. Use the same explicit scope check for general proved TCEs.
+    # An existing declared intrinsic relation still requires its own proof;
+    # the binding cannot replace a missing proof or an unproved Effect.
+    if source_bindings and needed-inventory:
+        obligation_ids={r['id'] for r in model.get('rule_obligations',[])
+                        if r.get('verification_status')=='intrinsic-proved'
+                        and r.get('requirement') in (relation.OBS_TOKEN,observation.TOKEN,copy_relation.TOKEN,collection_relation.TOKEN)}
+        require(obligation_ids<={p.get('rule_id') for p in proofs},'observation relation proof inventory is incomplete')
+        require(model.get('status')=='confirmed' and model.get('coverage_requirement')=='closed'
+                and check.get('result')=='proved','observation witness requires proved closed trigger')
+        require(all(model.get('effect_checks',{}).get(f"{r['source_artifact']}#{r['id']}:{n}:{i}:{w['target']}",{}).get('result')=='proved'
+                    for r in model['rules'] if r['trigger']==trigger
+                    for n,out in enumerate(r['allowed'],1) for i,w in enumerate(out['write'],1)),
+                'observation witness requires proved Effects')
+        for name in sorted(needed-inventory):
+            field=fields[name]
+            require(observation.source_binding(field,trigger,model.get('pi_operations',[]),model.get('pi_boundaries',[])) is not None,
+                    'observation relation requires explicit proved finite observation binding for vectors: '+name)
+            require(typed_domain_rule._resolved_carrier(field['domain']), 'unresolved observation Domain '+name)
+            inventory.add(name)
     require(needed<=inventory and (not constraints or inventory),
             'observation relation requires explicit proved finite observation binding for vectors')
     if inventory:
@@ -4263,8 +4852,23 @@ def expand_cases(model, vectors):
             if explicit:output_frames=alternative_frames[index]
             constructive=[w for w in out['write'] if w['expr'].get('op')=='result-where' and len(w['expr'].get('args',[]))==4]
             require(len(constructive)<=1,'only one constructive relation per Outcome')
-            relations={w['target']:_constructive_result_descriptor(w,fields,env,defs) for w in constructive}
-            for assignments in effect_assignments(out,env,defs,{w['target'] for w in out['write'] if w['target'] not in relations}):
+            relations={};record_results=None
+            for w in constructive:
+                scope=_proof_input_environment(fields,rule['trigger'],model.get('pi_operations',[]),model.get('operation_presence',[]))
+                carrier=typed.parse(w['expr']['args'][0]['literal'])
+                if carrier.get('type')=='record':
+                    try:
+                        record_results=(w['target'],_constructive_record_values(w,scope,env,defs,rule['when']))
+                    except Blocked:
+                        # Finite materialization is an optimization, never
+                        # a requirement on the mathematical result carrier.
+                        relations[w['target']]=_constructive_result_descriptor(w,scope,env,defs,rule['when'])
+                else:relations[w['target']]=_constructive_result_descriptor(w,scope,env,defs,rule['when'])
+            common=effect_assignments(out,env,defs,{w['target'] for w in out['write'] if w not in constructive})
+            if record_results is not None:
+                target,values=record_results
+                common=[{**assignment,target:value} for assignment in common for value in values]
+            for assignments in common:
                 after={key:deepcopy(env[key]) for key in states}; emitted={}
                 for target,val in assignments.items():
                     require(in_domain(fields[target]['domain'],val),f'{test["id"]}: output {target} out of declared domain')
@@ -4377,6 +4981,11 @@ def _ordered_effect_witness_values(model, trigger, fields, guard_names, observed
                 or presence.get(name, 'required') != 'required'
                 or (name in observed and name not in refs)):
             continue
+        if name in typed_refs and shape.get('type') in ('json','instant'):
+            from catlib import logical_guard
+            palette=logical_guard.candidates(domain,[],definitions)
+            if palette:values[name]=[palette[0]]
+            continue
         if shape.get('type')=='bytes':
             if name not in partition_refs:continue
             from catlib import logical_guard
@@ -4467,8 +5076,18 @@ def selection_vectors(model, strategy='rule-witness/v1'):
         guard_names=set().union(*(used_refs(predicate,defs) for predicate in predicates)) if predicates else set()
         from catlib import logical_guard
         logical_mode=model.get('coverage_checks',{}).get(trigger,{}).get('proof_method')==logical_guard.METHOD
+        # Guard-independent coordinates do not need a universal value partition
+        # to select a legal concrete test. Use the existing typed candidate
+        # generator only after closed coverage and all Effects are proved.
+        checks=model.get('effect_checks',{})
+        independent_witness=(model.get('coverage_requirement')=='closed'
+            and model.get('coverage_checks',{}).get(trigger,{}).get('result')=='proved'
+            and all(checks.get(f"{r['source_artifact']}#{r['id']}:{n}:{i}:{w['target']}",{}).get('result')=='proved'
+                for r in rules_here for n,o in enumerate(r['allowed'],1)
+                for i,w in enumerate(o['write'],1)))
         projected=_record_projection_values(fields,variable_ids,predicates,presence,defs,
-            [w['expr'] for r in rules_here for outcome in r['allowed'] for w in outcome['write']])
+            [w['expr'] for r in rules_here for outcome in r['allowed'] for w in outcome['write']],
+            guard_only=independent_witness)
         integer_pair=_integer_reference_equality_values(
             fields,guard_names,predicates,presence,defs)
         integer_range=({} if integer_pair else _integer_reference_range_values(
@@ -4485,8 +5104,9 @@ def selection_vectors(model, strategy='rule-witness/v1'):
         ordered_values=_ordered_effect_witness_values(model,trigger,fields,guard_names,observed,presence,defs)
         for field_id in variable_ids:
             if logical_mode and field_id in guard_names:
-                require(presence.get(field_id,'required')=='required','logical Guard witness requires readable field')
-                values=logical_guard.candidates(fields[field_id]['domain'],predicates)
+                pr=presence.get(field_id,'required')
+                require(pr=='required' or logical_guard.presence_only(field_id,predicates),'logical Guard witness requires readable field')
+                values=logical_guard.field_candidates({**fields[field_id],'presence':pr},predicates,defs)
                 require(values,'logical Guard witness domain is empty: '+field_id)
                 domains.append(values);continue
             if projected:
@@ -4545,15 +5165,25 @@ def selection_vectors(model, strategy='rule-witness/v1'):
             if values is None and field_id in ordered_values:
                 values=ordered_values[field_id]
             if values is None and logical_mode and presence.get(field_id,'required')=='required':
-                values=logical_guard.candidates(field['domain'],predicates)
+                values=logical_guard.candidates(field['domain'],predicates,defs)
+            if values is None and independent_witness and field_id not in guard_names and presence.get(field_id,'required')=='required':
+                palette=[v for v in logical_guard.candidates(field['domain'],[],defs) if typed.contains(field['domain'],v)]
+                if palette:values=[next((v for v in palette if v),palette[0])]
             require(values is not None,
                     'rule-witness/v1 cannot enumerate or soundly partition domain/Presence of '+field_id)
             require(values,'test-selection domain is empty: '+field_id)
             domains.append(values)
+        # Logical Guard closure already searches only its free coordinates.
+        # Independent coordinates still need legal concrete values for the
+        # selected Effect, but cannot change reachability. Avoid multiplying
+        # the bounded existential search by irrelevant candidate palettes.
+        if logical_mode and independent_witness:
+            domains=[d if name in guard_names else d[:1]
+                     for name,d in zip(variable_ids,domains)]
         combinations=__import__('math').prod(len(x) for x in domains)
         cache=None
         if logical_mode:
-            selected=itertools.islice(itertools.product(*domains),logical_guard.LIMIT)
+            selected=itertools.islice(logical_guard.witness_rows(domains),logical_guard.LIMIT)
         elif combinations>65536:
             require(model.get('coverage_requirement')=='closed'
                     and model.get('coverage_checks',{}).get(trigger,{}).get('result')=='proved',
@@ -4637,15 +5267,23 @@ def selection_vectors(model, strategy='rule-witness/v1'):
                 allocated.add(identifier);vectors['cases'].append(candidate)
     return vectors
 
-def _vitest_renderer():
-    import importlib.util
-    path = ROOT / 'skills' / 'tech-vitest' / 'scripts' / 'cat_vitest_renderer.py'
-    require(path.is_file(), 'Vitest generation requires installed tech-vitest Skill renderer')
-    spec = importlib.util.spec_from_file_location('_cat_vitest_renderer', path)
-    require(spec is not None and spec.loader is not None, 'cannot load tech-vitest renderer')
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module.render_vitest
+ACTION_TRANSPORT='cat-driver-actions/v1'
+
+
+def _check_action_transport(model,binding):
+    """Only explicit same-execution observation of declared external effects."""
+    from catlib import runner_value
+    transport=binding.get('action_transport')
+    require(transport in (None,ACTION_TRANSPORT),'unsupported action transport binding')
+    if transport is None:return False
+    require(binding.get('semantic_value_transport')==runner_value.VERSION,
+            'action transport requires exact runner values')
+    require(binding.get('capability_scope') is None,'action transport cannot exclude capabilities')
+    actions=[f for f in model['fields'] if f['role']=='action']
+    require(actions,'action transport requires declared action capability')
+    require(all(isinstance(f.get('target'),str) and f['target'] for f in actions),
+            'action transport requires declared action targets')
+    return True
 
 
 def _check_observation_transport(model, binding, expected):
@@ -4659,11 +5297,11 @@ def _check_observation_transport(model, binding, expected):
     if transport is None:return False
     fields={f['id']:f for f in model['fields']}
     observations={f['id'] for f in fields.values() if f['role']=='observation'}
-    require(observations and not any(f['role']=='action' for f in fields.values()),
+    require(observations and (binding.get('action_transport')==ACTION_TRANSPORT or not any(f['role']=='action' for f in fields.values())),
             'observation transport requires finite observations and no unsupported action capabilities')
     inventory=set()
     for trigger in model['triggers']:
-        ids,_=_vector_observation_context(model,trigger['id'],fields)
+        ids,_=_vector_observation_context(model,trigger['id'],fields,source_bindings=False)
         inventory.update(ids)
     require(inventory==observations,'observation transport requires proved source-bound inventory for every declared observation')
     require(binding.get('capability_scope') is None,
@@ -4671,134 +5309,42 @@ def _check_observation_transport(model, binding, expected):
     return True
 
 
-def emit_vitest(model,vectors,binding_path):
-    require(binding_path is not None,'Vitest renderer requires explicit JSON/instant binding and driver binding')
+def resolve_test_renderer(binding_path, framework=None, technologies=None):
+    require(binding_path is not None, 'test renderer requires explicit driver binding')
     binding=json.loads(Path(binding_path).read_text(encoding='utf-8'))
-    check_keys(binding,['schema','process','driver'],
-               optional=('undefined_transport','output_operation_transport','observation_transport','semantic_value_transport','bytes_transport'),
-               where='driver binding')
-    require(binding['schema']==D and binding['process']==model['process'],'driver binding incompatible')
-    require(not any(typed.has_rational_domain(f['domain']) for f in model.get('fields',[])),
-            'Vitest renderer requires an explicit rational technology transport; unsupported')
-    semantic=[f for f in model.get('fields',[]) if typed.has_semantic_domain(f['domain'])]
-    require(binding.get('semantic_value_transport') in (None,'cat-exact-values/v1'), 'unsupported semantic value transport')
-    require(not semantic or (binding.get('semantic_value_transport')=='cat-exact-values/v1' and all(
-            f['role'] in ('input','state','output','observation') and _exact_value_kind(f['domain']) for f in semantic)),
-            'Vitest renderer requires explicit JSON/instant binding for supported recursive fields')
-    require(semantic or binding.get('semantic_value_transport') is None, 'semantic transport requires semantic fields')
-    require(not semantic or vectors.get('semantic_value_transport')=='cat-exact-values/v1',
-            'exact semantic driver requires explicitly tagged vectors; regenerate or convert vectors explicitly')
-    require(isinstance(binding['driver'],str) and binding['driver'].startswith('./') and not '..' in Path(binding['driver']).parts,
-            'driver must be an explicit local relative module')
-    observed=_check_observation_transport(model,binding,'js-driver-observed/v1')
-    require(observed or not any(f['role'] in ('observation','action') for f in model['fields']),
-            'test-code generation for explicit observation/action capabilities requires a technology binding extension; TestModel remains valid')
-    cases=expand_cases(model,vectors)
-    byte_relations=any(r.get('carrier')=={'type':'bytes'} for case in cases
-                       for alternative in case['allowed'] for r in alternative.get('relations',{}).values())
-    require(binding.get('bytes_transport') in (None,'js-driver-octets/v1'),'unsupported bytes transport binding')
-    require(not byte_relations or binding.get('bytes_transport')=='js-driver-octets/v1',
-            'constructive bytes relation requires explicit js-driver-octets/v1 transport')
-    uses_output_operation=any('output_operation' in x or 'output_operations' in x for x in cases)
-    multiple=any('output_operations' in x for x in cases)
-    transport=binding.get('output_operation_transport')
-    if transport not in (None,'js-driver-provide/v1','js-driver-provides/v1'):
-        raise Blocked('unsupported output-operation transport binding')
-    if multiple and transport!='js-driver-provides/v1':
-        raise Blocked('Vitest renderer requires multi-output-operation identity transport')
-    if observed and any('observations' in c and ('output_operation' in c or 'output_operations' in c) for c in cases):
-        require(transport=='js-driver-provides/v1','observed operation frames require js-driver-provides/v1')
-    if uses_output_operation and transport not in ('js-driver-provide/v1','js-driver-provides/v1'):
-        raise Blocked('Vitest renderer lacks output-operation identity transport; cannot assert provider operation')
-    uses_undefined=any(any(v=={'$cat_presence':'undefined'} for v in c['input'].values()) for c in cases)
-    if binding.get('undefined_transport') not in (None,'js-undefined/v1'):
-        raise Blocked('unsupported undefined transport binding')
-    if uses_undefined and binding.get('undefined_transport')!='js-undefined/v1':
-        raise Blocked('Vitest renderer has no source-backed undefined transport binding; cannot generate a false oracle')
-    # The bundled Vitest renderer emits ordinary JavaScript number literals.
-    # Integers beyond Number.MAX_SAFE_INTEGER would silently lose precision;
-    # require a separately specified BigInt/transport contract instead.
-    stack=[cases]
-    while stack:
-        item=stack.pop()
-        if type(item) is int and abs(item)>SAFE_INT:
-            raise Blocked('Vitest renderer cannot safely encode integer outside JS safe range; explicit transport required')
-        if isinstance(item,dict):stack.extend(item.values())
-        elif isinstance(item,(list,tuple)):stack.extend(item)
-    try:return _vitest_renderer()(model,cases,binding)
-    except ValueError as exc:raise Blocked(str(exc)) from exc
+    try:
+        name, row = test_renderers.select(ROOT, binding, framework=framework, technologies=technologies)
+        module, path = test_renderers.load(ROOT, name, row)
+    except (RuntimeBlocked, ValueError) as exc:
+        raise Blocked(str(exc)) from exc
+    return binding, module, path
 
 
+def render_selected_tests(model, vectors, binding, renderer):
+    try:
+        return renderer.emit(model, vectors, binding, sys.modules[__name__])
+    except ValueError as exc:
+        raise Blocked(str(exc)) from exc
+
+
+def emit_tests(model, vectors, binding_path, framework=None, technologies=None):
+    binding, renderer, _ = resolve_test_renderer(binding_path, framework, technologies)
+    return render_selected_tests(model, vectors, binding, renderer)
+
+
+# Compatibility entrypoints for existing callers; dispatch is catalogue-driven.
+def emit_vitest(model, vectors, binding_path):
+    require(binding_path is not None, 'Vitest renderer requires explicit JSON/instant binding and driver binding')
+    return emit_tests(model, vectors, binding_path, 'vitest')
 
 
 def emit_junit(model, vectors, binding_path):
-    """Render current queued CAT cases using the explicitly selected JUnit adapter."""
-    import importlib.util
-    binding=json.loads(Path(binding_path).read_text(encoding='utf-8'))
-    check_keys(binding,['schema','process','test_package','test_class','driver_class'],
-               optional=('capability_scope','output_operation_transport','observation_transport'), where='JUnit driver binding')
-    require(binding['schema']=='cat-junit-driver-binding/v1'
-            and binding['process']==model['process'], 'JUnit driver binding incompatible')
-    observations=[f['id'] for f in model['fields'] if f['role']=='observation']
-    actions=[f['id'] for f in model['fields'] if f['role']=='action']
-    capability_scope=binding.get('capability_scope')
-    observed=_check_observation_transport(model,binding,'java-driver-observed/v1')
-    transport=binding.get('output_operation_transport')
-    require(transport in (None,'java-driver-provides/v1'),'unsupported JUnit output-operation transport binding')
-    framed=transport=='java-driver-provides/v1'
-    if not observed and (observations or actions):
-        # The scalar driver tests only the declared PI inputs/outputs.
-        # Process observation/action capabilities must be explicitly listed
-        # as NOT TESTED, never silently dropped or claimed as verified.
-        require(isinstance(capability_scope,dict),
-                'JUnit renderer requires explicit capability scope for observation/action')
-        check_keys(capability_scope,['kind','observations','actions'],
-                   where='JUnit capability scope')
-        require(capability_scope['kind']=='pi-only-unverified',
-                'JUnit capability scope must be pi-only-unverified')
-        for role,actual in [('observations',observations),('actions',actions)]:
-            declared=capability_scope[role]
-            require(isinstance(declared,list) and all(isinstance(x,str) for x in declared)
-                    and len(declared)==len(set(declared))
-                    and set(declared)==set(actual),
-                    'JUnit PI-only scope must exactly enumerate unverified '+role)
-    elif not observed:
-        require(capability_scope is None,
-                'JUnit capability exclusions require declared Process capabilities')
-    # Eligibility is a property of the tested PI/state/output contract.
-    # An explicitly excluded Process observation/action is NOT transported
-    # by the scalar PI-only test; its Domain must not reject generation.
-    tested_fields=[f for f in model['fields']
-                   if f['role'] in ('input','state','output')]
-    require(not any(typed.has_rational_domain(f['domain']) for f in tested_fields),
-            'JUnit renderer requires an explicit rational technology transport; unsupported')
-    require(not any(typed.has_semantic_domain(f['domain']) for f in tested_fields),
-            'JUnit renderer requires explicit structured/instant transport binding')
-    require(all(f['domain']['type'] in ('boolean','enum','integer')
-                and (f.get('presence','required')=='required' or
-                     (framed and f['role']=='output' and f.get('presence') in ('optional','absent')))
-                for f in tested_fields),
-            'JUnit scalar renderer supports only required boolean/enum/integer fields')
-    field_roles={f['id']:f['role'] for f in model['fields']}
-    require(not model.get('operation_presence') or (framed and all(
-            field_roles[item['field']]=='output' and item['presence'] in ('required','optional','absent')
-            for item in model['operation_presence'])),
-            'JUnit scalar renderer does not carry unsupported operation-scoped Presence')
-    cases=expand_cases(model,vectors)
-    require(observed or not any('observations' in c for c in cases),
-            'JUnit renderer cannot transport observed test environment witnesses')
-    require(framed or not any('output_operation' in c or 'output_operations' in c for c in cases),
-            'JUnit scalar renderer cannot carry output-operation identity')
-    path=ROOT / 'skills' / 'tech-junit' / 'scripts' / 'cat_junit_renderer.py'
-    require(path.is_file(), 'JUnit generation requires installed tech-junit Skill renderer')
-    spec=importlib.util.spec_from_file_location('_cat_junit_renderer',path)
-    require(spec is not None and spec.loader is not None, 'cannot load tech-junit renderer')
-    module=importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    try:
-        return module.render_junit(model,cases,binding)
-    except ValueError as e:
-        raise Blocked(str(e)) from e
+    return emit_tests(model, vectors, binding_path, 'junit')
+
+
+def _vitest_renderer():
+    rows = test_renderers.catalogue(ROOT)
+    return test_renderers.load(ROOT, 'vitest', rows['vitest'])[0].render_vitest
 
 
 def make_queue(model, vectors, model_bytes, vector_bytes):
@@ -4938,7 +5484,7 @@ def format_expr(expr, params=(), language='en'):
     funcs_en={'partition-offsets':'partition_offsets','sequence-flatten':'sequence_flatten','radix-match':'radix_match','radix-decode':'radix_decode','radix-encode':'radix_encode','sequence-slice':'sequence_slice','sequence-concat':'sequence_concat','bytes-equal':'bytes_equal','bytes-octets':'bytes_octets','octets-bytes':'octets_bytes','result-where':'result_where','all-indices':'all_indices','any-indices':'any_indices','sum-indices':'sum_indices','filter-map-indices':'filter_map_indices','min-indices':'min_indices','max-indices':'max_indices','rational':'rational','floor':'floor','abs':'abs','length':'length','utf16-length':'utf16_length','concat':'concat','to-int':'to_int','set-add':'set_add','set-remove':'set_remove','sequence-at':'sequence_at','record-get':'record_get','sequence-append':'sequence_append','sequence-swap':'sequence_swap','sequence-replace-member':'sequence_replace_member'}
     funcs_ja={'partition-offsets':'区画境界','sequence-flatten':'列平坦化','radix-match':'基数一致','radix-decode':'基数復号','radix-encode':'基数符号化','sequence-slice':'列区間','sequence-concat':'列連結','bytes-equal':'バイト列等値','bytes-octets':'オクテット列','octets-bytes':'バイト列化','result-where':'結果関係','all-indices':'添字全称','any-indices':'添字存在','sum-indices':'添字総和','filter-map-indices':'添字内包','min-indices':'添字最小','max-indices':'添字最大','rational':'有理数','floor':'floor','abs':'abs','length':'長さ','utf16-length':'UTF16長','concat':'連結','to-int':'整数化','set-add':'集合追加','set-remove':'集合削除','sequence-at':'列参照','record-get':'項目参照','sequence-append':'列追加','sequence-swap':'列交換','sequence-replace-member':'列項目更新'}
     if op=='call':return expr['name']+'('+', '.join(args)+')'
-    if op in collection_relation.OPERATORS:return op.replace('-','_')+'('+', '.join(args)+')'
+    if op in collection_relation.PURE_OPERATORS or op in json_time.JSON_SHAPE_OPERATORS or op in ('utf16-all-in','ecma-regex-test','ascii-lower'):return op.replace('-','_')+'('+', '.join(args)+')'
     funcs=funcs_ja if language=='ja' else funcs_en
     if op in funcs:return funcs[op]+'('+', '.join(args)+')'
     raise Blocked('unknown expression for rendering '+op)
@@ -5147,10 +5693,14 @@ def main(argv=None):
     m=sub.add_parser('model');m.add_argument('process');m.add_argument('pi');m.add_argument('--pi-extra',action='append',default=[]);m.add_argument('--common-rule',action='append',default=[]);m.add_argument('--domain-spec',action='append',default=[]);m.add_argument('--allow-partial',action='store_true');m.add_argument('tce',nargs='+');m.add_argument('--domain-rule');m.add_argument('--allow-draft',action='store_true');m.add_argument('--check',action='store_true');m.add_argument('-o','--output',required=True)
     v=sub.add_parser('vectors');v.add_argument('model');v.add_argument('--selection-rule',default='rule-witness/v1');v.add_argument('--process',required=True);v.add_argument('--pi',required=True);v.add_argument('--pi-extra',action='append',default=[]);v.add_argument('--common-rule',action='append',default=[]);v.add_argument('--domain-spec',action='append',default=[]);v.add_argument('--allow-partial',action='store_true');v.add_argument('--tce',action='append',required=True);v.add_argument('--domain-rule');v.add_argument('--allow-draft',action='store_true');v.add_argument('--check',action='store_true');v.add_argument('-o','--output',required=True)
     q=sub.add_parser('queue');q.add_argument('model');q.add_argument('vectors');q.add_argument('--process',required=True);q.add_argument('--pi',required=True);q.add_argument('--pi-extra',action='append',default=[]);q.add_argument('--common-rule',action='append',default=[]);q.add_argument('--domain-spec',action='append',default=[]);q.add_argument('--allow-partial',action='store_true');q.add_argument('--tce',action='append',required=True);q.add_argument('--domain-rule');q.add_argument('--allow-draft',action='store_true');q.add_argument('--check',action='store_true');q.add_argument('-o','--output',required=True)
-    t=sub.add_parser('tests');t.add_argument('model');t.add_argument('vectors');t.add_argument('binding');t.add_argument('--queue');t.add_argument('--framework',choices=('vitest','junit'),default='vitest');t.add_argument('--process',required=True);t.add_argument('--pi',required=True);t.add_argument('--pi-extra',action='append',default=[]);t.add_argument('--common-rule',action='append',default=[]);t.add_argument('--domain-spec',action='append',default=[]);t.add_argument('--allow-partial',action='store_true');t.add_argument('--tce',action='append',required=True);t.add_argument('--domain-rule');t.add_argument('--allow-draft',action='store_true');t.add_argument('--check',action='store_true');t.add_argument('-o','--output',required=True)
+    t=sub.add_parser('tests');t.add_argument('model');t.add_argument('vectors');t.add_argument('binding');t.add_argument('--queue');t.add_argument('--framework',help='explicit registered renderer; default selects from the binding schema');t.add_argument('--process',required=True);t.add_argument('--pi',required=True);t.add_argument('--pi-extra',action='append',default=[]);t.add_argument('--common-rule',action='append',default=[]);t.add_argument('--domain-spec',action='append',default=[]);t.add_argument('--allow-partial',action='store_true');t.add_argument('--tce',action='append',required=True);t.add_argument('--domain-rule');t.add_argument('--allow-draft',action='store_true');t.add_argument('--check',action='store_true');t.add_argument('-o','--output',required=True)
+    r=sub.add_parser('result-membership',help='evaluate one generated result relation and actual encoded value from stdin');r.add_argument('--runtime-sha256',required=True)
     args=cli.parse_args(argv)
     try:
-        if args.command=='model':
+        if args.command=='result-membership':
+            result=result_membership_request(sys.stdin.buffer.read().decode('utf-8'),args.runtime_sha256)
+            print(json.dumps(result,separators=(',',':')))
+        elif args.command=='model':
             result=load(args.process,[args.pi,*getattr(args,'pi_extra',[])],args.tce,args.domain_rule,args.allow_draft,args.common_rule,args.domain_spec,args.allow_partial)
             write(args.output,_model_content(result,args.output),args.check)
         else:
@@ -5186,10 +5736,9 @@ def main(argv=None):
                         vectors=current_vectors(model,vectors,queue,model_bytes,vector_bytes)
                     else:
                         require(args.allow_draft, 'normative test generation requires --queue with exactly one current item')
-                    write(args.output,(emit_junit(model,vectors,args.binding) if args.framework=='junit'
-                                       else emit_vitest(model,vectors,args.binding)),args.check)
+                    write(args.output,emit_tests(model,vectors,args.binding,args.framework),args.check)
         return 0
-    except (Blocked,TypeError,KeyError,ValueError,FileNotFoundError) as e:
+    except (Blocked,TypeError,KeyError,ValueError,FileNotFoundError,IndexError,ArithmeticError,RecursionError) as e:
         print('BLOCKED: '+str(e),file=sys.stderr);return 2
 
 if __name__=='__main__':raise SystemExit(main())

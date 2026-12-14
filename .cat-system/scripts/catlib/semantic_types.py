@@ -211,6 +211,32 @@ def validate(d):
     else:raise DomainError('unsupported type '+repr(t))
     return d
 
+def copy_value(value):
+    """Copy structured carrier values without imposing Python's recursion depth.
+
+    Retain exact numeric types, Presence sentinels and shared substructures.
+    Domain validation, not the copy operation, decides whether a cycle is legal.
+    """
+    from copy import deepcopy
+    memo={id(MISSING):MISSING,id(UNDEFINED):UNDEFINED}
+    pending=[]
+    def clone(v):
+        if id(v) in memo:return memo[id(v)]
+        if type(v) not in (dict,list):return deepcopy(v,memo)
+        result={} if type(v) is dict else []
+        memo[id(v)]=result
+        pending.append((v,result))
+        return result
+    result=clone(value)
+    while pending:
+        source,target=pending.pop()
+        if type(source) is dict:
+            for key,item in source.items():target[key]=clone(item)
+        else:
+            target.extend(clone(item) for item in source)
+    return result
+
+
 def _signature(value):
     if isinstance(value,list):return ('list',tuple(_signature(x) for x in value))
     if isinstance(value,dict):return ('record',tuple(sorted((k,_signature(v)) for k,v in value.items())))
@@ -458,6 +484,92 @@ def same_in_domain(domain,left,right):
     return same(left,right)
 
 
+def utf16_alphabet(value):
+    return type(value) is list and all(type(v) is int and 0 <= v <= 65535 for v in value)
+
+
+def required_direct_string(term, fields):
+    if set(term)!={'ref'}:return False
+    f=fields.get(term['ref'],{})
+    return (f.get('role') in ('input','state','observation') and f.get('presence','required')=='required'
+            and f.get('domain')=={'type':'string'})
+
+
+def direct_ecma_regex(expr, fields):
+    from catlib import semantic_lexical as lexical
+    args=expr.get('args',[])
+    return (set(expr)=={'op','args'} and expr['op']=='ecma-regex-test'
+            and len(args)==3 and required_direct_string(args[0],fields)
+            and lexical.expression_profile(args) is not None)
+
+
+def direct_ascii_lower(expr, fields):
+    args=expr.get('args',[])
+    return (set(expr)=={'op','args'} and expr['op']=='ascii-lower'
+            and len(args)==1 and required_direct_string(args[0],fields))
+
+
+def direct_utf16_all_in(expr, fields):
+    if set(expr)!={'op','args'} or expr['op']!='utf16-all-in' or len(expr['args'])!=2:return False
+    term,alphabet=expr['args']
+    return (required_direct_string(term,fields) and set(alphabet)=={'literal'}
+            and utf16_alphabet(alphabet['literal']))
+
+
+def direct_utf16_length_order(expr, fields):
+    if set(expr)!={'op','args'} or expr['op'] not in ('lt','le','gt','ge') or len(expr['args'])!=2:return False
+    left,right=expr['args']
+    return (left.get('op')=='utf16-length' and len(left.get('args',[]))==1
+            and required_direct_string(left['args'][0],fields)
+            and set(right)=={'literal'} and type(right['literal']) is int)
+
+
+def direct_json_shape(expr, fields):
+    """Required JSON coordinates or declared JSON members of closed JSON-compatible records."""
+    if set(expr) != {'op', 'args'} or expr['op'] not in json_time.JSON_SHAPE_OPERATORS:
+        return False
+    op, args = expr['op'], expr['args']
+    if (len(args) != (3 if op in ('json-member-kind-is','json-member-equals') else 2)
+            or set(args[0]) != {'ref'}
+            or set(args[1]) != {'literal'} or type(args[1]['literal']) is not str
+            or any(set(a) != {'literal'} for a in args[2:])):
+        return False
+    f = fields.get(args[0]['ref'], {})
+    domain = f.get('domain', {})
+    carrier = domain.get('type') == 'json'
+    if domain.get('type') == 'record' and domain.get('resolved') and op != 'json-kind-is':
+        # The existing JSON predicate is total on the original record only
+        # if every legal carrier is a JSON object. Do not erase its Domain,
+        # coerce sibling values or read an undeclared/undefined member.
+        from catlib import semantic_subtyping
+        carrier = (any(m['id'] == args[1]['literal'] and m['presence'] in ('required', 'optional')
+                       and m['domain'].get('type') == 'json' for m in domain['fields'])
+                   and semantic_subtyping.subset(domain, {'type':'json','root':'object'}) is True)
+    return (f.get('role') in ('input', 'state', 'observation')
+            and f.get('presence', 'required') == 'required'
+            and carrier
+            and (op == 'json-has-member'
+                 or (op == 'json-member-equals' and type(args[-1]['literal']) in (type(None),bool,int,str))
+                 or (op in ('json-kind-is','json-member-kind-is') and args[-1]['literal'] in json_time.JSON_KINDS)))
+
+
+def direct_instant_order(expr,fields):
+    """Typed order fragment over two required, declared instant coordinates.
+
+    No implicit codec, nullable projection or date-string interpretation.
+    The caller still owns the actual cut/availability and Guard proof.
+    """
+    if set(expr)!={'op','args'} or expr['op'] not in ('lt','le','gt','ge') or len(expr['args'])!=2:
+        return False
+    for arg in expr['args']:
+        if set(arg)!={'ref'}:return False
+        field=fields.get(arg['ref'],{})
+        if (field.get('role') not in ('input','state','observation')
+                or field.get('presence','required')!='required'
+                or field.get('domain')!={'type':'instant'}):return False
+    return True
+
+
 def compare_in_domain(domain,left,right):
     if not contains(domain,left) or not contains(domain,right):
         raise DomainError('typed ordering requires in-domain values')
@@ -524,3 +636,67 @@ def bind_in_domain(domain,value,*,instant_decoder=None):
     else:result=value
     if not contains(domain,result):raise DomainError('bound value is outside declared Domain')
     return result
+
+
+def resolved_domain(domain):
+    while domain.get('type')=='reference' and domain.get('resolved'):domain=domain['of']
+    return domain
+
+
+def union_arms(domain):
+    """Flatten resolved union alternatives without changing any carrier."""
+    domain=resolved_domain(domain)
+    if domain.get('type')=='union':
+        return [arm for item in domain['variants'] for arm in union_arms(item)]
+    return [domain]
+
+
+def union_of_domains(domains):
+    """Exact union of projected Domains; preserve typed value identity."""
+    arms=[]
+    for domain in domains:
+        for arm in union_arms(domain):
+            if not any(same(arm,previous) for previous in arms):arms.append(arm)
+    if not arms:return None
+    if len(arms)==1:return arms[0]
+    if all(arm.get('type')=='enum' for arm in arms):
+        values=[]
+        for arm in arms:
+            for value in arm['values']:
+                if not any(same(value,previous) for previous in values):values.append(value)
+        return {'type':'enum','values':values}
+    return {'type':'union','variants':arms}
+
+
+def tagged_record_discriminators(domain):
+    """Only disjoint required singleton string enum tags, in closed records."""
+    domain=resolved_domain(domain)
+    if domain.get('type')!='union':return {}
+    arms=[resolved_domain(d) for d in domain['variants']]
+    if not arms or not all(d.get('type')=='record' and d.get('resolved') for d in arms):return {}
+    maps=[]
+    for arm in arms:
+        tags={}
+        for f in arm['fields']:
+            d=resolved_domain(f['domain'])
+            if f['presence']=='required' and d.get('type')=='enum' and len(d['values'])==1 and type(d['values'][0]) is str:
+                tags[f['id']]=d['values'][0]
+        maps.append(tags)
+    return {k:{tags[k]:arm for tags,arm in zip(maps,arms)} for k in sorted(maps[0])
+            if all(k in tags for tags in maps) and len({tags[k] for tags in maps})==len(arms)}
+
+
+def direct_record_tag_domain(term, fields):
+    if set(term)!={'op','args'} or term['op']!='record-get' or len(term['args'])!=2:return None
+    base,key=term['args']
+    if set(base)!={'ref'} or set(key)!={'literal'} or type(key['literal']) is not str:return None
+    f=fields.get(base['ref'],{})
+    if f.get('role') not in ('input','observation') or f.get('presence','required')!='required':return None
+    tags=tagged_record_discriminators(f.get('domain',{})).get(key['literal'])
+    return {'type':'enum','values':sorted(tags)} if tags else None
+
+
+def direct_record_tag_comparison(expr,fields):
+    return (expr.get('op') in ('eq','ne') and len(expr.get('args',[]))==2 and any(
+        direct_record_tag_domain(a,fields) is not None and set(b)=={'literal'} and type(b['literal']) is str
+        for a,b in (expr['args'],expr['args'][::-1])))

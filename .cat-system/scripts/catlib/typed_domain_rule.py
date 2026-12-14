@@ -5,15 +5,17 @@ This module shares lexical scope, signature and invocation semantics, not a
 positive proof receipt. Definitions are not expanded into other proof bodies.
 """
 from contextvars import ContextVar
-from copy import deepcopy
 from catlib import semantic_types as types, semantic_subtyping as subtyping
 
-SCALARS = frozenset(('integer', 'rational', 'boolean', 'bytes'))
+SCALARS = frozenset(('integer', 'rational', 'boolean', 'bytes', 'string', 'json', 'instant', 'enum', 'null'))
 OPS = frozenset(('add', 'sub', 'mul', 'rational', 'div', 'abs', 'floor', 'mod',
                  'eq', 'ne', 'lt', 'le', 'gt', 'ge', 'and', 'or', 'not',
                  'record-get', 'record-value', 'sequence-at', 'length',
                  'sequence-slice', 'sequence-concat', 'partition-offsets','sequence-flatten',
-                 'bytes-octets','octets-bytes','bytes-equal'))
+                 'bytes-octets','octets-bytes','bytes-equal', 'utf16-all-in', 'utf16-length',
+                 'json-kind-is','json-has-member','json-member-kind-is','json-member-equals',
+                 'ecma-regex-test','ascii-lower','sequence-append','set-add','set-remove',
+                 'filter-by','stable-sort-by','ordered-permutation'))
 BINDERS = frozenset(('sum-indices', 'all-indices', 'any-indices', 'min-indices',
                      'max-indices', 'filter-map-indices'))
 
@@ -41,27 +43,55 @@ def parameter_items(text):
     return [] if text in ('', '-', '—', 'none', 'なし') else types._parts(text)
 
 
-def supported(domain):
+def supported(domain, *, defer_resolution=False):
+    """One recursive signature grammar over the existing exact Domain algebra.
+
+    Unresolved names are only syntax at Artifact parsing. Every proof and
+    concrete evaluation requires a resolved Source-bound declaration.
+    Presence describes the record carrier, never permission to read a member.
+    """
     kind = domain.get('type') if isinstance(domain, dict) else None
+    def nested(item):
+        return supported(item, defer_resolution=defer_resolution)
     if kind in SCALARS:
         return True
-    if kind == 'sequence':
-        return supported(domain.get('element'))
+    if kind in ('sequence', 'set'):
+        return nested(domain.get('element'))
+    if kind in ('nullable', 'reference'):
+        if kind == 'reference' and not domain.get('resolved'):
+            return defer_resolution
+        return nested(domain.get('of'))
+    if kind == 'union':
+        return all(nested(arm) for arm in domain['variants'])
     if kind == 'record':
-        return (domain.get('resolved') is True and 'name' not in domain
-                and isinstance(domain.get('fields'), list)
-                and all(member.get('presence') == 'required' and supported(member.get('domain'))
-                        for member in domain['fields']))
+        if 'name' in domain and not domain.get('resolved'):
+            return defer_resolution
+        return (isinstance(domain.get('fields'), list)
+                and all(nested(member.get('domain')) for member in domain['fields']))
     return False
 
 
-def admitted_domain(domain):
+def _resolved_carrier(domain):
+    # Source coordinates need not themselves be admissible Rule signatures.
+    # Preserve the original declared shape; each read/operator still needs
+    # its own independent totality and inclusion proof.
+    from catlib.semantic_named_types import _resolved
+    if not isinstance(domain, dict):return False
+    try:
+        types.validate(domain)
+        return _resolved(domain)
+    except (types.DomainError, KeyError, TypeError, ValueError):return False
+
+
+def admitted_domain(domain, *, defer_resolution=False):
     types.validate(domain)
-    require(supported(domain), 'typed DomainRule requires exact scalar or required structural Domain')
+    require(supported(domain, defer_resolution=defer_resolution)
+            and (defer_resolution or _resolved_carrier(domain)),
+            'typed DomainRule requires a supported resolved exact scalar or structural Domain')
     return domain
 
 
-def signature(definition):
+def signature(definition, *, defer_resolution=False):
     keys = {'id', 'params', 'body', 'param_domains', 'result_domain'}
     require(set(definition) in (keys, keys | {'precondition'}),
             'invalid typed DomainRule signature')
@@ -72,12 +102,23 @@ def signature(definition):
             and len(set(names)) == len(names) and type(domains) is list
             and len(names) == len(domains), 'invalid typed DomainRule parameters')
     for domain in domains:
-        admitted_domain(domain)
-    if 'precondition' in definition:
+        admitted_domain(domain, defer_resolution=defer_resolution)
+    if 'precondition' in definition and not (defer_resolution and not all(_resolved_carrier(d) for d in domains)):
         scope = {'param.' + p: d for p, d in zip(names, domains)}
         require(_condition_shape(definition['precondition'], scope),
                 'typed DomainRule precondition outside exact comparison fragment')
-    return admitted_domain(definition['result_domain'])
+    return admitted_domain(definition['result_domain'], defer_resolution=defer_resolution)
+
+
+
+def resolve_signature(definition, resolve):
+    if not is_typed(definition):
+        return definition
+    resolved = {**definition,
+                'param_domains': [resolve(d) for d in definition['param_domains']],
+                'result_domain': resolve(definition['result_domain'])}
+    signature(resolved)
+    return resolved
 
 
 # Preconditions are explicit restrictions on the Cartesian argument Domain,
@@ -103,6 +144,44 @@ def _condition_term(node, domains):
     return False
 
 
+def _required_projection(term, fields):
+    """One declared required member of a required direct record.
+
+    Dot notation is input-only; explicit record_get also admits observations.
+    This is an unconditional projection, not a narrowing from a Guard.
+    """
+    if set(term) != {'op', 'args'} or term['op'] not in ('member', 'record-get'):
+        return None
+    args = term['args']
+    if len(args) != 2 or set(args[0]) != {'ref'} or set(args[1]) != {'literal'} or type(args[1]['literal']) is not str:
+        return None
+    field = fields.get(args[0]['ref'], {})
+    roles = ('input',) if term['op'] == 'member' else ('input', 'observation')
+    if field.get('role') not in roles or field.get('presence', 'required') != 'required':
+        return None
+    shape = types.resolved_domain(field['domain'])
+    if shape.get('type') != 'record' or not shape.get('resolved'):
+        return None
+    members = [m for m in shape['fields'] if m['id'] == args[1]['literal'] and m['presence'] == 'required']
+    return types.resolved_domain(members[0]['domain']) if len(members) == 1 else None
+
+
+def _canonical_projection(term, fields):
+    if term.get('op') == 'member' and _required_projection(term, fields) is not None:
+        return {'op': 'record-get', 'args': term['args']}
+    return term
+
+
+def _lexical_precondition(node, fields):
+    from catlib import semantic_lexical
+    if types.direct_ecma_regex(node, fields):
+        return True
+    args = node.get('args', [])
+    return (set(node) == {'op', 'args'} and node['op'] == 'ecma-regex-test'
+            and len(args) == 3 and _required_projection(args[0], fields) == {'type': 'string'}
+            and semantic_lexical.expression_profile(args) is not None)
+
+
 def _condition_shape(node, domains):
     if not isinstance(node, dict):
         return False
@@ -113,6 +192,9 @@ def _condition_shape(node, domains):
     args = node['args']
     if node['op'] == 'and':
         return len(args) >= 2 and all(_condition_shape(a, domains) for a in args)
+    if node['op']=='ecma-regex-test':
+        fields={ref:{'role':'input','presence':'required','domain':domain} for ref,domain in domains.items()}
+        return types.direct_ecma_regex(node,fields)
     return (node['op'] in _ORDERS and len(args) == 2
             and all(_condition_term(a, domains) for a in args))
 
@@ -125,14 +207,104 @@ def _conjuncts(node):
         yield node
 
 
-def _effect_premise(guard, readable):
-    # Only use proven readable, direct comparison facts from the actual
-    # TCE Guard. No opaque predicate or fabricated proof coordinate is
-    # interpreted as a fact. No Guard assumptions are used to prove itself.
+def _effect_premise(guard, readable, definitions, verified, symbolic, inspect):
+    # Validate a typed Guard without assuming its own truth. Only then
+    # project facts of its evaluated true branch onto Source coordinates.
     domains = {ref: field['domain'] for ref, field in readable.items()}
-    facts = [atom for atom in _conjuncts(guard or {'literal': True})
-             if _condition_shape(atom, domains)]
+    facts=[atom for atom in _conjuncts(guard or {'literal': True})
+           if _condition_shape(atom, domains)]
+    if guard is not None and has_call(guard, definitions):
+        def project(node):
+            scope=dict(readable)
+            try:
+                body=_normalize(node, scope, {r:r for r in readable}, definitions,
+                                lambda name: require(name in verified, 'unproved typed DomainRule'),
+                                symbolic, inspect, {})
+                if _contains(body, {'type':'boolean'}, scope, symbolic, inspect):
+                    facts.extend(truth_facts(node, True, readable, definitions))
+                    return True
+            except (ValueError, TypeError, KeyError, IndexError, ArithmeticError, RecursionError):
+                pass
+            return False
+        if not project(guard):
+            # A total independent conjunct can still be used if another
+            # conjunct lies outside the typed proof fragment (e.g. Presence).
+            for atom in _conjuncts(guard):
+                if atom is not guard and has_call(atom, definitions):project(atom)
     return {'op': 'and', 'args': facts} if len(facts) > 1 else facts[0] if facts else {'literal': True}
+
+
+
+# Complement of a total exact comparison, on the same ordered operands.
+_COMPLEMENT = {'lt':'ge', 'le':'gt', 'eq':'ne', 'ne':'eq', 'gt':'le', 'ge':'lt'}
+
+
+def _evaluated_facts(node, truth, fields, lexical_facts):
+    """Extract supported facts from an already evaluated Boolean operand.
+
+    A true conjunction (or false disjunction) supplies every child fact;
+    a true disjunction or false conjunction supplies no individual fact.
+    The caller must prove the operand total under the preceding premise.
+    """
+    op = node.get('op')
+    args = node.get('args', [])
+    if op == 'not' and len(args) == 1:
+        return _evaluated_facts(args[0], not truth, fields, lexical_facts)
+    if (op == 'and' and truth) or (op == 'or' and not truth):
+        return [fact for arg in args for fact in _evaluated_facts(arg, truth, fields, lexical_facts)]
+    if set(node) == {'ref'}:
+        return lexical_facts.get((node['ref'], truth), [])
+    domains = {ref: field['domain'] for ref, field in fields.items()}
+    if op in _ORDERS and _condition_shape(node, domains):
+        return [node if truth else {'op': _COMPLEMENT[op], 'args': args}]
+    if truth and _lexical_precondition(node, fields):
+        return [node]
+    return []
+
+
+def truth_facts(expr, truth, fields, definitions):
+    """Project exact comparison facts of a total, already evaluated Boolean.
+
+    Calls must have been proved at their actual argument coordinates. Follow
+    only required truth branches, with lexical parameter substitution, never
+    iteration binders or opaque result values. Budget exhaustion loses facts,
+    not soundness. This is proof-only; the Source predicate stays unchanged.
+    """
+    facts=[]
+    budget=1024
+    def bind(node, env):
+        if set(node)=={'literal'}:
+            return node
+        if set(node)=={'ref'}:
+            return env.get(node['ref']) if node['ref'].startswith('param.') else node
+        if node.get('op') in ('length','record-get','member','ecma-regex-test', *_ORDERS):
+            args=[bind(a,env) for a in node.get('args',[])]
+            if all(a is not None for a in args):
+                return _canonical_projection({'op':node['op'],'args':args},fields)
+        return None
+    def visit(node, polarity, env, active):
+        nonlocal budget
+        if budget<=0:return
+        budget-=1
+        op,args=node.get('op'),node.get('args',[])
+        if op=='not' and len(args)==1:
+            visit(args[0],not polarity,env,active)
+        elif (op=='and' and polarity) or (op=='or' and not polarity):
+            for arg in args:visit(arg,polarity,env,active)
+        elif op=='call':
+            name=node.get('name');definition=definitions.get(name,{})
+            if (name in active or not is_typed(definition)
+                    or definition.get('result_domain')!={'type':'boolean'}):return
+            values=[bind(arg,env) for arg in args]
+            if len(values)!=len(definition['params']) or any(v is None for v in values):return
+            visit(definition['body'],polarity,
+                  dict(zip(('param.'+p for p in definition['params']),values)),active|{name})
+        else:
+            atom=bind(node,env)
+            if atom is not None:
+                facts.extend(_evaluated_facts(atom,polarity,fields,{}))
+    visit(expr,truth,{},set())
+    return facts
 
 
 def _instantiate(condition, names, values):
@@ -152,13 +324,17 @@ def _entails(condition, fields, premise):
     Atom identity is type-sensitive. A true comparison on the same ordered
     operands permits only a subset of their three order cases. Declared
     integer bounds and nonnegative sequence lengths also supply facts.
-    No transitive, cross-sequence, or disjunctive inference is assumed.
+    True integer-literal bounds refine only the identical term, including
+    sequence length. No transitive, cross-sequence, or disjunctive inference
+    is assumed.
     """
     if condition == {'literal': True}:
         return True
     if condition.get('op') == 'and':
         return all(_entails(a, fields, premise) for a in condition['args'])
     op = condition.get('op')
+    if op=='ecma-regex-test':
+        return _lexical_precondition(condition,fields) and any(types._signature(a)==types._signature(condition) for a in _conjuncts(premise))
     if op not in _ORDERS:
         return False
     left, right = condition['args']
@@ -179,13 +355,30 @@ def _entails(condition, fields, premise):
             return node['literal'], node['literal']
         if set(node) == {'ref'}:
             d = fields.get(node['ref'], {}).get('domain', {})
-            if d.get('type') == 'integer':
-                return d.get('min'), d.get('max')
-        if node.get('op') == 'length':
-            return 0, None
-        return None, None
+            if d.get('type') != 'integer':return None, None
+            lo, hi = d.get('min'), d.get('max')
+        elif node.get('op') == 'length':
+            lo, hi = 0, None
+        else:return None, None
+        # Only facts from the true conjuncts of this premise; the callers
+        # establish the readable coordinate and comparison's totality.
+        reverse={'lt':'gt','le':'ge','gt':'lt','ge':'le','eq':'eq'}
+        for atom in _conjuncts(premise):
+            relation=atom.get('op');args=atom.get('args',[])
+            if relation not in reverse or len(args)!=2:continue
+            a,b=args
+            if ident(b)==ident(node):a,b=b,a;relation=reverse[relation]
+            if ident(a)!=ident(node) or set(b)!={'literal'} or type(b['literal']) is not int:continue
+            n=b['literal']
+            if relation in ('ge','gt','eq'):
+                v=n+int(relation=='gt');lo=v if lo is None else max(lo,v)
+            if relation in ('le','lt','eq'):
+                v=n-int(relation=='lt');hi=v if hi is None else min(hi,v)
+        return lo,hi
     lo, hi = bounds(left)
     rlo, rhi = bounds(right)
+    if (lo is not None and hi is not None and lo>hi or
+            rlo is not None and rhi is not None and rlo>rhi):return False
     possible = {-1, 0, 1}
     if lo is not None and rhi is not None:
         if lo >= rhi:possible.discard(-1)
@@ -199,16 +392,32 @@ def _entails(condition, fields, premise):
 def _contains(expr, target, fields, symbolic, inspect, guard=None):
     # Notation type checking is shared, but the actual inclusion/totality
     # proof of the normalized expression is supplied independently.
-    if inspect(expr, fields, {}) != target['type']:
-        return False
+    # Check the expression grammar before attempting containment. Its coarse
+    # type tag is not the inclusion relation (e.g. enum ⊆ string, or a record
+    # arm ⊆ union). Every positive path still proves the full target Domain.
+    inspect(expr, fields, {})
     if set(expr) == {'literal'}:
         return types.contains(target, expr['literal'])
     if set(expr) == {'ref'}:
         return subtyping.subset(fields[expr['ref']]['domain'], target) is True
-    return symbolic(expr, target, fields, guard or {'literal': True}) is True
+    def proves(domain):
+        if symbolic(expr, domain, fields, guard or {'literal': True}) is True:
+            return True
+        # Sufficient structural inclusion: an expression wholly in one
+        # target arm also belongs to the union/nullable. Never infer a
+        # positive proof merely from a possible result type or a witness.
+        kind = domain['type']
+        if kind == 'reference':
+            return proves(domain['of'])
+        if kind == 'nullable':
+            return proves(domain['of'])
+        if kind == 'union':
+            return any(proves(arm) for arm in domain['variants'])
+        return False
+    return proves(target)
 
 
-def _fresh(fields, domain):
+def _fresh(fields, domain, proof_locals=()):
     i = len(fields)
     ref = 'input.__cat_rule_proof_' + str(i)
     while ref in fields:
@@ -217,34 +426,55 @@ def _fresh(fields, domain):
     # Pure proof coordinate, never a Source or Model PI field. Required
     # record projections use the established required-input proof fragment.
     fields[ref] = {'id': ref, 'role': 'input', 'presence': 'required', 'domain': domain}
+    if proof_locals:
+        # Proof-only lifetime, never a Source field or a shared invariant.
+        fields[ref]['proof_locals'] = frozenset(proof_locals)
     return ref
 
 
-def _local_read(expr):
-    return (expr.get('ref', '').startswith('local.')
-            or any(_local_read(arg) for arg in expr.get('args', [])))
+def _local_read(expr, fields, bound=frozenset()):
+    """Free iteration dependencies, including normalized call results."""
+    if set(expr) == {'ref'}:
+        ref = expr['ref']
+        dependencies = set(fields.get(ref, {}).get('proof_locals', ()))
+        if ref.startswith('local.'):
+            dependencies.add(ref)
+        return bool(dependencies - bound)
+    op, args = expr.get('op'), expr.get('args', [])
+    if op in BINDERS:
+        # The source and the sum identity are outside the new local scope.
+        local = 'local.' + args[1]['literal']
+        split = 3 if op == 'sum-indices' else 2
+        return (any(_local_read(arg, fields, bound) for arg in args[:split])
+                or any(_local_read(arg, fields, bound | {local}) for arg in args[split:]))
+    return any(_local_read(arg, fields, bound) for arg in args)
 
 
 def _exact_literal(value):
-    return (type(value) in (bool, int)
+    return (type(value) in (bool, int, str, type(None))
             or type(value) is list and all(_exact_literal(x) for x in value))
 
 
 def _normalize(expr, fields, refs, definitions, verify, symbolic, inspect, calls,
-               local_fields=None, premise=None, direct_body=False):
+               local_fields=None, premise=None,
+               lexical_facts=None, invariant_premise=None):
     """Normalize proof-only coordinates; preserve the original Source AST.
 
-    Invariant calls share a coordinate. A direct binder-body invocation is
-    instead proved pointwise under its own index premises; its result
-    coordinate is private to that body occurrence and is never shared with
-    a different expression or used as a witness of its value.
+    Invariant calls share a coordinate only after proving arguments and
+    preconditions independently of iteration. A pointwise call, including
+    nested calls, uses its actual lexical premises and a private occurrence
+    coordinate. Its Domain is a universal overapproximation of each result,
+    not a shared value or a witness across different iterations.
     """
     local_fields = local_fields or {}
     premise = premise or {'literal': True}
+    lexical_facts = {} if lexical_facts is None else lexical_facts
+    invariant_premise = invariant_premise or {'literal': True}
 
-    def normalize(node, scope=refs, locals_=local_fields, guard=premise, body=False):
+    def normalize(node, scope=refs, locals_=local_fields, guard=premise,
+                  invariant=invariant_premise):
         return _normalize(node, fields, scope, definitions, verify, symbolic, inspect,
-                          calls, locals_, guard, body)
+                          calls, locals_, guard, lexical_facts, invariant)
 
     if set(expr) == {'literal'}:
         require(_exact_literal(expr['literal']), 'typed DomainRule literal outside exact fragment')
@@ -265,32 +495,28 @@ def _normalize(expr, fields, refs, definitions, verify, symbolic, inspect, calls
         definition = definitions[name]
         require(len(args) == len(definition['params']), 'typed DomainRule arity mismatch: ' + name)
         values = [normalize(arg) for arg in args]
-        if direct_body:
-            # Only a whole binder body is abstracted here. The enclosing
-            # proof checks every selected element / summand / predicate
-            # against its Domain, never compares values across iterations.
-            for value, target in zip(values, definition['param_domains']):
-                require(_contains(value, target, {**fields, **local_fields}, symbolic, inspect, premise),
-                        'typed DomainRule scoped argument Domain inclusion unproved: ' + name)
-            if 'precondition' in definition:
-                required = _instantiate(definition['precondition'], definition['params'], values)
-                require(_entails(required, {**fields, **local_fields}, premise),
-                        'typed DomainRule scoped precondition unproved: ' + name)
-            return {'ref': _fresh(fields, definition['result_domain'])}
-        # Invariant calls below a binder must not use its pointwise facts
-        # when represented by a shared invariant proof coordinate.
-        call_premise = {'literal': True} if local_fields else premise
-        for value, target in zip(values, definition['param_domains']):
-            require(not _local_read(value), 'typed DomainRule local-dependent invocation unproved: ' + name)
-            require(_contains(value, target, fields, symbolic, inspect, call_premise),
-                    'typed DomainRule argument Domain inclusion unproved: ' + name)
-        if 'precondition' in definition:
-            required = _instantiate(definition['precondition'], definition['params'], values)
-            require(_entails(required, fields, call_premise),
-                    'typed DomainRule precondition unproved: ' + name)
+        required = (_instantiate(definition['precondition'], definition['params'], values)
+                    if 'precondition' in definition else {'literal': True})
+        def invocation_proved(scope, guard):
+            return (all(_contains(value, target, scope, symbolic, inspect, guard)
+                        for value, target in zip(values, definition['param_domains']))
+                    and _entails(required, scope, guard))
+        # A shared coordinate is licensed only by iteration-independent
+        # arguments and premises. A normalized pointwise result retains its
+        # free local dependencies, including when used by a further call.
+        independent = not any(_local_read(value, fields) for value in values)
+        call_premise = invariant_premise if local_fields else premise
+        if not (independent and invocation_proved(fields, call_premise)):
+            require(local_fields and invocation_proved({**fields, **local_fields}, premise),
+                    'typed DomainRule scoped argument Domain or precondition unproved: ' + name)
+            return {'ref': _fresh(fields, definition['result_domain'], local_fields)}
         key = (name, types._signature(values))
         if key not in calls:
             calls[key] = _fresh(fields, definition['result_domain'])
+        if definition['result_domain']=={'type':'boolean'}:
+            call={'op':'call','name':name,'args':values}
+            for truth in (True,False):
+                lexical_facts[calls[key],truth]=truth_facts(call,truth,fields,definitions)
         return {'ref': calls[key]}
     require(set(expr) == {'op', 'args'}, 'invalid typed DomainRule expression')
     if op in BINDERS:
@@ -310,6 +536,9 @@ def _normalize(expr, fields, refs, definitions, verify, symbolic, inspect, calls
         bound = {'id': local, 'role': 'state', 'presence': 'required',
                  'domain': {'type': 'integer', 'min': 0}}
         locals_ = {**local_fields, local: bound}
+        # An invariant call uses only premises already established before
+        # the outermost binder; iteration/selection premises stay local.
+        invariant = invariant_premise if local_fields else premise
         size = {'op': 'length', 'args': [result[0]]}
         active = {'op': 'and', 'args': [premise,
                   {'op': 'gt', 'args': [size, {'literal': 0}]},
@@ -319,7 +548,7 @@ def _normalize(expr, fields, refs, definitions, verify, symbolic, inspect, calls
             result.append(normalize(tail[0]))
             tail = tail[1:]
         if len(tail) == 2:
-            predicate = normalize(tail[0], scoped, locals_, active)
+            predicate = normalize(tail[0], scoped, locals_, active, invariant=invariant)
             result.append(predicate)
             # Only a proven total selection predicate may narrow the
             # premise of a call that occurs in the selected body.
@@ -327,9 +556,31 @@ def _normalize(expr, fields, refs, definitions, verify, symbolic, inspect, calls
                               symbolic, inspect, active),
                     'typed DomainRule binder selection predicate totality unproved')
             active = {'op': 'and', 'args': [active, predicate]}
-        result.append(normalize(tail[-1], scoped, locals_, active, body=True))
+        result.append(normalize(tail[-1], scoped, locals_, active, invariant=invariant))
         return {'op': op, 'args': result}
+    if op == 'member':
+        # Only the existing input-only dot projection, on the declared
+        # original coordinate, can be normalized to explicit record_get.
+        require(_required_projection(expr, fields) is not None,
+                'typed DomainRule member requires a declared required PI input member')
+        return normalize(_canonical_projection(expr, fields))
     require(op in OPS, 'typed DomainRule expression outside exact fragment: ' + str(op))
+    if op in ('and', 'or'):
+        active = premise
+        normalized = []
+        for arg in args:
+            value = normalize(arg, guard=active)
+            normalized.append(value)
+            # A later AND operand is evaluated only when the prefix is true;
+            # a later OR operand only when it is false. Derive only supported
+            # exact facts of that polarity, after establishing totality of
+            # the preceding operand. Do not infer facts from its own result
+            # before evaluation, or from just one possible alternative.
+            scoped_fields = {**fields, **local_fields}
+            facts = _evaluated_facts(value, op == 'and', scoped_fields, lexical_facts)
+            if facts and _contains(value, {'type': 'boolean'}, scoped_fields, symbolic, inspect, active):
+                active = {'op': 'and', 'args': [active, *facts]}
+        return {'op': op, 'args': normalized}
     if op == 'record-get':
         require(len(args) == 2 and set(args[1]) == {'literal'} and type(args[1]['literal']) is str,
                 'typed DomainRule record_get requires a literal member name')
@@ -377,45 +628,56 @@ def verify_definitions(definitions, symbolic, inspect):
     return verified
 
 
-def prove_predicate(expr, fields, definitions, symbolic, inspect):
+def prove_predicate(expr, fields, definitions, symbolic, inspect, *, guard=None, result_binding=None):
     """Total Boolean expression over required typed Source arguments.
 
-    This proves totality only, not a truth value, coverage, or reachability.
-    Guard calls currently require argument validity without any Guard
-    assumption. Coverage must evaluate the original AST, not this abstraction.
+    A Guard itself is checked without assumptions. A result predicate may
+    receive the separately established active Guard and a lexically bound
+    candidate Domain; neither determines a concrete truth value.
     """
     verified = verify_definitions(definitions, symbolic, inspect)
     readable = {ref: field for ref, field in fields.items()
                 if field.get('role') in ('input', 'state', 'observation')
                 and field.get('presence', 'required') == 'required'
-                and supported(field.get('domain'))}
+                and _resolved_carrier(field.get('domain'))}
     proof_fields = dict(readable)
-    body = _normalize(expr, proof_fields, {ref: ref for ref in readable}, definitions,
+    refs = {ref: ref for ref in readable}
+    premise = _effect_premise(guard, readable, definitions, verified, symbolic, inspect)
+    if result_binding is not None:
+        key, domain = result_binding
+        require(key not in fields and _resolved_carrier(domain), 'invalid typed result binder')
+        # Map the lexical variable, not its textual occurrences. Nested
+        # binders obey the same collision rules as other typed expressions.
+        refs[key] = _fresh(proof_fields, domain)
+    body = _normalize(expr, proof_fields, refs, definitions,
                       lambda name: require(name in verified, 'unproved typed DomainRule'),
-                      symbolic, inspect, {})
-    return _contains(body, {'type': 'boolean'}, proof_fields, symbolic, inspect)
+                      symbolic, inspect, {}, premise=premise)
+    return _contains(body, {'type': 'boolean'}, proof_fields, symbolic, inspect, premise)
 
 
-def prove_effect(expr, target, fields, definitions, symbolic, inspect, guard=None):
-    """Direct typed Effect call under its true, source-bound Guard.
+def prove_value(expr, target, fields, definitions, symbolic, inspect, guard=None):
+    """Compositional exact value containment under a true Source Guard.
 
     Required readable arguments only; the restricted comparison premise
     never replaces the independent Guard totality/coverage check.
     """
     verified = verify_definitions(definitions, symbolic, inspect)
-    require(expr.get('op') == 'call' and expr.get('name') in verified,
-            'typed DomainRule initially requires a direct Effect invocation')
     readable = {ref: field for ref, field in fields.items()
                 if field.get('role') in ('input', 'state', 'observation')
                 and field.get('presence', 'required') == 'required'
-                and supported(field.get('domain'))}
+                and _resolved_carrier(field.get('domain'))}
     refs = {ref: ref for ref in readable}
     proof_fields = dict(readable)
-    premise = _effect_premise(guard, readable)
+    premise = _effect_premise(guard, readable, definitions, verified, symbolic, inspect)
     body = _normalize(expr, proof_fields, refs, definitions,
                       lambda name: require(name in verified, 'unproved typed DomainRule'),
                       symbolic, inspect, {}, premise=premise)
     return _contains(body, admitted_domain(target), proof_fields, symbolic, inspect, premise)
+
+
+def prove_effect(expr, target, fields, definitions, symbolic, inspect, guard=None):
+    require(has_call(expr, definitions), 'typed Effect requires a declared typed DomainRule invocation')
+    return prove_value(expr, target, fields, definitions, symbolic, inspect, guard)
 
 
 # Cache only one pure evaluation, never across Source revisions or
@@ -435,11 +697,14 @@ def evaluate(name, args, definitions, evaluator):
         state = ({}, set())
         token = _evaluation.set(state)
     cache, active = state
-    key = (id(definitions), name, types._signature(args))
+    # The JSON Domain has no prescribed nesting limit. The legacy recursive
+    # value signature is not an admissible requirement on these parameters.
+    cacheable = not any(types._has_domain(d, {'json'}) for d in definition['param_domains'])
+    key = (id(definitions), name, types._signature(args)) if cacheable else None
     marker = (id(definitions), name)
     try:
         require(marker not in active, 'recursive typed DomainRule evaluation: ' + name)
-        if key not in cache:
+        if not cacheable or key not in cache:
             active.add(marker)
             try:
                 params = dict(zip(definition['params'], args))
@@ -448,10 +713,10 @@ def evaluate(name, args, definitions, evaluator):
                             'typed DomainRule concrete precondition false: ' + name)
                 value = evaluator(definition['body'], {}, definitions, params)
                 require(types.contains(result_domain, value), 'typed DomainRule concrete result Domain mismatch: ' + name)
-                cache[key] = value
+                if cacheable:cache[key] = value
             finally:
                 active.remove(marker)
-        return deepcopy(cache[key])
+        return types.copy_value(cache[key] if cacheable else value)
     finally:
         if token is not None:
             _evaluation.reset(token)

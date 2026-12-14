@@ -131,6 +131,20 @@ class JUnitRendererTests(unittest.TestCase):
             finally:
                 compiler.expand_cases = original
 
+    def test_explicit_action_transport_requires_source_target(self):
+        model = dict(MODEL, fields=[*MODEL['fields'], {
+            'id': 'action.hold', 'role': 'action', 'presence': 'required',
+            'domain': {'type': 'boolean'},
+        }])
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / 'binding.json'
+            for emit, binding in [(compiler.emit_junit, BINDING),
+                                  (compiler.emit_vitest, {'schema': compiler.D, 'process': PROCESS, 'driver': './driver'})]:
+                path.write_text(json.dumps(dict(binding, semantic_value_transport='cat-exact-values/v2',
+                                                action_transport='cat-driver-actions/v1')), encoding='utf-8')
+                with self.subTest(emit=emit.__name__), self.assertRaisesRegex(compiler.Blocked, 'declared action targets'):
+                    emit(model, {'cases': []}, path)
+
     def test_pi_only_ignores_excluded_capability_domains_not_pi_transport(self):
         # Capability scope has already declared these external fields unverified.
         # Their transport cannot be a prerequisite for PI-only generation.

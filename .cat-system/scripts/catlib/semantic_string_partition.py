@@ -76,6 +76,25 @@ def string_partition_values(domain, field, predicates, allow_unused=False, allow
     return [*sorted(constants), other]
 
 
+def single_radix_partition_values(domain, field, predicates):
+    """Exact two cells for one declared radix grammar, no other value use."""
+    from catlib import semantic_radix as radix
+    if domain!={'type':'string'}:return None
+    profiles=[]
+    def inspect(node):
+        if node.get('op')=='call':return False
+        if not _reads(node,field):return True
+        op,args=node.get('op'),node.get('args',[])
+        if op in ('and','or','not'):return all(inspect(a) for a in args)
+        if op=='radix-match' and args and args[0]=={'ref':field}:
+            p=radix.profile(op,args)
+            if p is not None:profiles.append(p);return True
+        return False
+    if not all(inspect(c) for c in predicates) or not profiles or any(p!=profiles[0] for p in profiles):return None
+    # Width is positive, so the empty string is outside the grammar.
+    return ['',radix.encode(profiles[0],0)]
+
+
 def reference_palette(names,predicates,extra_literals=(),require_pair=True):
     """Complete equality classes of up to five unrestricted string variables.
 
