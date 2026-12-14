@@ -570,6 +570,36 @@ function mergeActions(output: Record<string,unknown>, raw:unknown): Record<strin
 
 
 # Binding-specific validation formerly performed by the common compiler.
+def direct_operation_cut(model):
+    """One raw synchronous callable cannot represent distinct semantic cuts.
+
+    Legacy vectors need not carry provider IDs for ordinary required values.
+    Consult the Source-derived operation and PI owner inventory, not merely
+    the vector's transport tags. A unique legacy unscoped provide remains
+    eligible; actual peer identity is not proved by this optimization.
+    """
+    triggers=model.get('triggers',[])
+    if len(triggers)!=1:
+        return None
+    trigger=triggers[0]['id']
+    operations=model.get('pi_operations',[])
+    accepted=[op for op in operations if op['direction']=='accept']
+    provided=[op for op in operations if op['direction']=='provide']
+    if (len(accepted)>1 or len(provided)>1 or
+            len(accepted)+len(provided)!=len(operations) or
+            any(op.get('trigger')!=trigger for op in accepted) or
+            any(op.get('trigger') not in (None,trigger) for op in provided)):
+        return None
+    owners={f.get('source_pi') for f in model['fields'] if f['role'] in ('input','output')}
+    owners.update(op.get('source_pi') for op in operations)
+    owners.discard(None)
+    if len(owners)>1:
+        return None
+    return {'pi':next(iter(owners),None),
+            'accept_operation':accepted[0]['id'] if accepted else None,
+            'provide_operation':provided[0]['id'] if provided else None}
+
+
 def emit(model, vectors, binding, compiler):
     from catlib import runner_value
     exact_runner=binding.get('semantic_value_transport')==runner_value.VERSION
@@ -620,6 +650,8 @@ def emit(model, vectors, binding, compiler):
                 and not any(key in binding for key in ('output_operation_transport','observation_transport',
                                                        'semantic_value_transport','bytes_transport','action_transport')),
                 'direct callable only covers single-trigger ordinary-data PI; use the existing Driver otherwise')
+        require(direct_operation_cut(model) is not None,
+                'direct callable requires a unique PI operation cut; use the existing Driver otherwise')
         require(complete(direct['parameters'],direct['return_fields'],inputs,outputs),
                 'direct callable requires complete one-to-one PI input and output correspondence')
         if states:
@@ -787,6 +819,9 @@ def connection_candidate(wpath, work, prefix='tests/generated/'):
     model=flow.work_test_model(wpath,work)
     vectors=flow.compiler.decimal_integer.loads(Path(flow.compilation_path(wpath,work,conf,'vectors',True)).read_bytes())
     require(actual['process']==model['process'],'discovery refers to another Process')
+    cut=direct_operation_cut(model)
+    if cut is None or any(actual.get(key)!=value for key,value in cut.items()):
+        return {'status':'inconclusive','reason':'actual callable does not match a unique PI operation cut; use ordinary test preparation'}
     source=root/actual['module']
     if conf.get('tests_output'):
         output=flow.compilation_location(wpath,work,conf,'tests_output')
