@@ -160,7 +160,9 @@ def render_vitest(model, cases, binding, runtime_sha256=None, fixed_exact=None):
                 "  async prepare(_pre:Record<string,unknown>,_input:Record<string,unknown>) {}, async observeState() { return {}; },",
                 "  async trigger(_trigger:string,input:Record<string,unknown>) {",
                 "    const actual = await (catDirectInvoke as (...args:unknown[])=>unknown)(...catDirectParameters.map(id=>input[id]));",
-                "    return catDirectRecord(actual,catDirectFields);",
+                ("    if (!(actual instanceof Response)) throw new Error('CAT test connection: direct Response missing');" if direct.get('return_carrier') else ""),
+                ("    let body:unknown; let parsed=false; try { body=await Response.prototype.json.call(actual); parsed=true; } catch {} expect(parsed).toBe(true);" if direct.get('return_carrier') else ""),
+                ("    return catDirectRecord(body,catDirectFields);" if direct.get('return_carrier') else "    return catDirectRecord(actual,catDirectFields);"),
                 "  } }; }","",
             ])
         lines[5:5]=connection
@@ -586,7 +588,7 @@ def emit(model, vectors, binding, compiler):
                 and not any(c in module for c in ('\\\\',':','?','#','*','[',']'))
                 and all(module.split('/')) and Path(module).suffix in ('.ts','.tsx','.mts','.cts','.js','.mjs','.cjs'),
                 'direct callable requires an exact relative source module path')
-        check_keys(direct,['parameters','return_fields'],optional=('export','method','receiver'),where='direct callable')
+        check_keys(direct,['parameters','return_fields'],optional=('export','method','receiver','return_carrier'),where='direct callable')
         def mapping_ok(parameters,fields):
             return (isinstance(parameters,list) and all(isinstance(x,str) for x in parameters)
                     and isinstance(fields,dict)
@@ -622,9 +624,11 @@ def emit(model, vectors, binding, compiler):
             require(complete(receiver['parameters'],receiver['return_fields'],states,states),
                     'direct receiver requires complete one-to-one pre-state and observation correspondence')
         else:
-            require(set(direct)=={'export','parameters','return_fields'}
+            require(set(direct)-{'return_carrier'}=={'export','parameters','return_fields'}
                     and isinstance(direct['export'],str) and direct['export'],
                     'stateless direct callable requires a standalone export')
+            require('return_carrier' not in direct or direct['return_carrier']=='standard-response-json',
+                    'unsupported direct callable return carrier')
     else:
         require(isinstance(binding['driver'],str) and binding['driver'].startswith('./') and not '..' in Path(binding['driver']).parts,
                 'driver must be an explicit local relative module')
@@ -771,7 +775,8 @@ def connection_candidate(wpath, work, prefix='tests/generated/'):
     binding={'schema':'cat-test-driver/v2','process':model['process'],
              'driver':relative if relative.startswith('../') else './'+relative,
              'direct_callable':{'export':actual['symbol'],'parameters':actual['parameters'],
-                                'return_fields':actual['return_fields']}}
+                                'return_fields':actual['return_fields'],
+                                **({'return_carrier':actual['return_carrier']} if 'return_carrier' in actual else {})}}
     require(flow.direct_callable_source(wpath,work,binding,output)==source and source.is_file(),
             'candidate does not resolve to actual scoped production source')
     # Use the same selected renderer and all canonical vectors. Its existing
