@@ -90,6 +90,22 @@ try {
   }
   if(!program) program=compilerProgram(boundedOptions,files);
   const checker = program.getTypeChecker();
+  const ordinaryData = (type, opaque, visited=new Set(), remember=()=>{}) => {
+    if (type.flags & (ts.TypeFlags.Any|ts.TypeFlags.Unknown|ts.TypeFlags.ESSymbolLike|ts.TypeFlags.BigIntLike)) return false;
+    if (type.flags & (ts.TypeFlags.BooleanLike|ts.TypeFlags.StringLike|ts.TypeFlags.NumberLike|ts.TypeFlags.Null|ts.TypeFlags.Undefined|ts.TypeFlags.Never)) return true;
+    if (type.flags & ts.TypeFlags.TypeParameter) return opaque.has(type.symbol);
+    if (type.isUnion?.()) return type.types.every(t=>ordinaryData(t,opaque,visited,remember));
+    if (visited.has(type) || visited.size>=16) return false;
+    const next=new Set(visited);next.add(type);
+    if(checker.isArrayType(type)||checker.isTupleType(type)) return checker.getTypeArguments(type).length>0 && checker.getTypeArguments(type).every(t=>ordinaryData(t,opaque,next,remember));
+    if(!(type.flags & ts.TypeFlags.Object) || type.getCallSignatures().length || type.getConstructSignatures().length || checker.getIndexInfosOfType(type).length) return false;
+    const props=checker.getPropertiesOfType(type);
+    return props.length>0 && props.length<=64 && props.every(prop => {
+      if (!prop.declarations?.length || !prop.declarations.every(d=>ts.isPropertySignature(d)&&!ts.isComputedPropertyName(d.name))) return false;
+      prop.declarations.forEach(remember);
+      return ordinaryData(checker.getTypeOfSymbolAtLocation(prop,prop.declarations[0]),opaque,next,remember);
+    });
+  };
   const sources = files.map(file => program.getSourceFile(file));
   requireThat(sources.every(Boolean), 'selected source not loaded by compiler project');
   // Project-wide type correctness is a different, explicitly selected
@@ -490,7 +506,7 @@ try {
               if(field?.kind!=='literal')return null;
               const key=field.value;
               if(base.kind==='unknown'){
-                if(possibleChoices===null||key==='__proto__'||
+                if(possibleChoices===null||!ordinaryData(checker.getTypeAtLocation(n.expression),new Set())||key==='__proto__'||
                    !(typeof key==='string'||Number.isSafeInteger(key)&&key>=0))return null;
                 // A normal ordinary-data read supplies no known value.
                 // Do not infer presence or validity of the receiver; a
@@ -532,6 +548,7 @@ try {
               const object=flow(n.arguments[0]),key=flow(n.arguments[1]);
               if(key?.kind!=='literal'||typeof key.value!=='string')return null;
               if(possibleChoices!==null&&object?.kind==='unknown'){
+                if(!ordinaryData(checker.getTypeAtLocation(n.arguments[0]),new Set()))return null;
                 uncertainOrdinaryProjection=true;
                 return possibleDecision();
               }
@@ -853,22 +870,7 @@ try {
   const array = type => checker.isArrayType(type) || checker.isTupleType(type);
   const libSymbol = (node, name) => { const s=symbol(node); return s?.name===name && !!s.declarations?.length && s.declarations.every(d => program.isSourceFileDefaultLibrary(d.getSourceFile())); };
   const remember = node => { const f=node.getSourceFile(); if (!program.isSourceFileDefaultLibrary(f)) { requireThat(inside(repo,f.fileName), 'data type outside repository'); typeFiles.add(f.fileName); } };
-  const data = (type, opaque, visited=new Set()) => {
-    if (type.flags & (ts.TypeFlags.Any|ts.TypeFlags.Unknown|ts.TypeFlags.ESSymbolLike|ts.TypeFlags.BigIntLike)) return false;
-    if (type.flags & (ts.TypeFlags.BooleanLike|ts.TypeFlags.StringLike|ts.TypeFlags.NumberLike|ts.TypeFlags.Null|ts.TypeFlags.Undefined|ts.TypeFlags.Never)) return true;
-    if (type.flags & ts.TypeFlags.TypeParameter) return opaque.has(type.symbol);
-    if (type.isUnion?.()) return type.types.every(t=>data(t,opaque,visited));
-    if (visited.has(type) || visited.size>=16) return false;
-    const next=new Set(visited);next.add(type);
-    if(array(type)) return checker.getTypeArguments(type).length>0 && checker.getTypeArguments(type).every(t=>data(t,opaque,next));
-    if(!(type.flags & ts.TypeFlags.Object) || type.getCallSignatures().length || type.getConstructSignatures().length || checker.getIndexInfosOfType(type).length) return false;
-    const props=checker.getPropertiesOfType(type);
-    return props.length>0 && props.length<=64 && props.every(prop => {
-      if (!prop.declarations?.length || !prop.declarations.every(d=>ts.isPropertySignature(d)&&!ts.isComputedPropertyName(d.name))) return false;
-      prop.declarations.forEach(remember);
-      return data(checker.getTypeOfSymbolAtLocation(prop,prop.declarations[0]),opaque,next);
-    });
-  };
+  const data = (type, opaque, visited=new Set()) => ordinaryData(type,opaque,visited,remember);
   for(const sf of sources){
     requireThat(!sf.referencedFiles.length&&!sf.typeReferenceDirectives.length&&!sf.libReferenceDirectives.length,'reference directives unsupported');
     requireThat(!/@ts-(?:nocheck|ignore|expect-error)\b/.test(sf.text),'typecheck suppression unsupported');
