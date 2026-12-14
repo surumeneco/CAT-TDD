@@ -251,6 +251,13 @@ try {
         }
       }
     }
+    // Canonical values for comparing the observable result and ordered
+    // complete requests across exact and conservative control paths.
+    function canonical(v){
+      if(Array.isArray(v))return v.map(canonical);
+      if(v!==null&&typeof v==='object')return Object.fromEntries(Object.keys(v).sort().map(k=>[k,canonical(v[k])]));
+      return v;
+    }
     function evaluateRoot(root, inputValues, probe, choice=null, possibleChoices=null){
       let budget=4096;
       // A second interpretation of the same evaluator deliberately
@@ -282,7 +289,7 @@ try {
       function decide(observation,predicate){
         if(possibleChoices!==null){
           const {kind,...origin}=observation;
-          possibleControls.push({...origin,...predicate,dependency:'possible-control'});
+          possibleControls.push({...origin,...predicate,dependency:'possible-control',decision_index:decisionIndex});
           return possibleDecision();
         }
         if(probe.decision)return null;
@@ -632,10 +639,10 @@ try {
         const result=exact(member);
         return result===undefined?{key}:{key,value:result};
       }),...(value.kind==='json-response'?{carrier:'standard-response-json',carrier_site:value.site}:{})}:null;
-      const exactResult=choice===null?undefined:exact(raw);
+      const exactResult=choice===null&&possibleChoices===null?undefined:exact(raw);
       return {module:root.module,symbol:root.symbol,function_id:root.function_id,observations,actions,record:unresolved_external_control?null:record,
               external_result_observed,unresolved_external_control,
-              ...(choice===null?{}:{control_result:value.kind==='void'?{kind:'void'}:
+              ...(choice===null&&possibleChoices===null?{}:{control_result:value.kind==='void'?{kind:'void'}:
                 exactResult===undefined?null:{kind:value.kind==='json-response'?'json-response':'exact',value:exactResult}}),
               ...(inputValues===null?{}:{input_values:inputValues})};
     }
@@ -655,11 +662,6 @@ try {
          yes.external_result_observed||no.external_result_observed||
          [...yes.actions,...no.actions].some(a=>!a.request_complete))return null;
       // Compare semantic ordinary values, not AST locations or record key order.
-      function canonical(v){
-        if(Array.isArray(v))return v.map(canonical);
-        if(v!==null&&typeof v==='object')return Object.fromEntries(Object.keys(v).sort().map(k=>[k,canonical(v[k])]));
-        return v;
-      }
       const differs=JSON.stringify(canonical(yes.control_result))!==JSON.stringify(canonical(no.control_result))||
         JSON.stringify(yes.actions.map(a=>a.request))!==JSON.stringify(no.actions.map(a=>a.request));
       const observations=[...new Map([...yes.observations,...no.observations,
@@ -690,17 +692,42 @@ try {
         const row=evaluateRoot(root,null,probe,null,choices);
         if(row){
           if(row.external_result_observed||row.unresolved_external_control)return null;
-          completed.push(row);
+          completed.push({row,choices});
         }else if(probe.needsDecision){
           if(choices.length>=7)return null;
           pending.push([...choices,false],[...choices,true]);
         }else return null;
       }
       if(!completed.length)return null;
+      // An overapproximation may conservatively mention an external
+      // predicate even if it does not determine any behavior. Remove it
+      // only when *all* leaves under that decision have exactly the same
+      // observable return and complete ordered request sequence. This
+      // needs no feasibility or independence assumptions about choices.
+      // Unknown values, incomplete requests and direct observations are
+      // never erased by this comparison.
+      const outcomes=new Map();
+      const prefix=(choices,length)=>JSON.stringify(choices.slice(0,length));
+      for(const {row,choices} of completed){
+        const outcome=row.control_result&&row.actions.every(a=>a.request_complete)
+          ? JSON.stringify(canonical([row.control_result,row.actions.map(a=>a.request)]))
+          : null;
+        for(let i=0;i<choices.length;i++){
+          const id=prefix(choices,i);
+          if(!outcomes.has(id))outcomes.set(id,outcome);
+          else if(outcomes.get(id)!==outcome)outcomes.set(id,null);
+        }
+      }
+      const observations=completed.flatMap(({row,choices})=>row.observations.flatMap(o=>{
+        if(o.dependency!=='possible-control')return [o];
+        const {decision_index,...observation}=o;
+        const outcome=outcomes.get(prefix(choices,decision_index));
+        return typeof outcome==='string'?[]:[observation];
+      }));
       const unique=rows=>[...new Map(rows.map(r=>[JSON.stringify(r),r])).values()];
       return {module:root.module,symbol:root.symbol,function_id:root.function_id,
-        observations:unique(completed.flatMap(r=>r.observations)),
-        actions:unique(completed.flatMap(r=>r.actions)),
+        observations:unique(observations),
+        actions:unique(completed.flatMap(({row})=>row.actions)),
         external_result_observed:false,unresolved_external_control:false,
         method:'conservative-ordinary-paths/v1',path_count:completed.length};
     }
