@@ -257,6 +257,22 @@ try {
       const unknown={kind:'unknown'};
       const literal=value=>({kind:'literal',value});
       const boolean=value=>value?.kind==='literal'&&typeof value.value==='boolean';
+      // All resolved external predicates share the same decision and replay.
+      // No independent second external choice or provider distribution is
+      // assumed. The predicate's provenance stays tied to its actual read.
+      function decide(observation,predicate){
+        if(probe.decision)return null;
+        const {kind,...origin}=observation;
+        probe.decision={...origin,...predicate};
+        return choice===null?null:literal(choice);
+      }
+      function condition(value,site){
+        if(boolean(value))return value;
+        if(value?.kind==='observation'&&!value.transform&&value.member==='ok'&&
+           value.identity?.startsWith('network-response:'))
+          return decide(value,{condition_site:location(site),predicate:'standard-response-boolean'});
+        return null;
+      }
       function exactInput(value,site){
         if(--budget<0)return null;
         if(value===null||typeof value==='boolean'||typeof value==='string'||Number.isSafeInteger(value))
@@ -325,47 +341,51 @@ try {
             }
             if(ts.isVoidExpression(n)) return flow(n.expression)===null?null:{kind:'void'};
             if(ts.isConditionalExpression(n)){
-              const condition=flow(n.condition);
-              return boolean(condition)?flow(condition.value?n.whenTrue:n.whenFalse):null;
+              const selected=condition(flow(n.condition),n.condition);
+              return selected?flow(selected.value?n.whenTrue:n.whenFalse):null;
             }
-            if(inputValues!==null&&ts.isPrefixUnaryExpression(n)&&n.operator===ts.SyntaxKind.ExclamationToken){
-              const value=flow(n.operand);
-              return boolean(value)?literal(!value.value):null;
+            if(ts.isPrefixUnaryExpression(n)&&n.operator===ts.SyntaxKind.ExclamationToken){
+              const value=condition(flow(n.operand),n.operand);
+              return value?literal(!value.value):null;
             }
             if(ts.isBinaryExpression(n)&&[ts.SyntaxKind.LessThanToken,ts.SyntaxKind.LessThanEqualsToken,
                 ts.SyntaxKind.GreaterThanToken,ts.SyntaxKind.GreaterThanEqualsToken].includes(n.operatorToken.kind)){
               const left=flow(n.left),right=flow(n.right);
               const observation=left?.kind==='observation'?left:right?.kind==='observation'?right:null;
               const threshold=observation===left?right:left;
-              // Use the unmodified intrinsic's standard Number range, not
-              // arbitrary guessed provider values or a distribution/occurrence
-              // claim. Only replay predicates with both truth values possible
-              // over that range; never assume a second independent decision.
-              if(observation?.identity!=='random:Math.random'||observation.transform||
+              // Use only resolved standard value domains. Endpoints must
+              // distinguish the ordered predicate; do not claim a clock
+              // occurrence, actual RNG distribution, or provider availability.
+              if(!observation||observation.transform||
                  !['literal','numeric-literal'].includes(threshold?.kind)||
-                 typeof threshold.value!=='number'||!(threshold.value>0&&threshold.value<1))return null;
+                 typeof threshold.value!=='number')return null;
+              const bounds=observation.identity==='random:Math.random'&&threshold.value>0&&threshold.value<1
+                ? [0,1-Number.EPSILON/2]
+                : observation.identity==='clock:Date.now' ? [-8640000000000000,8640000000000000]
+                : null;
+              if(!bounds)return null;
               const operator=n.operatorToken.getText();
               function at(value){
                 const a=observation===left?value:threshold.value,b=observation===left?threshold.value:value;
                 return operator==='<'?a<b:operator==='<='?a<=b:operator==='>'?a>b:a>=b;
               }
-              if(at(0)===at(1-Number.EPSILON/2)||probe.decision)return null;
-              const {kind,...origin}=observation;
-              probe.decision={...origin,comparison_site:location(n),operator,
-                threshold:threshold.value,observation_operand:observation===left?'left':'right'};
-              return choice===null?null:literal(choice);
+              if(at(bounds[0])===at(bounds[1]))return null;
+              return decide(observation,{comparison_site:location(n),operator,
+                threshold:threshold.value,observation_operand:observation===left?'left':'right'});
             }
-            if(inputValues!==null&&ts.isBinaryExpression(n)){
-              const left=flow(n.left),op=n.operatorToken.kind;
+            if(ts.isBinaryExpression(n)){
+              const op=n.operatorToken.kind;
               if(op===ts.SyntaxKind.AmpersandAmpersandToken||op===ts.SyntaxKind.BarBarToken){
-                if(!boolean(left))return null;
+                const left=condition(flow(n.left),n.left);
+                if(!left)return null;
                 const short=op===ts.SyntaxKind.AmpersandAmpersandToken?!left.value:left.value;
                 if(short)return left;
-                const right=flow(n.right);
-                return boolean(right)?right:null;
+                return condition(flow(n.right),n.right);
               }
               if(op===ts.SyntaxKind.EqualsEqualsEqualsToken||op===ts.SyntaxKind.ExclamationEqualsEqualsToken){
-                const right=flow(n.right);
+                let left=flow(n.left),right=flow(n.right);
+                if(boolean(right)&&left?.kind==='observation')left=condition(left,n.left);
+                if(boolean(left)&&right?.kind==='observation')right=condition(right,n.right);
                 if(left?.kind!=='literal'||right?.kind!=='literal')return null;
                 return literal(op===ts.SyntaxKind.EqualsEqualsEqualsToken?left.value===right.value:left.value!==right.value);
               }
@@ -493,9 +513,9 @@ try {
               return next;
             }
             if(ts.isIfStatement(n)){
-              const condition=flow(n.expression);
-              if(!boolean(condition))return null;
-              return condition.value?statement(n.thenStatement):n.elseStatement?statement(n.elseStatement):next;
+              const selected=condition(flow(n.expression),n.expression);
+              if(!selected)return null;
+              return selected.value?statement(n.thenStatement):n.elseStatement?statement(n.elseStatement):next;
             }
             if(ts.isReturnStatement(n)){
               const value=n.expression?flow(n.expression):{kind:'void'};
@@ -585,7 +605,6 @@ try {
          JSON.stringify(yesProbe.decision)!==JSON.stringify(probe.decision)||
          JSON.stringify(noProbe.decision)!==JSON.stringify(probe.decision)||
          yes.external_result_observed||no.external_result_observed||
-         yes.unresolved_external_control||no.unresolved_external_control||
          [...yes.actions,...no.actions].some(a=>!a.request_complete))return null;
       // Compare semantic ordinary values, not AST locations or record key order.
       function canonical(v){
@@ -595,7 +614,8 @@ try {
       }
       const differs=JSON.stringify(canonical(yes.control_result))!==JSON.stringify(canonical(no.control_result))||
         JSON.stringify(yes.actions.map(a=>a.request))!==JSON.stringify(no.actions.map(a=>a.request));
-      const observations=differs?[{...probe.decision,dependency:'control'}]:[];
+      const observations=[...new Map([...yes.observations,...no.observations,
+        ...(differs?[{...probe.decision,dependency:'control'}]:[])].map(o=>[JSON.stringify(o),o])).values()];
       // Preserve each actual abstract execution's raw return record. The
       // consumer must prove every alternative, not merge fields across paths
       // or treat one conforming record as coverage of the others.
@@ -605,6 +625,7 @@ try {
       return {module:root.module,symbol:root.symbol,function_id:root.function_id,observations,actions,return_records,
               return_records_complete:return_records.length===2,
               external_result_observed:false,control_dependency:true,
+              unresolved_external_control:yes.unresolved_external_control||no.unresolved_external_control,
               ...(inputValues===null?{}:{input_values:inputValues})};
     }
     const defaults=exports.map(root=>rootFlow(root)).filter(Boolean);
