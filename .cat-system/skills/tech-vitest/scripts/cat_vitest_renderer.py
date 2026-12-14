@@ -751,7 +751,7 @@ def connection_candidate(wpath, work, prefix='tests/generated/'):
     observed=inspector.inspect_work(wpath,work,root,bp,repository=repo,technologies=technologies,sources=sources)
     reports=[r for r in observed if r.get('technology')=='TypeScript']
     discovery=reports[0].get('source_discovery',{}) if len(reports)==1 else {}
-    rows=discovery.get('raw_callable_connections',[])
+    rows=reports[0].get('raw_callable_connections',[]) if len(reports)==1 else []
     if len(rows)!=1:
         return {'status':'inconclusive','reason':'no unique actual raw callable correspondence'}
     actual=rows[0]
