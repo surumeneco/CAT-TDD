@@ -485,7 +485,11 @@ try {
     function rootFlow(root,inputValues=null){
       const probe={};
       const plain=evaluateRoot(root,inputValues,probe);
-      if(plain!==null||!probe.decision)return plain;
+      if(plain!==null){
+        const {record,...flow}=plain;
+        return {...flow,return_records:record?[record]:[],return_records_complete:record!==null};
+      }
+      if(!probe.decision)return null;
       const yesProbe={},noProbe={};
       const yes=evaluateRoot(root,inputValues,yesProbe,true),no=evaluateRoot(root,inputValues,noProbe,false);
       if(!yes||!no||!yes.control_result||!no.control_result||
@@ -501,10 +505,14 @@ try {
       const differs=JSON.stringify(canonical(yes.control_result))!==JSON.stringify(canonical(no.control_result))||
         JSON.stringify(yes.actions.map(a=>a.target))!==JSON.stringify(no.actions.map(a=>a.target));
       const observations=differs?[{...probe.decision,dependency:'control'}]:[];
-      // Alternative paths are only capability evidence, not a single exact
-      // PI record proof. Do not synthesize a return record or execution result.
+      // Preserve each actual abstract execution's raw return record. The
+      // consumer must prove every alternative, not merge fields across paths
+      // or treat one conforming record as coverage of the others.
+      const return_records=[[true,yes],[false,no]].flatMap(([branch,path])=>
+        path.record?[{...path.record,control_branch:branch}]:[]);
       const actions=[...new Map([...yes.actions,...no.actions].map(a=>[JSON.stringify(a),a])).values()];
-      return {module:root.module,symbol:root.symbol,function_id:root.function_id,observations,actions,record:null,
+      return {module:root.module,symbol:root.symbol,function_id:root.function_id,observations,actions,return_records,
+              return_records_complete:return_records.length===2,
               external_result_observed:false,control_dependency:true,
               ...(inputValues===null?{}:{input_values:inputValues})};
     }
@@ -522,14 +530,14 @@ try {
   }
   const callableFlows=directCallableFlows();
   const direct_return_flows=callableFlows.filter(f=>f.observations.length)
-    .map(({actions,record,...f})=>({...f,method:f.control_dependency?'resolved-control-dependency/v1':'direct-return-identity/v1'}));
+    .map(({actions,return_records,return_records_complete,...f})=>({...f,method:f.control_dependency?'resolved-control-dependency/v1':'direct-return-identity/v1'}));
   const direct_action_calls=callableFlows.filter(f=>f.actions.length)
-    .map(({observations,record,...f})=>({...f,method:f.control_dependency?'resolved-control-dependency/v1':'direct-network-invocation/v1'}));
-  const direct_return_records=callableFlows.filter(f=>f.record)
-    .map(({observations,actions,record,...f})=>({...f,...record,method:'direct-return-record/v1'}));
+    .map(({observations,return_records,return_records_complete,...f})=>({...f,method:f.control_dependency?'resolved-control-dependency/v1':'direct-network-invocation/v1'}));
+  const direct_return_records=callableFlows.flatMap(({observations,actions,return_records,return_records_complete,...f})=>
+    return_records.map(record=>({...f,...record,method:'direct-return-record/v1'})));
   source_discovery={status:'candidate',scope:'compiler-resolved exports and calls in explicit source files; direct function paths only',
     source_files:files.map(relative),source_sha256:hashes,exports,calls,direct_return_flows,direct_action_calls,direct_return_records,configuration,
-    complete_callable_flows:callableFlows.map(({record,...flow})=>flow),
+    complete_callable_flows:callableFlows,
     ...(suppliedInputs?{finite_callable_flows}:{}),
     compiler:{version:ts.version,sha256:digest(compiler)},
     limitations:['language exports are not semantic Interfaces','signature resolution is not dynamic dispatch proof',
