@@ -77,10 +77,39 @@ class ObservedCollectionFilterTests(unittest.TestCase):
 
     def test_effect_only_does_not_invent_observation_transport(self):
         with tempfile.TemporaryDirectory() as td:
-            _,model=self.model(Path(td),with_rule=False)
+            root=Path(td)
+            (p,pi,tce,rules),model=self.model(root,with_rule=False)
             self.assertEqual(model['unverified_effect_ids'],[])
+            self.assertEqual(model['intrinsic_rule_proofs'],[])
+            for name,body in [('Model.json',json.dumps(model)),('Model.md',compiler.render_model_markdown(model))]:
+                path=root/name;path.write_text(body,encoding='utf-8')
+                self.assertEqual(independent.validate(p,pi,tce,path,domain_specs=rules)['status'],'passed')
+            # An explicit source-bound coordinate can be selected without an
+            # unrelated intrinsic equality Rule; it is not a runner binding.
+            vectors=compiler.selection_vectors(model)
+            cases=compiler.expand_cases(model,vectors)
+            self.assertTrue(cases)
+            for case in cases:
+                observed=case['observations']['observation.rows']
+                self.assertNotIn('observation.rows',case['input'])
+                self.assertEqual(case['allowed'][0]['output']['output.items'],
+                                 [r for r in observed if r['status']=='published'])
+            bindings=[
+                ('vitest',{'schema':'cat-test-driver/v2','process':model['process'],'driver':'./driver',
+                           'observation_transport':'js-driver-observed/v1'}),
+                ('junit',{'schema':'cat-junit-driver-binding/v1','process':model['process'],
+                          'test_package':'probe','test_class':'ProbeTest','driver_class':'probe.Driver',
+                          'observation_transport':'java-driver-observed/v1'})]
+            binding=root/'binding.json'
+            for framework,body in bindings:
+                with self.subTest(framework=framework):
+                    binding.write_text(json.dumps(body),encoding='utf-8')
+                    with self.assertRaisesRegex(compiler.Blocked,'explicit proved finite observation binding'):
+                        compiler.emit_tests(model,vectors,binding,framework)
+            # A declaration at another peer cannot generate even a vector.
+            _,wrong=self.model(root,with_rule=False,scope_peer='different.peer')
             with self.assertRaisesRegex(compiler.Blocked,'explicit proved finite observation binding'):
-                compiler.selection_vectors(model)
+                compiler.selection_vectors(wrong)
 
     def test_real_vitest_preserves_selection_and_order(self):
         entry=os.environ.get('CAT_SYNC_VITEST_ENTRY')

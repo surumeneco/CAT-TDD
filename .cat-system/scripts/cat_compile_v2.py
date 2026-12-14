@@ -4663,11 +4663,11 @@ def _vector_output_operations(model,test,fields,rule=None):
     return {op['source_pi']:op}
 
 
-def _vector_observation_context(model, trigger, fields):
+def _vector_observation_context(model, trigger, fields, *, source_bindings=True):
     """Concrete test environment witnesses, not caller input or runtime evidence.
 
     Normative CLI independently checks the model against Source before selection.
-    Retain the approved finite trigger-entry scope and proved restrictions here.
+    Retain the approved trigger-entry scope and proved restrictions here.
     """
     from catlib import semantic_transition_relation as relation
     from catlib import semantic_observation_relation as observation
@@ -4718,13 +4718,8 @@ def _vector_observation_context(model, trigger, fields):
                 field=fields.get(name,{})
                 require(field.get('role')=='observation' and field.get('available_on')==[trigger] and field['domain']['type'] in ('boolean','enum'),
                         'unsupported observation witness domain or availability '+name)
-                origin=field.get('source','');prefix='same-execution-observation '
-                require(origin.startswith(prefix),'observation witness lacks explicit source '+name)
-                try:binding=json.loads(origin[len(prefix):],object_pairs_hook=relation._unique_object)
-                except (ValueError,TypeError) as e:raise Blocked('invalid observation source') from e
-                require(isinstance(binding,dict) and set(binding)==required|{'cut','source'}
-                        and all(binding[k]==spec[k] for k in required) and binding['cut']=='trigger-entry'
-                        and isinstance(binding['source'],str) and binding['source'].strip(),
+                binding=observation.source_binding(field,trigger,model.get('pi_operations',[]),model.get('pi_boundaries',[]))
+                require(binding is not None and all(binding[k]==spec[k] for k in required),
                         'observation witness source scope mismatch '+name)
                 inventory.add(name)
         elif token in (copy_relation.TOKEN,collection_relation.TOKEN):
@@ -4738,10 +4733,9 @@ def _vector_observation_context(model, trigger, fields):
                 for name in names:
                     field=fields[name]
                     require(field.get('available_on')==[trigger] and copy_relation._supported_value(field['domain']), 'unsupported structural observation')
-                    origin=field.get('source','');prefix='same-execution-observation '
-                    require(origin.startswith(prefix),'missing structural observation binding')
-                    bind=json.loads(origin[len(prefix):],object_pairs_hook=relation._unique_object)
-                    require(set(bind)=={'trigger','pi','operation','peer','cut','source'} and all(bind[k]==spec[k] for k in ('trigger','pi','operation','peer')) and bind['cut']=='trigger-entry' and isinstance(bind['source'],str) and bind['source'].strip(),'structural observation binding mismatch')
+                    bind=observation.source_binding(field,trigger,model.get('pi_operations',[]),model.get('pi_boundaries',[]))
+                    require(bind is not None and all(bind[k]==spec[k] for k in ('trigger','pi','operation','peer')),
+                            'structural observation binding mismatch')
                     inventory.add(name)
         elif token==observation.TOKEN:
             require(scope.startswith(observation.PREFIX),'invalid observation constraint scope')
@@ -4759,6 +4753,27 @@ def _vector_observation_context(model, trigger, fields):
             exprs.extend(w['expr'] for out in row['allowed'] for w in out['write'])
     refs=set().union(*(used_refs(expr,defs) for expr in exprs)) if exprs else set()
     needed={n for n in refs if fields.get(n,{}).get('role')=='observation'}
+    # A Source-bound observation is a coordinate, not an equality-profile
+    # result. Use the same explicit scope check for general proved TCEs.
+    # An existing declared intrinsic relation still requires its own proof;
+    # the binding cannot replace a missing proof or an unproved Effect.
+    if source_bindings and needed-inventory:
+        obligation_ids={r['id'] for r in model.get('rule_obligations',[])
+                        if r.get('verification_status')=='intrinsic-proved'
+                        and r.get('requirement') in (relation.OBS_TOKEN,observation.TOKEN,copy_relation.TOKEN,collection_relation.TOKEN)}
+        require(obligation_ids<={p.get('rule_id') for p in proofs},'observation relation proof inventory is incomplete')
+        require(model.get('status')=='confirmed' and model.get('coverage_requirement')=='closed'
+                and check.get('result')=='proved','observation witness requires proved closed trigger')
+        require(all(model.get('effect_checks',{}).get(f"{r['source_artifact']}#{r['id']}:{n}:{i}:{w['target']}",{}).get('result')=='proved'
+                    for r in model['rules'] if r['trigger']==trigger
+                    for n,out in enumerate(r['allowed'],1) for i,w in enumerate(out['write'],1)),
+                'observation witness requires proved Effects')
+        for name in sorted(needed-inventory):
+            field=fields[name]
+            require(observation.source_binding(field,trigger,model.get('pi_operations',[]),model.get('pi_boundaries',[])) is not None,
+                    'observation relation requires explicit proved finite observation binding for vectors: '+name)
+            require(typed_domain_rule._resolved_carrier(field['domain']), 'unresolved observation Domain '+name)
+            inventory.add(name)
     require(needed<=inventory and (not constraints or inventory),
             'observation relation requires explicit proved finite observation binding for vectors')
     if inventory:
@@ -5285,7 +5300,7 @@ def _check_observation_transport(model, binding, expected):
             'observation transport requires finite observations and no unsupported action capabilities')
     inventory=set()
     for trigger in model['triggers']:
-        ids,_=_vector_observation_context(model,trigger['id'],fields)
+        ids,_=_vector_observation_context(model,trigger['id'],fields,source_bindings=False)
         inventory.update(ids)
     require(inventory==observations,'observation transport requires proved source-bound inventory for every declared observation')
     require(binding.get('capability_scope') is None,
