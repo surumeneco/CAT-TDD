@@ -155,7 +155,10 @@ class ConfirmedSyncIntegration(unittest.TestCase):
     def test_confirmed_process_prepared_external_action_connection_real_vitest(self):
         self.assert_prepared_connection('vitest',external_action=True)
 
-    def assert_prepared_connection(self,framework,direct=False,stateful=False,external_action=False):
+    def test_confirmed_process_discovered_direct_connection_real_vitest(self):
+        self.assert_prepared_connection('vitest',direct=True,reuse_discovery=True)
+
+    def assert_prepared_connection(self,framework,direct=False,stateful=False,external_action=False,reuse_discovery=False):
         # A thin driver delegates to the actual application dispatch boundary.
         # Before new TDD, that application has an existing ping operation but
         # no submit implementation. Missing submit output is a real semantic
@@ -384,6 +387,29 @@ public class SyncDriver {
                                      'model':'Model.json','vectors':'Vectors.json','binding':binding_rel,'allow_draft':False}}
                 if mode=='spec-implementation':
                     work['compilation'].update(queue='Queue.json',tests_output=generated)
+                if reuse_discovery:
+                    modules=root/'node_modules'
+                    toolchain=modules.resolve()
+                    ts_package=toolchain/'typescript'
+                    if not (ts_package/'lib/typescript.js').is_file():
+                        self.skipTest('requires the installed real TypeScript compiler')
+                    modules.unlink();modules.mkdir()
+                    (modules/'vitest').symlink_to(toolchain/'vitest',target_is_directory=True)
+                    shutil.copytree(ts_package,modules/'typescript')
+                    version=json.loads((modules/'typescript/package.json').read_text(encoding='utf-8'))['version']
+                    (root/'package-lock.json').write_text(json.dumps({'packages':{'node_modules/typescript':{'version':version}}}),encoding='utf-8')
+                    pi.write_text(pi.read_text(encoding='utf-8').replace('| submit_op | accept | submit |',
+                        '| submit_op | accept | submit |\n| reply | provide | — |'),encoding='utf-8')
+                    (root/'Conformance.json').write_bytes(cat_flow.json_bytes({
+                        'schema':'cat-typescript-conformance-binding/v1','repository':'app',
+                        'source_globs':['src/subject.ts'],'public_entrypoints':['src/subject.ts'],
+                        'interface_symbols':{'submit':'reply'},'capabilities':{},
+                        'capability_analysis':'typed-data-functions/v1',
+                        'input_parameter_fields':{'submit':{'operation':'submit_op','fields':['input.enabled']}},
+                        'return_record_fields':{'submit':{'accepted':'output.accepted'}}}))
+                    work['technologies'].append('TypeScript')
+                    work['repositories'][0]['production_paths']=['src/subject.ts']
+                    work['compilation']['conformance_binding']='Conformance.json'
                 wp.write_bytes(cat_flow.json_bytes(work))
                 for phase in ('process-closure','model','model-conformance','vectors'):
                     if phase in ('process-closure','model-conformance'):
@@ -414,8 +440,34 @@ public class SyncDriver {
                 git('init','-q');git('config','user.name','CAT test');git('config','user.email','cat@example.invalid')
                 git('add','.');git('commit','-qm','fixture before connection preparation')
                 self.assertFalse(bp.exists());self.assertFalse(driver.exists())
+                if reuse_discovery:
+                    # Actual compiler discovery, not a fabricated report or
+                    # a return-value projection. A missing or rest-parameter
+                    # callable cannot be selected by a stale symbol name.
+                    command=[sys.executable,str(cat_flow.ROOT/'skills/tech-vitest/scripts/cat_vitest_renderer.py'),
+                             '--work',str(wp)]
+                    original=production.read_text(encoding='utf-8')
+                    for bad in (original.replace('function submit','function unrelated'),
+                                original.replace('enabled:boolean','...enabled:boolean[]').replace('accepted:enabled','accepted:enabled[0]')):
+                        self.assertNotEqual(bad,original)
+                        production.write_text(bad,encoding='utf-8')
+                        failed=subprocess.run(command,text=True,capture_output=True,check=False)
+                        self.assertEqual(failed.returncode,3,failed.stdout+failed.stderr)
+                        self.assertEqual(json.loads(failed.stdout)['status'],'inconclusive')
+                        self.assertFalse(bp.exists())
+                    production.write_text(original,encoding='utf-8')
                 result=cat_flow.handoff_work(wp,work,'test-preparation')
                 self.assertEqual(result['guard']['status'],'passed')
+                if reuse_discovery:
+                    derived=subprocess.run(command,text=True,capture_output=True,check=False)
+                    self.assertEqual(derived.returncode,0,derived.stdout+derived.stderr)
+                    candidate=json.loads(derived.stdout)
+                    self.assertEqual(candidate['status'],'candidate',candidate)
+                    self.assertEqual(candidate['binding'],binding,candidate)
+                    self.assertEqual(candidate['source_sha256']['src/subject.ts'],sha(production.read_bytes()))
+                    self.assertFalse(bp.exists())
+                    self.assertEqual(production.read_text(encoding='utf-8'),original)
+                    binding=candidate['binding']
                 bp.write_bytes(cat_flow.json_bytes(binding))
                 if not direct:
                     driver.write_text(adapter,encoding='utf-8')
