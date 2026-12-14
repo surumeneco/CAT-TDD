@@ -363,6 +363,36 @@ try {
         finally:
             pi.write_text(PI,encoding='utf-8')
 
+    def test_record_argument_correspondence_and_presence(self):
+        pi=self.root/'PI.md'; bp=self.root/'binding.json'
+        source=PI.replace('| check | 受付 | 判定 |', '| check | 受付 | 判定 |\n| reply | 提供 | — |')
+        source=source.replace('| 入力.値 | 受信 | 真偽 | 必須 |', '| 入力.値 | 受信 | 真偽 | 必須 |\n| 入力.追加 | 受信 | 真偽 | 任意 |')
+        binding={'schema':'cat-typescript-conformance-binding/v1','repository':'app',
+                 'source_globs':['api.ts'],'public_entrypoints':['api.ts'],
+                 'interface_symbols':{'check':'reply'},'capabilities':{},
+                 'capability_analysis':'typed-data-functions/v1',
+                 'return_record_fields':{'check':{'result':'出力.結果'}},
+                 'input_parameter_fields':{'check':{'operation':'check','fields':[{'payload':{'enabled':'入力.値','extra':'入力.追加'}}]}}}
+        (self.repo/'package-lock.json').write_text(json.dumps({'packages':{'node_modules/typescript':{'version':self.version}}}))
+        try:
+            pi.write_text(source,encoding='utf-8');bp.write_text(json.dumps(binding),encoding='utf-8')
+            code='export function check(r:{payload:{enabled:boolean,extra?:boolean}}){if(Object.hasOwn(r.payload,"extra"))return {result:r.payload.extra};return {result:r.payload.enabled};}'
+            (self.repo/'api.ts').write_text(code,encoding='utf-8')
+            report=inspector.inspect(self.repo,bp,self.root/'Process.md',pi)
+            self.assertIn('interface.reply',report['covered_obligation_ids'],report)
+            inputs=[row['input_values'][0]['payload'] for row in report['interface_record_proofs']]
+            self.assertEqual(len(inputs),6,report)
+            self.assertEqual(sum('extra' not in r for r in inputs),2,report)
+            self.assertNotIn('interface-set.closed',report['covered_obligation_ids'])
+            (self.repo/'api.ts').write_text(code.replace('result:r.payload.extra','result:"wrong"'),encoding='utf-8')
+            report=inspector.inspect(self.repo,bp,self.root/'Process.md',pi)
+            self.assertIn('interface.reply',report['refuted_obligation_ids'],report)
+            binding['input_parameter_fields']['check']['fields']=[{'one':'入力.値','two':'入力.値'}]
+            bp.write_text(json.dumps(binding),encoding='utf-8')
+            with self.assertRaisesRegex(Exception,'duplicate argument field'):
+                inspector.inspect(self.repo,bp,self.root/'Process.md',pi)
+        finally: pi.write_text(PI,encoding='utf-8')
+
     def test_finite_source_input_partition_composes_existing_value_flow(self):
         pi=self.root/'PI.md'; bp=self.root/'binding.json'
         source=PI.replace('| check | 受付 | 判定 |', '| check | 受付 | 判定 |\n| reply | 提供 | — |')

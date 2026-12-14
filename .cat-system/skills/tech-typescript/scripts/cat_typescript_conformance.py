@@ -23,7 +23,7 @@ if PACKAGE.name in ('.github', '.agents', '.claude'):
     PACKAGE = PACKAGE.parent / '.cat-system'
 sys.path.insert(0, str(PACKAGE / 'scripts'))
 from cat_compile_v2 import Blocked, read_artifact, inspect_expr, eval_expr, used_refs, _bind_member_refs
-from catlib import semantic_types
+from catlib import semantic_types, runner_value
 
 
 KNOWN_CAPABILITIES = {
@@ -397,7 +397,7 @@ def pi_constraint_partition(pi):
 
 
 def finite_callable_inputs(binding, process, pi_docs, interface_symbols):
-    """Exact legal tuples for explicitly mapped, raw required input boundaries.
+    """Exact legal tuples for explicitly mapped ordinary input boundaries.
 
     Do not use TS annotations, sampled tests, projected arguments or
     stateful trigger's possibly infeasible combinations. For a single PI,
@@ -412,8 +412,12 @@ def finite_callable_inputs(binding, process, pi_docs, interface_symbols):
     for symbol, entry in raw.items():
         require(symbol in interface_symbols and isinstance(entry,dict)
                 and set(entry)=={'operation','fields'} and isinstance(entry['operation'],str)
-                and isinstance(entry['fields'],list) and all(isinstance(f,str) for f in entry['fields']),
-                'input_parameter_fields requires a mapped callable, accept operation and ordered field IDs')
+                and isinstance(entry['fields'],list),
+                'input_parameter_fields requires a mapped callable, accept operation and argument correspondence')
+        try:
+            field_ids=runner_value.argument_field_ids(entry['fields'])
+        except ValueError as exc:
+            raise Blocked(str(exc)) from exc
         accept=entry['operation']
         owners=[(pif,pi) for pif,pi in pi_docs if any(o['id']==accept and o['direction']=='accept'
                                                       for o in pi.get('operations',[]))]
@@ -422,7 +426,7 @@ def finite_callable_inputs(binding, process, pi_docs, interface_symbols):
         require(any(o['id']==interface_symbols[symbol] for o in pi.get('operations',[])),
                 'input_parameter_fields must bind the same PI as its callable')
         fields={f['id']:f for f in pi.get('fields',[]) if f['direction']=='receive'}
-        require(set(entry['fields'])==set(fields) and len(entry['fields'])==len(fields),
+        require(set(field_ids)==set(fields),
                 'input_parameter_fields must map every owning PI receive field exactly once')
         overrides={e['field']:e['presence'] for e in pi.get('operation_presence',[]) if e['operation']==accept}
         # Only a stateless, unique accepted trigger is covered. A cross-PI
@@ -439,16 +443,21 @@ def finite_callable_inputs(binding, process, pi_docs, interface_symbols):
             continue
         dimensions=[]
         capacity=1
-        for field in entry['fields']:
+        for field in field_ids:
             declaration=fields[field]
-            if overrides.get(field,declaration['presence'])!='required':
+            presence=overrides.get(field,declaration['presence'])
+            if presence not in ('required','optional','absent') or (presence!='required' and field in entry['fields']):
                 break
-            try:
-                values=semantic_types.finite_values(declaration['domain'],128)
-            except semantic_types.DomainError:
-                break
-            if not values or not all(ordinary_exact_value(v) for v in values):
-                break
+            if presence=='absent':
+                values=[semantic_types.MISSING]
+            else:
+                try:
+                    values=semantic_types.finite_values(declaration['domain'],128)
+                except semantic_types.DomainError:
+                    break
+                if not values or not all(ordinary_exact_value(v) for v in values):
+                    break
+                if presence=='optional':values=[semantic_types.MISSING,*values]
             capacity*=len(values)
             if capacity>128:
                 break
@@ -459,14 +468,14 @@ def finite_callable_inputs(binding, process, pi_docs, interface_symbols):
                 try:
                     # Use the same typed CAT predicate evaluator as model
                     # closure. Do not reinterpret constraints as JS tests.
-                    scoped={k:{**f,'presence':'required'} for k,f in fields.items()}
+                    scoped={k:{**f,'presence':overrides.get(k,f['presence'])} for k,f in fields.items()}
                     for expr in constraints:
                         _bind_member_refs(expr,scoped)
                         require(used_refs(expr,{})<=set(scoped) and inspect_expr(expr,scoped,{})=='boolean',
                                 'input-only PI constraint required')
                     legal=[]
                     for values in tuples:
-                        env=dict(zip(entry['fields'],values))
+                        env=dict(zip(field_ids,values))
                         verdicts=[eval_expr(expr,env,{}) for expr in constraints]
                         require(all(type(v) is bool for v in verdicts),'PI constraint must evaluate to boolean')
                         if all(verdicts):legal.append(values)
@@ -474,7 +483,9 @@ def finite_callable_inputs(binding, process, pi_docs, interface_symbols):
                 except (ValueError, KeyError, TypeError, ArithmeticError):
                     continue
             # An empty legal set does not prove a callable boundary.
-            if tuples:result[symbol]=tuples
+            if tuples:
+                result[symbol]=[runner_value.pack_arguments(entry['fields'],
+                    {k:v for k,v in zip(field_ids,values) if v is not semantic_types.MISSING}) for values in tuples]
     return result
 
 

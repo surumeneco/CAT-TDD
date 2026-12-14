@@ -467,6 +467,16 @@ try {
             if(n.arguments.length===0&&ts.isPropertyAccessExpression(n.expression)&&!n.expression.questionDotToken&&
                ['clock','random'].includes(call.capability_candidate)&&call.origin==='standard-library')
               return {kind:'observation',capability:call.capability_candidate,identity:call.capability_identity,site:call.site,call_path:[]};
+            // Own-property presence is exact for the ordinary records
+            // already represented by the finite input/record evaluator.
+            if(call.origin==='standard-library'&&call.callee==='hasOwn'&&
+               ts.isPropertyAccessExpression(n.expression)&&!n.expression.questionDotToken&&
+               lib(symbolAt(n.expression.expression))&&symbolAt(n.expression.expression)?.getName()==='Object'&&
+               n.arguments.length===2){
+              const object=flow(n.arguments[0]),key=flow(n.arguments[1]);
+              if(object?.kind!=='record'||key?.kind!=='literal'||typeof key.value!=='string')return null;
+              return literal(object.fields.has(key.value));
+            }
             // Resolved standard conversion preserves a clock/RNG value's
             // direct contribution to a string request body. No user method,
             // object coercion or arbitrary transformation is assumed.

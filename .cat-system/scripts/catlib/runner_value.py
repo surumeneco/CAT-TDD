@@ -67,3 +67,30 @@ def decode(node):
             result[key] = decode(pair[1])
         return result
     raise ValueError('invalid exact runner value payload')
+
+
+def argument_field_ids(layout):
+    """Ordered PI field IDs in a positional/record argument correspondence."""
+    def leaves(node):
+        if isinstance(node,str) and node:
+            return [node]
+        if isinstance(node,dict) and node and all(isinstance(k,str) and k and k!='__proto__' for k in node):
+            return [field for child in node.values() for field in leaves(child)]
+        raise ValueError('invalid argument correspondence')
+    if not isinstance(layout,list):
+        raise ValueError('argument correspondence must be a list')
+    fields=[field for node in layout for field in leaves(node)]
+    if len(fields)!=len(set(fields)):
+        raise ValueError('duplicate argument field')
+    return fields
+
+
+def pack_arguments(layout, values):
+    """Pack actual PI values without inventing omitted record leaves."""
+    argument_field_ids(layout)
+    def pack(node):
+        if isinstance(node,str):
+            return values[node]
+        return {key:pack(child) for key,child in node.items()
+                if not isinstance(child,str) or child in values}
+    return [pack(node) for node in layout]

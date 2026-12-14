@@ -161,7 +161,10 @@ class ConfirmedSyncIntegration(unittest.TestCase):
     def test_confirmed_process_discovered_response_connection_real_vitest(self):
         self.assert_prepared_connection('vitest',direct=True,reuse_discovery=True,response_carrier=True)
 
-    def assert_prepared_connection(self,framework,direct=False,stateful=False,external_action=False,reuse_discovery=False,response_carrier=False):
+    def test_confirmed_process_discovered_record_connection_real_vitest(self):
+        self.assert_prepared_connection('vitest',direct=True,reuse_discovery=True,record_arguments=True)
+
+    def assert_prepared_connection(self,framework,direct=False,stateful=False,external_action=False,reuse_discovery=False,response_carrier=False,record_arguments=False):
         # A thin driver delegates to the actual application dispatch boundary.
         # Before new TDD, that application has an existing ping operation but
         # no submit implementation. Missing submit output is a real semantic
@@ -189,6 +192,11 @@ class ConfirmedSyncIntegration(unittest.TestCase):
                                                 'return_fields':{'accepted':'output.accepted'}}}
                     generated='tests/generated/current.test.ts'
                     runner_inputs=[]
+                    if record_arguments:
+                        def record_arg(code):
+                            return code.replace('enabled:boolean','request:{payload:{enabled:boolean}}').replace('accepted:enabled','accepted:request.payload.enabled').replace('accepted:!enabled','accepted:!request.payload.enabled')
+                        baseline,correct,alternative,incorrect=map(record_arg,(baseline,correct,alternative,incorrect))
+                        binding['direct_callable']['parameters']=[{'payload':{'enabled':'input.enabled'}}]
                     if response_carrier:
                         baseline=baseline.replace('return {};','return Response.json({});')
                         correct=correct.replace('return {accepted:enabled};','return Response.json({accepted:enabled});')
@@ -414,7 +422,7 @@ public class SyncDriver {
                         'source_globs':['src/subject.ts'],'public_entrypoints':['src/subject.ts'],
                         'interface_symbols':{'submit':'reply'},'capabilities':{},
                         'capability_analysis':'typed-data-functions/v1',
-                        'input_parameter_fields':{'submit':{'operation':'submit_op','fields':['input.enabled']}},
+                        'input_parameter_fields':{'submit':{'operation':'submit_op','fields':binding['direct_callable']['parameters']}},
                         'return_record_fields':{'submit':{'accepted':'output.accepted'}},
                         **({'return_record_carriers':{'submit':'standard-response-json'}} if response_carrier else {})}))
                     work['technologies'].append('TypeScript')
@@ -459,6 +467,8 @@ public class SyncDriver {
                     original=production.read_text(encoding='utf-8')
                     bad_sources=[original.replace('function submit','function unrelated'),
                                  original.replace('enabled:boolean','...enabled:boolean[]').replace('accepted:enabled','accepted:enabled[0]')]
+                    if record_arguments:
+                        bad_sources[1]='export function submit(...requests:unknown[]){return {};}'
                     if response_carrier:
                         bad_sources.append('export function submit(enabled:boolean){return {accepted:enabled};}')
                     for bad in bad_sources:
