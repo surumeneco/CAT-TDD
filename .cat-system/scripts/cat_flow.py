@@ -1029,27 +1029,29 @@ def conformance_work(wpath, w, kind):
     require(skeleton.get('schema')=='cat-implementation-obligations/v1','wrong implementation obligation schema')
     queue=None
     verified_green={}
+    history_issue=None
     if conf.get('queue'):
         qpath=Path(compilation_path(wpath,w,conf,'queue',True))
         queue=read_json(qpath)
         if any(x.get('status')=='done' for x in queue.get('items',[])):
             if not (conf.get('model') and conf.get('vectors')):
-                return {'gate':kind,'status':'blocked' if technology_blocked else 'inconclusive',
-                        'reason':'completed Queue needs exact model/vectors and Green receipts',
-                        **({'technology_results':tech['results']} if technology_blocked else {})}
-            try:
-                require(conf.get('binding'), 'canonical Queue Green evidence requires selected test binding')
-                verified_green=queue_evidence.verify(
-                    w['id'],qpath,
-                    compilation_path(wpath,w,conf,'model',True),
-                    compilation_path(wpath,w,conf,'vectors',True),
-                    wpath.parent/'.cat-flow'/'evidence',
-                    binding_path=compilation_path(wpath,w,conf,'binding',True),
-                    technologies=w.get('technologies',[]),
-                    model=work_test_model(wpath,w))
-            except (Blocked,ValueError,KeyError,OSError,TypeError) as exc:
-                return {'gate':kind,'status':'blocked',
-                        'reason':'Queue Green evidence invalid: '+str(exc)}
+                history_issue={'status':'inconclusive',
+                               'reason':'completed Queue needs exact model/vectors and Green receipts'}
+            else:
+                try:
+                    require(conf.get('binding'), 'canonical Queue Green evidence requires selected test binding')
+                    verified_green=queue_evidence.verify(
+                        w['id'],qpath,
+                        compilation_path(wpath,w,conf,'model',True),
+                        compilation_path(wpath,w,conf,'vectors',True),
+                        wpath.parent/'.cat-flow'/'evidence',
+                        binding_path=compilation_path(wpath,w,conf,'binding',True),
+                        technologies=w.get('technologies',[]),
+                        model=work_test_model(wpath,w))
+                except (Blocked,ValueError,KeyError,OSError,TypeError) as exc:
+                    history_issue={'status':'blocked','reason':'Queue Green evidence invalid: '+str(exc)}
+            # Invalid execution history cannot erase independent structural
+            # or domain evidence. Keep it as its own non-passing result.
     required_constraints = declared_constraint_technologies(wpath,w,conf)
     model_gate=conformance_evidence_status(wpath,w,'model-conformance')
     runtime=wpath.parent/'.cat-flow'/'cache'
@@ -1066,7 +1068,9 @@ def conformance_work(wpath, w, kind):
         tce_test_evidence={'status':'inconclusive','selected':len(queue_items),
                            'verified':verified_count,'remaining':remaining,
                            'reason':'complete canonical selection with verified Green receipts required'}
-        if queue_items and not remaining and verified_count==len(queue_items):
+        if history_issue is not None:
+            tce_test_evidence.update(history_issue)
+        elif queue_items and not remaining and verified_count==len(queue_items):
             try:
                 selection_check=compile_work(wpath,w,'vectors',check=True)
                 if selection_check['status']=='passed' and selection_check.get('normative'):
@@ -1080,7 +1084,7 @@ def conformance_work(wpath, w, kind):
                 tce_test_evidence.update(status='blocked',reason='canonical normative vector selection check failed: '+str(exc))
     regression=tce_test_evidence.get('regression',{})
     regression_check=next((c for c in w.get('checks',[]) if c['id']==regression.get('check_id')),None) if regression.get('status')=='passed' else None
-    for result in test_execution_conformance(wpath,w,conf,queue,regression_check):
+    for result in test_execution_conformance(wpath,w,conf,queue if history_issue is None else None,regression_check):
         # A separate runner result must not erase a proved contradiction.
         tech['results']=[x for x in tech['results'] if x['technology']!=result['technology']
                          or x.get('status')=='blocked']+[result]
