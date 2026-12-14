@@ -100,6 +100,53 @@ class ImplementationNamedChecks(unittest.TestCase):
             self.assertEqual(next(x for x in items if x['id'] == 'normative-rule.demo.view')['status'], 'inconclusive')
             self.assertEqual(flow.conformance_evidence_status(path, work, 'process-closure')['status'], 'passed')
 
+    def test_real_compiler_rejection_preserves_independent_domain_and_tce_status(self):
+        # Actual selected compiler and actual independent Check, with a
+        # canonical Source/skeleton and no TDD Queue. Neither a compiler
+        # failure nor a passing unrelated Check can certify a semantic Rule.
+        import os, shutil
+        source=os.environ.get('CAT_TEST_TYPESCRIPT_PACKAGE')
+        if not source:
+            self.skipTest('set CAT_TEST_TYPESCRIPT_PACKAGE to installed official TypeScript package')
+        with tempfile.TemporaryDirectory() as td:
+            path,work,repo,rule=self.setup_work(Path(td))
+            (repo/'api.ts').write_text('export const value: boolean = "wrong";',encoding='utf-8')
+            target=repo/'node_modules/typescript'
+            shutil.copytree(source,target)
+            version=json.loads((target/'package.json').read_text())['version']
+            (repo/'package-lock.json').write_text(json.dumps({'packages':{'node_modules/typescript':{'version':version}}}),encoding='utf-8')
+            (repo/'tsconfig.json').write_text(json.dumps({'compilerOptions':{'strict':True},'files':['api.ts']}),encoding='utf-8')
+            binding=path.parent/'Typecheck.json'
+            binding.write_text(json.dumps({'schema':'cat-project-typecheck/v1','repository':'app',
+                                           'projects':[{'config':'tsconfig.json','compiler':'tsc'}]}),encoding='utf-8')
+            work['technologies']=['TypeScript']
+            work['repositories'][0]['production_paths']=['api.ts']
+            work['repositories'][0]['allowed_paths'].append('api.ts')
+            work['compilation']['technology_constraints']=binding.name
+            path.write_bytes(flow.json_bytes(work))
+            self.refresh_spec(path)
+            code,run=self.cli(path,'run','--id','links','--execute')
+            self.assertEqual((code,run['verdict']),(0,'passed'),run)
+            code,gate=self.cli(path,'conformance','--kind','implementation-conformance')
+            self.assertEqual((code,gate['status']),(2,'blocked'),gate)
+            self.assertEqual(gate['tce_test_evidence']['status'],'not-run',gate)
+            self.assertEqual(gate['implementation_checks']['links']['status'],'passed',gate)
+            tech=next(x for x in gate['technology_results'] if x['technology']=='TypeScript')
+            self.assertEqual(tech['status'],'blocked',tech)
+            items=json.loads(Path(gate['evaluated_obligations']).read_bytes())['items']
+            self.assertEqual(next(i for i in items if i['id']=='normative-rule.demo.view')['status'],'inconclusive')
+            self.assertEqual(next(i for i in items if i['id']=='implementation-constraint.typescript')['status'],'inconclusive')
+            (repo/'api.ts').write_text('export const value: boolean = true;',encoding='utf-8')
+            _,stale=self.cli(path,'conformance','--kind','implementation-conformance')
+            self.assertEqual(stale['implementation_checks']['links']['status'],'stale',stale)
+            self.assertEqual(self.cli(path,'run','--id','links','--execute')[0],0)
+            _,fixed=self.cli(path,'conformance','--kind','implementation-conformance')
+            self.assertEqual(fixed['status'],'inconclusive',fixed)
+            self.assertEqual(fixed['tce_test_evidence']['status'],'not-run',fixed)
+            self.assertEqual(fixed['implementation_checks']['links']['status'],'passed',fixed)
+            items=json.loads(Path(fixed['evaluated_obligations']).read_bytes())['items']
+            self.assertEqual(next(i for i in items if i['id']=='implementation-constraint.typescript')['status'],'passed')
+
     def test_check_report_and_source_freshness(self):
         with tempfile.TemporaryDirectory() as td:
             path, work, repo, rule = self.setup_work(Path(td))
