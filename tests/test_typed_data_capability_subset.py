@@ -307,6 +307,51 @@ class TypedDataCapabilityTest(unittest.TestCase):
         self.assertEqual(differing['refuted_obligation_ids'],['capability.closed-set'],differing)
         self.assertTrue(any(v.get('proof',{}).get('dependency')=='control' for v in differing['violations']),differing)
 
+    def test_partitioned_return_records_share_capability_value_flow(self):
+        process=self.root/'Process.md';pi=self.root/'PI.md';bp=self.root/'binding.json'
+        source=PROCESS.replace('## 作用能力','| 観測.乱数 | システム乱数 | 実数 |\n\n## 作用能力')
+        pi_source=PI.replace('| check | 受付 | 判定 |','| check | 受付 | 判定 |\n| reply | 提供 | — |')
+        binding={'schema':'cat-typescript-conformance-binding/v1','repository':'app',
+                 'source_globs':['api.ts'],'public_entrypoints':['api.ts'],
+                 'interface_symbols':{'check':'reply'},'capabilities':{'random:Math.random':'観測.乱数'},
+                 'capability_analysis':'typed-data-functions/v1',
+                 'return_record_fields':{'check':{'result':'出力.結果'}}}
+        (self.repo/'package-lock.json').write_text(json.dumps({'packages':{'node_modules/typescript':{'version':self.version}}}))
+        try:
+            process.write_text(source,encoding='utf-8');pi.write_text(pi_source,encoding='utf-8')
+            for code,expected,mismatch,branch in [
+                ('export function check(){return Math.random()<0.5?{result:true}:{result:false};}',True,None,None),
+                ('function packet(x:boolean){return {result:x};} export function check(){if(Math.random()<0.5)return packet(true);return packet(false);}',True,None,None),
+                ('export function check(){return Math.random()<0.5?{result:true,extra:1}:{result:false};}',False,'extra-field',True),
+                ('export function check(){return Math.random()<0.5?{result:true}:{};}',False,'missing-field',False),
+                ('export function check(){return Math.random()<0.5?{result:true}:{result:"wrong"};}',False,'out-of-domain',False),
+                ('export function check(){return Math.random()<0.5?{result:true}:false;}',False,None,None),
+            ]:
+                with self.subTest(code=code):
+                    (self.repo/'api.ts').write_text(code,encoding='utf-8');bp.write_text(json.dumps(binding),encoding='utf-8')
+                    r=inspector.inspect(self.repo,bp,process,pi)
+                    self.assertEqual('interface.reply' in r['covered_obligation_ids'],expected,r)
+                    self.assertEqual(r['refuted_obligation_ids'],['interface.reply'] if mismatch else [],r)
+                    if expected:
+                        self.assertEqual({p['control_branch'] for p in r['interface_record_proofs']},{True,False},r)
+                        self.assertIn('capability.観測.乱数',r['covered_obligation_ids'],r)
+                    if mismatch:
+                        proof,=[v['proof'] for v in r['violations'] if v['kind']=='interface']
+                        self.assertEqual((proof['mismatch'],proof['control_branch']),(mismatch,branch),r)
+            binding['input_parameter_fields']={'check':{'operation':'check','fields':['入力.値']}}
+            bp.write_text(json.dumps(binding),encoding='utf-8')
+            (self.repo/'api.ts').write_text('export function check(a:boolean){return Math.random()<0.5?{result:a}:{result:!a};}',encoding='utf-8')
+            r=inspector.inspect(self.repo,bp,process,pi)
+            self.assertIn('interface.reply',r['covered_obligation_ids'],r)
+            self.assertEqual({(tuple(p['input_values']),p['control_branch']) for p in r['interface_record_proofs']},
+                             {((a,),b) for a in (True,False) for b in (True,False)},r)
+            (self.repo/'api.ts').write_text('export function check(a:boolean){return Math.random()<0.5?{result:a}:false;}',encoding='utf-8')
+            r=inspector.inspect(self.repo,bp,process,pi)
+            self.assertNotIn('interface.reply',r['covered_obligation_ids'],r)
+            self.assertNotIn('interface-set.closed',r['covered_obligation_ids'],r)
+        finally:
+            process.write_text(PROCESS,encoding='utf-8');pi.write_text(PI,encoding='utf-8')
+
     def test_data_functions(self):
         for code in [
             'export function check<T>(items:readonly T[],i:number):T[]{const copy=[...items];if(!Number.isInteger(i)||i<0||i+1>=copy.length)return copy;[copy[i],copy[i+1]]=[copy[i+1]!,copy[i]!];return copy;}',
