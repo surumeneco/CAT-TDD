@@ -146,7 +146,10 @@ class ConfirmedSyncIntegration(unittest.TestCase):
     def test_same_confirmed_source_prepared_connection_real_junit(self):
         self.assert_prepared_connection('junit')
 
-    def assert_prepared_connection(self,framework):
+    def test_confirmed_process_direct_connection_real_vitest(self):
+        self.assert_prepared_connection('vitest',direct=True)
+
+    def assert_prepared_connection(self,framework,direct=False):
         # A thin driver delegates to the actual application dispatch boundary.
         # Before new TDD, that application has an existing ping operation but
         # no submit implementation. Missing submit output is a real semantic
@@ -162,7 +165,19 @@ class ConfirmedSyncIntegration(unittest.TestCase):
                 argv,driver,_,_=real
                 driver.unlink()
                 (root/'src').mkdir()
-                if framework=='vitest':
+                if direct:
+                    production=root/'src/subject.ts'
+                    baseline='export function submit(enabled:boolean){return {};}'
+                    correct='export function submit(enabled:boolean){return {accepted:enabled};}'
+                    alternative='export function submit(enabled:boolean){return {accepted:enabled===true};}'
+                    incorrect='export function submit(enabled:boolean){return {accepted:!enabled};}'
+                    adapter=None
+                    binding={'schema':compiler.D,'process':'demo.process','driver':'../../src/subject.ts',
+                             'direct_callable':{'export':'submit','parameters':['input.enabled'],
+                                                'return_fields':{'accepted':'output.accepted'}}}
+                    generated='tests/generated/current.test.ts'
+                    runner_inputs=[]
+                elif framework=='vitest':
                     production=root/'src/subject.ts'
                     baseline="""export class Subject {
   constructor(private ready: boolean) {}
@@ -237,9 +252,13 @@ public class SyncDriver {
                     runner_inputs=[runner.name]
                 self.assertNotEqual(incorrect,correct)
                 self.assertNotEqual(alternative,correct)
-                self.assertNotIn('submit',baseline)
+                if not direct:
+                    self.assertNotIn('submit',baseline)
                 production.write_text(baseline if mode=='spec-implementation' else correct,encoding='utf-8')
                 process,pi,tce=write_v2(root,False)
+                if direct:
+                    process.write_text(process.read_text(encoding='utf-8').replace('| state.ready | boolean |\n',''),encoding='utf-8')
+                    tce.write_text(tce.read_text(encoding='utf-8').replace('state.ready = true; ',''),encoding='utf-8')
                 for source in (process,pi,tce):
                     source.write_text(source.read_text(encoding='utf-8').replace(
                         'status: draft','status: confirmed').replace(
@@ -258,7 +277,7 @@ public class SyncDriver {
                       'technologies':['Vitest' if framework=='vitest' else 'JUnit'],
                       'repositories':[{'name':'app','path':str(root),'allowed_paths':['src/**','tests/**','.cat-flow/*'],
                                        'production_paths':['src/**'],'test_paths':['tests/**'],
-                                       'test_support_paths':[binding_rel,driver_rel]}],
+                                       'test_support_paths':[binding_rel] if direct else [binding_rel,driver_rel]}],
                       'checks':[],'gates':[],
                       'compilation':{'schema':'cat-compile/v2','process':process.name,'pi':pi.name,'tce':tce.name,
                                      'model':'Model.json','vectors':'Vectors.json','binding':binding_rel,'allow_draft':False}}
@@ -278,7 +297,7 @@ public class SyncDriver {
                 name,row=cat_flow.test_renderers.select(cat_flow.ROOT,binding,technologies=work['technologies'])
                 renderer,_=cat_flow.test_renderers.load(cat_flow.ROOT,name,row)
                 ids=[renderer.suite_report_id(model,binding,v['id']) for v in vectors['cases']]
-                inputs=[driver_rel,binding_rel,production.relative_to(root).as_posix(),*runner_inputs]
+                inputs=[*([] if direct else [driver_rel]),binding_rel,production.relative_to(root).as_posix(),*runner_inputs]
                 if mode=='spec-implementation':
                     for stage in ('red','green'):
                         work['checks'].append({'id':stage,'stage':stage,'runner':'junit','cwd':'@repo:app',
@@ -297,9 +316,16 @@ public class SyncDriver {
                 result=cat_flow.handoff_work(wp,work,'test-preparation')
                 self.assertEqual(result['guard']['status'],'passed')
                 bp.write_bytes(cat_flow.json_bytes(binding))
-                driver.write_text(adapter,encoding='utf-8')
-                self.assertEqual(cat_flow.guard_work(wp,work,'test-preparation','finish')['status'],'passed')
-                pinned={p:sha(p.read_bytes()) for p in (bp,driver,root/'Model.json',root/'Vectors.json')}
+                if not direct:
+                    driver.write_text(adapter,encoding='utf-8')
+                else:
+                    # A test-support module cannot replace the actual source.
+                    false_binding={**binding,'driver':'./driver.ts'}
+                    with self.assertRaisesRegex(cat_flow.Blocked,'production scope'):
+                        cat_flow.direct_callable_source(wp,work,false_binding,root/generated)
+                finished=cat_flow.guard_work(wp,work,'test-preparation','finish')
+                self.assertEqual(finished['status'],'passed',finished)
+                pinned={p:sha(p.read_bytes()) for p in (bp,root/'Model.json',root/'Vectors.json',*(() if direct else (driver,)))}
                 if mode=='spec-implementation':
                     for phase in ('queue','tests'):
                         result=cat_flow.compile_work(wp,work,phase,False)
@@ -350,6 +376,8 @@ public class SyncDriver {
                     self.assertEqual(sync_main(['run',*args,'--check-id','suite']),2)
                     self.assertFalse((root/'Queue.json').exists())
                 self.assertEqual(pinned,{p:sha(p.read_bytes()) for p in pinned})
+                if direct:
+                    self.assertFalse(driver.exists(),'direct generation must not require a handwritten Driver')
 
     def assert_current_item_tdd(self, framework):
         # Use exactly the existing real runner and Confirmed source fixture.
@@ -482,7 +510,10 @@ public class SyncDriver {
     def test_same_confirmed_source_exact_action_suite_real_junit(self):
         self.assert_suite('junit',exact_action=True)
 
-    def assert_final_regression(self,framework,exact_action=False):
+    def test_confirmed_process_independent_http_boundary_and_tce_aggregate(self):
+        self.assert_final_regression('vitest',independent_boundary=True)
+
+    def assert_final_regression(self,framework,exact_action=False,independent_boundary=False):
         # This is a synthetic Confirmed source and a real application subject.
         # The thin Driver only delegates; the oracle remains in generated code.
         with tempfile.TemporaryDirectory() as directory:
@@ -546,6 +577,52 @@ public class SyncDriver {
                 self.assertEqual(runner.read_text(encoding='utf-8').count(old),1)
                 runner.write_text(runner.read_text(encoding='utf-8').replace(old,old+" + sorted((root/'src').glob('*.java'))"),encoding='utf-8')
                 runner_inputs=[runner.name]
+            if independent_boundary:
+                # Actual loopback HTTP boundary. The TCE driver projects the
+                # declared output; the independent Check inspects the whole
+                # provided record, never a synthetic receipt or mock server.
+                correct="import {createServer} from 'node:http';\n"+correct+"""
+export function endpoint(subject: Subject) {
+  return createServer((req,res)=>{
+    const enabled=new URL(req.url!, 'http://localhost').searchParams.get('enabled')==='true';
+    res.setHeader('Content-Type','application/json');
+    res.end(JSON.stringify({accepted:subject.submit(enabled)}));
+  });
+}
+"""
+                (root/'tests/http-client.ts').write_text("""import {endpoint,Subject} from '../src/subject';
+export async function invoke(subject:Subject,enabled:boolean) {
+  const server=endpoint(subject);
+  try {
+    await new Promise<void>(resolve=>server.listen(0,'127.0.0.1',resolve));
+    const address=server.address();
+    if (!address || typeof address==='string') throw Error('listener missing');
+    const response=await fetch('http://127.0.0.1:'+address.port+'/?enabled='+enabled);
+    if (!response.ok) throw Error('HTTP status '+response.status);
+    return await response.json();
+  } finally {
+    await new Promise<void>((resolve,reject)=>server.close(error=>error?reject(error):resolve()));
+  }
+}
+""",encoding='utf-8')
+                source=driver.read_text(encoding='utf-8')
+                driver.write_text("import {invoke} from '../http-client';\n"+source.replace(
+                    "subject.submit(input['input.enabled'] as boolean)",
+                    "(await invoke(subject,input['input.enabled'] as boolean)).accepted"),encoding='utf-8')
+                (root/'tests/raw-boundary.test.ts').write_text("""import {describe,it,expect} from 'vitest';
+import {Subject} from '../src/subject';
+import {invoke} from './http-client';
+describe('raw boundary',()=>{
+  it('complete response',async ()=>{
+    for (const enabled of [true,false]) {
+      const actual=await invoke(new Subject(false),enabled);
+      expect(Object.keys(actual)).toEqual(['accepted']);
+      expect(typeof actual.accepted).toBe('boolean');
+    }
+  });
+});
+""",encoding='utf-8')
+                runner_inputs.append('tests/http-client.ts')
             if exact_action:
                 production,correct=exact_action_subject(root,framework,driver)
                 binding.update(semantic_value_transport='cat-exact-values/v2',action_transport='cat-driver-actions/v1')
@@ -594,6 +671,15 @@ public class SyncDriver {
             targets=renderer.selected_report_ids(model,binding,[v['id'] for v in vectors['cases']])
             regression=check('final-regression','regression',targets)
             work['checks'].append(regression)
+            if independent_boundary:
+                raw_check={'id':'raw-boundary','stage':'implementation-conformance','runner':'junit',
+                           'cwd':'@repo:app','argv':['node','node_modules/vitest/vitest.mjs','run',
+                               'tests/raw-boundary.test.ts','--reporter=junit','--outputFile={report}'],
+                           'test_ids':['raw boundary > complete response'],
+                           'input_paths':['tests/raw-boundary.test.ts','tests/http-client.ts',
+                                          production.relative_to(root).as_posix()],
+                           'timeout_seconds':120}
+                work['checks'].append(raw_check)
             wp.write_bytes(cat_flow.json_bytes(work));self.assertEqual(cat_flow.validate(work),[])
             for repo in (root,other):
                 for command in (('init','-q'),('config','user.name','CAT test'),('config','user.email','cat@example.invalid'),('add','.'),('commit','-qm','fixture')):
@@ -639,7 +725,12 @@ public class SyncDriver {
             bad=cat_flow.command_work(wp,work,'final-regression',True)
             self.assertEqual(bad['verdict'],'blocked',bad)
             self.assertEqual(bad['observed_targets'],{targets[0]:'failed',targets[1]:'passed'},bad)
+            if independent_boundary:
+                raw=cat_flow.command_work(wp,work,'raw-boundary',True)
+                self.assertEqual(raw['verdict'],'passed',raw)
             failed=gate('implementation-conformance')
+            if independent_boundary:
+                self.assertEqual(failed['implementation_checks']['raw-boundary']['status'],'passed',failed)
             self.assertEqual(failed['tce_test_evidence']['status'],'blocked',failed)
             self.assertEqual(failed['tce_test_evidence']['history_status'],'passed',failed)
             self.assertEqual(failed['status'],'blocked',failed)
@@ -675,7 +766,23 @@ public class SyncDriver {
                 production.write_text(correct.replace('"different"','"another"'),encoding='utf-8')
                 self.assertEqual(cat_flow.guard_work(wp,work,'implementation','finish')['status'],'passed')
                 self.assertEqual(cat_flow.command_work(wp,work,'final-regression',True)['verdict'],'passed')
+            if independent_boundary:
+                self.assertEqual(cat_flow.command_work(wp,work,'raw-boundary',True)['verdict'],'passed')
+                for value in ('{accepted:subject.submit(enabled),debug:true}',):
+                    production.write_text(correct.replace('{accepted:subject.submit(enabled)}',value),encoding='utf-8')
+                    self.assertEqual(cat_flow.check_evidence_status(wp,work,raw_check)['status'],'stale')
+                    self.assertEqual(cat_flow.command_work(wp,work,'final-regression',True)['verdict'],'passed')
+                    self.assertEqual(cat_flow.command_work(wp,work,'raw-boundary',True)['verdict'],'blocked')
+                    rejected=gate('implementation-conformance')
+                    self.assertEqual(rejected['tce_test_evidence']['status'],'passed',rejected)
+                    self.assertEqual(rejected['implementation_checks']['raw-boundary']['status'],'blocked',rejected)
+                    self.assertEqual(rejected['status'],'blocked',rejected)
+                production.write_text(correct,encoding='utf-8')
+                self.assertEqual(cat_flow.command_work(wp,work,'final-regression',True)['verdict'],'passed')
+                self.assertEqual(cat_flow.command_work(wp,work,'raw-boundary',True)['verdict'],'passed')
             result=gate('implementation-conformance')
+            if independent_boundary:
+                self.assertEqual(result['implementation_checks']['raw-boundary']['status'],'passed',result)
             self.assertEqual(result['tce_test_evidence']['status'],'passed',result)
             self.assertEqual(result['tce_test_evidence']['verified'],2,result)
             self.assertEqual(result['status'],'inconclusive',result)  # no semantic boundary inspector
@@ -684,7 +791,7 @@ public class SyncDriver {
                 self.assertEqual(tech['status'],'passed',tech)
             self.assertEqual(history,{p:p.read_bytes() for p in history})
             status=cat_flow.status_work(wp,work)
-            self.assertEqual(status['applicable_checks'],['final-regression'])
+            self.assertEqual(status['applicable_checks'],['final-regression','raw-boundary'] if independent_boundary else ['final-regression'])
             self.assertEqual(cat_flow.check_evidence_status(wp,work,regression)['status'],'passed')
             # The regression must be fresh across declared repositories, even
             # when the test command runs in only one repository.

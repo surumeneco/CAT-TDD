@@ -12,7 +12,10 @@ const inside = (root, name) => { const p = path.relative(root, name); return p !
 const repo = fs.realpathSync(process.argv[2]);
 const discoveryOnly = process.argv[3] === '--discover';
 const explicitProject = discoveryOnly && process.argv[4] === '--project';
-const files = process.argv.slice(explicitProject ? 6 : discoveryOnly ? 4 : 3).map(p => fs.realpathSync(p));
+const fileStart = explicitProject ? 6 : discoveryOnly ? 4 : 3;
+const suppliedInputs = discoveryOnly && process.argv[fileStart] === '--flow-inputs';
+const files = process.argv.slice(fileStart + Number(suppliedInputs)).map(p => fs.realpathSync(p));
+const finiteInputs = suppliedInputs ? JSON.parse(fs.readFileSync(0,'utf8')) : {};
 let source_discovery;
 const scope = 'typed data arguments and unmodified standard intrinsics; explicit locale for collation; excludes callers, accessor/proxy behavior, loader and build transforms';
 try {
@@ -218,6 +221,7 @@ try {
   // Only statically determined boolean control is followed; unsupported control,
   // arithmetic, dispatch and initialization produce no such proof.
   // A resolved straight-line network invocation does not require a used result.
+  let finite_callable_flows=[];
   function directCallableFlows(){
     const bodies=new Map();
     for(const sf of sources){
@@ -240,7 +244,7 @@ try {
         }
       }
     }
-    function rootFlow(root){
+    function rootFlow(root, inputValues=null){
       let budget=4096;
       const stack=new Set(), actions=[];
       // Track exact constructed values rather than separate syntactic patterns
@@ -250,6 +254,20 @@ try {
       const unknown={kind:'unknown'};
       const literal=value=>({kind:'literal',value});
       const boolean=value=>value?.kind==='literal'&&typeof value.value==='boolean';
+      function exactInput(value,site){
+        if(--budget<0)return null;
+        if(value===null||typeof value==='boolean'||typeof value==='string'||Number.isSafeInteger(value))
+          return literal(value);
+        if(typeof value!=='object')return null;
+        const array=Array.isArray(value),fields=new Map();
+        for(const [key,child] of Object.entries(value)){
+          if(key==='__proto__')return null;
+          const item=exactInput(child,site);
+          if(item===null)return null;
+          fields.set(array?Number(key):key,item);
+        }
+        return {kind:array?'array':'record',fields,site};
+      }
       function throughCall(value,site){
         if(--budget<0)return null;
         if(value.kind==='observation')return {...value,call_path:[site,...value.call_path]};
@@ -285,6 +303,26 @@ try {
             if(ts.isConditionalExpression(n)){
               const condition=flow(n.condition);
               return boolean(condition)?flow(condition.value?n.whenTrue:n.whenFalse):null;
+            }
+            if(inputValues!==null&&ts.isPrefixUnaryExpression(n)&&n.operator===ts.SyntaxKind.ExclamationToken){
+              const value=flow(n.operand);
+              return boolean(value)?literal(!value.value):null;
+            }
+            if(inputValues!==null&&ts.isBinaryExpression(n)){
+              const left=flow(n.left),op=n.operatorToken.kind;
+              if(op===ts.SyntaxKind.AmpersandAmpersandToken||op===ts.SyntaxKind.BarBarToken){
+                if(!boolean(left))return null;
+                const short=op===ts.SyntaxKind.AmpersandAmpersandToken?!left.value:left.value;
+                if(short)return left;
+                const right=flow(n.right);
+                return boolean(right)?right:null;
+              }
+              if(op===ts.SyntaxKind.EqualsEqualsEqualsToken||op===ts.SyntaxKind.ExclamationEqualsEqualsToken){
+                const right=flow(n.right);
+                if(left?.kind!=='literal'||right?.kind!=='literal')return null;
+                return literal(op===ts.SyntaxKind.EqualsEqualsEqualsToken?left.value===right.value:left.value!==right.value);
+              }
+              return null;
             }
             if(ts.isPropertyAccessExpression(n)||ts.isElementAccessExpression(n)){
               if(n.questionDotToken)return null;
@@ -374,7 +412,11 @@ try {
       }
       const fn=bodies.get(root.function_id);
       if(!fn)return null;
-      const value=functionFlow(fn,fn.parameters.map(()=>unknown));
+      if(inputValues!==null&&inputValues.length!==fn.parameters.length)return null;
+      const args=inputValues===null?fn.parameters.map(()=>unknown):
+        inputValues.map((value,i)=>exactInput(value,location(fn.parameters[i])));
+      if(args.some(a=>a===null))return null;
+      const value=functionFlow(fn,args);
       if(value===null)return null;
       const observations=[];
       function collect(member,return_path=[]){
@@ -404,9 +446,20 @@ try {
         const result=exact(member);
         return result===undefined?{key}:{key,value:result};
       })}:null;
-      return {module:root.module,symbol:root.symbol,function_id:root.function_id,observations,actions,record};
+      return {module:root.module,symbol:root.symbol,function_id:root.function_id,observations,actions,record,
+              ...(inputValues===null?{}:{input_values:inputValues})};
     }
-    return exports.map(rootFlow).filter(Boolean);
+    const defaults=exports.map(root=>rootFlow(root)).filter(Boolean);
+    for(const [symbol,cases] of Object.entries(finiteInputs)){
+      const roots=exports.filter(root=>root.symbol===symbol);
+      if(roots.length!==1||!Array.isArray(cases)||cases.length>128)continue;
+      for(const values of cases){
+        if(!Array.isArray(values))continue;
+        const result=rootFlow(roots[0],values);
+        if(result!==null)finite_callable_flows.push(result);
+      }
+    }
+    return defaults;
   }
   const callableFlows=directCallableFlows();
   const direct_return_flows=callableFlows.filter(f=>f.observations.length)
@@ -418,6 +471,7 @@ try {
   source_discovery={status:'candidate',scope:'compiler-resolved exports and calls in explicit source files; direct function paths only',
     source_files:files.map(relative),source_sha256:hashes,exports,calls,direct_return_flows,direct_action_calls,direct_return_records,configuration,
     complete_callable_flows:callableFlows.map(({record,...flow})=>flow),
+    ...(suppliedInputs?{finite_callable_flows}:{}),
     compiler:{version:ts.version,sha256:digest(compiler)},
     limitations:['language exports are not semantic Interfaces','signature resolution is not dynamic dispatch proof',
       'direct paths alone do not prove feasible execution or dataflow relevance','direct return identity and network invocation proofs assume ordinary data and unmodified standard intrinsics','unresolved and indirect paths are not covered',

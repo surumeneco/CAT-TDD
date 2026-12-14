@@ -260,6 +260,37 @@ def rule_cli_args(wpath,w,conf,check):
     return args
 
 
+def direct_callable_source(wpath,w,binding,output,check=None):
+    """Resolve the renderer's direct source against the actual Work scope."""
+    if 'direct_callable' not in binding:
+        return None
+    module=binding.get('driver')
+    require(isinstance(module,str) and module.startswith(('./','../'))
+            and not any(c in module for c in ('\\\\',':','?','#','*','[',']'))
+            and all(module.split('/')) and Path(module).suffix in ('.ts','.tsx','.mts','.cts','.js','.mjs','.cjs'),
+            'direct callable requires an exact relative source module path')
+    output=Path(output).resolve()
+    roots=[(r,resolve_dir(wpath,w,'@repo:'+r['name'])) for r in w['repositories']]
+    owners=[(r,root) for r,root in roots if output.is_relative_to(root)]
+    require(len(owners)==1,'direct callable generated test must be in one Work repository')
+    repo,root=owners[0]
+    source=Path(os.path.abspath(output.parent/module))
+    require(source.resolve()==source and source.is_relative_to(root)
+            and (not source.exists() or source.is_file()),
+            'direct callable source escapes or redirects its Work repository')
+    relative=source.relative_to(root).as_posix()
+    require(any(fnmatch.fnmatchcase(relative,p) for p in scope_patterns(root,repo.get('production_paths',[]),[relative])),
+            'direct callable source must be inside Work production scope')
+    require(not any(fnmatch.fnmatchcase(relative,p) for p in scope_patterns(root,repo.get('test_paths',[]),[relative])),
+            'direct callable source cannot be test support or generated code')
+    if check is not None:
+        cwd=resolve_dir(wpath,w,check['cwd'])
+        require(cwd==root and source.is_file() and
+                sum((cwd/name).resolve()==source for name in check.get('input_paths',[]))==1,
+                'direct callable production source must be an exact declared Check input')
+    return source
+
+
 def compile_work(wpath, w, kind, check):
     conf = w.get('compilation')
     require(conf is not None, 'no machine-readable compilation declared')
@@ -291,6 +322,7 @@ def compile_work(wpath, w, kind, check):
                 binding_path = loc('binding')
                 binding = read_json(binding_path)
                 framework, _ = test_renderers.select(ROOT, binding, technologies=w.get('technologies', []))
+                direct_callable_source(wpath,w,binding,loc('tests_output'))
                 argv += [binding_path, '--queue', loc('queue'), '--framework', framework]
                 if kind=='regression':argv.append('--regression')
         process = loc('process')
@@ -1573,6 +1605,8 @@ def validate_prepared_binding(wpath,w,binding,support):
     model=work_test_model(wpath,w)
     vectors=compiler.decimal_integer.loads(Path(compilation_path(wpath,w,w['compilation'],'vectors',True)).read_bytes())
     selected,renderer,_=compiler.resolve_test_renderer(binding,technologies=w['technologies'])
+    if w['compilation'].get('tests_output'):
+        direct_callable_source(wpath,w,selected,compilation_location(wpath,w,w['compilation'],'tests_output'))
     require(vectors.get('cases'),'test preparation requires selected vectors')
     for case in vectors['cases']:
         compiler.render_selected_tests(model,{**vectors,'cases':[case]},selected,renderer)
@@ -2014,6 +2048,7 @@ def canonical_regression(wpath,w,check,*,selection_verified=False):
             'regression Check must name every canonical selected vector exactly once')
     expected=compiler.render_selected_tests(model,vectors,binding,renderer).encode('utf-8')
     test=Path(inputs['tests_output']['path'])
+    direct_callable_source(wpath,w,binding,test,check)
     require(inputs['tests_output']['sha256']==sha(expected),
             'regression generated test differs from canonical full selection')
     cwd=resolve_dir(wpath,w,check['cwd'])
@@ -2137,6 +2172,7 @@ def command_work(wpath, w, key, execute=False):
     canonical = None
     if check['stage'] in ('red','green') and (w.get('compilation') or {}).get('binding'):
         test, canonical=current_tdd_generated(wpath,w)
+        direct_callable_source(wpath,w,read_json(compilation_path(wpath,w,conf,'binding',True)),test,check)
         matches=[name for name in inputs if (cwd/name).resolve()==test]
         require(len(matches)==1 and inputs[matches[0]]==canonical['test_sha256'],
                 'canonical generated test must be a declared Check input')
