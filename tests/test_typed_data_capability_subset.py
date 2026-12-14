@@ -393,6 +393,56 @@ try {
                 inspector.inspect(self.repo,bp,self.root/'Process.md',pi)
         finally: pi.write_text(PI,encoding='utf-8')
 
+    def test_exact_ordered_scalar_flow_composes_legal_input_partition(self):
+        # Use the same Source-derived legal tuples, return-record check and
+        # independent capability evidence, not a separate numeric profile.
+        pi=self.root/'PI.md'; bp=self.root/'binding.json'
+        source=(PI.replace('| check | 受付 | 判定 |','| check | 受付 | 判定 |\n| reply | 提供 | — |')
+                  .replace('| 入力.値 | 受信 | 真偽 | 必須 |','| 入力.値 | 受信 | 整数[-2..2] | 必須 |'))
+        binding={'schema':'cat-typescript-conformance-binding/v1','repository':'app',
+                 'source_globs':['api.ts'],'public_entrypoints':['api.ts'],
+                 'interface_symbols':{'check':'reply'},'capabilities':{},
+                 'capability_analysis':'typed-data-functions/v1',
+                 'return_record_fields':{'check':{'result':'出力.結果'}},
+                 'input_parameter_fields':{'check':{'operation':'check','fields':['入力.値']}}}
+        (self.repo/'package-lock.json').write_text(json.dumps({'packages':{'node_modules/typescript':{'version':self.version}}}))
+        try:
+            bp.write_text(json.dumps(binding),encoding='utf-8')
+            cases=[
+                ('','export function check(a:number){return {result:a < 1};}',True,[],[-2,-1,0,1,2]),
+                ('','export function check(a:number){return {result:(a<0?"b":"a") < "b"};}',True,[],[-2,-1,0,1,2]),
+                ('','function twice(x:number){return x*2;} export function check(a:number){return {result:twice(a+1) <= -2};}',True,[],[-2,-1,0,1,2]),
+                ('','export function check(a:number){return {result:(a-2)%2 >= -1 && (a*2)/2 > -3};}',True,[],[-2,-1,0,1,2]),
+                ('','export function check(a:number){return {result:a > 1 ? "wrong" : false};}',False,['interface.reply'],[]),
+                ('','export function check(a:number){return {result:a >= 2 ? Date.now() : false};}',False,['capability.closed-set'],[]),
+                ('| 入力.値 < 2 |\n','export function check(a:number){return {result:a >= 2 ? "wrong" : false};}',True,[],[-2,-1,0,1]),
+                ('','export function check(a:number){return {result:a < "1"};}',False,[],[]),
+                ('','export function check(a:number){return {result:(a+9007199254740991) > 0};}',False,[],[]),
+                ('','export function check(a:number){return {result:a/2 > 0};}',False,[],[]),
+                ('','export function check(a:number){return {result:a/0 > 0};}',False,[],[]),
+            ]
+            for constraint,code,covered,refuted,inputs in cases:
+                with self.subTest(code=code,constraint=constraint):
+                    pi.write_text(source+constraint,encoding='utf-8')
+                    (self.repo/'api.ts').write_text(code,encoding='utf-8')
+                    result=inspector.inspect(self.repo,bp,self.root/'Process.md',pi)
+                    self.assertEqual('interface.reply' in result['covered_obligation_ids'],covered,result)
+                    self.assertEqual(result['refuted_obligation_ids'],refuted,result)
+                    self.assertNotIn('interface-set.closed',result['covered_obligation_ids'],result)
+                    if covered:
+                        proofs=result['interface_record_proofs']
+                        self.assertEqual(sorted(p['input_values'][0] for p in proofs),inputs,result)
+                        # Compare each exact static result against an actual
+                        # invocation of the identical production callable.
+                        actual=subprocess.run(['node','--experimental-strip-types','--input-type=module','-e',
+                            'import {check} from "./api.ts"; console.log(JSON.stringify('+json.dumps(inputs)+'.map(check)));'],
+                            cwd=self.repo,capture_output=True,text=True,timeout=20,check=True)
+                        expected=[p['fields'][0]['value'] for p in sorted(proofs,key=lambda p:p['input_values'])]
+                        self.assertEqual([r['result'] for r in json.loads(actual.stdout)],expected)
+                    if refuted:
+                        self.assertTrue(all(v['proof'].get('input_values')==[2] for v in result['violations']),result)
+        finally: pi.write_text(PI,encoding='utf-8')
+
     def test_finite_source_input_partition_composes_existing_value_flow(self):
         pi=self.root/'PI.md'; bp=self.root/'binding.json'
         source=PI.replace('| check | 受付 | 判定 |', '| check | 受付 | 判定 |\n| reply | 提供 | — |')
