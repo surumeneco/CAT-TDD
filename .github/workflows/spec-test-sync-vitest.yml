@@ -17,6 +17,15 @@ on:
       - 'tests/test_observed_structural_relations.py'
       - 'tests/test_structural_copy_relation.py'
       - 'tests/test_explicit_output_frames.py'
+      - 'tests/test_vitest_oracle_isolation.py'
+      - 'tests/test_instant_order.py'
+      - 'tests/test_observed_collection_filter.py'
+      - 'tests/test_json_shape_predicates.py'
+      - 'tests/test_utf16_character_set.py'
+      - 'tests/test_tagged_record_projection.py'
+      - 'tests/test_result_membership_transport.py'
+      - 'tests/test_result_membership_junit.py'
+      - 'tests/test_fixed_exact_value.py'
   workflow_dispatch:
 
 permissions:
@@ -43,6 +52,19 @@ jobs:
           # Pin the smoke runner's transitive Rollup release, not product dependencies.
           printf '{"private":true,"type":"module","devDependencies":{"vitest":"2.1.9","typescript":"5.8.3"},"overrides":{"rollup":"4.69.0"}}\n' > package.json
           npm install --no-audit --no-fund
+      - name: Verify M1 result membership and exact value transport using real Vitest
+        env:
+          CAT_SYNC_VITEST_ENTRY: ${{ github.workspace }}/.cat-vitest-smoke/node_modules/vitest/vitest.mjs
+        run: |
+          python -m unittest discover -s tests -p test_vitest_oracle_isolation.py -v
+          python -m unittest discover -s tests -p test_instant_order.py -v
+          python -m unittest discover -s tests -p test_observed_collection_filter.py -v
+          python -m unittest discover -s tests -p test_json_shape_predicates.py -v
+          python -m unittest discover -s tests -p test_utf16_character_set.py -v
+          python -m unittest discover -s tests -p test_tagged_record_projection.py -v
+          python -m unittest discover -s tests -p test_result_membership_transport.py -k test_actual_vitest -v
+          python -m unittest discover -s tests -p test_result_membership_junit.py -k test_actual_vitest_structural -v
+          python -m unittest discover -s tests -p test_fixed_exact_value.py -k test_actual_vitest_fixed -v
       - name: Verify generated tests accept conforming implementation
         working-directory: .cat-vitest-smoke
         run: |

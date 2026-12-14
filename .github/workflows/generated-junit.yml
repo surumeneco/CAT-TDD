@@ -15,6 +15,8 @@ on:
       - 'tests/test_scoped_output_presence.py'
       - 'tests/test_projection_unused_typed_sibling.py'
       - 'tests/test_explicit_output_frames.py'
+      - 'tests/test_result_membership_junit.py'
+      - 'tests/test_fixed_exact_value.py'
   workflow_dispatch:
 
 permissions:
@@ -43,6 +45,12 @@ jobs:
           curl --fail --silent --show-error --location --retry 3 \
             https://repo.maven.apache.org/maven2/org/junit/platform/junit-platform-console-standalone/1.11.4/junit-platform-console-standalone-1.11.4.jar \
             --output "$RUNNER_TEMP/cat-junit-smoke/junit.jar"
+      - name: Verify M1 result membership and exact value transport using real JUnit
+        env:
+          CAT_SYNC_JUNIT_JAR: ${{ runner.temp }}/cat-junit-smoke/junit.jar
+        run: |
+          python -m unittest discover -s tests -p test_result_membership_junit.py -k test_generated_java -v
+          python -m unittest discover -s tests -p test_fixed_exact_value.py -k test_generated_java_fixed -v
       - name: Execute actual generated JUnit positive and negative cases
         run: |
           python - <<'PY'
