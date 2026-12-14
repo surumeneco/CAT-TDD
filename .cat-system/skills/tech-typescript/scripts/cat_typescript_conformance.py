@@ -646,9 +646,7 @@ def inspect(repo, binding_path, process_path, pi_path, pi_extras=()):
     if not violations and isinstance(discovery,dict) and discovery.get('status')=='candidate':
         roots=discovery.get('exports',[])
         for symbol, entry in binding.get('input_parameter_fields',{}).items():
-            if symbol not in mapped_records or symbol in carriers:
-                # A Response body is not an ordinary direct-call record.
-                # Use ordinary test preparation for the actual transport.
+            if symbol not in mapped_records:
                 continue
             matches=[e for e in roots if e['symbol']==symbol]
             if len(matches)!=1:
@@ -658,10 +656,21 @@ def inspect(repo, binding_path, process_path, pi_path, pi_extras=()):
                     or root.get('module') not in {Path(p).as_posix() for p in entrypoints}
                     or root.get('module') not in discovery.get('source_sha256',{})):
                 continue
+            # Reuse exact resolved carrier evidence; never infer a carrier
+            # from its type annotation or silently treat a Response as a record.
+            records=[record for row in (discovery.get('complete_callable_flows',[])
+                                       +discovery.get('finite_callable_flows',[]))
+                     if row.get('function_id')==root['function_id']
+                     and row.get('symbol')==symbol and row.get('module')==root['module']
+                     for record in row.get('return_records',[])]
+            carrier=carriers.get(symbol)
+            if (carrier and not records) or any(record.get('carrier')!=carrier for record in records):
+                continue
             owner,provide,mapping,_,_=mapped_records[symbol]
             connections.append({'process':process['process'],'pi':owner,'accept_operation':entry['operation'],
                 'provide_operation':provide,'module':root['module'],'symbol':symbol,
-                'function_id':root['function_id'],'parameters':entry['fields'],'return_fields':mapping})
+                'function_id':root['function_id'],'parameters':entry['fields'],'return_fields':mapping,
+                **({'return_carrier':carrier} if carrier else {})})
     # The explicit callable/scope correspondence is common to the bounded
     # refutations. Each contradiction has its own normative premise: a closed
     # observation set, a closed action set, or the mapped PI return record.

@@ -158,7 +158,10 @@ class ConfirmedSyncIntegration(unittest.TestCase):
     def test_confirmed_process_discovered_direct_connection_real_vitest(self):
         self.assert_prepared_connection('vitest',direct=True,reuse_discovery=True)
 
-    def assert_prepared_connection(self,framework,direct=False,stateful=False,external_action=False,reuse_discovery=False):
+    def test_confirmed_process_discovered_response_connection_real_vitest(self):
+        self.assert_prepared_connection('vitest',direct=True,reuse_discovery=True,response_carrier=True)
+
+    def assert_prepared_connection(self,framework,direct=False,stateful=False,external_action=False,reuse_discovery=False,response_carrier=False):
         # A thin driver delegates to the actual application dispatch boundary.
         # Before new TDD, that application has an existing ping operation but
         # no submit implementation. Missing submit output is a real semantic
@@ -186,6 +189,12 @@ class ConfirmedSyncIntegration(unittest.TestCase):
                                                 'return_fields':{'accepted':'output.accepted'}}}
                     generated='tests/generated/current.test.ts'
                     runner_inputs=[]
+                    if response_carrier:
+                        baseline=baseline.replace('return {};','return Response.json({});')
+                        correct=correct.replace('return {accepted:enabled};','return Response.json({accepted:enabled});')
+                        alternative=alternative.replace('return {accepted:enabled===true};','return Response.json({accepted:enabled===true});')
+                        incorrect=incorrect.replace('return {accepted:!enabled};','return Response.json({accepted:!enabled});')
+                        binding['direct_callable']['return_carrier']='standard-response-json'
                     if stateful:
                         baseline="""export class Subject {
   constructor(private ready:boolean) {}
@@ -406,7 +415,8 @@ public class SyncDriver {
                         'interface_symbols':{'submit':'reply'},'capabilities':{},
                         'capability_analysis':'typed-data-functions/v1',
                         'input_parameter_fields':{'submit':{'operation':'submit_op','fields':['input.enabled']}},
-                        'return_record_fields':{'submit':{'accepted':'output.accepted'}}}))
+                        'return_record_fields':{'submit':{'accepted':'output.accepted'}},
+                        **({'return_record_carriers':{'submit':'standard-response-json'}} if response_carrier else {})}))
                     work['technologies'].append('TypeScript')
                     work['repositories'][0]['production_paths']=['src/subject.ts']
                     work['compilation']['conformance_binding']='Conformance.json'
@@ -447,8 +457,11 @@ public class SyncDriver {
                     command=[sys.executable,str(cat_flow.ROOT/'skills/tech-vitest/scripts/cat_vitest_renderer.py'),
                              '--work',str(wp)]
                     original=production.read_text(encoding='utf-8')
-                    for bad in (original.replace('function submit','function unrelated'),
-                                original.replace('enabled:boolean','...enabled:boolean[]').replace('accepted:enabled','accepted:enabled[0]')):
+                    bad_sources=[original.replace('function submit','function unrelated'),
+                                 original.replace('enabled:boolean','...enabled:boolean[]').replace('accepted:enabled','accepted:enabled[0]')]
+                    if response_carrier:
+                        bad_sources.append('export function submit(enabled:boolean){return {accepted:enabled};}')
+                    for bad in bad_sources:
                         self.assertNotEqual(bad,original)
                         production.write_text(bad,encoding='utf-8')
                         failed=subprocess.run(command,text=True,capture_output=True,check=False)
@@ -504,6 +517,14 @@ public class SyncDriver {
                             self.assertEqual(invalid['verdict'],'blocked',invalid)
                             with self.assertRaisesRegex(cat_flow.Blocked,'current named Red failure evidence required'):
                                 cat_flow.handoff_work(wp,work,'implementation')
+                        production.write_text(baseline,encoding='utf-8')
+                    if response_carrier:
+                        production.write_text('export function submit(enabled:boolean){return {accepted:enabled};}',encoding='utf-8')
+                        disconnected=cat_flow.command_work(wp,work,'red',True)
+                        self.assertEqual(disconnected['observed_targets'],{ids[0]:'error'},disconnected)
+                        self.assertEqual(disconnected['verdict'],'blocked',disconnected)
+                        with self.assertRaisesRegex(cat_flow.Blocked,'current named Red failure evidence required'):
+                            cat_flow.handoff_work(wp,work,'implementation')
                         production.write_text(baseline,encoding='utf-8')
                     red=cat_flow.command_work(wp,work,'red',True)
                     self.assertEqual(red['observed_targets'],{ids[0]:'failed'},red)
