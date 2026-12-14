@@ -191,6 +191,45 @@ class TypedDataCapabilityTest(unittest.TestCase):
         finally:
             pi.write_text(PI,encoding='utf-8')
 
+    def test_raw_pi_result_constraints_use_whole_exact_state(self):
+        pi=self.root/'PI.md';bp=self.root/'binding.json'
+        source=(PI.replace('| 出力.結果 |','| 出力.補助 | 送信 | 真偽 | 必須 |\n| 出力.結果 |')
+                .replace('| check | 受付 | 判定 |','| check | 受付 | 判定 |\n| reply | 提供 | — |'))
+        binding={'schema':'cat-typescript-conformance-binding/v1','repository':'app',
+                 'source_globs':['api.ts'],'public_entrypoints':['api.ts'],
+                 'interface_symbols':{'check':'reply'},'capabilities':{},
+                 'capability_analysis':'typed-data-functions/v1',
+                 'return_record_fields':{'check':{'result':'出力.結果','other':'出力.補助'}},
+                 'input_parameter_fields':{'check':{'operation':'check','fields':['入力.値']}}}
+        (self.repo/'package-lock.json').write_text(json.dumps({'packages':{'node_modules/typescript':{'version':self.version}}}))
+        try:
+            bp.write_text(json.dumps(binding),encoding='utf-8')
+            relation='出力.結果 == 出力.補助'
+            for constraints,code,expected in [
+                ([relation],'export function check(a:boolean){return {result:a,other:a};}',True),
+                ([relation],'export function check(a:boolean){return {result:a,other:!a};}',False),
+                (['入力.値 == true',relation],'export function check(a:boolean){return {result:a,other:true};}',True),
+                (['入力.値 == false',relation],'export function check(a:boolean){return {result:a,other:true};}',False),
+                (['入力.値 != 入力.値',relation],'export function check(a:boolean){return {result:true,other:true};}',None),
+                (['入力.値 == 出力.結果'],'export function check(a:boolean){return {result:true,other:true};}',None),
+                ([relation],'export function check(a:boolean){return {result:a,other:Math.abs(-1)===1};}',None),
+                ([],'export function check(a:boolean){return {result:a,other:!a};}',True),
+            ]:
+                with self.subTest(constraints=constraints,code=code):
+                    pi.write_text(source+''.join(' | '+c+' |\n' for c in constraints),encoding='utf-8')
+                    (self.repo/'api.ts').write_text(code,encoding='utf-8')
+                    result=inspector.inspect(self.repo,bp,self.root/'Process.md',pi)
+                    actual=(True if 'interface.reply' in result['covered_obligation_ids']
+                            else False if 'interface.reply' in result['refuted_obligation_ids'] else None)
+                    self.assertIs(actual,expected,result)
+                    if expected is False:
+                        proofs=[v['proof'] for v in result['violations'] if v.get('proof',{}).get('mismatch')=='pi-result-constraint']
+                        self.assertTrue(proofs,result)
+                        self.assertTrue(all(p.get('predicate') and 'input_values' in p for p in proofs),result)
+                    self.assertNotIn('interface-set.closed',result['covered_obligation_ids'],result)
+        finally:
+            pi.write_text(PI,encoding='utf-8')
+
     def test_finite_source_input_partition_composes_existing_value_flow(self):
         pi=self.root/'PI.md'; bp=self.root/'binding.json'
         source=PI.replace('| check | 受付 | 判定 |', '| check | 受付 | 判定 |\n| reply | 提供 | — |')
