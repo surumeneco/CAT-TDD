@@ -161,7 +161,47 @@ class ConfirmedSyncIntegration(unittest.TestCase):
     def test_confirmed_process_discovered_response_connection_real_vitest(self):
         self.assert_prepared_connection('vitest',direct=True,reuse_discovery=True,response_carrier=True)
 
-    def assert_prepared_connection(self,framework,direct=False,stateful=False,external_action=False,reuse_discovery=False,response_carrier=False):
+    def test_confirmed_process_discovered_record_connection_real_vitest(self):
+        self.assert_prepared_connection('vitest',direct=True,reuse_discovery=True,record_arguments=True)
+
+    def test_record_argument_optional_and_absent_presence_real_vitest(self):
+        import xml.etree.ElementTree as ET
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory).resolve()
+            real=real_runner_fixture(root,'vitest')
+            if not real:self.skipTest('requires the installed real Vitest runner fixture')
+            argv,driver,_,_=real;driver.unlink()
+            process,pi,tce=write_v2(root,False)
+            process.write_text(process.read_text(encoding='utf-8').replace('| state.ready | boolean |\n',''),encoding='utf-8')
+            pi.write_text(pi.read_text(encoding='utf-8').replace('input.enabled | receive | boolean | required',
+                'input.enabled | receive | boolean | optional |\n| input.omit | receive | boolean | absent'),encoding='utf-8')
+            tce.write_text(tce.read_text(encoding='utf-8').replace('state.ready = true; ','')
+                .replace('`input.enabled`','`is_present(input.enabled) and input.enabled`')
+                .replace('`not input.enabled`','`is_present(input.enabled) and not input.enabled`')
+                +'| demo.missing | submit | `is_missing(input.enabled)` | 1 | `output.accepted = false` |\n',encoding='utf-8')
+            for source in (process,pi,tce):
+                source.write_text(source.read_text(encoding='utf-8').replace('status: draft','status: confirmed')
+                    .replace("decision_ref: ''",'decision_ref: https://example.org/approved'),encoding='utf-8')
+            model=compiler.load(process,pi,tce,allow_draft=False)
+            vectors=compiler.selection_vectors(model)
+            subject=root/'subject.ts'; bp=root/'binding.json'
+            binding={'schema':compiler.D,'process':'demo.process','driver':'../../subject.ts',
+                'direct_callable':{'export':'submit','parameters':[{'payload':{'enabled':'input.enabled','omit':'input.omit'}}],
+                                   'return_fields':{'accepted':'output.accepted'}}}
+            bp.write_bytes(cat_flow.json_bytes(binding))
+            (driver.parent/'current.test.ts').write_text(compiler.emit_vitest(model,vectors,bp),encoding='utf-8')
+            correct='export function submit(request:{payload:{enabled?:boolean,omit?:boolean}}){if(Object.hasOwn(request.payload,"omit"))return {accepted:true};return {accepted:Object.hasOwn(request.payload,"enabled")?request.payload.enabled:false};}'
+            for code,expected in ((correct,[]),(correct.replace('enabled:false','enabled:true'),['case.demo.missing'])):
+                subject.write_text(code,encoding='utf-8')
+                report=root/'report.xml'
+                outcome=subprocess.run([a.replace('{report}',str(report)) for a in argv],cwd=root,capture_output=True,text=True)
+                self.assertEqual(outcome.returncode==0,not expected,outcome.stdout+outcome.stderr)
+                cases=ET.parse(report).getroot().findall('.//testcase')
+                self.assertEqual(len(cases),3,outcome.stdout+outcome.stderr)
+                self.assertEqual([x.get('name').split(' > ')[-1] for x in cases if x.find('failure') is not None],expected)
+                self.assertTrue(all(x.find('error') is None and x.find('skipped') is None for x in cases))
+
+    def assert_prepared_connection(self,framework,direct=False,stateful=False,external_action=False,reuse_discovery=False,response_carrier=False,record_arguments=False):
         # A thin driver delegates to the actual application dispatch boundary.
         # Before new TDD, that application has an existing ping operation but
         # no submit implementation. Missing submit output is a real semantic
@@ -189,6 +229,11 @@ class ConfirmedSyncIntegration(unittest.TestCase):
                                                 'return_fields':{'accepted':'output.accepted'}}}
                     generated='tests/generated/current.test.ts'
                     runner_inputs=[]
+                    if record_arguments:
+                        def record_arg(code):
+                            return code.replace('enabled:boolean','request:{payload:{enabled:boolean}}').replace('accepted:enabled','accepted:request.payload.enabled').replace('accepted:!enabled','accepted:!request.payload.enabled')
+                        baseline,correct,alternative,incorrect=map(record_arg,(baseline,correct,alternative,incorrect))
+                        binding['direct_callable']['parameters']=[{'payload':{'enabled':'input.enabled'}}]
                     if response_carrier:
                         baseline=baseline.replace('return {};','return Response.json({});')
                         correct=correct.replace('return {accepted:enabled};','return Response.json({accepted:enabled});')
@@ -414,7 +459,7 @@ public class SyncDriver {
                         'source_globs':['src/subject.ts'],'public_entrypoints':['src/subject.ts'],
                         'interface_symbols':{'submit':'reply'},'capabilities':{},
                         'capability_analysis':'typed-data-functions/v1',
-                        'input_parameter_fields':{'submit':{'operation':'submit_op','fields':['input.enabled']}},
+                        'input_parameter_fields':{'submit':{'operation':'submit_op','fields':binding['direct_callable']['parameters']}},
                         'return_record_fields':{'submit':{'accepted':'output.accepted'}},
                         **({'return_record_carriers':{'submit':'standard-response-json'}} if response_carrier else {})}))
                     work['technologies'].append('TypeScript')
@@ -459,6 +504,8 @@ public class SyncDriver {
                     original=production.read_text(encoding='utf-8')
                     bad_sources=[original.replace('function submit','function unrelated'),
                                  original.replace('enabled:boolean','...enabled:boolean[]').replace('accepted:enabled','accepted:enabled[0]')]
+                    if record_arguments:
+                        bad_sources[1]='export function submit(...requests:unknown[]){return {};}'
                     if response_carrier:
                         bad_sources.append('export function submit(enabled:boolean){return {accepted:enabled};}')
                     for bad in bad_sources:

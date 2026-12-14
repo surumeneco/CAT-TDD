@@ -120,7 +120,15 @@ def render_vitest(model, cases, binding, runtime_sha256=None, fixed_exact=None):
         connection=[
             "const catDirectInvoke = (catDirectModule as Record<string,unknown>)[" + _ts(receiver['export'] if receiver else direct['export']) + "]",
             "if (typeof catDirectInvoke !== 'function') throw new Error('CAT test connection: direct callable missing')",
-            "const catDirectParameters = " + _ts(direct['parameters']),
+            "type CATArgument = string | {[key:string]:CATArgument};",
+            "function catDirectArgs(layout:CATArgument[],values:Record<string,unknown>):unknown[] {",
+            "    const own=(key:string)=>Object.prototype.hasOwnProperty.call(values,key);",
+            "    const pack=(node:CATArgument):unknown=>{",
+            "      if(typeof node==='string'){if(!own(node))throw new Error('CAT test connection: missing positional field');return values[node];}",
+            "      return Object.fromEntries(Object.entries(node).filter(([,arg])=>typeof arg!=='string'||own(arg)).map(([key,arg])=>[key,pack(arg)]));",
+            "    };return layout.map(pack);",
+            "}",
+            "const catDirectParameters:CATArgument[] = " + _ts(direct['parameters']),
             "const catDirectFields = " + _ts(direct['return_fields']) + " as Record<string,string>",
             "function catDirectRecord(actual:unknown,fields:Record<string,string>) {",
             "    expect(actual !== null && typeof actual === 'object' && !Array.isArray(actual)).toBe(true);",
@@ -134,7 +142,7 @@ def render_vitest(model, cases, binding, runtime_sha256=None, fixed_exact=None):
                          if receiver['kind']=='constructor' else
                          "await Reflect.apply(catDirectInvoke as (...args:unknown[])=>unknown,undefined,args)")
             connection.extend([
-                "const catDirectPreParameters = " + _ts(receiver['parameters']),
+                "const catDirectPreParameters:CATArgument[] = " + _ts(receiver['parameters']),
                 "const catDirectStateFields = " + _ts(receiver['return_fields']) + " as Record<string,string>",
                 "function catDirectMember(subject:unknown,name:string) {",
                 "    if (subject === null || typeof subject !== 'object') throw new Error('CAT test connection: direct receiver missing');",
@@ -144,14 +152,14 @@ def render_vitest(model, cases, binding, runtime_sha256=None, fixed_exact=None):
                 "}",
                 "function createDriver() { let subject:unknown; return {",
                 "  async prepare(pre:Record<string,unknown>,_input:Record<string,unknown>) {",
-                "    const args=catDirectPreParameters.map(id=>pre[id]);",
+                "    const args=catDirectArgs(catDirectPreParameters,pre);",
                 "    subject = " + preparation + ";",
                 "    catDirectMember(subject," + _ts(receiver['observe']) + ");",
                 "    catDirectMember(subject," + _ts(direct['method']) + ");",
                 "  },",
                 "  async observeState() { return catDirectRecord(await Reflect.apply(catDirectMember(subject," + _ts(receiver['observe']) + "),subject,[]),catDirectStateFields); },",
                 "  async trigger(_trigger:string,input:Record<string,unknown>) {",
-                "    return catDirectRecord(await Reflect.apply(catDirectMember(subject," + _ts(direct['method']) + "),subject,catDirectParameters.map(id=>input[id])),catDirectFields);",
+                "    return catDirectRecord(await Reflect.apply(catDirectMember(subject," + _ts(direct['method']) + "),subject,catDirectArgs(catDirectParameters,input)),catDirectFields);",
                 "  } }; }","",
             ])
         else:
@@ -159,7 +167,7 @@ def render_vitest(model, cases, binding, runtime_sha256=None, fixed_exact=None):
                 "function createDriver() { return {",
                 "  async prepare(_pre:Record<string,unknown>,_input:Record<string,unknown>) {}, async observeState() { return {}; },",
                 "  async trigger(_trigger:string,input:Record<string,unknown>) {",
-                "    const actual = await (catDirectInvoke as (...args:unknown[])=>unknown)(...catDirectParameters.map(id=>input[id]));",
+                "    const actual = await (catDirectInvoke as (...args:unknown[])=>unknown)(...catDirectArgs(catDirectParameters,input));",
                 *([
                     "    if (!(actual instanceof Response)) throw new Error('CAT test connection: direct Response missing');",
                     "    let body:unknown; let parsed=false; try { body=await Response.prototype.json.call(actual); parsed=true; } catch {} expect(parsed).toBe(true);",
@@ -592,11 +600,12 @@ def emit(model, vectors, binding, compiler):
                 'direct callable requires an exact relative source module path')
         check_keys(direct,['parameters','return_fields'],optional=('export','method','receiver','return_carrier'),where='direct callable')
         def mapping_ok(parameters,fields):
-            return (isinstance(parameters,list) and all(isinstance(x,str) for x in parameters)
-                    and isinstance(fields,dict)
+            try: runner_value.argument_field_ids(parameters)
+            except ValueError: return False
+            return (isinstance(fields,dict)
                     and all(isinstance(k,str) and k and isinstance(v,str) for k,v in fields.items()))
         def complete(parameters,fields,expected_parameters,expected_fields):
-            return (set(parameters)==expected_parameters and len(parameters)==len(expected_parameters)
+            return (set(runner_value.argument_field_ids(parameters))==expected_parameters
                     and set(fields.values())==expected_fields and len(fields)==len(expected_fields))
         require(mapping_ok(direct['parameters'],direct['return_fields']),'invalid direct callable field mapping')
         fields=model['fields']
@@ -605,7 +614,10 @@ def emit(model, vectors, binding, compiler):
         states={f['id'] for f in fields if f['role']=='state'}
         require(not any(f['role'] not in ('input','output','state') for f in fields)
                 and len(model.get('triggers',[]))==1
-                and all(f.get('presence','required')=='required' for f in fields if f['role'] in ('input','state'))
+                and all(f.get('presence','required')=='required' for f in fields if f['role']=='state')
+                and all(f.get('presence','required') in ('required','optional','absent')
+                        and (f.get('presence','required')=='required' or f['id'] not in direct['parameters'])
+                        for f in fields if f['role']=='input')
                 and not any(key in binding for key in ('undefined_transport','output_operation_transport','observation_transport',
                                                        'semantic_value_transport','bytes_transport','action_transport')),
                 'direct callable only covers single-trigger ordinary-data PI; use the existing Driver otherwise')
@@ -641,7 +653,9 @@ def emit(model, vectors, binding, compiler):
             'test-code generation for explicit observation/action capabilities requires a technology binding extension; TestModel remains valid')
     cases=expand_cases(model,vectors)
     if 'direct_callable' in binding:
-        require(all(set(c['input'])==set(binding['direct_callable']['parameters'])
+        required={f['id'] for f in model['fields'] if f['role']=='input' and f.get('presence','required')=='required'}
+        allowed={f['id'] for f in model['fields'] if f['role']=='input' and f.get('presence','required')!='absent'}
+        require(all(required<=set(c['input'])<=allowed
                     and 'output_operation' not in c and 'output_operations' not in c
                     and 'observations' not in c for c in cases),
                 'direct callable cannot project or synthesize a framed/partial/observed execution')
