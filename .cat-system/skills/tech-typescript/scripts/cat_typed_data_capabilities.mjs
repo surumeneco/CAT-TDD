@@ -227,7 +227,7 @@ try {
   // Only statically determined boolean control is followed; unsupported control,
   // arithmetic, dispatch and initialization produce no such proof.
   // A resolved straight-line network invocation does not require a used result.
-  let finite_callable_flows=[];
+  let finite_callable_flows=[], possible_callable_flows=[];
   function directCallableFlows(){
     const bodies=new Map();
     for(const sf of sources){
@@ -251,8 +251,21 @@ try {
         }
       }
     }
-    function evaluateRoot(root, inputValues, probe, choice=null){
+    function evaluateRoot(root, inputValues, probe, choice=null, possibleChoices=null){
       let budget=4096;
+      // A second interpretation of the same evaluator deliberately
+      // overapproximates ordinary-input predicates. It is used only to
+      // exclude extra capabilities, never to assert a feasible witness.
+      let decisionIndex=0;
+      const possibleControls=[];
+      function possibleDecision(){
+        if(possibleChoices===null)return null;
+        if(decisionIndex===possibleChoices.length){
+          probe.needsDecision=true;
+          return null;
+        }
+        return literal(possibleChoices[decisionIndex++]);
+      }
       const stack=new Set(), actions=[], effectValues=[];
       let unresolved_external_control=false;
       const asyncFunction=fn=>!!fn.modifiers?.some(m=>m.kind===ts.SyntaxKind.AsyncKeyword);
@@ -267,6 +280,11 @@ try {
       // No independent second external choice or provider distribution is
       // assumed. The predicate's provenance stays tied to its actual read.
       function decide(observation,predicate){
+        if(possibleChoices!==null){
+          const {kind,...origin}=observation;
+          possibleControls.push({...origin,...predicate,dependency:'possible-control'});
+          return possibleDecision();
+        }
         if(probe.decision)return null;
         const {kind,...origin}=observation;
         probe.decision={...origin,...predicate};
@@ -274,6 +292,7 @@ try {
       }
       function condition(value,site){
         if(boolean(value))return value;
+        if(possibleChoices!==null&&value?.kind==='unknown')return possibleDecision();
         if(value?.kind==='observation'&&!value.transform&&value.member==='ok'&&
            value.identity?.startsWith('network-response:'))
           return decide(value,{condition_site:location(site),predicate:'standard-response-boolean'});
@@ -323,7 +342,7 @@ try {
             if(ts.isNumericLiteral(n)){
               const number=Number(n.text);
               return Number.isSafeInteger(number)?literal(number):
-                Number.isFinite(number)?{kind:'numeric-literal',value:number}:unknown;
+                Number.isFinite(number)?{kind:'numeric-literal',value:number}:null;
             }
             if(n.kind===ts.SyntaxKind.TrueKeyword)return literal(true);
             if(n.kind===ts.SyntaxKind.FalseKeyword)return literal(false);
@@ -382,16 +401,21 @@ try {
             if(ts.isBinaryExpression(n)){
               const op=n.operatorToken.kind;
               if(op===ts.SyntaxKind.AmpersandAmpersandToken||op===ts.SyntaxKind.BarBarToken){
-                const left=condition(flow(n.left),n.left);
+                const rawLeft=flow(n.left),left=condition(rawLeft,n.left);
                 if(!left)return null;
                 const short=op===ts.SyntaxKind.AmpersandAmpersandToken?!left.value:left.value;
-                if(short)return left;
-                return condition(flow(n.right),n.right);
+                // JS short-circuit returns the actual operand, not its
+                // truthiness. In the overapproximation never invent a value.
+                if(short)return possibleChoices!==null&&rawLeft.kind==='unknown'?rawLeft:left;
+                const right=flow(n.right);
+                return possibleChoices!==null?right:condition(right,n.right);
               }
               if(op===ts.SyntaxKind.EqualsEqualsEqualsToken||op===ts.SyntaxKind.ExclamationEqualsEqualsToken){
                 let left=flow(n.left),right=flow(n.right);
                 if(boolean(right)&&left?.kind==='observation')left=condition(left,n.left);
                 if(boolean(left)&&right?.kind==='observation')right=condition(right,n.right);
+                if(possibleChoices!==null&&left&&right&&
+                   (left.kind==='unknown'||right.kind==='unknown'))return possibleDecision();
                 if(left?.kind!=='literal'||right?.kind!=='literal')return null;
                 return literal(op===ts.SyntaxKind.EqualsEqualsEqualsToken?left.value===right.value:left.value!==right.value);
               }
@@ -581,6 +605,7 @@ try {
         return true;
       }
       if(!collect(value))return null;
+      if(possibleChoices!==null)observations.push(...possibleControls);
       for(const {member,...effect} of effectValues){
         const {kind,...observation}=member;
         observations.push({...observation,...effect,dependency:'action-data'});
@@ -650,7 +675,38 @@ try {
               unresolved_external_control:yes.unresolved_external_control||no.unresolved_external_control,
               ...(inputValues===null?{}:{input_values:inputValues})};
     }
+    // Explore a bounded superset of all ordinary-data input/observation
+    // choices only where the exact interpretation could not cover a root.
+    // Every leaf must complete. Unknown calls/data, async control and
+    // incomplete exploration remain unproved. Never use these rows as
+    // individual observation/action evidence or record witnesses.
+    function possibleRootFlow(root){
+      const pending=[[]], completed=[];
+      let attempts=0;
+      while(pending.length){
+        if(++attempts>255)return null;
+        const choices=pending.pop(), probe={};
+        const row=evaluateRoot(root,null,probe,null,choices);
+        if(row){
+          if(row.external_result_observed||row.unresolved_external_control)return null;
+          completed.push(row);
+        }else if(probe.needsDecision){
+          if(choices.length>=7)return null;
+          pending.push([...choices,false],[...choices,true]);
+        }else return null;
+      }
+      if(!completed.length)return null;
+      const unique=rows=>[...new Map(rows.map(r=>[JSON.stringify(r),r])).values()];
+      return {module:root.module,symbol:root.symbol,function_id:root.function_id,
+        observations:unique(completed.flatMap(r=>r.observations)),
+        actions:unique(completed.flatMap(r=>r.actions)),
+        external_result_observed:false,unresolved_external_control:false,
+        method:'conservative-ordinary-paths/v1',path_count:completed.length};
+    }
     const defaults=exports.map(root=>rootFlow(root)).filter(Boolean);
+    const coveredRoots=new Set(defaults.map(f=>f.module+'#'+f.symbol));
+    possible_callable_flows=exports.filter(r=>!coveredRoots.has(r.module+'#'+r.symbol))
+      .map(possibleRootFlow).filter(Boolean);
     for(const [symbol,cases] of Object.entries(finiteInputs)){
       const roots=exports.filter(root=>root.symbol===symbol);
       if(roots.length!==1||!Array.isArray(cases)||cases.length>128)continue;
@@ -672,6 +728,7 @@ try {
   source_discovery={status:'candidate',scope:'compiler-resolved exports and calls in explicit source files; direct function paths only',
     source_files:files.map(relative),source_sha256:hashes,exports,calls,direct_return_flows,direct_action_calls,direct_return_records,configuration,
     complete_callable_flows:callableFlows,
+    ...(possible_callable_flows.length?{possible_callable_flows}:{}),
     ...(suppliedInputs?{finite_callable_flows}:{}),
     compiler:{version:ts.version,sha256:digest(compiler)},
     limitations:['language exports are not semantic Interfaces','signature resolution is not dynamic dispatch proof',
