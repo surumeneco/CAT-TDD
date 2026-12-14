@@ -203,9 +203,13 @@ class PrimitiveCapabilityClosureTest(unittest.TestCase):
                     repository=repository,technologies={'TypeScript'},
                     sources={'process':str(process),'pis':[str(pi)]})[0]
             self.assertEqual(gate()['covered_obligation_ids'],['capability.closed-set'])
-            repository['production_paths']=['build/**']
-            self.assertEqual(gate()['covered_obligation_ids'],['capability.closed-set'])
-            for scope in (['build/api.ts','other.ts'],['**/*.ts'],['build/**','missing.ts'],[]):
+            # Guard fnmatch semantics: **/*.ts matches nested paths only;
+            # *.ts matches both root and nested paths. Do not replace these
+            # existing semantics with pathlib glob semantics in the Inspector.
+            for scope in (['build/**'],['**/*.ts']):
+                repository['production_paths']=scope
+                self.assertEqual(gate()['covered_obligation_ids'],['capability.closed-set'])
+            for scope in (['build/api.ts','other.ts'],['*.ts'],['build/**','missing.ts'],[]):
                 with self.subTest(scope=scope):
                     repository['production_paths']=scope
                     result=gate()
