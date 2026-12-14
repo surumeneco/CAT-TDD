@@ -1,5 +1,5 @@
 from __future__ import annotations
-import json, os, shutil, tempfile, unittest
+import json, os, shutil, subprocess, tempfile, unittest
 from pathlib import Path
 from test_typescript_capability_subset import PROCESS, PI, inspector
 
