@@ -706,9 +706,13 @@ def inspect(repo, binding_path, process_path, pi_path, pi_extras=()):
             # out-of-domain values. Only the unconstrained ordinary-data
             # analysis may complete the capability set; legal tuples support
             # local refutation and provided-field containment.
-            flow_ids={root_key(f) for f in flows}
+            # The conservative ordinary-input path set is an independent
+            # sufficient upper bound for closure only. Its paths need not
+            # be feasible; never add them to individual refutation/coverage.
+            closure_flows=flows+discovery.get('possible_callable_flows',[])
+            flow_ids={root_key(f) for f in closure_flows}
             complete_roots=(bool(roots) and all(e.get('function_id') for e in roots)
-                            and len(root_ids)==len(roots)==len(flow_ids)==len(flows)
+                            and len(root_ids)==len(roots)==len(flow_ids)==len(closure_flows)
                             and root_ids==flow_ids)
             capability_declarations={cap['id']:cap for cap in
                                      process.get('observations',[])+process.get('actions',[])}
@@ -752,14 +756,15 @@ def inspect(repo, binding_path, process_path, pi_path, pi_extras=()):
                            for used in flow[entries]):
                         return False
                 return True
-            # Only complete unconstrained callable flows can close actual
-            # usage. Finite legal rows may establish an individual use, never
-            # exclude other inputs or an unresolved external result.
+            # Only complete unconstrained exact flows or conservative
+            # all-path bounds can close actual usage. Finite legal rows
+            # alone cannot exclude other inputs or an external result.
             if (complete_roots and set(identities.values())==capability_refs
-                    and all(accounted(f) for f in flows)
+                    and all(accounted(f) for f in closure_flows)
                     and (not analysis or analysis.get('status')!='passed')):
                 analysis={'contract':TYPED_DATA_CONTRACT,'status':'passed',
-                          'proof_method':'complete-direct-callable-flows/v1',
+                          'proof_method':('conservative-ordinary-paths/v1' if len(closure_flows)!=len(flows)
+                                          else 'complete-direct-callable-flows/v1'),
                           'scope':'all selected runtime callable roots, ordinary data and unmodified standard intrinsics',
                           'source_sha256':discovery['source_sha256'],
                           'analyzed_source_files':sorted(actual),'compiler':discovery['compiler'],
