@@ -68,6 +68,95 @@ class TypedDataCapabilityTest(unittest.TestCase):
             shutil.rmtree(src)
             pi.write_text(PI,encoding='utf-8')
 
+    def test_real_standard_json_response_boundary_reuses_pi_record_proof(self):
+        # The selected production callable actually returns a standard
+        # Response. A real loopback host transports its bytes unchanged.
+        # The existing inspector verifies the whole raw JSON body, not a
+        # test driver's projection or a TypeScript return annotation.
+        pi=self.root/'PI.md';bp=self.root/'binding.json';api=self.repo/'api.ts'
+        source=(PI.replace('| 出力.結果 |','| 出力.補助 | 送信 | 真偽 | 必須 |\n| 出力.結果 |')
+                .replace('| check | 受付 | 判定 |','| check | 受付 | 判定 |\n| reply | 提供 | — |'))
+        source+=' | 出力.結果 == 出力.補助 |\n'
+        host="""
+import {createServer} from 'node:http';
+import {check} from './api.ts';
+const server=createServer(async (req,res)=>{
+  const actual=check(req.url==='/true');
+  res.writeHead(actual.status,Object.fromEntries(actual.headers));
+  res.end(Buffer.from(await actual.arrayBuffer()));
+});
+await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
+try {
+  const records=[];
+  for(const enabled of [false,true]){
+    const actual=await fetch('http://127.0.0.1:'+server.address().port+'/'+enabled);
+    records.push({status:actual.status,body:JSON.parse(await actual.text())});
+  }
+  console.log(JSON.stringify(records));
+} finally {await new Promise(resolve=>server.close(resolve));}
+"""
+        try:
+            pi.write_text(source,encoding='utf-8')
+            self.observe('export function check(a:boolean){return Response.json({result:a,other:a});}')
+            binding=json.loads(bp.read_bytes())
+            binding.update(interface_symbols={'check':'reply'},
+                return_record_fields={'check':{'result':'出力.結果','other':'出力.補助'}},
+                input_parameter_fields={'check':{'operation':'check','fields':['入力.値']}},
+                return_record_carriers={'check':'standard-response-json'})
+            bp.write_text(json.dumps(binding),encoding='utf-8')
+            repo={'name':'app','path':str(self.repo),'production_paths':['api.ts']}
+            work={'repositories':[repo]}
+            def gate():
+                return inspector.inspect_work(self.root/'Work.json',work,self.repo,bp,
+                    repository=repo,technologies={'TypeScript'},
+                    sources={'process':str(self.root/'Process.md'),'pis':[str(pi)]})[0]
+            cases=[
+                ('export function check(a:boolean){return Response.json({result:a,other:a});}',None,
+                    [{'result':False,'other':False},{'result':True,'other':True}]),
+                ('function body(x:boolean){return {result:x,other:x};} export function check(a:boolean){return Response.json(body(a));}',None,
+                    [{'result':False,'other':False},{'result':True,'other':True}]),
+                ('export function check(a:boolean){return Response.json({result:a,other:a,debug:true});}','extra-field',
+                    [{'result':False,'other':False,'debug':True},{'result':True,'other':True,'debug':True}]),
+                ('export function check(a:boolean){return Response.json({result:a});}','missing-field',
+                    [{'result':False},{'result':True}]),
+                ('export function check(a:boolean){return Response.json({result:"wrong",other:a});}','out-of-domain',
+                    [{'result':'wrong','other':False},{'result':'wrong','other':True}]),
+                ('export function check(a:boolean){return Response.json({result:a,other:!a});}','pi-result-constraint',
+                    [{'result':False,'other':True},{'result':True,'other':False}]),
+            ]
+            for code,mismatch,bodies in cases:
+                with self.subTest(code=code):
+                    api.write_text(code,encoding='utf-8')
+                    result=gate()
+                    actual=subprocess.run(['node','--experimental-strip-types','--input-type=module','-e',host],
+                        cwd=self.repo,text=True,capture_output=True,timeout=20,check=True)
+                    self.assertEqual(json.loads(actual.stdout),[{'status':200,'body':body} for body in bodies])
+                    if mismatch:
+                        self.assertEqual(result['refuted_obligation_ids'],['interface.reply'],result)
+                        self.assertTrue(any(v.get('proof',{}).get('mismatch')==mismatch and
+                            v['proof'].get('carrier')=='standard-response-json' for v in result['violations']),result)
+                    else:
+                        self.assertIn('interface.reply',result['covered_obligation_ids'],result)
+                        self.assertTrue(all(p.get('carrier')=='standard-response-json'
+                            for p in result['interface_record_proofs']),result)
+                    self.assertNotIn('interface-set.closed',result['covered_obligation_ids'],result)
+                    self.assertFalse(result.get('raw_callable_connections'),result)
+            # Actual Response construction with an unsupported carrier or
+            # unbound/incorrect correspondence cannot certify the raw PI.
+            for code in ('export function check(a:boolean){return {result:a,other:a};}',
+                         'export function check(a:boolean){return Response.json({result:a,other:a},{status:201});}',
+                         'export function check(a:boolean){return new Response(JSON.stringify({result:a,other:a}));}'):
+                api.write_text(code,encoding='utf-8')
+                result=gate()
+                self.assertNotIn('interface.reply',result['covered_obligation_ids'],result)
+                self.assertNotIn('interface.reply',result['refuted_obligation_ids'],result)
+            api.write_text(cases[0][0],encoding='utf-8')
+            binding.pop('return_record_carriers')
+            bp.write_text(json.dumps(binding),encoding='utf-8')
+            self.assertNotIn('interface.reply',gate()['covered_obligation_ids'])
+        finally:
+            pi.write_text(PI,encoding='utf-8')
+
     def test_explicit_complete_return_record_refutes_pi_shape_and_scalar_domain(self):
         # The actual unprojected return record is explicitly mapped to a provide
         # Operation, not inferred from TypeScript property or export names.

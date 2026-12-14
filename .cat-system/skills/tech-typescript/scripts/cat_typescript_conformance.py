@@ -554,6 +554,10 @@ def inspect(repo, binding_path, process_path, pi_path, pi_extras=()):
     require(isinstance(return_fields, dict), 'return_record_fields must map symbols to complete provided PI field mappings')
     mapped_records = {}
     record_constraints = {}
+    carriers=binding.get('return_record_carriers',{})
+    require(isinstance(carriers,dict) and set(carriers)<=set(return_fields)
+            and all(v=='standard-response-json' for v in carriers.values()),
+            'return_record_carriers requires mapped return records and a supported actual carrier')
     if return_fields:
         require(binding.get('capability_analysis') == TYPED_DATA_CONTRACT,
                 'return_record_fields requires the typed-data profile')
@@ -642,7 +646,9 @@ def inspect(repo, binding_path, process_path, pi_path, pi_extras=()):
     if not violations and isinstance(discovery,dict) and discovery.get('status')=='candidate':
         roots=discovery.get('exports',[])
         for symbol, entry in binding.get('input_parameter_fields',{}).items():
-            if symbol not in mapped_records:
+            if symbol not in mapped_records or symbol in carriers:
+                # A Response body is not an ordinary direct-call record.
+                # Use ordinary test preparation for the actual transport.
                 continue
             matches=[e for e in roots if e['symbol']==symbol]
             if len(matches)!=1:
@@ -787,6 +793,9 @@ def inspect(repo, binding_path, process_path, pi_path, pi_extras=()):
                         matching[0]['module'] != record['module']):
                     continue
                 pi_id, op, mapping, fields, overrides = mapped_records[symbol]
+                if record.get('carrier')!=carriers.get(symbol):
+                    incomplete_records.add(symbol)
+                    continue
                 input_predicates,result_predicates,unresolved=record_constraints[symbol]
                 # A constrained input requires evidence of a legal execution.
                 # Do not use the unrestricted fallback for an empty or unproved partition.
@@ -802,7 +811,7 @@ def inspect(repo, binding_path, process_path, pi_path, pi_extras=()):
                     proof = {'method': record['method'], 'module': record['module'],
                              'symbol': symbol, 'function_id': record['function_id'], 'site': record['site'],
                              'pi': pi_id, 'operation': op, 'key': key, 'mismatch': mismatch,
-                             **{k:record[k] for k in ('input_values','control_branch') if k in record}}
+                             **{k:record[k] for k in ('input_values','control_branch','carrier','carrier_site') if k in record}}
                     if field is not None:
                         proof['field'] = field
                     if predicate is not None:
@@ -869,7 +878,7 @@ def inspect(repo, binding_path, process_path, pi_path, pi_extras=()):
                                           'symbol':symbol,'function_id':record['function_id'],
                                           'site':record['site'],'pi':pi_id,'operation':op,
                                           'fields':record['fields'],
-                                          **{k:record[k] for k in ('input_values','control_branch') if k in record}})
+                                          **{k:record[k] for k in ('input_values','control_branch','carrier','carrier_site') if k in record}})
             for op,counts in record_coverage.items():
                 symbols={s for s,target in interface_symbols.items() if target==op}
                 if (set(counts)==symbols and all(

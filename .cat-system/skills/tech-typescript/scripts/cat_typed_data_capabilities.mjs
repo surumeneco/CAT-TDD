@@ -446,6 +446,19 @@ try {
                 return {...value,transform:'standard-string'};
               return null;
             }
+            // A standard returned Response contains a real serialized JSON
+            // body, not a projection of a DTO. Only the default response
+            // constructor with an entirely exact ordinary record is admitted.
+            // Unknown serialization, user methods and custom init are not
+            // certified as this carrier.
+            if(call.origin==='standard-library'&&call.callee==='json'&&
+               ts.isPropertyAccessExpression(n.expression)&&!n.expression.questionDotToken&&
+               lib(symbolAt(n.expression.expression))&&symbolAt(n.expression.expression)?.getName()==='Response'&&
+               n.arguments.length===1){
+              const body=flow(n.arguments[0]);
+              if(body?.kind!=='record'||exact(body)===undefined)return null;
+              return {kind:'json-response',body,site:call.site};
+            }
             // Response methods must resolve to the standard library AND
             // receive a value actually derived from this fetch invocation.
             if(call.origin==='standard-library'&&ts.isPropertyAccessExpression(n.expression)&&
@@ -558,6 +571,8 @@ try {
         if(member.kind==='observation'){
           const {kind,...observation}=member;
           observations.push({...observation,return_path});
+        }else if(member.kind==='json-response'){
+          return collect(member.body,return_path);
         }else if(['external-result','response','response-data-promise'].includes(member.kind)){
           external_result_observed=true;
         }else if(member.kind==='record'||member.kind==='array'){
@@ -586,15 +601,16 @@ try {
         }
         return member.kind==='record'?Object.fromEntries(values):values.map(([,v])=>v);
       }
-      const record=value.kind==='record'?{site:value.site,fields:[...value.fields].map(([key,member])=>{
+      const raw=value.kind==='json-response'?value.body:value;
+      const record=raw.kind==='record'?{site:raw.site,fields:[...raw.fields].map(([key,member])=>{
         const result=exact(member);
         return result===undefined?{key}:{key,value:result};
-      })}:null;
-      const exactResult=choice===null?undefined:exact(value);
+      }),...(value.kind==='json-response'?{carrier:'standard-response-json',carrier_site:value.site}:{})}:null;
+      const exactResult=choice===null?undefined:exact(raw);
       return {module:root.module,symbol:root.symbol,function_id:root.function_id,observations,actions,record:unresolved_external_control?null:record,
               external_result_observed,unresolved_external_control,
               ...(choice===null?{}:{control_result:value.kind==='void'?{kind:'void'}:
-                exactResult===undefined?null:{kind:'exact',value:exactResult}}),
+                exactResult===undefined?null:{kind:value.kind==='json-response'?'json-response':'exact',value:exactResult}}),
               ...(inputValues===null?{}:{input_values:inputValues})};
     }
     function rootFlow(root,inputValues=null){
