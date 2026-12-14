@@ -725,6 +725,11 @@ try {
             process.write_text(PROCESS,encoding='utf-8')
 
     def test_conservative_scope_closure_preserves_independent_exact_input_witnesses(self):
+        for record in (False, True):
+            with self.subTest(record=record):
+                self.assert_conservative_scope_closure(record)
+
+    def assert_conservative_scope_closure(self,record):
         # A single real subject takes two independent input paths, using
         # actual clock data or RNG control to make a real peer request.
         # Exact legal input rows prove use; the ordinary-input overapprox
@@ -752,6 +757,14 @@ try {
                  ",{method:'POST',body:String(Date.now())});return {result:true};}"+
                  "const body=Math.random()<0.5?'yes':'no';fetch("+json.dumps(url+'/notify')+
                  ",{method:'POST',body});return {result:false};}")
+        parameters=['入力.値']
+        if record:
+            # The same PI, actual peer, and capability inventory. Compose
+            # unknown ordinary-data projections and own-key presence without
+            # pretending that the finite legal PI tuples close all runtime paths.
+            correct=correct.replace('check(a:boolean){',
+                'check(r:{payload:{enabled:boolean}}){if(!Object.hasOwn(r.payload,"enabled"))return {result:false};const a=r.payload.enabled;')
+            parameters=[{'payload':{'enabled':'入力.値'}}]
         try:
             process.write_text(source,encoding='utf-8')
             pi.write_text(PI.replace('| check | 受付 | 判定 |',
@@ -760,7 +773,7 @@ try {
             binding=json.loads(bp.read_bytes())
             binding.update(capabilities=mapping,interface_symbols={'check':'reply'},
                            return_record_fields={'check':{'result':'出力.結果'}},
-                           input_parameter_fields={'check':{'operation':'check','fields':['入力.値']}})
+                           input_parameter_fields={'check':{'operation':'check','fields':parameters}})
             bp.write_text(json.dumps(binding),encoding='utf-8')
             repository={'name':'app','path':str(self.repo),'production_paths':['api.ts']}
             work={'repositories':[repository]}
@@ -805,9 +818,11 @@ language: ja
                 {clock,random,audit,notify,'capability.closed-set'},result)
             self.assertEqual(result['capability_analysis']['proof_method'],'conservative-ordinary-paths/v1',result)
             self.assertTrue(all('input_values' in p for p in result['capability_identity_proofs']),result)
-            self.assertEqual(result['source_discovery']['possible_callable_flows'][0]['path_count'],3,result)
+            self.assertEqual(result['source_discovery']['possible_callable_flows'][0]['path_count'],4 if record else 3,result)
+            call=("[check({payload:{enabled:true}}),check({payload:{enabled:false}})]" if record
+                  else "[check(true),check(false)]")
             actual=subprocess.run(['node','--experimental-strip-types','--input-type=module','-e',
-                "import {check} from './api.ts'; console.log(JSON.stringify([check(true),check(false)]));"],
+                "import {check} from './api.ts'; console.log(JSON.stringify("+call+"));"],
                 cwd=self.repo,text=True,capture_output=True,timeout=20,check=True)
             self.assertEqual(json.loads(actual.stdout),[{'result':True},{'result':False}])
             deliveries=dict(received.get(timeout=5) for _ in range(2))
@@ -858,6 +873,12 @@ language: ja
             ('export function check(a:boolean){if(a){return Date.now()<0?{x:true,y:false}:{y:false,x:true};}return {x:false,y:false};}', True),
             ('export function check(a:boolean){if(a){if(Date.now()<0)return true;return true;}return Math.random()<0.5?true:false;}', False),
             ('export function check(a:boolean){if(a){if(Math.random()<0.5)throw Error();return true;}return false;}', False),
+            # An unknown ordinary record projection is not a concrete
+            # witness. A possibly exceptional projection after an external
+            # decision must not be erased merely because normal returns agree.
+            ('export function check(r:{payload:{enabled:boolean}}){if(r.payload.enabled){return true;}return false;}', True),
+            ('export function check(r:{payload:{enabled:boolean}}){if(Date.now()<0){const x=r.payload.enabled;return true;}return true;}', False),
+            ('export function check(r:{payload:{enabled:boolean}}){if(Object.hasOwn(r.payload,"enabled"))return Math.random()<0.5?true:false;return false;}', False),
         ]
         for code, expected in cases:
             with self.subTest(code=code):
