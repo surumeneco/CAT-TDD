@@ -254,7 +254,7 @@ try {
       const unknown={kind:'unknown'};
       const literal=value=>({kind:'literal',value});
       const boolean=value=>value?.kind==='literal'&&typeof value.value==='boolean';
-      function exactInput(value){
+      function exactInput(value,site){
         if(--budget<0)return null;
         if(value===null||typeof value==='boolean'||typeof value==='string'||Number.isSafeInteger(value))
           return literal(value);
@@ -262,11 +262,11 @@ try {
         const array=Array.isArray(value),fields=new Map();
         for(const [key,child] of Object.entries(value)){
           if(key==='__proto__')return null;
-          const item=exactInput(child);
+          const item=exactInput(child,site);
           if(item===null)return null;
           fields.set(array?Number(key):key,item);
         }
-        return {kind:array?'array':'record',fields};
+        return {kind:array?'array':'record',fields,site};
       }
       function throughCall(value,site){
         if(--budget<0)return null;
@@ -412,7 +412,9 @@ try {
       }
       const fn=bodies.get(root.function_id);
       if(!fn)return null;
-      const args=inputValues===null?fn.parameters.map(()=>unknown):inputValues.map(exactInput);
+      if(inputValues!==null&&inputValues.length!==fn.parameters.length)return null;
+      const args=inputValues===null?fn.parameters.map(()=>unknown):
+        inputValues.map((value,i)=>exactInput(value,location(fn.parameters[i])));
       if(args.some(a=>a===null))return null;
       const value=functionFlow(fn,args);
       if(value===null)return null;

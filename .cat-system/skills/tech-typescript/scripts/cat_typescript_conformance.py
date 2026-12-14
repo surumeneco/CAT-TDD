@@ -605,14 +605,16 @@ def inspect(repo, binding_path, process_path, pi_path, pi_extras=()):
                                  for v in flow_inputs[symbol])}
             finite_rows=[row for symbol,rows in finite.items() for row in rows
                          if sum(semantic_types.same(row['input_values'],v['input_values']) for v in rows)==1]
-            complete_flows=[f for f in flows if f['symbol'] not in flow_inputs]+[
-                f for symbol in complete_finite for f in finite[symbol]]
-            flow_ids={root_key(f) for f in complete_flows}
+            # Finite PI tuples do not prove that an actual JS caller rejects
+            # out-of-domain values. Only the unconstrained ordinary-data
+            # analysis may complete the capability set; legal tuples support
+            # local refutation and provided-field containment.
+            flow_ids={root_key(f) for f in flows}
             if (not observations and not actions and not capabilities and roots
                     and all(e.get('function_id') for e in roots)
-                    and len(root_ids)==len(roots)==len(flow_ids)
+                    and len(root_ids)==len(roots)==len(flow_ids)==len(flows)
                     and root_ids==flow_ids
-                    and all(not f['observations'] and not f['actions'] for f in complete_flows)
+                    and all(not f['observations'] and not f['actions'] for f in flows)
                     and (not analysis or analysis.get('status')!='passed')):
                 analysis={'contract':TYPED_DATA_CONTRACT,'status':'passed',
                           'proof_method':'complete-direct-callable-flows/v1',

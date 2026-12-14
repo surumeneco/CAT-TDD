@@ -190,6 +190,12 @@ class TypedDataCapabilityTest(unittest.TestCase):
                         self.assertIn('capability.closed-set',r['covered_obligation_ids'])
                     if refuted:
                         self.assertTrue(any(v['proof'].get('input_values')==[True] for v in r['violations']),r)
+            # Proving the declared legal rows does not prove that an invalid
+            # runtime caller cannot exercise a different capability.
+            (self.repo/'api.ts').write_text('export function check(a:boolean){if(a===true||a===false)return {result:a};void fetch("https://example.org/api");return {result:false};}',encoding='utf-8')
+            r=inspector.inspect(self.repo,bp,self.root/'Process.md',pi)
+            self.assertIn('interface.reply',r['covered_obligation_ids'],r)
+            self.assertNotIn('capability.closed-set',r['covered_obligation_ids'],r)
             # Same source/implementation without the explicit raw argument
             # correspondence cannot establish reachability or output coverage.
             binding.pop('input_parameter_fields');bp.write_text(json.dumps(binding),encoding='utf-8')
