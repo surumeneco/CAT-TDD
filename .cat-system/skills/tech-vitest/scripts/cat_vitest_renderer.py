@@ -71,7 +71,18 @@ function exactInstant(a: unknown,b: unknown): boolean {
 }"""
 
 
-def render_vitest(model, cases, binding, runtime_sha256=None, fixed_exact=None):
+def effective_input_presence(model, vector, compiler):
+    """Reuse the compiler's actual trigger/operation binding and Presence."""
+    bindings=compiler._input_operation_bindings(model.get('pi_operations',[]),vector['trigger'])
+    operation=compiler._vector_operation(model,vector)
+    if operation is not None:
+        bindings[operation['source_pi']]=operation
+    return {f['id']:compiler._trigger_input_presence(f,bindings,model.get('operation_presence',[]))
+            for f in model['fields'] if f['role']=='input'}
+
+
+def render_vitest(model, cases, binding, runtime_sha256=None, fixed_exact=None, undefined_by_case=None):
+    undefined_by_case=undefined_by_case or {}
     uses_observations=any('observations' in case for case in cases)
     uses_actions=binding.get('action_transport')=='cat-driver-actions/v1'
     action_targets={f['id']:f['target'] for f in model['fields'] if f['role']=='action'} if uses_actions else {}
@@ -353,22 +364,20 @@ function commonValueAccept(value:unknown,kind:string,descriptor:string):boolean 
 }""", '']
         index=lines.index('  if (setFields.includes(id) && Array.isArray(observed) && Array.isArray(expected)) return sameCATSet(observed,expected);')
         lines[index:index]=["  if (Object.prototype.hasOwnProperty.call(exactFields,id)) return recursiveCAT(exactFields[id],observed,expected);"]
-    uses_undefined=any(
-        any(v=={'$cat_presence':'undefined'} for v in c['input'].values())
-        for c in cases)
+    uses_undefined=any(undefined_by_case.values())
     if uses_undefined:
         # This helper is injected only for the explicit JS-undefined binding;
         # a JSON sentinel must never be delivered as an ordinary input value.
         lines[-1:-1]=[
-            "function decodeUndefinedInput(raw: Record<string,unknown>): Record<string,unknown> {",
+            "function decodeUndefinedInput(raw: Record<string,unknown>, ids: string[]): Record<string,unknown> {",
             "  const decoded: Record<string,unknown> = {...raw};",
-            "  for (const id of Object.keys(decoded)) {",
+            "  for (const id of ids) {",
             "    const marker = decoded[id];",
             "    if (marker !== null && typeof marker === 'object' && !Array.isArray(marker)",
             "        && Object.keys(marker as Record<string,unknown>).length === 1",
             "        && (marker as Record<string,unknown>)[\"$cat_presence\"] === \"undefined\") {",
             "      decoded[id] = undefined;",
-            "    }",
+            "    } else throw new Error('CAT test connection: invalid undefined input marker');",
             "  }",
             "  return decoded;",
             "}",
@@ -465,13 +474,12 @@ function mergeActions(output: Record<string,unknown>, raw:unknown): Record<strin
     output_set_fields=[f["id"] for f in model["fields"] if f["role"] in ("output","action") and is_set_domain(f["domain"])]
     for c in cases:
         alt=[{"state":a["state"],"output":a["output"],**({"operations":a["output_operations"]} if explicit else {}),**({"relations":{k:(decimal_integer.dumps(runner_value.encode(r) if exact_runner else r,ensure_ascii=True,sort_keys=True,separators=(",",":"),allow_nan=False) if r in general else r) for k,r in a["relations"].items()}} if a.get("relations") else {})} for a in c["allowed"]]
-        undefined_fields=sorted(
-            id_ for id_,v in c['input'].items() if v=={'$cat_presence':'undefined'})
+        undefined_fields=undefined_by_case.get(c['id'],[])
         if undefined_fields:
             input_lines=[
                 "    expect((driver as {undefinedTransport?: string}).undefinedTransport).toBe(\"js-undefined/v1\")",
                 "    const rawInput = " + _ts(c["input"]) + " as Record<string,unknown>",
-                "    const input = decodeUndefinedInput(rawInput)",
+                "    const input = decodeUndefinedInput(rawInput, " + _ts(undefined_fields) + ")",
             ]
             for id_ in undefined_fields:
                 input_lines += [
@@ -619,9 +627,6 @@ def emit(model, vectors, binding, compiler):
         require(not any(f['role'] not in ('input','output','state') for f in fields)
                 and len(model.get('triggers',[]))==1
                 and all(f.get('presence','required')=='required' for f in fields if f['role']=='state')
-                and all(f.get('presence','required') in ('required','optional','absent','undefined')
-                        and (f.get('presence','required') in ('required','undefined') or f['id'] not in direct['parameters'])
-                        for f in fields if f['role']=='input')
                 and not any(key in binding for key in ('output_operation_transport','observation_transport',
                                                        'semantic_value_transport','bytes_transport','action_transport')),
                 'direct callable only covers single-trigger ordinary-data PI; use the existing Driver otherwise')
@@ -656,13 +661,18 @@ def emit(model, vectors, binding, compiler):
             (acted or not any(f['role']=='action' for f in model['fields'])),
             'test-code generation for explicit observation/action capabilities requires a technology binding extension; TestModel remains valid')
     cases=expand_cases(model,vectors)
+    # expand_cases validates the actual active input set and every value.
+    # Do not reimpose default field Presence on an operation-specific vector.
+    presence_by_case={v['id']:effective_input_presence(model,v,compiler) for v in vectors['cases']}
+    undefined_by_case={c['id']:sorted(k for k in c['input'] if presence_by_case[c['id']][k]=='undefined')
+                       for c in cases} if not exact_runner else {}
     if 'direct_callable' in binding:
-        required={f['id'] for f in model['fields'] if f['role']=='input' and f.get('presence','required') in ('required','undefined')}
-        allowed={f['id'] for f in model['fields'] if f['role']=='input' and f.get('presence','required')!='absent'}
-        require(all(required<=set(c['input'])<=allowed
+        positional={p for p in direct['parameters'] if isinstance(p,str)}
+        require(all(positional<=set(c['input']) and
+                    all(presence_by_case[c['id']][k] in ('required','undefined') for k in positional)
                     and 'output_operation' not in c and 'output_operations' not in c
                     and 'observations' not in c for c in cases),
-                'direct callable cannot project or synthesize a framed/partial/observed execution')
+                'direct callable cannot project or synthesize a framed/partial/observed execution or omit positional fields')
     require(not rational or (binding.get('semantic_value_transport') in ('cat-exact-values/v1',runner_value.VERSION)
                 and vectors.get('semantic_value_transport')=='cat-exact-values/v1'
                 and all(f['role'] in ('input','state','output','observation','action') and
@@ -691,7 +701,7 @@ def emit(model, vectors, binding, compiler):
         require(transport=='js-driver-provides/v1','observed operation frames require js-driver-provides/v1')
     if uses_output_operation and transport not in ('js-driver-provide/v1','js-driver-provides/v1'):
         raise Blocked('Vitest renderer lacks output-operation identity transport; cannot assert provider operation')
-    uses_undefined=any(any(v=={'$cat_presence':'undefined'} for v in c['input'].values()) for c in cases)
+    uses_undefined=any(undefined_by_case.values())
     if binding.get('undefined_transport') not in (None,'js-undefined/v1'):
         raise Blocked('unsupported undefined transport binding')
     if uses_undefined and binding.get('undefined_transport')!='js-undefined/v1':
@@ -722,7 +732,7 @@ def emit(model, vectors, binding, compiler):
                 'general result membership requires supported exact semantic carrier')
         require(exact_runner or not typed._has_domain(carrier,{'bytes'}) or binding.get('bytes_transport')=='js-driver-octets/v1',
                 'general bytes membership requires explicit octet transport')
-    return render_vitest(model,cases,binding,compiler.result_membership_runtime_sha256() if general or fixed_exact else None,fixed_exact)
+    return render_vitest(model,cases,binding,compiler.result_membership_runtime_sha256() if general or fixed_exact else None,fixed_exact,undefined_by_case)
 
 
 def suite_filename(binding, identity):
@@ -799,9 +809,8 @@ def connection_candidate(wpath, work, prefix='tests/generated/'):
                                 **({'return_carrier':actual['return_carrier']} if 'return_carrier' in actual else {})}}
     # Use the canonical operation-aware Source Presence, not the spelling
     # of a value or a fabricated marker, to select existing JS transport.
-    if any(flow.compiler._vector_field_presence(model,flow.compiler._vector_operation(model,v),f)=='undefined'
-           for v in vectors['cases'] for f in model['fields']
-           if f['role']=='input' and f['id'] in v['input']):
+    if any(presence=='undefined' and field in v['input']
+           for v in vectors['cases'] for field,presence in effective_input_presence(model,v,flow.compiler).items()):
         binding['undefined_transport']='js-undefined/v1'
     require(flow.direct_callable_source(wpath,work,binding,output)==source and source.is_file(),
             'candidate does not resolve to actual scoped production source')
