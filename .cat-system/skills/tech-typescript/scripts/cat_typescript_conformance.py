@@ -686,9 +686,20 @@ def inspect(repo, binding_path, process_path, pi_path, pi_extras=()):
             # A literal record can refute only the explicitly mapped provide
             # operation. Never infer a PI from a language export, DTO, or
             # projected test result, or infer general interface coverage.
-            records=[r for r in discovery.get('direct_return_records',[]) if r['symbol'] not in flow_inputs]
-            records.extend({**row,**row['record'],'method':'direct-return-record/v1'}
-                           for row in finite_rows if row['record'] is not None)
+            # Every exact input partition contributes its full set of
+            # return alternatives. Positive coverage requires every record
+            # in every complete partition; a single contradiction is local.
+            records=[]
+            expected_records={}
+            incomplete_records=set()
+            for row in [f for f in flows if f['symbol'] not in flow_inputs]+finite_rows:
+                symbol=row['symbol']
+                alternatives=row.get('return_records',[])
+                if not alternatives or not row.get('return_records_complete'):
+                    incomplete_records.add(symbol)
+                expected_records[symbol]=expected_records.get(symbol,0)+len(alternatives)
+                records.extend({**row,**record,'method':'direct-return-record/v1'}
+                               for record in alternatives)
             for record in records:
                 symbol = record['symbol']
                 if symbol not in mapped_records or record['method'] != 'direct-return-record/v1':
@@ -708,7 +719,7 @@ def inspect(repo, binding_path, process_path, pi_path, pi_extras=()):
                     proof = {'method': record['method'], 'module': record['module'],
                              'symbol': symbol, 'function_id': record['function_id'], 'site': record['site'],
                              'pi': pi_id, 'operation': op, 'key': key, 'mismatch': mismatch,
-                             **({'input_values':record['input_values']} if 'input_values' in record else {})}
+                             **{k:record[k] for k in ('input_values','control_branch') if k in record}}
                     if field is not None:
                         proof['field'] = field
                     violations.append({'kind': 'interface', 'item': key, 'semantic_ref': op,
@@ -751,12 +762,12 @@ def inspect(repo, binding_path, process_path, pi_path, pi_extras=()):
                                           'symbol':symbol,'function_id':record['function_id'],
                                           'site':record['site'],'pi':pi_id,'operation':op,
                                           'fields':record['fields'],
-                                          **({'input_values':record['input_values']} if 'input_values' in record else {})})
+                                          **{k:record[k] for k in ('input_values','control_branch') if k in record}})
             for op,counts in record_coverage.items():
                 symbols={s for s,target in interface_symbols.items() if target==op}
                 if (set(counts)==symbols and all(
-                        (s not in flow_inputs and counts[s]==1) or
-                        (s in complete_finite and counts[s]==len(flow_inputs[s])) for s in symbols)):
+                        s not in incomplete_records and counts[s]==expected_records.get(s,0) and
+                        (s not in flow_inputs or s in complete_finite) for s in symbols)):
                     covered.add('interface.'+op)
     if violations:
         covered.clear()
