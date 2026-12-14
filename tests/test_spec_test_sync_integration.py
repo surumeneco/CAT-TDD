@@ -768,16 +768,22 @@ describe('raw boundary',()=>{
                 self.assertEqual(cat_flow.command_work(wp,work,'final-regression',True)['verdict'],'passed')
             if independent_boundary:
                 self.assertEqual(cat_flow.command_work(wp,work,'raw-boundary',True)['verdict'],'passed')
-                for value in ('{accepted:subject.submit(enabled),debug:true}',):
+                for value,tce_verdict in (
+                    ('{accepted:subject.submit(enabled),debug:true}','passed'),
+                    ('{}','blocked'),
+                    ('{accepted:"yes"}','blocked'),
+                ):
                     production.write_text(correct.replace('{accepted:subject.submit(enabled)}',value),encoding='utf-8')
                     self.assertEqual(cat_flow.check_evidence_status(wp,work,raw_check)['status'],'stale')
-                    self.assertEqual(cat_flow.command_work(wp,work,'final-regression',True)['verdict'],'passed')
+                    self.assertEqual(cat_flow.command_work(wp,work,'final-regression',True)['verdict'],tce_verdict)
                     self.assertEqual(cat_flow.command_work(wp,work,'raw-boundary',True)['verdict'],'blocked')
                     rejected=gate('implementation-conformance')
-                    self.assertEqual(rejected['tce_test_evidence']['status'],'passed',rejected)
+                    self.assertEqual(rejected['tce_test_evidence']['status'],tce_verdict,rejected)
                     self.assertEqual(rejected['implementation_checks']['raw-boundary']['status'],'blocked',rejected)
                     self.assertEqual(rejected['status'],'blocked',rejected)
-                production.write_text(correct,encoding='utf-8')
+                # A different implementation of the same boundary must recover both checks.
+                production.write_text(correct.replace('{accepted:subject.submit(enabled)}',
+                    '{accepted:!!subject.submit(enabled)}'),encoding='utf-8')
                 self.assertEqual(cat_flow.command_work(wp,work,'final-regression',True)['verdict'],'passed')
                 self.assertEqual(cat_flow.command_work(wp,work,'raw-boundary',True)['verdict'],'passed')
             result=gate('implementation-conformance')
