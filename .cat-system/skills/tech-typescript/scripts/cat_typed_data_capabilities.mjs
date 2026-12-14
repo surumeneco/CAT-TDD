@@ -154,9 +154,15 @@ try {
         returns:typeText(checker.getReturnTypeOfSignature(sig),decl)
       }));
       const body=declaredBody(target);
+      const fixedArity=body&&selected.has(body.getSourceFile())&&!body.asteriskToken&&
+        signatures.length===1&&signatures[0].parameters.length===body.parameters.length&&
+        body.parameters.every(p=>ts.isIdentifier(p.name)&&
+          !p.initializer&&!p.dotDotDotToken&&!p.questionToken&&!p.modifiers?.length)
+        ? body.parameters.length : undefined;
       exports.push({module:relative(sf.fileName),symbol:exp.getName(),declaration:location(decl),
         type:typeText(value,decl),signatures,
-        ...(body&&selected.has(body.getSourceFile())?{function_id:key(body)}:{})});
+        ...(body&&selected.has(body.getSourceFile())?{function_id:key(body)}:{}),
+        ...(fixedArity===undefined?{}:{fixed_arity:fixedArity})});
     }
   }
   function visit(n,caller){

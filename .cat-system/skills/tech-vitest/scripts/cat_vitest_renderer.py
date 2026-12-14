@@ -717,3 +717,96 @@ def suite_report_id(model, binding, identity):
 
 def selected_report_ids(model, binding, identities):
     return [suite_report_id(model,binding,identity) for identity in identities]
+
+
+def connection_candidate(wpath, work, prefix='tests/generated/'):
+    """Read-only preparation using the adopted inspector's actual raw PI mapping.
+
+    Reuse the current production binding when it exists. This command does not
+    create support files, decide semantic correspondence or grant a Gate pass.
+    """
+    import os
+    import cat_flow as flow
+    from catlib.common import require
+    require(flow.route(work,'test-preparation')['status']=='ready' and
+            'Vitest' in work['technologies'] and 'TypeScript' in work['technologies'],
+            'connection candidate requires adopted Vitest/TypeScript and ready test preparation')
+    destination,_=flow.preparation_paths(wpath,work)
+    require(not destination.exists(),'reuse or review the existing test binding first')
+    flow.preparation_inputs(wpath,work)
+    conf=work['compilation']
+    profiles=[p for p in flow.selected_implementation_profiles(wpath,work,conf)
+              if p[0]=='conformance_binding' and 'TypeScript' in p[2]]
+    require(len(profiles)==1,'no selected TypeScript PI correspondence; use ordinary test preparation')
+    _,row,technologies,bp=profiles[0]
+    declared=flow.read_json(bp)
+    repos=[r for r in work['repositories'] if r['name']==declared.get('repository')]
+    require(len(repos)==1,'conformance binding repository is not uniquely declared')
+    repo=repos[0]
+    root=flow.resolve_dir(wpath,work,'@repo:'+repo['name'])
+    inspector=flow.load_implementation_profile(row)
+    require(inspector is not None,'selected inspector not installed')
+    sources={'process':flow.compilation_path(wpath,work,conf,'process',True),
+             'pis':flow.compilation_pi_paths(wpath,work,conf,True)}
+    observed=inspector.inspect_work(wpath,work,root,bp,repository=repo,technologies=technologies,sources=sources)
+    reports=[r for r in observed if r.get('technology')=='TypeScript']
+    discovery=reports[0].get('source_discovery',{}) if len(reports)==1 else {}
+    rows=reports[0].get('raw_callable_connections',[]) if len(reports)==1 else []
+    if len(rows)!=1:
+        return {'status':'inconclusive','reason':'no unique actual raw callable correspondence'}
+    actual=rows[0]
+    model=flow.work_test_model(wpath,work)
+    vectors=flow.compiler.decimal_integer.loads(Path(flow.compilation_path(wpath,work,conf,'vectors',True)).read_bytes())
+    require(actual['process']==model['process'],'discovery refers to another Process')
+    source=root/actual['module']
+    if conf.get('tests_output'):
+        output=flow.compilation_location(wpath,work,conf,'tests_output')
+    else:
+        require(flow.infer_flow(work)=='spec-test-sync' and prefix.endswith('/') and
+                not Path(prefix).is_absolute() and not any(c in prefix for c in ('\\',':','?','#','*','[',']')) and
+                all(p not in ('','.','..') for p in prefix[:-1].split('/')),
+                'spec-test-sync requires the actual relative suite prefix')
+        output=root/prefix/suite_filename({},vectors['cases'][0]['id'])
+    relative=Path(os.path.relpath(source,output.parent)).as_posix()
+    binding={'schema':'cat-test-driver/v2','process':model['process'],
+             'driver':relative if relative.startswith('../') else './'+relative,
+             'direct_callable':{'export':actual['symbol'],'parameters':actual['parameters'],
+                                'return_fields':actual['return_fields']}}
+    require(flow.direct_callable_source(wpath,work,binding,output)==source and source.is_file(),
+            'candidate does not resolve to actual scoped production source')
+    # Use the same selected renderer and all canonical vectors. Its existing
+    # requirements reject stateful, framed, special-carrier or partial bindings.
+    _,descriptor=flow.test_renderers.select(flow.ROOT,binding,technologies=work['technologies'])
+    renderer,_=flow.test_renderers.load(flow.ROOT,'vitest',descriptor)
+    flow.compiler.render_selected_tests(model,vectors,binding,renderer)
+    hashes=discovery.get('source_sha256',{})
+    require(hashes.get(actual['module'])==flow.sha(source.read_bytes()),
+            'discovered production source changed')
+    return {'status':'candidate','binding':binding,'destination':str(destination),
+            'correspondence':actual,'source_sha256':hashes}
+
+
+def connection_main(argv=None):
+    import argparse
+    import sys
+    package=Path(__file__).resolve().parents[3]
+    if package.name in ('.github','.agents','.claude'):
+        package=package.parent/'.cat-system'
+    sys.path.insert(0,str(package/'scripts'))
+    import cat_flow as flow
+    parser=argparse.ArgumentParser(description='Read-only candidate from adopted TypeScript inspector')
+    parser.add_argument('--work',required=True)
+    parser.add_argument('--prefix',default='tests/generated/')
+    args=parser.parse_args(argv)
+    try:
+        wpath,work=flow.work_file(args.work)
+        result=connection_candidate(wpath,work,args.prefix)
+        print(flow.json_bytes(result).decode(),end='')
+        return 0 if result['status']=='candidate' else 3
+    except (flow.Blocked,flow.compiler.Blocked,OSError,ValueError,KeyError,TypeError) as exc:
+        print(flow.json_bytes({'status':'inconclusive','reason':str(exc)}).decode(),end='')
+        return 3
+
+
+if __name__=='__main__':
+    raise SystemExit(connection_main())
