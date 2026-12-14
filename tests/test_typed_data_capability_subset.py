@@ -25,6 +25,49 @@ class TypedDataCapabilityTest(unittest.TestCase):
         (self.root/'binding.json').write_text(json.dumps(binding))
         return inspector.inspect(self.repo,self.root/'binding.json',self.root/'Process.md',self.root/'PI.md')
 
+    def test_work_glob_scope_matches_actual_inspected_inventory(self):
+        pi=self.root/'PI.md';bp=self.root/'binding.json'
+        src=self.repo/'src';src.mkdir()
+        api=src/'api.ts';extra=src/'extra.ts'
+        try:
+            self.observe('export function check(){return {result:true};}')
+            api.write_text((self.repo/'api.ts').read_text(encoding='utf-8'),encoding='utf-8')
+            pi.write_text(PI.replace('| check | 受付 | 判定 |',
+                '| check | 受付 | 判定 |\n| reply | 提供 | — |'),encoding='utf-8')
+            binding=json.loads(bp.read_bytes())
+            binding.update(source_globs=['src/api.ts'],public_entrypoints=['src/api.ts'],
+                           interface_symbols={'check':'reply'},
+                           return_record_fields={'check':{'result':'出力.結果'}})
+            bp.write_text(json.dumps(binding),encoding='utf-8')
+            repo={'name':'app','path':str(self.repo),'production_paths':['src/**']}
+            work={'repositories':[repo]}
+            def gate():
+                return inspector.inspect_work(self.root/'Work.json',work,self.repo,bp,
+                    repository=repo,technologies={'TypeScript'},
+                    sources={'process':str(self.root/'Process.md'),'pis':[str(pi)]})[0]
+            expected={'interface.reply','capability.closed-set'}
+            self.assertEqual(set(gate()['covered_obligation_ids']),expected)
+            repo['production_paths']=['src/api.ts']
+            self.assertEqual(set(gate()['covered_obligation_ids']),expected)
+            repo['production_paths']=['src/**']
+            extra.write_text('export function extra(){return Date.now();}',encoding='utf-8')
+            self.assertEqual(gate()['covered_obligation_ids'],[])
+            extra.unlink()
+            repo['production_paths']=['src/**','missing.ts']
+            self.assertEqual(gate()['covered_obligation_ids'],[])
+            repo['production_paths']=['src/**']
+            work['repositories'].append({'name':'other','production_paths':['other.ts']})
+            self.assertEqual(gate()['covered_obligation_ids'],[])
+            work['repositories'].pop()
+            self.assertEqual(set(gate()['covered_obligation_ids']),expected)
+            # An actual out-of-scope root is not a Work-local proof.
+            repo['production_paths']=['api.ts']
+            with self.assertRaisesRegex(Exception,'inside Work production scope'):
+                gate()
+        finally:
+            shutil.rmtree(src)
+            pi.write_text(PI,encoding='utf-8')
+
     def test_explicit_complete_return_record_refutes_pi_shape_and_scalar_domain(self):
         # The actual unprojected return record is explicitly mapped to a provide
         # Operation, not inferred from TypeScript property or export names.
