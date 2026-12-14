@@ -6,7 +6,7 @@ used only to establish existence, never to restrict the allowed result set.
 from catlib import typed_domain_rule as rules, semantic_types as types, logical_guard
 
 
-def includes(carrier, key, predicate, target, guard, narrow):
+def includes(carrier, key, predicate, target, guard, narrow, fields, definitions):
     """After totality/existence, prove inclusion of all predicate-allowed values.
 
     Use the caller's conservative Guard-domain inference, never the witness
@@ -16,6 +16,45 @@ def includes(carrier, key, predicate, target, guard, narrow):
     if subtyping.subset(carrier, target) is True:
         return True
     active = {'op': 'and', 'args': [guard or {'literal': True}, predicate]}
+    # The preceding constructive proof established totality of both the
+    # Guard and predicate. Recover exact facts across typed Boolean calls.
+    scope={ref:f for ref,f in fields.items() if f.get('role') in ('input','state','observation')
+           and f.get('presence','required')=='required'}
+    scope[key]={'role':'input','presence':'required','domain':carrier}
+    facts=rules.truth_facts(active,True,scope,definitions)
+    active={'op':'and','args':[active,*facts]}
+    # Propagate bounds across true exact integer comparisons. Each step
+    # implies a bound on the same Source coordinate, independent of any
+    # witness. Limit the rounds to the finite coordinate inventory.
+    domains={ref:f['domain'] for ref,f in scope.items() if f['domain'].get('type')=='integer'}
+    edges=[]
+    for fact in facts:
+        op,args=fact.get('op'),fact.get('args',[])
+        if op not in ('eq','lt','le','gt','ge') or len(args)!=2:continue
+        a,b=args
+        if set(a)!={'ref'} or set(b)!={'ref'} or a['ref'] not in domains or b['ref'] not in domains:continue
+        if op in ('le','lt','eq'):edges.append((a['ref'],b['ref'],int(op=='lt')))
+        if op in ('ge','gt','eq'):edges.append((b['ref'],a['ref'],int(op=='gt')))
+    bounds={ref:dict(narrow(d,active,ref)) for ref,d in domains.items()}
+    for _ in range(len(bounds)):
+        previous={r:dict(d) for r,d in bounds.items()}
+        for a,b,strict in edges:
+            # a + strict <= b
+            lo=previous[a].get('min');hi=previous[b].get('max')
+            if lo is not None:
+                value=lo+strict
+                bounds[b]['min']=max(bounds[b].get('min',value),value)
+            if hi is not None:
+                value=hi-strict
+                bounds[a]['max']=min(bounds[a].get('max',value),value)
+        if any(d.get('min',float('-inf'))>d.get('max',float('inf')) for d in bounds.values()):return False
+        if previous==bounds:break
+    # Reuse the independent caller's ordinary bound inference for the
+    # derived facts, rather than substituting the destination Domain.
+    for ref,d in bounds.items():
+        for bound,op in (('min','ge'),('max','le')):
+            if bound in d:
+                active['args'].append({'op':op,'args':[{'ref':ref},{'literal':d[bound]}]})
     return subtyping.subset(narrow(carrier, active, key), target) is True
 
 

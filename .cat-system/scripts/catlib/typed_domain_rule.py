@@ -207,26 +207,29 @@ def _conjuncts(node):
 
 
 def _effect_premise(guard, readable, definitions, verified, symbolic, inspect):
-    # Only use proven readable, direct comparison facts from the actual
-    # TCE Guard. No opaque predicate or fabricated proof coordinate is
-    # interpreted as a fact. No Guard assumptions are used to prove itself.
+    # Validate a typed Guard without assuming its own truth. Only then
+    # project facts of its evaluated true branch onto Source coordinates.
     domains = {ref: field['domain'] for ref, field in readable.items()}
-    facts=[]
-    for atom in _conjuncts(guard or {'literal':True}):
-        if _condition_shape(atom,domains):facts.append(atom);continue
-        # A proved unconditional wrapper of precisely the lexical predicate
-        # is equivalent at the same argument coordinates. Do not treat a
-        # general opaque call (or a disjunction) as a premise.
-        name=atom.get('name')
-        if atom.get('op')!='call' or name not in verified:continue
-        definition=definitions[name];args=[_canonical_projection(a,readable) for a in atom.get('args',[])]
-        if ('precondition' in definition or definition['body'].get('op')!='ecma-regex-test'
-                or len(args)!=len(definition['params'])
-                or any(not (set(a)=={'ref'} and a['ref'] in readable or _required_projection(a,readable) is not None)
-                       or not _contains(a,d,readable,symbolic,inspect)
-                       for a,d in zip(args,definition['param_domains']))):continue
-        fact=_instantiate(definition['body'],definition['params'],args)
-        if _lexical_precondition(fact,readable):facts.append(fact)
+    facts=[atom for atom in _conjuncts(guard or {'literal': True})
+           if _condition_shape(atom, domains)]
+    if guard is not None and has_call(guard, definitions):
+        def project(node):
+            scope=dict(readable)
+            try:
+                body=_normalize(node, scope, {r:r for r in readable}, definitions,
+                                lambda name: require(name in verified, 'unproved typed DomainRule'),
+                                symbolic, inspect, {})
+                if _contains(body, {'type':'boolean'}, scope, symbolic, inspect):
+                    facts.extend(truth_facts(node, True, readable, definitions))
+                    return True
+            except (ValueError, TypeError, KeyError, IndexError, ArithmeticError, RecursionError):
+                pass
+            return False
+        if not project(guard):
+            # A total independent conjunct can still be used if another
+            # conjunct lies outside the typed proof fragment (e.g. Presence).
+            for atom in _conjuncts(guard):
+                if atom is not guard and has_call(atom, definitions):project(atom)
     return {'op': 'and', 'args': facts} if len(facts) > 1 else facts[0] if facts else {'literal': True}
 
 
@@ -248,14 +251,59 @@ def _evaluated_facts(node, truth, fields, lexical_facts):
         return _evaluated_facts(args[0], not truth, fields, lexical_facts)
     if (op == 'and' and truth) or (op == 'or' and not truth):
         return [fact for arg in args for fact in _evaluated_facts(arg, truth, fields, lexical_facts)]
-    if truth and set(node) == {'ref'} and node['ref'] in lexical_facts:
-        return [lexical_facts[node['ref']]]
+    if set(node) == {'ref'}:
+        return lexical_facts.get((node['ref'], truth), [])
     domains = {ref: field['domain'] for ref, field in fields.items()}
     if op in _ORDERS and _condition_shape(node, domains):
         return [node if truth else {'op': _COMPLEMENT[op], 'args': args}]
     if truth and _lexical_precondition(node, fields):
         return [node]
     return []
+
+
+def truth_facts(expr, truth, fields, definitions):
+    """Project exact comparison facts of a total, already evaluated Boolean.
+
+    Calls must have been proved at their actual argument coordinates. Follow
+    only required truth branches, with lexical parameter substitution, never
+    iteration binders or opaque result values. Budget exhaustion loses facts,
+    not soundness. This is proof-only; the Source predicate stays unchanged.
+    """
+    facts=[]
+    budget=1024
+    def bind(node, env):
+        if set(node)=={'literal'}:
+            return node
+        if set(node)=={'ref'}:
+            return env.get(node['ref']) if node['ref'].startswith('param.') else node
+        if node.get('op') in ('length','record-get','member','ecma-regex-test', *_ORDERS):
+            args=[bind(a,env) for a in node.get('args',[])]
+            if all(a is not None for a in args):
+                return _canonical_projection({'op':node['op'],'args':args},fields)
+        return None
+    def visit(node, polarity, env, active):
+        nonlocal budget
+        if budget<=0:return
+        budget-=1
+        op,args=node.get('op'),node.get('args',[])
+        if op=='not' and len(args)==1:
+            visit(args[0],not polarity,env,active)
+        elif (op=='and' and polarity) or (op=='or' and not polarity):
+            for arg in args:visit(arg,polarity,env,active)
+        elif op=='call':
+            name=node.get('name');definition=definitions.get(name,{})
+            if (name in active or not is_typed(definition)
+                    or definition.get('result_domain')!={'type':'boolean'}):return
+            values=[bind(arg,env) for arg in args]
+            if len(values)!=len(definition['params']) or any(v is None for v in values):return
+            visit(definition['body'],polarity,
+                  dict(zip(('param.'+p for p in definition['params']),values)),active|{name})
+        else:
+            atom=bind(node,env)
+            if atom is not None:
+                facts.extend(_evaluated_facts(atom,polarity,fields,{}))
+    visit(expr,truth,{},set())
+    return facts
 
 
 def _instantiate(condition, names, values):
@@ -464,12 +512,10 @@ def _normalize(expr, fields, refs, definitions, verify, symbolic, inspect, calls
         key = (name, types._signature(values))
         if key not in calls:
             calls[key] = _fresh(fields, definition['result_domain'])
-        # A proved unconditional lexical predicate wrapper denotes exactly
-        # this predicate on the same invariant argument coordinates.
-        if 'precondition' not in definition and definition['body'].get('op') == 'ecma-regex-test':
-            fact = _instantiate(definition['body'], definition['params'], values)
-            if _lexical_precondition(fact, fields):
-                lexical_facts[calls[key]] = fact
+        if definition['result_domain']=={'type':'boolean'}:
+            call={'op':'call','name':name,'args':values}
+            for truth in (True,False):
+                lexical_facts[calls[key],truth]=truth_facts(call,truth,fields,definitions)
         return {'ref': calls[key]}
     require(set(expr) == {'op', 'args'}, 'invalid typed DomainRule expression')
     if op in BINDERS:

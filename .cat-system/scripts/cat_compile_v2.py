@@ -1190,7 +1190,7 @@ def _constructive_result_descriptor(write,fields,env,definitions,guard=None):
     require(fields[write['target']]['role'] in ('output','action'),'constructive relation requires output or action target')
     from catlib import semantic_constructive_relation
     carrier,key,predicate,witness=_constructive_relation(expr,fields,definitions,guard)
-    require(semantic_constructive_relation.includes(carrier,key,predicate,fields[write['target']]['domain'],guard,_guarded_source_domain),
+    require(semantic_constructive_relation.includes(carrier,key,predicate,fields[write['target']]['domain'],guard,_guarded_source_domain,fields,definitions),
             'constructive result inclusion in output Domain unproved')
     require(key not in env and (guard is None or eval_expr(guard,env,definitions) is True),
             'constructive relation requires active Guard and separate result binder')
@@ -1290,7 +1290,7 @@ def _finite_result_relation_check(rule,write,fields,definitions,limit):
         if len(write['expr'].get('args',[]))==4:
             from catlib import semantic_constructive_relation
             carrier,key,predicate,_=_constructive_relation(write['expr'],fields,definitions,rule['when'])
-            require(semantic_constructive_relation.includes(carrier,key,predicate,fields[write['target']]['domain'],rule['when'],_guarded_source_domain),'constructive result inclusion in output Domain unproved')
+            require(semantic_constructive_relation.includes(carrier,key,predicate,fields[write['target']]['domain'],rule['when'],_guarded_source_domain,fields,definitions),'constructive result inclusion in output Domain unproved')
             return {'result':'proved','proof_method':'constructive-'+carrier['type']+'-result-relation/v1'}
         carrier,_,_=_result_relation_scope(write['expr'],fields,definitions,guard=rule['when'])
         candidates=typed.finite_values(carrier,limit)
