@@ -115,6 +115,8 @@ def render_vitest(model, cases, binding, runtime_sha256=None, fixed_exact=None):
     if 'direct_callable' in binding:
         direct=binding['direct_callable']
         receiver=direct.get('receiver')
+        presence_transport=(["  undefinedTransport: 'js-undefined/v1',"]
+                            if binding.get('undefined_transport')=='js-undefined/v1' else [])
         # Invoke actual production boundaries; no allowed result is available
         # to the connection, including the observed pre/post state.
         connection=[
@@ -151,6 +153,7 @@ def render_vitest(model, cases, binding, runtime_sha256=None, fixed_exact=None):
                 "    return member;",
                 "}",
                 "function createDriver() { let subject:unknown; return {",
+                *presence_transport,
                 "  async prepare(pre:Record<string,unknown>,_input:Record<string,unknown>) {",
                 "    const args=catDirectArgs(catDirectPreParameters,pre);",
                 "    subject = " + preparation + ";",
@@ -165,6 +168,7 @@ def render_vitest(model, cases, binding, runtime_sha256=None, fixed_exact=None):
         else:
             connection.extend([
                 "function createDriver() { return {",
+                *presence_transport,
                 "  async prepare(_pre:Record<string,unknown>,_input:Record<string,unknown>) {}, async observeState() { return {}; },",
                 "  async trigger(_trigger:string,input:Record<string,unknown>) {",
                 "    const actual = await (catDirectInvoke as (...args:unknown[])=>unknown)(...catDirectArgs(catDirectParameters,input));",
@@ -615,10 +619,10 @@ def emit(model, vectors, binding, compiler):
         require(not any(f['role'] not in ('input','output','state') for f in fields)
                 and len(model.get('triggers',[]))==1
                 and all(f.get('presence','required')=='required' for f in fields if f['role']=='state')
-                and all(f.get('presence','required') in ('required','optional','absent')
-                        and (f.get('presence','required')=='required' or f['id'] not in direct['parameters'])
+                and all(f.get('presence','required') in ('required','optional','absent','undefined')
+                        and (f.get('presence','required') in ('required','undefined') or f['id'] not in direct['parameters'])
                         for f in fields if f['role']=='input')
-                and not any(key in binding for key in ('undefined_transport','output_operation_transport','observation_transport',
+                and not any(key in binding for key in ('output_operation_transport','observation_transport',
                                                        'semantic_value_transport','bytes_transport','action_transport')),
                 'direct callable only covers single-trigger ordinary-data PI; use the existing Driver otherwise')
         require(complete(direct['parameters'],direct['return_fields'],inputs,outputs),
@@ -653,7 +657,7 @@ def emit(model, vectors, binding, compiler):
             'test-code generation for explicit observation/action capabilities requires a technology binding extension; TestModel remains valid')
     cases=expand_cases(model,vectors)
     if 'direct_callable' in binding:
-        required={f['id'] for f in model['fields'] if f['role']=='input' and f.get('presence','required')=='required'}
+        required={f['id'] for f in model['fields'] if f['role']=='input' and f.get('presence','required') in ('required','undefined')}
         allowed={f['id'] for f in model['fields'] if f['role']=='input' and f.get('presence','required')!='absent'}
         require(all(required<=set(c['input'])<=allowed
                     and 'output_operation' not in c and 'output_operations' not in c
@@ -793,6 +797,12 @@ def connection_candidate(wpath, work, prefix='tests/generated/'):
              'direct_callable':{'export':actual['symbol'],'parameters':actual['parameters'],
                                 'return_fields':actual['return_fields'],
                                 **({'return_carrier':actual['return_carrier']} if 'return_carrier' in actual else {})}}
+    # Use the canonical operation-aware Source Presence, not the spelling
+    # of a value or a fabricated marker, to select existing JS transport.
+    if any(flow.compiler._vector_field_presence(model,flow.compiler._vector_operation(model,v),f)=='undefined'
+           for v in vectors['cases'] for f in model['fields']
+           if f['role']=='input' and f['id'] in v['input']):
+        binding['undefined_transport']='js-undefined/v1'
     require(flow.direct_callable_source(wpath,work,binding,output)==source and source.is_file(),
             'candidate does not resolve to actual scoped production source')
     # Use the same selected renderer and all canonical vectors. Its existing
