@@ -393,6 +393,60 @@ try {
                 inspector.inspect(self.repo,bp,self.root/'Process.md',pi)
         finally: pi.write_text(PI,encoding='utf-8')
 
+    def test_source_presence_composes_value_and_capability_evidence(self):
+        # Source owns Presence at the accept operation. Preserve the same
+        # explicit/absent/optional distinctions in every nested argument,
+        # actual execution, and independently checked PI/capability result.
+        pi=self.root/'PI.md'; bp=self.root/'binding.json'
+        source=(PI.replace('| check | 受付 | 判定 |','| check | 受付 | 判定 |\n| reply | 提供 | — |')
+                  .replace('| 入力.値 | 受信 | 真偽 | 必須 |',
+                           '| 入力.値 | 受信 | 真偽 | 必須 |\n| 入力.任意 | 受信 | 真偽 | 任意 |\n| 入力.不在 | 受信 | 真偽 | 不在 |\n| 入力.明示 | 受信 | 真偽 | 未定義 |\n| 入力.位置 | 受信 | 真偽 | 必須 |'))
+        source+='| is_undefined(入力.明示) and is_undefined(入力.位置) |\n\n## 操作別存在\n| 操作 | 項目 | 存在 |\n| --- | --- | --- |\n| check | 入力.位置 | 未定義 |\n'
+        binding={'schema':'cat-typescript-conformance-binding/v1','repository':'app',
+                 'source_globs':['api.ts'],'public_entrypoints':['api.ts'],
+                 'interface_symbols':{'check':'reply'},'capabilities':{},
+                 'capability_analysis':'typed-data-functions/v1',
+                 'return_record_fields':{'check':{'result':'出力.結果'}},
+                 'input_parameter_fields':{'check':{'operation':'check','fields':[
+                     {'payload':{'enabled':'入力.値','optional':'入力.任意','omitted':'入力.不在','explicit':'入力.明示'}},
+                     '入力.位置']}}}
+        (self.repo/'package-lock.json').write_text(json.dumps({'packages':{'node_modules/typescript':{'version':self.version}}}))
+        correct=('function received(p:undefined){return p===undefined;} '
+                 'export function check(r:{payload:{enabled:boolean,optional?:boolean,omitted?:boolean,explicit:undefined}},p:undefined){'
+                 'if(!Object.hasOwn(r.payload,"explicit")||Object.hasOwn(r.payload,"omitted")||'
+                 'r.payload.explicit!==undefined||!received(p))return {result:"wrong"};'
+                 'if(Object.hasOwn(r.payload,"optional"))return {result:r.payload.optional};'
+                 'return {result:r.payload.enabled};}')
+        try:
+            pi.write_text(source,encoding='utf-8');bp.write_text(json.dumps(binding),encoding='utf-8')
+            (self.repo/'api.ts').write_text(correct,encoding='utf-8')
+            report=inspector.inspect(self.repo,bp,self.root/'Process.md',pi)
+            self.assertIn('interface.reply',report['covered_obligation_ids'],report)
+            proofs=report['interface_record_proofs']
+            self.assertEqual(len(proofs),6,report)
+            marker={'$cat_presence':'undefined'}
+            inputs=[row['input_values'] for row in proofs]
+            self.assertTrue(all(len(row)==2 and row[1]==marker and row[0]['payload']['explicit']==marker
+                                and 'omitted' not in row[0]['payload'] for row in inputs),report)
+            self.assertEqual(sum('optional' not in row[0]['payload'] for row in inputs),2,report)
+            actual=subprocess.run(['node','--experimental-strip-types','--input-type=module','-e',
+                'import {check} from "./api.ts"; const cases='+json.dumps(inputs)+
+                '; console.log(JSON.stringify(cases.map(([r,p])=>check({payload:{...r.payload,explicit:undefined}},undefined))));'],
+                cwd=self.repo,capture_output=True,text=True,timeout=20,check=True)
+            self.assertEqual([r['result'] for r in json.loads(actual.stdout)],
+                             [p['fields'][0]['value'] for p in proofs])
+            self.assertNotIn('interface-set.closed',report['covered_obligation_ids'],report)
+            for wrong,obligation in (
+                    (correct.replace('r.payload.explicit!==undefined','r.payload.explicit===undefined'),'interface.reply'),
+                    (correct.replace('return {result:r.payload.enabled};','return {result:Date.now()};'),'capability.closed-set')):
+                (self.repo/'api.ts').write_text(wrong,encoding='utf-8')
+                report=inspector.inspect(self.repo,bp,self.root/'Process.md',pi)
+                self.assertIn(obligation,report['refuted_obligation_ids'],report)
+                self.assertTrue(any(v.get('proof',{}).get('input_values') for v in report['violations']),report)
+                self.assertNotIn('interface-set.closed',report['covered_obligation_ids'],report)
+        finally:
+            pi.write_text(PI,encoding='utf-8')
+
     def test_exact_ordered_scalar_flow_composes_legal_input_partition(self):
         # Use the same Source-derived legal tuples, return-record check and
         # independent capability evidence, not a separate numeric profile.
