@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import itertools
 import re
 import sys
 import subprocess
@@ -294,11 +295,14 @@ def primitive_capability_analysis(repo, binding, sources, entrypoints, process):
     return report
 
 
-def compiler_source_analysis(repo, sources, *, discovery_only=False):
+def compiler_source_analysis(repo, sources, *, discovery_only=False, flow_inputs=None):
     """Run the existing installed TypeScript compiler; candidates never pass a CAT obligation."""
     checker = Path(__file__).resolve().with_name('cat_typed_data_capabilities.mjs')
-    argv = ['node', str(checker), str(repo), *(['--discover'] if discovery_only else []), *map(str, sources)]
-    result = subprocess.run(argv, cwd=repo, capture_output=True, encoding='utf-8', timeout=45, check=False)
+    require(flow_inputs is None or discovery_only,'finite callable inputs require discovery mode')
+    argv = ['node', str(checker), str(repo), *(['--discover'] if discovery_only else []),
+            *(['--flow-inputs'] if flow_inputs is not None else []), *map(str, sources)]
+    result = subprocess.run(argv, cwd=repo, input=json.dumps(flow_inputs) if flow_inputs is not None else None,
+                            capture_output=True, encoding='utf-8', timeout=45, check=False)
     payload = json.loads(result.stdout)
     discovery = payload.get('source_discovery')
     if discovery is not None:
@@ -366,7 +370,60 @@ def ordinary_exact_value(value):
         return all(ordinary_exact_value(v) for v in value)
     if type(value) is dict:
         return all(k.isascii() and ordinary_exact_value(v) for k,v in value.items())
-    return value is None or type(value) in (bool,int)
+    return value is None or type(value) is bool or type(value) is int and abs(value)<=9007199254740991
+
+
+def finite_callable_inputs(binding, process, pi_docs, interface_symbols):
+    """Exact legal tuples for explicitly mapped, raw required input boundaries.
+
+    Do not use TS annotations, sampled tests, projected arguments, or a
+    constrained/stateful trigger's possibly infeasible combinations.
+    """
+    raw=binding.get('input_parameter_fields',{})
+    require(isinstance(raw,dict),'input_parameter_fields must be an object')
+    if raw:
+        require(binding.get('capability_analysis')==TYPED_DATA_CONTRACT,
+                'input_parameter_fields requires the typed-data profile')
+    result={}
+    for symbol, entry in raw.items():
+        require(symbol in interface_symbols and isinstance(entry,dict)
+                and set(entry)=={'operation','fields'} and isinstance(entry['operation'],str)
+                and isinstance(entry['fields'],list) and all(isinstance(f,str) for f in entry['fields']),
+                'input_parameter_fields requires a mapped callable, accept operation and ordered field IDs')
+        accept=entry['operation']
+        owners=[(pif,pi) for pif,pi in pi_docs if any(o['id']==accept and o['direction']=='accept'
+                                                      for o in pi.get('operations',[]))]
+        require(len(owners)==1,'input_parameter_fields requires a unique accept operation: '+accept)
+        pif,pi=owners[0]
+        require(any(o['id']==interface_symbols[symbol] for o in pi.get('operations',[])),
+                'input_parameter_fields must bind the same PI as its callable')
+        fields={f['id']:f for f in pi.get('fields',[]) if f['direction']=='receive'}
+        require(set(entry['fields'])==set(fields) and len(entry['fields'])==len(fields),
+                'input_parameter_fields must map every owning PI receive field exactly once')
+        overrides={e['field']:e['presence'] for e in pi.get('operation_presence',[]) if e['operation']==accept}
+        # Static PI field products are not enough to prove reachability of
+        # constrained or state-dependent trigger environments.
+        if pi.get('constraints') or process.get('state_fields') or len(process.get('triggers',[]))!=1:
+            continue
+        dimensions=[]
+        capacity=1
+        for field in entry['fields']:
+            declaration=fields[field]
+            if overrides.get(field,declaration['presence'])!='required':
+                break
+            try:
+                values=semantic_types.finite_values(declaration['domain'],128)
+            except semantic_types.DomainError:
+                break
+            if not values or not all(ordinary_exact_value(v) for v in values):
+                break
+            capacity*=len(values)
+            if capacity>128:
+                break
+            dimensions.append(values)
+        else:
+            result[symbol]=[list(values) for values in itertools.product(*dimensions)]
+    return result
 
 
 def inspect(repo, binding_path, process_path, pi_path, pi_extras=()):
@@ -449,6 +506,7 @@ def inspect(repo, binding_path, process_path, pi_path, pi_extras=()):
                          if e['operation'] == op}
             mapped_records[symbol] = (pif['id'], op, mapping, fields, overrides)
 
+    flow_inputs=finite_callable_inputs(binding,process,pi_docs,interface_symbols)
     observed_exports = set()
     wildcard_exports = []
     for raw in entrypoints:
@@ -499,11 +557,11 @@ def inspect(repo, binding_path, process_path, pi_path, pi_extras=()):
     has_project_config=any((parent/'tsconfig.json').is_file()
                            for source in sources for parent in source.parents
                            if parent.is_relative_to(repo))
-    if ((discovery is None or has_project_config) and not violations
+    if ((discovery is None or has_project_config or flow_inputs) and not violations
             and (repo/'node_modules/typescript/package.json').is_file()
             and (repo/'package-lock.json').is_file()):
         try:
-            _, payload = compiler_source_analysis(repo, sources, discovery_only=True)
+            _, payload = compiler_source_analysis(repo, sources, discovery_only=True,flow_inputs=flow_inputs or None)
             discovery = payload.get('source_discovery') or {
                 'status':'inconclusive','reason':payload.get('reason','source discovery unavailable')}
         except (UnsupportedPureSource,OSError,ValueError,KeyError,TypeError,subprocess.SubprocessError) as exc:
@@ -532,12 +590,29 @@ def inspect(repo, binding_path, process_path, pi_path, pi_extras=()):
             def root_key(row):
                 return (row.get('module'),row.get('symbol'),row.get('function_id'))
             root_ids={root_key(e) for e in roots}
-            flow_ids={root_key(f) for f in flows}
+            # Validate exact argument tuples and callable identity independently
+            # before using any finite evaluation as an obligation proof.
+            finite={}
+            for f in discovery.get('finite_callable_flows',[]):
+                symbol=f.get('symbol')
+                candidates=flow_inputs.get(symbol,[])
+                if (root_key(f) in root_ids and sum(e['symbol']==symbol for e in roots)==1
+                        and sum(semantic_types.same(f.get('input_values'),v) for v in candidates)==1):
+                    finite.setdefault(symbol,[]).append(f)
+            complete_finite={symbol for symbol,rows in finite.items()
+                             if len(rows)==len(flow_inputs[symbol]) and all(
+                                 sum(semantic_types.same(row['input_values'],v) for row in rows)==1
+                                 for v in flow_inputs[symbol])}
+            finite_rows=[row for symbol,rows in finite.items() for row in rows
+                         if sum(semantic_types.same(row['input_values'],v['input_values']) for v in rows)==1]
+            complete_flows=[f for f in flows if f['symbol'] not in flow_inputs]+[
+                f for symbol in complete_finite for f in finite[symbol]]
+            flow_ids={root_key(f) for f in complete_flows}
             if (not observations and not actions and not capabilities and roots
                     and all(e.get('function_id') for e in roots)
-                    and len(root_ids)==len(roots)==len(flow_ids)==len(flows)
+                    and len(root_ids)==len(roots)==len(flow_ids)
                     and root_ids==flow_ids
-                    and all(not f['observations'] and not f['actions'] for f in flows)
+                    and all(not f['observations'] and not f['actions'] for f in complete_flows)
                     and (not analysis or analysis.get('status')!='passed')):
                 analysis={'contract':TYPED_DATA_CONTRACT,'status':'passed',
                           'proof_method':'complete-direct-callable-flows/v1',
@@ -556,7 +631,8 @@ def inspect(repo, binding_path, process_path, pi_path, pi_extras=()):
                     # A nonempty role needs actual source/target correspondence;
                     # the class-to-ID candidate binding alone cannot prove it.
                     continue
-                for flow in discovery.get(key,[]):
+                for flow in discovery.get(key,[])+[
+                        {**row,'method':method} for row in finite_rows if row[entries]]:
                     matching=[e for e in discovery.get('exports',[]) if e['symbol']==flow['symbol']]
                     if (flow['module'] not in actual or flow['symbol'] not in interface_symbols
                             or len(matching)!=1 or matching[0].get('function_id')!=flow['function_id']
@@ -566,11 +642,15 @@ def inspect(repo, binding_path, process_path, pi_path, pi_extras=()):
                         violations.append({'kind':kind,'item':used['capability'],
                             'semantic_ref':interface_symbols[flow['symbol']], 'reason':reason,
                             'proof':{'module':flow['module'],'symbol':flow['symbol'],'function_id':flow['function_id'],
-                                     'method':flow['method'],**used}})
+                                     'method':flow['method'],**used,
+                                     **({'input_values':flow['input_values']} if 'input_values' in flow else {})}})
             # A literal record can refute only the explicitly mapped provide
             # operation. Never infer a PI from a language export, DTO, or
             # projected test result, or infer general interface coverage.
-            for record in discovery.get('direct_return_records', []):
+            records=[r for r in discovery.get('direct_return_records',[]) if r['symbol'] not in flow_inputs]
+            records.extend({**row,**row['record'],'method':'direct-return-record/v1'}
+                           for row in finite_rows if row['record'] is not None)
+            for record in records:
                 symbol = record['symbol']
                 if symbol not in mapped_records or record['method'] != 'direct-return-record/v1':
                     continue
@@ -588,7 +668,8 @@ def inspect(repo, binding_path, process_path, pi_path, pi_extras=()):
                 def refute(key, mismatch, field=None):
                     proof = {'method': record['method'], 'module': record['module'],
                              'symbol': symbol, 'function_id': record['function_id'], 'site': record['site'],
-                             'pi': pi_id, 'operation': op, 'key': key, 'mismatch': mismatch}
+                             'pi': pi_id, 'operation': op, 'key': key, 'mismatch': mismatch,
+                             **({'input_values':record['input_values']} if 'input_values' in record else {})}
                     if field is not None:
                         proof['field'] = field
                     violations.append({'kind': 'interface', 'item': key, 'semantic_ref': op,
@@ -625,13 +706,18 @@ def inspect(repo, binding_path, process_path, pi_path, pi_extras=()):
                 # a second candidate with no proved boundary cannot stand in
                 # for the mapped operation. Negative evidence remains local.
                 if complete and set(interface_symbols)=={e['symbol'] for e in roots}:
-                    record_coverage.setdefault(op,set()).add(symbol)
+                    counts=record_coverage.setdefault(op,{})
+                    counts[symbol]=counts.get(symbol,0)+1
                     record_proofs.append({'method':record['method'],'module':record['module'],
                                           'symbol':symbol,'function_id':record['function_id'],
                                           'site':record['site'],'pi':pi_id,'operation':op,
-                                          'fields':record['fields']})
-            for op,symbols in record_coverage.items():
-                if symbols=={s for s,target in interface_symbols.items() if target==op}:
+                                          'fields':record['fields'],
+                                          **({'input_values':record['input_values']} if 'input_values' in record else {})})
+            for op,counts in record_coverage.items():
+                symbols={s for s,target in interface_symbols.items() if target==op}
+                if (set(counts)==symbols and all(
+                        (s not in flow_inputs and counts[s]==1) or
+                        (s in complete_finite and counts[s]==len(flow_inputs[s])) for s in symbols)):
                     covered.add('interface.'+op)
     if violations:
         covered.clear()
