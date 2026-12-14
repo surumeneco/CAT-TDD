@@ -356,6 +356,25 @@ public class SyncDriver {
                     self.assertEqual(production.read_text(encoding='utf-8'),baseline)
                     with self.assertRaisesRegex(cat_flow.Blocked,'current named Red failure evidence required'):
                         cat_flow.handoff_work(wp,work,'implementation')
+                    if direct and stateful:
+                        # A generated connection must not authorize implementation
+                        # from missing methods, a failed constructor or an
+                        # unestablished initial semantic coordinate.
+                        for disconnected in (
+                            baseline.replace('observe()', 'notObserve()'),
+                            baseline.replace('submit(enabled:', 'notSubmit(enabled:'),
+                            baseline.replace('constructor(private ready:boolean) {}',
+                                             'constructor(private ready:boolean) {throw new Error("not initialized");}'),
+                            baseline.replace('return {ready:this.ready};','return {ready:!this.ready};'),
+                        ):
+                            self.assertNotEqual(disconnected,baseline)
+                            production.write_text(disconnected,encoding='utf-8')
+                            invalid=cat_flow.command_work(wp,work,'red',True)
+                            self.assertEqual(invalid['observed_targets'],{ids[0]:'error'},invalid)
+                            self.assertEqual(invalid['verdict'],'blocked',invalid)
+                            with self.assertRaisesRegex(cat_flow.Blocked,'current named Red failure evidence required'):
+                                cat_flow.handoff_work(wp,work,'implementation')
+                        production.write_text(baseline,encoding='utf-8')
                     red=cat_flow.command_work(wp,work,'red',True)
                     self.assertEqual(red['observed_targets'],{ids[0]:'failed'},red)
                     self.assertEqual(red['verdict'],'inconclusive',red)
