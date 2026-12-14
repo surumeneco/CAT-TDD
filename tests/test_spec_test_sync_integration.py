@@ -152,7 +152,10 @@ class ConfirmedSyncIntegration(unittest.TestCase):
     def test_confirmed_process_direct_stateful_connection_real_vitest(self):
         self.assert_prepared_connection('vitest',direct=True,stateful=True)
 
-    def assert_prepared_connection(self,framework,direct=False,stateful=False):
+    def test_confirmed_process_prepared_external_action_connection_real_vitest(self):
+        self.assert_prepared_connection('vitest',external_action=True)
+
+    def assert_prepared_connection(self,framework,direct=False,stateful=False,external_action=False):
         # A thin driver delegates to the actual application dispatch boundary.
         # Before new TDD, that application has an existing ping operation but
         # no submit implementation. Missing submit output is a real semantic
@@ -200,6 +203,80 @@ class ConfirmedSyncIntegration(unittest.TestCase):
                             'return_fields':{'accepted':'output.accepted'},
                             'receiver':{'export':export,'kind':kind,'parameters':['state.ready'],
                                         'observe':'observe','return_fields':{'ready':'state.ready'}}}
+                elif external_action:
+                    # Actual HTTP peer, independently received bytes/target.
+                    # The production subject has no receipt log to echo.
+                    # Only the existing test-preparation guard may write the
+                    # test-only Driver and binding below.
+                    production=root/'src/subject.ts'
+                    baseline="""export class Subject {
+  constructor(private ready:boolean, private endpoint:string) {}
+  async dispatch(id:string, enabled:boolean) {
+    if(id==='ping') return true;
+    return undefined;
+  }
+  observe(){ return this.ready; }
+}
+"""
+                    correct=baseline.replace('    return undefined;', """    if(id==='submit') {
+      if(enabled) {
+        this.ready=true;
+        const response=await fetch(this.endpoint+'/audit',{method:'POST',body:'different'});
+        if(!response.ok) throw new Error('peer rejected delivery');
+      }
+      return enabled;
+    }
+    return undefined;""")
+                    alternative=correct.replace('this.ready=true;', 'this.ready=this.ready||enabled;').replace("'different'","'another'")
+                    incorrect=correct.replace("+'/audit'","+'/other'")
+                    adapter="""import {Subject} from '../../src/subject';
+import {createServer, type Server} from 'node:http';
+import {afterEach} from 'vitest';
+const bool=(value:boolean)=>['boolean',value];
+const text=(value:string)=>['string',Array.from(value,x=>x.codePointAt(0))];
+const active=new Set<Server>();
+afterEach(async()=>{
+  await Promise.all([...active].map(server=>new Promise<void>((resolve,reject)=>{
+    server.close(error=>error?reject(error):resolve()); server.closeAllConnections();
+  })));
+  active.clear();
+});
+export function createDriver(){
+  let subject:Subject;
+  const deliveries:{path:string,value:string}[]=[];
+  return {
+    semanticValueTransport:'cat-exact-values/v2',actionTransport:'cat-driver-actions/v1',
+    async prepare(before:Record<string,unknown>,input:Record<string,unknown>){
+      if(Object.hasOwn(input,'input.omit') || JSON.stringify(input['input.undef'])!=='["undefined"]')
+        throw new Error('CAT result membership transport: input Presence lost');
+      const server=createServer(async(req,res)=>{
+        if(req.method!=='POST'){res.writeHead(405).end();return;}
+        const chunks:Buffer[]=[];
+        for await(const chunk of req) chunks.push(Buffer.from(chunk));
+        deliveries.push({path:req.url??'',value:Buffer.concat(chunks).toString('utf8')});
+        res.writeHead(204).end();
+      });
+      await new Promise<void>((resolve,reject)=>{
+        server.once('error',reject);server.listen(0,'127.0.0.1',resolve);
+      });
+      active.add(server);
+      const address=server.address();
+      if(!address||typeof address==='string') throw new Error('CAT test connection: missing peer address');
+      subject=new Subject(JSON.stringify(before['state.ready'])==='["boolean",true]','http://127.0.0.1:'+address.port);
+    },
+    async observeState(){return {'state.ready':bool(subject.observe())};},
+    async triggerExecuted(_operations:string[],id:string,input:Record<string,unknown>){
+      const accepted=await subject.dispatch(id,JSON.stringify(input['input.enabled'])==='["boolean",true]');
+      return {output:accepted===undefined?{}:{'output.accepted':bool(accepted)},observations:{},
+        actions:deliveries.map(d=>({id:'action.effect',target:d.path==='/audit'?'demo.target':d.path,value:text(d.value)}))};
+    }
+  };
+}
+"""
+                    binding={'schema':compiler.D,'process':'demo.process','driver':'./driver',
+                             'semantic_value_transport':'cat-exact-values/v2','action_transport':'cat-driver-actions/v1'}
+                    generated='tests/generated/current.test.ts'
+                    runner_inputs=[]
                 elif framework=='vitest':
                     production=root/'src/subject.ts'
                     baseline="""export class Subject {
@@ -279,6 +356,7 @@ public class SyncDriver {
                     self.assertNotIn('submit',baseline)
                 production.write_text(baseline if mode=='spec-implementation' else correct,encoding='utf-8')
                 process,pi,tce=write_v2(root,False)
+                if external_action:add_exact_action_source(process,pi,tce)
                 if direct and not stateful:
                     process.write_text(process.read_text(encoding='utf-8').replace('| state.ready | boolean |\n',''),encoding='utf-8')
                     tce.write_text(tce.read_text(encoding='utf-8').replace('state.ready = true; ',''),encoding='utf-8')
@@ -416,6 +494,19 @@ public class SyncDriver {
                     self.assertEqual(generated_before,{p:sha(p.read_bytes()) for p in generated_before})
                     production.write_text(incorrect,encoding='utf-8')
                     self.assertEqual(sync_main(['run',*args,'--check-id','suite']),2)
+                    if external_action:
+                        # Identical PI output/state; only actual delivery is
+                        # invalid. Neither sender-returned status nor a
+                        # synthesized expected action can turn this green.
+                        for bad in (correct.replace("'different'","'forbidden'"),
+                                    correct.replace("if(enabled) {","if(false) {"),
+                                    correct.replace("if(!response.ok) throw new Error('peer rejected delivery');",
+                                                    "await fetch(this.endpoint+'/audit',{method:'POST',body:'different'});")):
+                            self.assertNotEqual(bad,correct)
+                            production.write_text(bad,encoding='utf-8')
+                            self.assertEqual(sync_main(['run',*args,'--check-id','suite']),2)
+                        production.write_text(alternative,encoding='utf-8')
+                        self.assertEqual(sync_main(['run',*args,'--check-id','suite']),0)
                     if stateful:
                         production.write_text(correct.replace('return {ready:this.ready};','return {};'),encoding='utf-8')
                         self.assertEqual(sync_main(['run',*args,'--check-id','suite']),2)
