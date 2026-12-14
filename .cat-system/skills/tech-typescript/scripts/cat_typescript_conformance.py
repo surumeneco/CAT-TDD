@@ -460,6 +460,7 @@ def inspect(repo, binding_path, process_path, pi_path, pi_extras=()):
     identities = {}
     for kind, semantic_ref in sorted(capabilities.items()):
         exact_role = ('observation' if kind in ('clock:Date.now','random:Math.random')
+                      or kind.startswith(('network-response:http://','network-response:https://'))
                       else 'action' if kind.startswith(('network:http://','network:https://'))
                       else None)
         if exact_role:
@@ -662,7 +663,7 @@ def inspect(repo, binding_path, process_path, pi_path, pi_extras=()):
                         # capability by another representation. Do not infer
                         # a contradiction, nor count it as covered.
             def accounted(flow):
-                if flow.get('external_result_observed'):
+                if flow.get('external_result_observed') or flow.get('unresolved_external_control'):
                     return False
                 for entries,declared in (('observations',observations),('actions',actions)):
                     if any(not mapped_root(flow) or identities.get(used.get('identity')) not in declared
