@@ -608,6 +608,29 @@ def inspect(repo, binding_path, process_path, pi_path, pi_extras=()):
                 'status':'inconclusive','reason':payload.get('reason','source discovery unavailable')}
         except (UnsupportedPureSource,OSError,ValueError,KeyError,TypeError,subprocess.SubprocessError) as exc:
             discovery = {'status':'inconclusive','reason':str(exc)}
+    # Reuse the validated explicit raw PI correspondences and the actual
+    # compiler's callable identity for connection preparation. This is a
+    # candidate even when the actual output is wrong or incomplete (Red).
+    # No return value, outcome, test result or coverage is needed to bind it.
+    if not violations and isinstance(discovery,dict) and discovery.get('status')=='candidate':
+        roots=discovery.get('exports',[])
+        connections=[]
+        for symbol, entry in binding.get('input_parameter_fields',{}).items():
+            if symbol not in mapped_records:
+                continue
+            matches=[e for e in roots if e['symbol']==symbol]
+            if len(matches)!=1:
+                continue
+            root=matches[0]
+            if (not root.get('function_id') or root.get('fixed_arity')!=len(entry['fields'])
+                    or root.get('module') not in {Path(p).as_posix() for p in entrypoints}
+                    or root.get('module') not in discovery.get('source_sha256',{})):
+                continue
+            owner,provide,mapping,_,_=mapped_records[symbol]
+            connections.append({'process':process['process'],'pi':owner,'accept_operation':entry['operation'],
+                'provide_operation':provide,'module':root['module'],'symbol':symbol,
+                'function_id':root['function_id'],'parameters':entry['fields'],'return_fields':mapping})
+        discovery['raw_callable_connections']=connections
     # The explicit callable/scope correspondence is common to the bounded
     # refutations. Each contradiction has its own normative premise: a closed
     # observation set, a closed action set, or the mapped PI return record.
