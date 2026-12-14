@@ -50,6 +50,7 @@ class TransportTests(unittest.TestCase):
                         d=Path(dest);d.mkdir(parents=True,exist_ok=True)
                         (d/('observation.test.ts' if renderer is emit_vitest else 'Generated.java')).write_text(code,encoding='utf8')
                         (d/('driver.ts' if renderer is emit_vitest else 'ProbeDriver.java')).write_text(JS_DRIVER if renderer is emit_vitest else JAVA_OBS_DRIVER,encoding='utf8')
+                        if renderer is emit_vitest:(d/'subject.ts').write_text(JS_OBS_SUBJECT,encoding='utf8')
 
     def test_combined_observation_and_owner_frames(self):
         # A state observation relation needs no single-provider assumption;
@@ -117,27 +118,69 @@ class TransportTests(unittest.TestCase):
                 (d/'ProbeDriver.java').write_text(JAVA_MULTI_DRIVER,encoding='utf8')
 
 
-JS_DRIVER='''export function createDriver() {
-  let state: Record<string,unknown> = {}, environment = false, called = false;
+JS_OBS_SUBJECT='''export class Subject {
+  private state: Record<string,unknown>;
+  constructor(pre: Record<string,unknown>, private endpoint: string) { this.state={...pre}; }
+  observeState() { return {...this.state}; }
+  async compare(_input: unknown) {
+    const mode=process.env.CAT_OBS_MODE||'direct';
+    if(mode==='missing')return false;
+    const response=await fetch(this.endpoint+'/received');
+    if(!response.ok)throw new Error('provider request failed');
+    const actual=await response.json();
+    if(typeof actual!=='boolean')throw new Error('provider returned non-boolean data');
+    if(mode==='extra')await fetch(this.endpoint+'/extra');
+    return mode==='wrong-output'?!actual:actual;
+  }
+}
+'''
+
+JS_DRIVER='''import {Subject} from './subject';
+import {createServer, type Server} from 'node:http';
+import {afterEach} from 'vitest';
+const active=new Set<Server>();
+afterEach(async()=>{
+  await Promise.all([...active].map(server=>new Promise<void>((resolve,reject)=>{
+    server.close(error=>error?reject(error):resolve()); server.closeAllConnections();
+  })));
+  active.clear();
+});
+export function createDriver() {
+  let initial:Record<string,unknown>, subject:Subject, called=false;
+  const reads:Record<string,unknown>={};
   return {
     observationTransport: 'js-driver-observed/v1',
     async prepare(pre: Record<string,unknown>, input: Record<string,unknown>) {
       if ('observation.received' in input) throw new Error('Observation leaked into caller input');
-      state = {...pre}; called = false;
+      initial={...pre};called=false;
     },
-    async observeState() { return {...state}; },
+    async observeState() { return subject.observeState(); },
     async prepareObservations(scope: Record<string,any>, values: Record<string,unknown>) {
       if (scope['observation.received'].source !== 'synthetic.received-result' || scope['observation.received'].cut !== 'trigger-entry') throw new Error('Wrong scope');
-      environment = values['observation.received'] === true;
+      // Establish the environment, not the observation receipt. The receipt
+      // only exists after the actual application requests the live provider.
+      const configured=values['observation.received'];
+      const served=process.env.CAT_OBS_MODE==='wrong-observation'?!configured:configured;
+      const server=createServer((req,res)=>{
+        if(req.method!=='GET'||!['/received','/extra'].includes(req.url??'')){res.writeHead(404).end();return;}
+        const id=req.url==='/received'?'observation.received':'extra';
+        const body=JSON.stringify(served);
+        res.writeHead(200,{'Content-Type':'application/json'});
+        res.end(body,()=>{reads[id]=JSON.parse(body);});
+      });
+      await new Promise<void>((resolve,reject)=>{
+        server.once('error',reject);server.listen(0,'127.0.0.1',resolve);
+      });
+      active.add(server);
+      const address=server.address();
+      if(!address||typeof address==='string')throw new Error('CAT test connection: observation provider unavailable');
+      subject=new Subject(initial,'http://127.0.0.1:'+address.port);
     },
     async triggerObserved(operations: string[], trigger: string, input: Record<string,unknown>) {
       if (called || operations.length !== 0 || trigger !== 'compare' || 'observation.received' in input) throw new Error('Wrong execution scope');
-      called = true;
-      const mode = process.env.CAT_OBS_MODE || 'direct';
-      // Independent controlled source read, not the expected oracle.
-      const actual = mode === 'wrong-observation' ? !environment : environment;
-      const observations = mode === 'missing' ? {} : mode === 'extra' ? {'observation.received': actual, extra: true} : {'observation.received': actual};
-      return {observations, output: {'output.answer': mode === 'wrong-output' ? !actual : actual}};
+      called=true;
+      const actual=await subject.compare(input['input.request']);
+      return {observations:{...reads},output:{'output.answer':actual}};
     }
   };
 }
