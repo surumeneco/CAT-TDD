@@ -510,7 +510,10 @@ public class SyncDriver {
     def test_same_confirmed_source_exact_action_suite_real_junit(self):
         self.assert_suite('junit',exact_action=True)
 
-    def assert_final_regression(self,framework,exact_action=False):
+    def test_confirmed_process_independent_http_boundary_and_tce_aggregate(self):
+        self.assert_final_regression('vitest',independent_boundary=True)
+
+    def assert_final_regression(self,framework,exact_action=False,independent_boundary=False):
         # This is a synthetic Confirmed source and a real application subject.
         # The thin Driver only delegates; the oracle remains in generated code.
         with tempfile.TemporaryDirectory() as directory:
@@ -574,6 +577,52 @@ public class SyncDriver {
                 self.assertEqual(runner.read_text(encoding='utf-8').count(old),1)
                 runner.write_text(runner.read_text(encoding='utf-8').replace(old,old+" + sorted((root/'src').glob('*.java'))"),encoding='utf-8')
                 runner_inputs=[runner.name]
+            if independent_boundary:
+                # Actual loopback HTTP boundary. The TCE driver projects the
+                # declared output; the independent Check inspects the whole
+                # provided record, never a synthetic receipt or mock server.
+                correct="import {createServer} from 'node:http';\n"+correct+"""
+export function endpoint(subject: Subject) {
+  return createServer((req,res)=>{
+    const enabled=new URL(req.url!, 'http://localhost').searchParams.get('enabled')==='true';
+    res.setHeader('Content-Type','application/json');
+    res.end(JSON.stringify({accepted:subject.submit(enabled)}));
+  });
+}
+"""
+                (root/'tests/http-client.ts').write_text("""import {endpoint,Subject} from '../src/subject';
+export async function invoke(subject:Subject,enabled:boolean) {
+  const server=endpoint(subject);
+  try {
+    await new Promise<void>(resolve=>server.listen(0,'127.0.0.1',resolve));
+    const address=server.address();
+    if (!address || typeof address==='string') throw Error('listener missing');
+    const response=await fetch('http://127.0.0.1:'+address.port+'/?enabled='+enabled);
+    if (!response.ok) throw Error('HTTP status '+response.status);
+    return await response.json();
+  } finally {
+    await new Promise<void>((resolve,reject)=>server.close(error=>error?reject(error):resolve()));
+  }
+}
+""",encoding='utf-8')
+                source=driver.read_text(encoding='utf-8')
+                driver.write_text("import {invoke} from '../http-client';\n"+source.replace(
+                    "subject.submit(input['input.enabled'] as boolean)",
+                    "(await invoke(subject,input['input.enabled'] as boolean)).accepted"),encoding='utf-8')
+                (root/'tests/raw-boundary.test.ts').write_text("""import {describe,it,expect} from 'vitest';
+import {Subject} from '../src/subject';
+import {invoke} from './http-client';
+describe('raw boundary',()=>{
+  it('complete response',async ()=>{
+    for (const enabled of [true,false]) {
+      const actual=await invoke(new Subject(false),enabled);
+      expect(Object.keys(actual)).toEqual(['accepted']);
+      expect(typeof actual.accepted).toBe('boolean');
+    }
+  });
+});
+""",encoding='utf-8')
+                runner_inputs.append('tests/http-client.ts')
             if exact_action:
                 production,correct=exact_action_subject(root,framework,driver)
                 binding.update(semantic_value_transport='cat-exact-values/v2',action_transport='cat-driver-actions/v1')
@@ -622,6 +671,15 @@ public class SyncDriver {
             targets=renderer.selected_report_ids(model,binding,[v['id'] for v in vectors['cases']])
             regression=check('final-regression','regression',targets)
             work['checks'].append(regression)
+            if independent_boundary:
+                raw_check={'id':'raw-boundary','stage':'implementation-conformance','runner':'junit',
+                           'cwd':'@repo:app','argv':['node','node_modules/vitest/vitest.mjs','run',
+                               'tests/raw-boundary.test.ts','--reporter=junit','--outputFile={report}'],
+                           'test_ids':['raw boundary > complete response'],
+                           'input_paths':['tests/raw-boundary.test.ts','tests/http-client.ts',
+                                          production.relative_to(root).as_posix()],
+                           'timeout_seconds':120}
+                work['checks'].append(raw_check)
             wp.write_bytes(cat_flow.json_bytes(work));self.assertEqual(cat_flow.validate(work),[])
             for repo in (root,other):
                 for command in (('init','-q'),('config','user.name','CAT test'),('config','user.email','cat@example.invalid'),('add','.'),('commit','-qm','fixture')):
@@ -667,7 +725,12 @@ public class SyncDriver {
             bad=cat_flow.command_work(wp,work,'final-regression',True)
             self.assertEqual(bad['verdict'],'blocked',bad)
             self.assertEqual(bad['observed_targets'],{targets[0]:'failed',targets[1]:'passed'},bad)
+            if independent_boundary:
+                raw=cat_flow.command_work(wp,work,'raw-boundary',True)
+                self.assertEqual(raw['verdict'],'passed',raw)
             failed=gate('implementation-conformance')
+            if independent_boundary:
+                self.assertEqual(failed['implementation_checks']['raw-boundary']['status'],'passed',failed)
             self.assertEqual(failed['tce_test_evidence']['status'],'blocked',failed)
             self.assertEqual(failed['tce_test_evidence']['history_status'],'passed',failed)
             self.assertEqual(failed['status'],'blocked',failed)
@@ -703,7 +766,23 @@ public class SyncDriver {
                 production.write_text(correct.replace('"different"','"another"'),encoding='utf-8')
                 self.assertEqual(cat_flow.guard_work(wp,work,'implementation','finish')['status'],'passed')
                 self.assertEqual(cat_flow.command_work(wp,work,'final-regression',True)['verdict'],'passed')
+            if independent_boundary:
+                self.assertEqual(cat_flow.command_work(wp,work,'raw-boundary',True)['verdict'],'passed')
+                for value in ('{accepted:subject.submit(enabled),debug:true}',):
+                    production.write_text(correct.replace('{accepted:subject.submit(enabled)}',value),encoding='utf-8')
+                    self.assertEqual(cat_flow.check_evidence_status(wp,work,raw_check)['status'],'stale')
+                    self.assertEqual(cat_flow.command_work(wp,work,'final-regression',True)['verdict'],'passed')
+                    self.assertEqual(cat_flow.command_work(wp,work,'raw-boundary',True)['verdict'],'blocked')
+                    rejected=gate('implementation-conformance')
+                    self.assertEqual(rejected['tce_test_evidence']['status'],'passed',rejected)
+                    self.assertEqual(rejected['implementation_checks']['raw-boundary']['status'],'blocked',rejected)
+                    self.assertEqual(rejected['status'],'blocked',rejected)
+                production.write_text(correct,encoding='utf-8')
+                self.assertEqual(cat_flow.command_work(wp,work,'final-regression',True)['verdict'],'passed')
+                self.assertEqual(cat_flow.command_work(wp,work,'raw-boundary',True)['verdict'],'passed')
             result=gate('implementation-conformance')
+            if independent_boundary:
+                self.assertEqual(result['implementation_checks']['raw-boundary']['status'],'passed',result)
             self.assertEqual(result['tce_test_evidence']['status'],'passed',result)
             self.assertEqual(result['tce_test_evidence']['verified'],2,result)
             self.assertEqual(result['status'],'inconclusive',result)  # no semantic boundary inspector
@@ -712,7 +791,7 @@ public class SyncDriver {
                 self.assertEqual(tech['status'],'passed',tech)
             self.assertEqual(history,{p:p.read_bytes() for p in history})
             status=cat_flow.status_work(wp,work)
-            self.assertEqual(status['applicable_checks'],['final-regression'])
+            self.assertEqual(status['applicable_checks'],['final-regression','raw-boundary'] if independent_boundary else ['final-regression'])
             self.assertEqual(cat_flow.check_evidence_status(wp,work,regression)['status'],'passed')
             # The regression must be fresh across declared repositories, even
             # when the test command runs in only one repository.
