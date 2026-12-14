@@ -258,7 +258,7 @@ try {
       if(v!==null&&typeof v==='object')return Object.fromEntries(Object.keys(v).sort().map(k=>[k,canonical(v[k])]));
       return v;
     }
-    function evaluateRoot(root, inputValues, probe, choice=null, possibleChoices=null){
+    function evaluateRoot(root, inputValues, probe, choice=null, possibleChoices=null,undefinedPaths=[]){
       let budget=4096;
       // A second interpretation of the same evaluator deliberately
       // overapproximates ordinary-input predicates. It is used only to
@@ -306,15 +306,24 @@ try {
           return decide(value,{condition_site:location(site),predicate:'standard-response-boolean'});
         return null;
       }
-      function exactInput(value,site){
+      const explicitUndefined=new Set(undefinedPaths.map(p=>JSON.stringify(p))), consumedUndefined=new Set();
+      if(explicitUndefined.size!==undefinedPaths.length)return null;
+      function exactInput(value,site,inputPath){
         if(--budget<0)return null;
+        const identity=JSON.stringify(inputPath);
+        if(explicitUndefined.has(identity)){
+          if(value===null||typeof value!=='object'||Array.isArray(value)||
+             Object.keys(value).length!==1||value.$cat_presence!=='undefined')return null;
+          consumedUndefined.add(identity);
+          return literal(undefined);
+        }
         if(value===null||typeof value==='boolean'||typeof value==='string'||Number.isSafeInteger(value))
           return literal(value);
         if(typeof value!=='object')return null;
         const array=Array.isArray(value),fields=new Map();
         for(const [key,child] of Object.entries(value)){
           if(key==='__proto__')return null;
-          const item=exactInput(child,site);
+          const item=exactInput(child,site,[...inputPath,array?Number(key):key]);
           if(item===null)return null;
           fields.set(array?Number(key):key,item);
         }
@@ -345,7 +354,15 @@ try {
         try{
           function flow(n){
             if(!n||--budget<0) return null;
-            if(ts.isIdentifier(n)) return env.get(symbolAt(n))??null;
+            if(ts.isIdentifier(n)){
+              const symbol=symbolAt(n);
+              if(env.has(symbol))return env.get(symbol);
+              // Resolve the actual global intrinsic, not a shadowed spelling.
+              if(n.text==='undefined'&&symbol?.getName()==='undefined'&&
+                 (symbol.flags&ts.SymbolFlags.Transient)&&!symbol.declarations?.length&&
+                 checker.getTypeAtLocation(n).flags===ts.TypeFlags.Undefined)return literal(undefined);
+              return null;
+            }
             if(ts.isStringLiteral(n))return literal(n.text);
             if(ts.isNumericLiteral(n)){
               const number=Number(n.text);
@@ -626,8 +643,8 @@ try {
       if(!fn)return null;
       if(inputValues!==null&&inputValues.length!==fn.parameters.length)return null;
       const args=inputValues===null?fn.parameters.map(()=>unknown):
-        inputValues.map((value,i)=>exactInput(value,location(fn.parameters[i])));
-      if(args.some(a=>a===null))return null;
+        inputValues.map((value,i)=>exactInput(value,location(fn.parameters[i]),[i]));
+      if(args.some(a=>a===null)||consumedUndefined.size!==explicitUndefined.size)return null;
       const value=functionFlow(fn,args);
       if(value===null)return null;
       const observations=[];
@@ -678,18 +695,19 @@ try {
               external_result_observed,unresolved_external_control,
               ...(choice===null&&possibleChoices===null?{}:{control_result:value.kind==='void'?{kind:'void'}:
                 exactResult===undefined?null:{kind:value.kind==='json-response'?'json-response':'exact',value:exactResult}}),
-              ...(inputValues===null?{}:{input_values:inputValues})};
+              ...(inputValues===null?{}:{input_values:inputValues,input_undefined_paths:undefinedPaths})};
     }
-    function rootFlow(root,inputValues=null){
+    function rootFlow(root,inputValues=null,undefinedPaths=[]){
       const probe={};
-      const plain=evaluateRoot(root,inputValues,probe);
+      const plain=evaluateRoot(root,inputValues,probe,null,null,undefinedPaths);
       if(plain!==null){
         const {record,...flow}=plain;
         return {...flow,return_records:record?[record]:[],return_records_complete:record!==null};
       }
       if(!probe.decision)return null;
       const yesProbe={},noProbe={};
-      const yes=evaluateRoot(root,inputValues,yesProbe,true),no=evaluateRoot(root,inputValues,noProbe,false);
+      const yes=evaluateRoot(root,inputValues,yesProbe,true,null,undefinedPaths),
+            no=evaluateRoot(root,inputValues,noProbe,false,null,undefinedPaths);
       if(!yes||!no||!yes.control_result||!no.control_result||
          JSON.stringify(yesProbe.decision)!==JSON.stringify(probe.decision)||
          JSON.stringify(noProbe.decision)!==JSON.stringify(probe.decision)||
@@ -710,7 +728,7 @@ try {
               return_records_complete:return_records.length===2,
               external_result_observed:false,control_dependency:true,
               unresolved_external_control:yes.unresolved_external_control||no.unresolved_external_control,
-              ...(inputValues===null?{}:{input_values:inputValues})};
+              ...(inputValues===null?{}:{input_values:inputValues,input_undefined_paths:undefinedPaths})};
     }
     // Explore a bounded superset of all ordinary-data input/observation
     // choices only where the exact interpretation could not cover a root.
@@ -769,12 +787,15 @@ try {
     const coveredRoots=new Set(defaults.map(f=>f.module+'#'+f.symbol));
     possible_callable_flows=exports.filter(r=>!coveredRoots.has(r.module+'#'+r.symbol))
       .map(possibleRootFlow).filter(Boolean);
-    for(const [symbol,cases] of Object.entries(finiteInputs)){
+    for(const [symbol,input] of Object.entries(finiteInputs)){
       const roots=exports.filter(root=>root.symbol===symbol);
-      if(roots.length!==1||!Array.isArray(cases)||cases.length>128)continue;
+      const cases=input?.cases,undefinedPaths=input?.undefined_paths;
+      if(roots.length!==1||!Array.isArray(cases)||cases.length>128||
+         !Array.isArray(undefinedPaths)||!undefinedPaths.every(p=>Array.isArray(p)&&p.length&&
+           Number.isSafeInteger(p[0])&&p[0]>=0&&p.slice(1).every(k=>typeof k==='string')))continue;
       for(const values of cases){
         if(!Array.isArray(values))continue;
-        const result=rootFlow(roots[0],values);
+        const result=rootFlow(roots[0],values,undefinedPaths);
         if(result!==null)finite_callable_flows.push(result);
       }
     }

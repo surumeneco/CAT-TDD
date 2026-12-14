@@ -668,7 +668,12 @@ def emit(model, vectors, binding, compiler):
                        for c in cases} if not exact_runner else {}
     if 'direct_callable' in binding:
         positional={p for p in direct['parameters'] if isinstance(p,str)}
-        require(all(positional<=set(c['input']) and
+        def complete_input(c):
+            presence=presence_by_case[c['id']]
+            required={k for k,p in presence.items() if p in ('required','undefined')}
+            allowed={k for k,p in presence.items() if p!='absent'}
+            return required<=set(c['input'])<=allowed
+        require(all(complete_input(c) and positional<=set(c['input']) and
                     all(presence_by_case[c['id']][k] in ('required','undefined') for k in positional)
                     and 'output_operation' not in c and 'output_operations' not in c
                     and 'observations' not in c for c in cases),
