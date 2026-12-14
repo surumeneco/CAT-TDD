@@ -1011,14 +1011,10 @@ def conformance_work(wpath, w, kind):
         status='inconclusive' if any(x in msg for x in ('unsupported','currently supports','unproven','cannot compare')) else 'blocked'
         return {'gate':kind,'status':status,'reason':msg[-1800:]}
     tech = technology_conformance(wpath, w, conf)
-    # A concrete obligation refutation belongs in the evaluated inventory,
-    # not only a technology-wide rejection. Generic failures retain the
-    # existing fast-failure path; do not invent an obligation correspondence.
+    # A technology-wide rejection is independently binding, even when no
+    # particular semantic obligation was refuted. Preserve the other
+    # obligation and TCE verdicts instead of returning before evaluating them.
     technology_blocked=tech['status']=='blocked'
-    if technology_blocked and not (conf.get('obligations') and any(
-            r.get('status')=='blocked' and r.get('refuted_obligation_ids') for r in tech['results'])):
-        return {'gate': kind, 'status': 'blocked', 'reason': tech['reason'],
-                'technology_results': tech['results']}
     require(conf.get('obligations'), 'implementation-conformance requires Compilation Obligations')
     obligation_check=obligations_work(wpath,w,check=True)
     if obligation_check['status'] != 'passed':
@@ -1088,7 +1084,6 @@ def conformance_work(wpath, w, kind):
         # A separate runner result must not erase a proved contradiction.
         tech['results']=[x for x in tech['results'] if x['technology']!=result['technology']
                          or x.get('status')=='blocked']+[result]
-    tech['status']='passed' if all(x['status']=='passed' for x in tech['results']) else 'inconclusive'
     data=obligation_runtime.aggregate(skeleton,queue,tech['results'],model_gate,verified_green=verified_green)
     checks=implementation_check_results(wpath,w)
     attach_domain_check_results(wpath,w,data,checks,model_gate)
