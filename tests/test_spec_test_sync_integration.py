@@ -149,7 +149,10 @@ class ConfirmedSyncIntegration(unittest.TestCase):
     def test_confirmed_process_direct_connection_real_vitest(self):
         self.assert_prepared_connection('vitest',direct=True)
 
-    def assert_prepared_connection(self,framework,direct=False):
+    def test_confirmed_process_direct_stateful_connection_real_vitest(self):
+        self.assert_prepared_connection('vitest',direct=True,stateful=True)
+
+    def assert_prepared_connection(self,framework,direct=False,stateful=False):
         # A thin driver delegates to the actual application dispatch boundary.
         # Before new TDD, that application has an existing ping operation but
         # no submit implementation. Missing submit output is a real semantic
@@ -177,6 +180,26 @@ class ConfirmedSyncIntegration(unittest.TestCase):
                                                 'return_fields':{'accepted':'output.accepted'}}}
                     generated='tests/generated/current.test.ts'
                     runner_inputs=[]
+                    if stateful:
+                        baseline="""export class Subject {
+  constructor(private ready:boolean) {}
+  submit(enabled:boolean) { return {}; }
+  observe() { return {ready:this.ready}; }
+}
+"""
+                        correct=baseline.replace('return {};','if (enabled) this.ready = true; return {accepted:enabled};')
+                        alternative=correct.replace('if (enabled) this.ready = true;', 'this.ready = this.ready || enabled;')
+                        incorrect=correct.replace('if (enabled) this.ready = true;', '')
+                        # Exercise both actual constructor and factory connections.
+                        kind='constructor' if mode=='spec-implementation' else 'factory'
+                        export='Subject' if kind=='constructor' else 'createSubject'
+                        if kind=='factory':
+                            factory='export function createSubject(ready:boolean){return new Subject(ready);}\n'
+                            baseline+=factory; correct+=factory; alternative+=factory; incorrect+=factory
+                        binding['direct_callable']={'method':'submit','parameters':['input.enabled'],
+                            'return_fields':{'accepted':'output.accepted'},
+                            'receiver':{'export':export,'kind':kind,'parameters':['state.ready'],
+                                        'observe':'observe','return_fields':{'ready':'state.ready'}}}
                 elif framework=='vitest':
                     production=root/'src/subject.ts'
                     baseline="""export class Subject {
@@ -256,7 +279,7 @@ public class SyncDriver {
                     self.assertNotIn('submit',baseline)
                 production.write_text(baseline if mode=='spec-implementation' else correct,encoding='utf-8')
                 process,pi,tce=write_v2(root,False)
-                if direct:
+                if direct and not stateful:
                     process.write_text(process.read_text(encoding='utf-8').replace('| state.ready | boolean |\n',''),encoding='utf-8')
                     tce.write_text(tce.read_text(encoding='utf-8').replace('state.ready = true; ',''),encoding='utf-8')
                 for source in (process,pi,tce):
@@ -374,6 +397,11 @@ public class SyncDriver {
                     self.assertEqual(generated_before,{p:sha(p.read_bytes()) for p in generated_before})
                     production.write_text(incorrect,encoding='utf-8')
                     self.assertEqual(sync_main(['run',*args,'--check-id','suite']),2)
+                    if stateful:
+                        production.write_text(correct.replace('return {ready:this.ready};','return {};'),encoding='utf-8')
+                        self.assertEqual(sync_main(['run',*args,'--check-id','suite']),2)
+                        production.write_text(correct.replace('observe()', 'notObserve()'),encoding='utf-8')
+                        self.assertEqual(sync_main(['run',*args,'--check-id','suite']),2)
                     self.assertFalse((root/'Queue.json').exists())
                 self.assertEqual(pinned,{p:sha(p.read_bytes()) for p in pinned})
                 if direct:

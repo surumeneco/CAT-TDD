@@ -114,23 +114,56 @@ def render_vitest(model, cases, binding, runtime_sha256=None, fixed_exact=None):
     ]
     if 'direct_callable' in binding:
         direct=binding['direct_callable']
-        # This generated connection has no access to allowed results. Its
-        # only behavior is actual invocation and lossless PI key mapping.
-        lines[5:5]=[
-            "const catDirectInvoke = (catDirectModule as Record<string,unknown>)[" + _ts(direct['export']) + "]",
+        receiver=direct.get('receiver')
+        # Invoke actual production boundaries; no allowed result is available
+        # to the connection, including the observed pre/post state.
+        connection=[
+            "const catDirectInvoke = (catDirectModule as Record<string,unknown>)[" + _ts(receiver['export'] if receiver else direct['export']) + "]",
             "if (typeof catDirectInvoke !== 'function') throw new Error('CAT direct callable connection missing')",
             "const catDirectParameters = " + _ts(direct['parameters']),
             "const catDirectFields = " + _ts(direct['return_fields']) + " as Record<string,string>",
-            "function createDriver() { return {",
-            "  async prepare() {}, async observeState() { return {}; },",
-            "  async trigger(_trigger:string,input:Record<string,unknown>) {",
-            "    const actual = await (catDirectInvoke as (...args:unknown[])=>unknown)(...catDirectParameters.map(id=>input[id]));",
+            "function catDirectRecord(actual:unknown,fields:Record<string,string>) {",
             "    expect(actual !== null && typeof actual === 'object' && !Array.isArray(actual)).toBe(true);",
             "    const entries=Object.entries(actual as Record<string,unknown>);",
-            "    expect(entries.every(([key])=>Object.prototype.hasOwnProperty.call(catDirectFields,key))).toBe(true);",
-            "    return Object.fromEntries(entries.map(([key,value])=>[catDirectFields[key],value]));",
-            "  } }; }","",
+            "    expect(entries.every(([key])=>Object.prototype.hasOwnProperty.call(fields,key))).toBe(true);",
+            "    return Object.fromEntries(entries.map(([key,value])=>[fields[key],value]));",
+            "}",
         ]
+        if receiver:
+            preparation=("Reflect.construct(catDirectInvoke as new (...args:unknown[])=>object,args)"
+                         if receiver['kind']=='constructor' else
+                         "await Reflect.apply(catDirectInvoke as (...args:unknown[])=>unknown,undefined,args)")
+            connection.extend([
+                "const catDirectPreParameters = " + _ts(receiver['parameters']),
+                "const catDirectStateFields = " + _ts(receiver['return_fields']) + " as Record<string,string>",
+                "function catDirectMember(subject:unknown,name:string) {",
+                "    if (subject === null || typeof subject !== 'object') throw new Error('CAT direct receiver connection missing');",
+                "    const member=(subject as Record<string,unknown>)[name];",
+                "    if (typeof member !== 'function') throw new Error('CAT direct receiver method missing: '+name);",
+                "    return member;",
+                "}",
+                "function createDriver() { let subject:unknown; return {",
+                "  async prepare(pre:Record<string,unknown>,_input:Record<string,unknown>) {",
+                "    const args=catDirectPreParameters.map(id=>pre[id]);",
+                "    subject = " + preparation + ";",
+                "    catDirectMember(subject," + _ts(receiver['observe']) + ");",
+                "    catDirectMember(subject," + _ts(direct['method']) + ");",
+                "  },",
+                "  async observeState() { return catDirectRecord(await Reflect.apply(catDirectMember(subject," + _ts(receiver['observe']) + "),subject,[]),catDirectStateFields); },",
+                "  async trigger(_trigger:string,input:Record<string,unknown>) {",
+                "    return catDirectRecord(await Reflect.apply(catDirectMember(subject," + _ts(direct['method']) + "),subject,catDirectParameters.map(id=>input[id])),catDirectFields);",
+                "  } }; }","",
+            ])
+        else:
+            connection.extend([
+                "function createDriver() { return {",
+                "  async prepare(_pre:Record<string,unknown>,_input:Record<string,unknown>) {}, async observeState() { return {}; },",
+                "  async trigger(_trigger:string,input:Record<string,unknown>) {",
+                "    const actual = await (catDirectInvoke as (...args:unknown[])=>unknown)(...catDirectParameters.map(id=>input[id]));",
+                "    return catDirectRecord(actual,catDirectFields);",
+                "  } }; }","",
+            ])
+        lines[5:5]=connection
     if uses_relations:
         if any(r not in general and ('schema' in r or r.get('carrier') not in ({'type':'string'},{'type':'bytes'}))
                for r in relations):
@@ -548,24 +581,45 @@ def emit(model, vectors, binding, compiler):
                 and not any(c in module for c in ('\\\\',':','?','#','*','[',']'))
                 and all(module.split('/')) and Path(module).suffix in ('.ts','.tsx','.mts','.cts','.js','.mjs','.cjs'),
                 'direct callable requires an exact relative source module path')
-        check_keys(direct,['export','parameters','return_fields'],where='direct callable')
-        require(isinstance(direct['export'],str) and direct['export']
-                and isinstance(direct['parameters'],list) and all(isinstance(x,str) for x in direct['parameters'])
-                and isinstance(direct['return_fields'],dict)
-                and all(isinstance(k,str) and k and isinstance(v,str) for k,v in direct['return_fields'].items()),
-                'invalid direct callable field mapping')
+        check_keys(direct,['parameters','return_fields'],optional=('export','method','receiver'),where='direct callable')
+        def mapping_ok(parameters,fields):
+            return (isinstance(parameters,list) and all(isinstance(x,str) for x in parameters)
+                    and isinstance(fields,dict)
+                    and all(isinstance(k,str) and k and isinstance(v,str) for k,v in fields.items()))
+        def complete(parameters,fields,expected_parameters,expected_fields):
+            return (set(parameters)==expected_parameters and len(parameters)==len(expected_parameters)
+                    and set(fields.values())==expected_fields and len(fields)==len(expected_fields))
+        require(mapping_ok(direct['parameters'],direct['return_fields']),'invalid direct callable field mapping')
         fields=model['fields']
         inputs={f['id'] for f in fields if f['role']=='input'}
         outputs={f['id'] for f in fields if f['role']=='output'}
-        require(not any(f['role'] not in ('input','output') for f in fields)
+        states={f['id'] for f in fields if f['role']=='state'}
+        require(not any(f['role'] not in ('input','output','state') for f in fields)
                 and len(model.get('triggers',[]))==1
-                and all(f.get('presence','required')=='required' for f in fields if f['role']=='input')
+                and all(f.get('presence','required')=='required' for f in fields if f['role'] in ('input','state'))
                 and not any(key in binding for key in ('undefined_transport','output_operation_transport','observation_transport',
                                                        'semantic_value_transport','bytes_transport','action_transport')),
-                'direct callable only covers single-trigger stateless ordinary-data PI; use the existing Driver otherwise')
-        require(set(direct['parameters'])==inputs and len(direct['parameters'])==len(inputs)
-                and set(direct['return_fields'].values())==outputs and len(direct['return_fields'])==len(outputs),
+                'direct callable only covers single-trigger ordinary-data PI; use the existing Driver otherwise')
+        require(complete(direct['parameters'],direct['return_fields'],inputs,outputs),
                 'direct callable requires complete one-to-one PI input and output correspondence')
+        if states:
+            require(set(direct)=={'receiver','method','parameters','return_fields'}
+                    and isinstance(direct['method'],str) and direct['method'],
+                    'stateful direct callable requires receiver and method')
+            receiver=direct['receiver']
+            check_keys(receiver,['export','kind','parameters','observe','return_fields'],where='direct receiver')
+            require(isinstance(receiver['export'],str) and receiver['export']
+                    and receiver['kind'] in ('constructor','factory')
+                    and isinstance(receiver['observe'],str) and receiver['observe']
+                    and receiver['observe']!=direct['method']
+                    and mapping_ok(receiver['parameters'],receiver['return_fields']),
+                    'invalid direct receiver connection')
+            require(complete(receiver['parameters'],receiver['return_fields'],states,states),
+                    'direct receiver requires complete one-to-one pre-state and observation correspondence')
+        else:
+            require(set(direct)=={'export','parameters','return_fields'}
+                    and isinstance(direct['export'],str) and direct['export'],
+                    'stateless direct callable requires a standalone export')
     else:
         require(isinstance(binding['driver'],str) and binding['driver'].startswith('./') and not '..' in Path(binding['driver']).parts,
                 'driver must be an explicit local relative module')
