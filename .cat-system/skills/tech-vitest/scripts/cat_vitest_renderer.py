@@ -119,7 +119,7 @@ def render_vitest(model, cases, binding, runtime_sha256=None, fixed_exact=None):
         # to the connection, including the observed pre/post state.
         connection=[
             "const catDirectInvoke = (catDirectModule as Record<string,unknown>)[" + _ts(receiver['export'] if receiver else direct['export']) + "]",
-            "if (typeof catDirectInvoke !== 'function') throw new Error('CAT direct callable connection missing')",
+            "if (typeof catDirectInvoke !== 'function') throw new Error('CAT test connection: direct callable missing')",
             "const catDirectParameters = " + _ts(direct['parameters']),
             "const catDirectFields = " + _ts(direct['return_fields']) + " as Record<string,string>",
             "function catDirectRecord(actual:unknown,fields:Record<string,string>) {",
@@ -137,9 +137,9 @@ def render_vitest(model, cases, binding, runtime_sha256=None, fixed_exact=None):
                 "const catDirectPreParameters = " + _ts(receiver['parameters']),
                 "const catDirectStateFields = " + _ts(receiver['return_fields']) + " as Record<string,string>",
                 "function catDirectMember(subject:unknown,name:string) {",
-                "    if (subject === null || typeof subject !== 'object') throw new Error('CAT direct receiver connection missing');",
+                "    if (subject === null || typeof subject !== 'object') throw new Error('CAT test connection: direct receiver missing');",
                 "    const member=(subject as Record<string,unknown>)[name];",
-                "    if (typeof member !== 'function') throw new Error('CAT direct receiver method missing: '+name);",
+                "    if (typeof member !== 'function') throw new Error('CAT test connection: direct receiver method missing: '+name);",
                 "    return member;",
                 "}",
                 "function createDriver() { let subject:unknown; return {",
@@ -536,10 +536,15 @@ function mergeActions(output: Record<string,unknown>, raw:unknown): Record<strin
             *(['    expect((driver as {semanticValueTransport?: string}).semanticValueTransport).toBe('+_ts(binding['semantic_value_transport'])+')'] if binding.get('semantic_value_transport') else []),
             "    const pre = " + _ts(c["initial_state"]) + " as Record<string,unknown>",
             *input_lines,
-            "    await driver.prepare(structuredClone(pre), structuredClone(input))",
+            ("    try { await driver.prepare(structuredClone(pre), structuredClone(input)); } catch (error) { throw new Error('CAT test connection: preparation failed', {cause:error}); }"
+             if 'direct_callable' in binding else
+             "    await driver.prepare(structuredClone(pre), structuredClone(input))"),
             *observation_lines,
-            "    const before = await driver.observeState()",
-            "    for (const id of " + _ts(declared) + ") { expect(equalCATValue(id,before[id],pre[id]," + _ts(set_fields) + ")).toBe(true); }",
+            ("    const before = await driver.observeState().catch(error => { throw new Error('CAT test connection: initial observation failed', {cause:error}); })"
+             if 'direct_callable' in binding else "    const before = await driver.observeState()"),
+            ("    for (const id of " + _ts(declared) + ") { if (!Object.prototype.hasOwnProperty.call(before,id) || !equalCATValue(id,before[id],pre[id]," + _ts(set_fields) + ")) throw new Error('CAT test connection: initial state differs: '+id); }"
+             if 'direct_callable' in binding else
+             "    for (const id of " + _ts(declared) + ") { expect(equalCATValue(id,before[id],pre[id]," + _ts(set_fields) + ")).toBe(true); }"),
             *output_lines,
             "    const after = await driver.observeState()",
             "    const allowed = " + _ts(alt) + ((" as Array<CATAlternative & {operations:string[]}> " if explicit else " as CATAlternative[] ") if uses_relations else (" as Array<{state:Record<string,unknown>,output:Record<string,unknown>,operations:string[]}> " if explicit else " as Array<{state:Record<string,unknown>,output:Record<string,unknown>}> ")),
