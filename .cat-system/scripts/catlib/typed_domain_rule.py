@@ -15,7 +15,7 @@ OPS = frozenset(('add', 'sub', 'mul', 'rational', 'div', 'abs', 'floor', 'mod',
                  'bytes-octets','octets-bytes','bytes-equal', 'utf16-all-in', 'utf16-length',
                  'json-kind-is','json-has-member','json-member-kind-is','json-member-equals',
                  'ecma-regex-test','ascii-lower','sequence-append','set-add','set-remove',
-                 'filter-by','stable-sort-by'))
+                 'filter-by','stable-sort-by','ordered-permutation'))
 BINDERS = frozenset(('sum-indices', 'all-indices', 'any-indices', 'min-indices',
                      'max-indices', 'filter-map-indices'))
 
