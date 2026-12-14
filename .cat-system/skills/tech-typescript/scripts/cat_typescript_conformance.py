@@ -11,6 +11,7 @@ import argparse
 import hashlib
 import json
 import itertools
+from copy import deepcopy
 import re
 import sys
 import subprocess
@@ -21,7 +22,7 @@ PACKAGE = Path(__file__).resolve().parents[3]
 if PACKAGE.name in ('.github', '.agents', '.claude'):
     PACKAGE = PACKAGE.parent / '.cat-system'
 sys.path.insert(0, str(PACKAGE / 'scripts'))
-from cat_compile_v2 import Blocked, read_artifact
+from cat_compile_v2 import Blocked, read_artifact, inspect_expr, eval_expr, used_refs, _bind_member_refs
 from catlib import semantic_types
 
 
@@ -376,8 +377,9 @@ def ordinary_exact_value(value):
 def finite_callable_inputs(binding, process, pi_docs, interface_symbols):
     """Exact legal tuples for explicitly mapped, raw required input boundaries.
 
-    Do not use TS annotations, sampled tests, projected arguments, or a
-    constrained/stateful trigger's possibly infeasible combinations.
+    Do not use TS annotations, sampled tests, projected arguments or
+    stateful trigger's possibly infeasible combinations. For a single PI,
+    the canonical input-only constraints restrict the exact finite product.
     """
     raw=binding.get('input_parameter_fields',{})
     require(isinstance(raw,dict),'input_parameter_fields must be an object')
@@ -401,9 +403,15 @@ def finite_callable_inputs(binding, process, pi_docs, interface_symbols):
         require(set(entry['fields'])==set(fields) and len(entry['fields'])==len(fields),
                 'input_parameter_fields must map every owning PI receive field exactly once')
         overrides={e['field']:e['presence'] for e in pi.get('operation_presence',[]) if e['operation']==accept}
-        # Static PI field products are not enough to prove reachability of
-        # constrained or state-dependent trigger environments.
-        if pi.get('constraints') or process.get('state_fields') or len(process.get('triggers',[]))!=1:
+        # Only a stateless, unique accepted trigger is covered. A cross-PI
+        # or output-dependent constraint is not an input admissibility proof.
+        triggers=process.get('triggers',[])
+        accepts=[o for o in pi.get('operations',[]) if o['direction']=='accept']
+        if (process.get('state_fields') or len(triggers)!=1 or len(accepts)!=1
+                or accepts[0]['trigger']!=triggers[0]['id']):
+            continue
+        constraints=deepcopy(pi.get('constraints',[]))
+        if constraints and (len(pi_docs)!=1 or set(process.get('interfaces',[]))!={pif['id']}):
             continue
         dimensions=[]
         capacity=1
@@ -422,7 +430,27 @@ def finite_callable_inputs(binding, process, pi_docs, interface_symbols):
                 break
             dimensions.append(values)
         else:
-            result[symbol]=[list(values) for values in itertools.product(*dimensions)]
+            tuples=[list(values) for values in itertools.product(*dimensions)]
+            if constraints:
+                try:
+                    # Use the same typed CAT predicate evaluator as model
+                    # closure. Do not reinterpret constraints as JS tests.
+                    scoped={k:{**f,'presence':'required'} for k,f in fields.items()}
+                    for expr in constraints:
+                        _bind_member_refs(expr,scoped)
+                        require(used_refs(expr,{})<=set(scoped) and inspect_expr(expr,scoped,{})=='boolean',
+                                'input-only PI constraint required')
+                    legal=[]
+                    for values in tuples:
+                        env=dict(zip(entry['fields'],values))
+                        verdicts=[eval_expr(expr,env,{}) for expr in constraints]
+                        require(all(type(v) is bool for v in verdicts),'PI constraint must evaluate to boolean')
+                        if all(verdicts):legal.append(values)
+                    tuples=legal
+                except (ValueError, KeyError, TypeError, ArithmeticError):
+                    continue
+            # An empty legal set does not prove a callable boundary.
+            if tuples:result[symbol]=tuples
     return result
 
 
