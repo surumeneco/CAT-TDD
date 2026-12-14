@@ -54,6 +54,6 @@ Workの`Compilation / Conformance binding`は`cat-typescript-conformance-binding
 
 PIの制約を所有fieldの由来で入力専用・出力専用に分離し、既存の型検査・述語評価器を再利用する。入力専用制約は合法有限入力組の抽出に、出力専用制約は同じ実戻りrecord全体に適用する。field別の型適合だけでは組合せ制約を満たしたと扱わない。実値による出力専用制約違反は当該provide義務の反証となる。入力制約のある空または未証明入力集合を無制約経路で代用しない。異なるcutにまたがる制約・未対応述語は未証明とし、PI閉包・相手Processへの伝達を証明しない。
 
-有限入力対応が成立した場合は、既存の値フローで全組を個別に静的解釈する。既知booleanの条件・否定・短絡、厳密scalar等値/不等値を合成し、未知分岐・未知呼出し・非有限域は未証明とする。入力組と実callable所在を照合し、個別の合法な組に対する反証と、全組の成功を要求する正のcoverageを区別する。入力値の網羅が証明されても実際のHTTP配送・任意のJS値の実行時検証・Interface閉集合の一般証明にはならない。合法な入力組だけの成功を実行時の能力閉集合の合格にせず、既存の入力に依存しない閉集合証明が別途必要である。既存の明示 `return_record_fields` と実境界対応を保つ。
+有限入力対応が成立した場合は、既存の値フローで全組を個別に静的解釈する。既知booleanの条件・否定・短絡、厳密scalar等値/不等値、安全整数同士・文字列同士の順序比較、安全整数の符号反転・加減乗除・剰余を合成する。除算は非零除数で整数商に限り、型強制・非整数商・非安全整数・零除数・未知operandを正の値証明にしない。未知分岐・未知呼出し・非有限域は未証明とする。入力組と実callable所在を照合し、個別の合法な組に対する反証と、全組の成功を要求する正のcoverageを区別する。入力値の網羅が証明されても実際のHTTP配送・任意のJS値の実行時検証・Interface閉集合の一般証明にはならない。合法な入力組だけの成功を実行時の能力閉集合の合格にせず、既存の入力に依存しない閉集合証明が別途必要である。既存の明示 `return_record_fields` と実境界対応を保つ。
 
 同じ限定解析の `export_candidates`（symbol、source path、実ASTでは行・列）と `source_sha256` を、既存資産仕様化のObservationおよびテスト接続準備の境界候補として再利用できる。Confirmed仕様がまだ無い場合でも、既存の `node .cat-system/skills/tech-typescript/scripts/cat_typed_data_capabilities.mjs <repo> <exact-source-files...>` は採用済みlockfile/実compilerを使って解析できる。追加Bindingや別の抽出成果物は要求しない。限定構文以外ではinconclusiveとし、既存API schema・routing・実観測等を優先する。候補の所在・鮮度は実際のPI対応や観測/作用の意味、必須/許容境界全体の証明ではない。

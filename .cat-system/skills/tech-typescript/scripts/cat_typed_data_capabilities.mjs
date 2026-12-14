@@ -283,6 +283,7 @@ try {
       const unknown={kind:'unknown'};
       const literal=value=>({kind:'literal',value});
       const boolean=value=>value?.kind==='literal'&&typeof value.value==='boolean';
+      const integer=value=>value?.kind==='literal'&&Number.isSafeInteger(value.value);
       // All resolved external predicates share the same decision and replay.
       // No independent second external choice or provider distribution is
       // assumed. The predicate's provenance stays tied to its actual read.
@@ -380,9 +381,22 @@ try {
               const value=condition(flow(n.operand),n.operand);
               return value?literal(!value.value):null;
             }
+            // Exact ordinary scalar arithmetic composes the existing legal
+            // input tuples through helpers and branches. No coercion, rounded
+            // result, or assumption about an unknown input is a proof.
+            if(ts.isPrefixUnaryExpression(n)&&n.operator===ts.SyntaxKind.MinusToken){
+              const value=flow(n.operand);
+              return integer(value)?literal(-value.value):null;
+            }
             if(ts.isBinaryExpression(n)&&[ts.SyntaxKind.LessThanToken,ts.SyntaxKind.LessThanEqualsToken,
                 ts.SyntaxKind.GreaterThanToken,ts.SyntaxKind.GreaterThanEqualsToken].includes(n.operatorToken.kind)){
               const left=flow(n.left),right=flow(n.right);
+              const operator=n.operatorToken.getText();
+              const compare=(a,b)=>operator==='<'?a<b:operator==='<='?a<=b:operator==='>'?a>b:a>=b;
+              if((integer(left)&&integer(right))||
+                 (left?.kind==='literal'&&right?.kind==='literal'&&
+                  typeof left.value==='string'&&typeof right.value==='string'))
+                return literal(compare(left.value,right.value));
               const observation=left?.kind==='observation'?left:right?.kind==='observation'?right:null;
               const threshold=observation===left?right:left;
               // Use only resolved standard value domains. Endpoints must
@@ -396,10 +410,9 @@ try {
                 : observation.identity==='clock:Date.now' ? [-8640000000000000,8640000000000000]
                 : null;
               if(!bounds)return null;
-              const operator=n.operatorToken.getText();
               function at(value){
                 const a=observation===left?value:threshold.value,b=observation===left?threshold.value:value;
-                return operator==='<'?a<b:operator==='<='?a<=b:operator==='>'?a>b:a>=b;
+                return compare(a,b);
               }
               if(at(bounds[0])===at(bounds[1]))return null;
               return decide(observation,{comparison_site:location(n),operator,
@@ -407,6 +420,17 @@ try {
             }
             if(ts.isBinaryExpression(n)){
               const op=n.operatorToken.kind;
+              if([ts.SyntaxKind.PlusToken,ts.SyntaxKind.MinusToken,ts.SyntaxKind.AsteriskToken,
+                  ts.SyntaxKind.SlashToken,ts.SyntaxKind.PercentToken].includes(op)){
+                const left=flow(n.left),right=flow(n.right);
+                if(!integer(left)||!integer(right))return null;
+                const a=left.value,b=right.value;
+                if((op===ts.SyntaxKind.SlashToken||op===ts.SyntaxKind.PercentToken)&&b===0)return null;
+                if(op===ts.SyntaxKind.SlashToken&&a%b!==0)return null;
+                const result=op===ts.SyntaxKind.PlusToken?a+b:op===ts.SyntaxKind.MinusToken?a-b:
+                  op===ts.SyntaxKind.AsteriskToken?a*b:op===ts.SyntaxKind.SlashToken?a/b:a%b;
+                return Number.isSafeInteger(result)?literal(result):null;
+              }
               if(op===ts.SyntaxKind.AmpersandAmpersandToken||op===ts.SyntaxKind.BarBarToken){
                 const rawLeft=flow(n.left),left=condition(rawLeft,n.left);
                 if(!left)return null;
