@@ -164,7 +164,16 @@ class ConfirmedSyncIntegration(unittest.TestCase):
     def test_confirmed_process_discovered_record_connection_real_vitest(self):
         self.assert_prepared_connection('vitest',direct=True,reuse_discovery=True,record_arguments=True)
 
+    def test_confirmed_process_discovered_undefined_connection_real_vitest(self):
+        self.assert_prepared_connection('vitest',direct=True,reuse_discovery=True,record_arguments=True,undefined_arguments=True)
+
     def test_record_argument_optional_and_absent_presence_real_vitest(self):
+        self.assert_direct_argument_presence(False)
+
+    def test_record_argument_explicit_undefined_presence_real_vitest(self):
+        self.assert_direct_argument_presence(True)
+
+    def assert_direct_argument_presence(self,explicit_undefined):
         import xml.etree.ElementTree as ET
         with tempfile.TemporaryDirectory() as directory:
             root=Path(directory).resolve()
@@ -174,7 +183,8 @@ class ConfirmedSyncIntegration(unittest.TestCase):
             process,pi,tce=write_v2(root,False)
             process.write_text(process.read_text(encoding='utf-8').replace('| state.ready | boolean |\n',''),encoding='utf-8')
             pi.write_text(pi.read_text(encoding='utf-8').replace('input.enabled | receive | boolean | required',
-                'input.enabled | receive | boolean | optional |\n| input.omit | receive | boolean | absent'),encoding='utf-8')
+                'input.enabled | receive | boolean | optional |\n| input.omit | receive | boolean | absent'+
+                (' |\n| input.undef | receive | boolean | undefined |\n| input.pos | receive | boolean | undefined' if explicit_undefined else '')),encoding='utf-8')
             tce.write_text(tce.read_text(encoding='utf-8').replace('state.ready = true; ','')
                 .replace('`input.enabled`','`is_present(input.enabled) and input.enabled`')
                 .replace('`not input.enabled`','`is_present(input.enabled) and not input.enabled`')
@@ -188,20 +198,33 @@ class ConfirmedSyncIntegration(unittest.TestCase):
             binding={'schema':compiler.D,'process':'demo.process','driver':'../../subject.ts',
                 'direct_callable':{'export':'submit','parameters':[{'payload':{'enabled':'input.enabled','omit':'input.omit'}}],
                                    'return_fields':{'accepted':'output.accepted'}}}
+            correct='export function submit(request:{payload:{enabled?:boolean,omit?:boolean}}){if(Object.hasOwn(request.payload,"omit"))return {accepted:true};return {accepted:Object.hasOwn(request.payload,"enabled")?request.payload.enabled:false};}'
+            if explicit_undefined:
+                layout=binding['direct_callable']['parameters']
+                layout[0]['payload']['undef']='input.undef';layout.append('input.pos')
+                bp.write_bytes(cat_flow.json_bytes(binding))
+                with self.assertRaises(compiler.Blocked):compiler.emit_vitest(model,vectors,bp)
+                binding['undefined_transport']='js-undefined/v1'
+                correct=correct.replace('omit?:boolean}})', 'omit?:boolean,undef:undefined}},pos:undefined)')
+                correct=correct.replace('if(Object.hasOwn(request.payload,"omit"))',
+                    'if(arguments.length!==2||pos!==undefined||!Object.hasOwn(request.payload,"undef")||request.payload.undef!==undefined)return {accepted:"invalid"};if(Object.hasOwn(request.payload,"omit"))')
             bp.write_bytes(cat_flow.json_bytes(binding))
             (driver.parent/'current.test.ts').write_text(compiler.emit_vitest(model,vectors,bp),encoding='utf-8')
-            correct='export function submit(request:{payload:{enabled?:boolean,omit?:boolean}}){if(Object.hasOwn(request.payload,"omit"))return {accepted:true};return {accepted:Object.hasOwn(request.payload,"enabled")?request.payload.enabled:false};}'
-            for code,expected in ((correct,[]),(correct.replace('enabled:false','enabled:true'),['case.demo.missing'])):
+            tests=[(correct,[]),(correct.replace('enabled:false','enabled:true'),['case.demo.missing'])]
+            if explicit_undefined:
+                tests.append((correct.replace('!Object.hasOwn(request.payload,"undef")','Object.hasOwn(request.payload,"undef")'),
+                              sorted(v['id'] for v in vectors['cases'])))
+            for code,expected in tests:
                 subject.write_text(code,encoding='utf-8')
                 report=root/'report.xml'
                 outcome=subprocess.run([a.replace('{report}',str(report)) for a in argv],cwd=root,capture_output=True,text=True)
                 self.assertEqual(outcome.returncode==0,not expected,outcome.stdout+outcome.stderr)
                 cases=ET.parse(report).getroot().findall('.//testcase')
                 self.assertEqual(len(cases),3,outcome.stdout+outcome.stderr)
-                self.assertEqual([x.get('name').split(' > ')[-1] for x in cases if x.find('failure') is not None],expected)
+                self.assertEqual(sorted(x.get('name').split(' > ')[-1] for x in cases if x.find('failure') is not None),expected)
                 self.assertTrue(all(x.find('error') is None and x.find('skipped') is None for x in cases))
 
-    def assert_prepared_connection(self,framework,direct=False,stateful=False,external_action=False,reuse_discovery=False,response_carrier=False,record_arguments=False):
+    def assert_prepared_connection(self,framework,direct=False,stateful=False,external_action=False,reuse_discovery=False,response_carrier=False,record_arguments=False,undefined_arguments=False):
         # A thin driver delegates to the actual application dispatch boundary.
         # Before new TDD, that application has an existing ping operation but
         # no submit implementation. Missing submit output is a real semantic
@@ -234,6 +257,13 @@ class ConfirmedSyncIntegration(unittest.TestCase):
                             return code.replace('enabled:boolean','request:{payload:{enabled:boolean}}').replace('accepted:enabled','accepted:request.payload.enabled').replace('accepted:!enabled','accepted:!request.payload.enabled')
                         baseline,correct,alternative,incorrect=map(record_arg,(baseline,correct,alternative,incorrect))
                         binding['direct_callable']['parameters']=[{'payload':{'enabled':'input.enabled'}}]
+                    if undefined_arguments:
+                        def add_undefined(code):
+                            return code.replace('enabled:boolean}})', 'enabled:boolean,undef:undefined}},pos:undefined)').replace('){', '){if(arguments.length!==2||pos!==undefined||!Object.hasOwn(request.payload,"undef")||request.payload.undef!==undefined)return {};',1)
+                        baseline,correct,alternative,incorrect=map(add_undefined,(baseline,correct,alternative,incorrect))
+                        binding['direct_callable']['parameters'][0]['payload']['undef']='input.undef'
+                        binding['direct_callable']['parameters'].append('input.pos')
+                        binding['undefined_transport']='js-undefined/v1'
                     if response_carrier:
                         baseline=baseline.replace('return {};','return Response.json({});')
                         correct=correct.replace('return {accepted:enabled};','return Response.json({accepted:enabled});')
@@ -413,6 +443,9 @@ public class SyncDriver {
                     self.assertNotIn('submit',baseline)
                 production.write_text(baseline if mode=='spec-implementation' else correct,encoding='utf-8')
                 process,pi,tce=write_v2(root,False)
+                if undefined_arguments:
+                    pi.write_text(pi.read_text(encoding='utf-8').replace('| input.enabled | receive | boolean | required |',
+                        '| input.enabled | receive | boolean | required |\n| input.undef | receive | boolean | undefined |\n| input.pos | receive | boolean | undefined |'),encoding='utf-8')
                 if external_action:add_exact_action_source(process,pi,tce)
                 if direct and not stateful:
                     process.write_text(process.read_text(encoding='utf-8').replace('| state.ready | boolean |\n',''),encoding='utf-8')
