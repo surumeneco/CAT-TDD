@@ -253,6 +253,18 @@ try {
         if(ts.isInterfaceDeclaration(n)||ts.isTypeAliasDeclaration(n)||
            ts.isImportDeclaration(n)&&n.importClause?.isTypeOnly||
            ts.isExportDeclaration(n)&&n.isTypeOnly) continue;
+        // The existing compiler-resolved call graph can cross local module
+        // boundaries. Runtime dependencies must themselves be selected,
+        // inspected ordinary modules. Type-only hashing is not evidence of
+        // runtime inspection. No package/loader/dynamic import is inferred.
+        if(ts.isImportDeclaration(n)){
+          const specifier=n.moduleSpecifier;
+          const module=checker.getSymbolAtLocation(specifier);
+          if(!ts.isStringLiteral(specifier)||!specifier.text.startsWith('.')||
+             n.attributes||!module?.declarations?.length||
+             !module.declarations.every(d=>ts.isSourceFile(d)&&selected.has(d)&&!d.isDeclarationFile))return [];
+          continue;
+        }
         if(n.modifiers?.some(m=>m.kind!==ts.SyntaxKind.ExportKeyword&&
              !(ts.isFunctionDeclaration(n)&&m.kind===ts.SyntaxKind.AsyncKeyword))) return [];
         if(ts.isFunctionDeclaration(n)&&n.name&&n.body&&!n.asteriskToken){

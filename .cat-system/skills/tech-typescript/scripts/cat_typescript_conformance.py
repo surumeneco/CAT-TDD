@@ -714,7 +714,12 @@ def inspect(repo, binding_path, process_path, pi_path, pi_extras=()):
             and isinstance(discovery,dict) and discovery.get('status')=='candidate'):
         actual={p.relative_to(repo).as_posix() for p in sources}
         declared=[Path(p).as_posix() for p in source_globs]
-        if len(declared)==len(set(declared)) and set(declared)==actual=={Path(p).as_posix() for p in entrypoints}:
+        public_paths={Path(p).as_posix() for p in entrypoints}
+        if (len(declared)==len(set(declared)) and set(declared)==actual
+                and public_paths and public_paths<=actual):
+            # Inspect all selected runtime exports, even in helper modules,
+            # as an upper bound. Only declared entrypoint correspondence
+            # can provide individual PI/observation/actuation evidence.
             # Reuse the same successful value flows for the empty capability
             # set. Every exported runtime root must be inspected; no candidate,
             # unknown path, or partially analyzed module can complete the set.
@@ -755,7 +760,7 @@ def inspect(repo, binding_path, process_path, pi_path, pi_extras=()):
             capability_declarations={cap['id']:cap for cap in
                                      process.get('observations',[])+process.get('actions',[])}
             def mapped_root(flow):
-                return (root_key(flow) in root_ids and flow['module'] in actual
+                return (root_key(flow) in root_ids and flow['module'] in public_paths
                         and flow['symbol'] in interface_symbols
                         and sum(e['symbol']==flow['symbol'] for e in roots)==1)
             for declared, key, entries, method, kind, reason in (
@@ -790,7 +795,8 @@ def inspect(repo, binding_path, process_path, pi_path, pi_extras=()):
                 if flow.get('external_result_observed') or flow.get('unresolved_external_control'):
                     return False
                 for entries,declared in (('observations',observations),('actions',actions)):
-                    if any(not mapped_root(flow) or identities.get(used.get('identity')) not in declared
+                    if any((flow['module'] in public_paths and not mapped_root(flow))
+                           or identities.get(used.get('identity')) not in declared
                            for used in flow[entries]):
                         return False
                 return True
@@ -828,7 +834,8 @@ def inspect(repo, binding_path, process_path, pi_path, pi_extras=()):
                                for record in alternatives)
             for record in records:
                 symbol = record['symbol']
-                if symbol not in mapped_records or record['method'] != 'direct-return-record/v1':
+                if (symbol not in mapped_records or record['method'] != 'direct-return-record/v1'
+                        or not mapped_root(record)):
                     continue
                 matching = [e for e in discovery.get('exports', []) if e['symbol'] == symbol]
                 if (record['module'] not in actual or len(matching) != 1 or
@@ -914,7 +921,7 @@ def inspect(repo, binding_path, process_path, pi_path, pi_extras=()):
                 # Positive coverage requires complete declared callable scope;
                 # a second candidate with no proved boundary cannot stand in
                 # for the mapped operation. Negative evidence remains local.
-                if complete and set(interface_symbols)=={e['symbol'] for e in roots}:
+                if complete and set(interface_symbols)=={e['symbol'] for e in roots if e['module'] in public_paths}:
                     counts=record_coverage.setdefault(op,{})
                     counts[symbol]=counts.get(symbol,0)+1
                     record_proofs.append({'method':record['method'],'module':record['module'],
