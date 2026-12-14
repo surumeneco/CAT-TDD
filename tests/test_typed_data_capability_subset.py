@@ -359,13 +359,13 @@ class TypedDataCapabilityTest(unittest.TestCase):
         source=source.replace('## 起点','| 作用.監査 | 監査通知先 | 真偽 |\n\n## 起点')
         mapping={'clock:Date.now':'観測.時刻','network-response:'+url:'観測.応答','network:'+url:'作用.監査'}
         clock={'capability.観測.時刻'};response={'capability.観測.応答'}
-        action={'capability.作用.監査'}
+        action={'capability.作用.監査'};closed={'capability.closed-set'}
         prefix="export async function check(){const reply=await fetch("+json.dumps(url)+");"
         try:
             process.write_text(source,encoding='utf-8')
             for code,expected,actual in [
-                ('export function check(){return Date.now()>0;}',clock,None),
-                ('function compare(x:number){return x>0;} export function check(){return compare(Date.now());}',clock,None),
+                ('export function check(){return Date.now()>0;}',clock|closed,None),
+                ('function compare(x:number){return x>0;} export function check(){return compare(Date.now());}',clock|closed,None),
                 (prefix+'if(reply.ok)return true;return false;}',response|action,[True,False]),
                 (prefix+'const ok=reply.ok;return !ok;}',response|action,[False,True]),
                 (prefix+'return reply.ok===true;}',response|action,[True,False]),
