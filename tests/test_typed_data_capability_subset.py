@@ -713,6 +713,40 @@ language: ja
                 self.assertFalse(result['refuted_obligation_ids'], result)
                 self.assertFalse(result['capability_identity_proofs'], result)
 
+    def test_conservative_inert_control_preserves_actual_request_differences(self):
+        # Request identity includes order, method and encoded body, not
+        # merely the declared destination. Incomplete or observed bodies
+        # cannot establish inertness.
+        process=self.root/'Process.md';bp=self.root/'binding.json'
+        url='http://127.0.0.1:12345/audit'
+        source=PROCESS.replace('## 起点','| 作用.監査 | 監査通知先 | 文字列 |\n\n## 起点')
+        send=lambda body: "fetch("+json.dumps(url)+",{method:'POST',body:"+body+"});"
+        first=send("'one'");second=send("'two'")
+        cases=[
+            (first,first,True),
+            (first,second,False),
+            (first+second,second+first,False),
+            (send("String(Date.now())"),send("String(Date.now())"),False),
+            (first,first.replace("'POST'","'PUT'"),False),
+            (first,first+"fetch('http://127.0.0.1:12345/other');",False),
+        ]
+        try:
+            process.write_text(source,encoding='utf-8')
+            for yes,no,expected in cases:
+                with self.subTest(yes=yes,no=no):
+                    code=("export function check(a:boolean){if(a){if(Math.random()<0.5){"+
+                          yes+"}else{"+no+"}return true;}return false;}")
+                    self.observe(code)
+                    binding=json.loads(bp.read_bytes())
+                    binding['capabilities']={'network:'+url:'作用.監査'}
+                    bp.write_text(json.dumps(binding),encoding='utf-8')
+                    result=inspector.inspect(self.repo,bp,process,self.root/'PI.md')
+                    self.assertEqual('capability.closed-set' in result['covered_obligation_ids'],expected,result)
+                    self.assertFalse(result['refuted_obligation_ids'],result)
+                    self.assertFalse(result['capability_identity_proofs'],result)
+        finally:
+            process.write_text(PROCESS,encoding='utf-8')
+
     def test_actual_network_argument_and_response_value_flow(self):
         process=self.root/'Process.md';bp=self.root/'binding.json'
         source=PROCESS.replace('## 作用能力','| 観測.時刻 | システム時計 | 整数 |\n| 観測.乱数 | システム乱数 | 実数 |\n| 観測.応答 | 外部応答 | 真偽 |\n\n## 作用能力')
