@@ -447,6 +447,25 @@ try {
         finally:
             pi.write_text(PI,encoding='utf-8')
 
+    def test_source_presence_marker_is_not_an_ordinary_record_coercion(self):
+        marker={'$cat_presence':'undefined'}
+        (self.repo/'package-lock.json').write_text(json.dumps({'packages':{'node_modules/typescript':{'version':self.version}}}))
+        code=('function identity(undefined:boolean){return undefined;} '
+              'export function check(r:{literal:{$cat_presence:string},explicit:undefined}){'
+              'return {result:identity(r.literal.$cat_presence==="undefined"&&r.explicit===undefined)};}')
+        (self.repo/'api.ts').write_text(code,encoding='utf-8')
+        values=[[{'literal':marker,'explicit':marker}]]
+        inputs={'check':{'cases':values,'undefined_paths':[[0,'explicit']]}}
+        _,payload=inspector.compiler_source_analysis(self.repo,[self.repo/'api.ts'],discovery_only=True,flow_inputs=inputs)
+        rows=payload['source_discovery']['finite_callable_flows']
+        self.assertEqual(len(rows),1,payload)
+        self.assertEqual(rows[0]['return_records'][0]['fields'],[{'key':'result','value':True}])
+        self.assertEqual(rows[0]['input_values'],values[0])
+        self.assertEqual(rows[0]['input_undefined_paths'],[[0,'explicit']])
+        inputs['check']['undefined_paths']=[[0,'missing']]
+        _,payload=inspector.compiler_source_analysis(self.repo,[self.repo/'api.ts'],discovery_only=True,flow_inputs=inputs)
+        self.assertEqual(payload['source_discovery']['finite_callable_flows'],[],payload)
+
     def test_exact_ordered_scalar_flow_composes_legal_input_partition(self):
         # Use the same Source-derived legal tuples, return-record check and
         # independent capability evidence, not a separate numeric profile.

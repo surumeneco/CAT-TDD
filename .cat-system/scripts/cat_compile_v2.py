@@ -3280,12 +3280,12 @@ def _record_projection_values(fields,names,predicates,presence,definitions,membe
     return result
 
 
-def _presence_cases(domain,presence):
+def _presence_cases(domain,presence,max_values=65536):
     """Exact PI input-state enumeration, not a fabricated ordinary value."""
     require(presence in ('required','optional','absent','undefined'),'invalid input Presence')
     if presence=='absent':return [typed.MISSING]
     if presence=='undefined':return [typed.UNDEFINED]
-    values=typed.finite_values(domain)
+    values=typed.finite_values(domain,max_values)
     if values is None:return None
     return ([typed.MISSING,*values] if presence=='optional' else values)
 
