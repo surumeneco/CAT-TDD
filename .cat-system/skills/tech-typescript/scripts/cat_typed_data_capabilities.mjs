@@ -231,7 +231,8 @@ try {
         if(ts.isInterfaceDeclaration(n)||ts.isTypeAliasDeclaration(n)||
            ts.isImportDeclaration(n)&&n.importClause?.isTypeOnly||
            ts.isExportDeclaration(n)&&n.isTypeOnly) continue;
-        if(n.modifiers?.some(m=>m.kind!==ts.SyntaxKind.ExportKeyword)) return [];
+        if(n.modifiers?.some(m=>m.kind!==ts.SyntaxKind.ExportKeyword&&
+             !(ts.isFunctionDeclaration(n)&&m.kind===ts.SyntaxKind.AsyncKeyword))) return [];
         if(ts.isFunctionDeclaration(n)&&n.name&&n.body&&!n.asteriskToken){
           bodies.set(key(n),n);
           continue;
@@ -239,14 +240,16 @@ try {
         if(!ts.isVariableStatement(n)||!(n.declarationList.flags&ts.NodeFlags.Const)) return [];
         for(const d of n.declarationList.declarations){
           if(!ts.isIdentifier(d.name)||!d.initializer||declaredBody(symbolAt(d.name))!==d.initializer||
-             d.initializer.asteriskToken||d.initializer.modifiers?.length) return [];
+             d.initializer.asteriskToken||d.initializer.modifiers?.some(m=>m.kind!==ts.SyntaxKind.AsyncKeyword)) return [];
           bodies.set(key(d.initializer),d.initializer);
         }
       }
     }
     function evaluateRoot(root, inputValues, probe, choice=null){
       let budget=4096;
-      const stack=new Set(), actions=[];
+      const stack=new Set(), actions=[], effectValues=[];
+      let unresolved_external_control=false;
+      const asyncFunction=fn=>!!fn.modifiers?.some(m=>m.kind===ts.SyntaxKind.AsyncKeyword);
       // Track exact constructed values rather than separate syntactic patterns
       // for record shape, returned observations and literal destinations.
       // Unknown input values stay opaque; no property read from an input,
@@ -270,7 +273,8 @@ try {
       }
       function throughCall(value,site){
         if(--budget<0)return null;
-        if(value.kind==='observation')return {...value,call_path:[site,...value.call_path]};
+        if(value.kind==='observation'||value.kind==='external-result'||value.kind==='response'||value.kind==='response-data-promise')
+          return {...value,call_path:[site,...value.call_path]};
         if(value.kind==='record'||value.kind==='array'){
           const fields=new Map();
           for(const [key,member] of value.fields){
@@ -303,6 +307,22 @@ try {
             if(n.kind===ts.SyntaxKind.FalseKeyword)return literal(false);
             if(n.kind===ts.SyntaxKind.NullKeyword)return literal(null);
             if(ts.isParenthesizedExpression(n)) return flow(n.expression);
+            if(ts.isAwaitExpression(n)){
+              const value=flow(n.expression);
+              if(!value)return null;
+              // Awaited real network results carry their provider identity.
+              // Rejection/exception paths are not modeled by this value flow.
+              if(value.kind==='external-result'){
+                unresolved_external_control=true;
+                return {...value,kind:'response'};
+              }
+              if(value.kind==='response-data-promise'){
+                unresolved_external_control=true;
+                return {...value,kind:'observation',capability:'network',
+                        identity:'network-response:'+value.target};
+              }
+              return null;
+            }
             if(ts.isVoidExpression(n)) return flow(n.expression)===null?null:{kind:'void'};
             if(ts.isConditionalExpression(n)){
               const condition=flow(n.condition);
@@ -321,7 +341,7 @@ try {
               // arbitrary guessed provider values or a distribution/occurrence
               // claim. Only replay predicates with both truth values possible
               // over that range; never assume a second independent decision.
-              if(observation?.identity!=='random:Math.random'||
+              if(observation?.identity!=='random:Math.random'||observation.transform||
                  !['literal','numeric-literal'].includes(threshold?.kind)||
                  typeof threshold.value!=='number'||!(threshold.value>0&&threshold.value<1))return null;
               const operator=n.operatorToken.getText();
@@ -354,6 +374,12 @@ try {
             if(ts.isPropertyAccessExpression(n)||ts.isElementAccessExpression(n)){
               if(n.questionDotToken)return null;
               const base=flow(n.expression);
+              if(base?.kind==='response'&&ts.isPropertyAccessExpression(n)&&
+                 lib(symbolAt(n.name))&&['ok','status'].includes(n.name.text)){
+                return {...base,kind:'observation',capability:'network',
+                        identity:'network-response:'+base.target,source_site:base.site,
+                        site:location(n),member:n.name.text};
+              }
               if(!base||!['record','array'].includes(base.kind))return null;
               const field=ts.isPropertyAccessExpression(n)?literal(n.name.text):flow(n.argumentExpression);
               if(field?.kind!=='literal')return null;
@@ -383,23 +409,77 @@ try {
             if(n.arguments.length===0&&ts.isPropertyAccessExpression(n.expression)&&!n.expression.questionDotToken&&
                ['clock','random'].includes(call.capability_candidate)&&call.origin==='standard-library')
               return {kind:'observation',capability:call.capability_candidate,identity:call.capability_identity,site:call.site,call_path:[]};
-            // A definite invocation needs a known exact destination, which
-            // can be obtained through the same immutable data flow.
-            if(call.origin==='standard-library'&&call.capability_candidate==='network'&&
+            // Resolved standard conversion preserves a clock/RNG value's
+            // direct contribution to a string request body. No user method,
+            // object coercion or arbitrary transformation is assumed.
+            if(call.origin==='standard-library'&&call.callee==='String'&&
                ts.isIdentifier(n.expression)&&n.arguments.length===1){
+              const value=flow(n.arguments[0]);
+              if(value?.kind==='literal'||value?.kind==='numeric-literal')return literal(String(value.value));
+              if(value?.kind==='observation'&&['clock','random'].includes(value.capability)&&!value.transform)
+                return {...value,transform:'standard-string'};
+              return null;
+            }
+            // Response methods must resolve to the standard library AND
+            // receive a value actually derived from this fetch invocation.
+            if(call.origin==='standard-library'&&ts.isPropertyAccessExpression(n.expression)&&
+               !n.expression.questionDotToken&&['json','text'].includes(call.callee)&&!n.arguments.length){
+              const base=flow(n.expression.expression);
+              if(base?.kind!=='response')return null;
+              return {...base,kind:'response-data-promise',source_site:base.site,
+                      site:call.site,member:call.callee};
+            }
+            // Use the same ordinary values for destinations and request
+            // data. Only representable, valid method/string-body requests
+            // can be compared; unsupported options never count as proof.
+            if(call.origin==='standard-library'&&call.capability_candidate==='network'&&
+               ts.isIdentifier(n.expression)&&[1,2].includes(n.arguments.length)){
               const value=flow(n.arguments[0]);
               if(value?.kind!=='literal'||typeof value.value!=='string')return null;
               const target=value.value;
               let url;
               try{url=new URL(target);}catch{return null;}
               if(!/^https?:\/\//i.test(target)||!['http:','https:'].includes(url.protocol)||url.username||url.password) return null;
-              actions.push({capability:'network',identity:'network:'+target,target,site:call.site,call_path:callPath});
-              return {kind:'external-result'};
+              let method='GET',body=null;
+              if(n.arguments.length===2){
+                const options=flow(n.arguments[1]);
+                if(options?.kind!=='record'||[...options.fields.keys()].some(k=>!['method','body'].includes(k)))return null;
+                const verb=options.fields.get('method');
+                if(verb){
+                  if(verb.kind!=='literal'||typeof verb.value!=='string'||
+                     !['GET','HEAD','POST','PUT','DELETE','OPTIONS','PATCH'].includes(verb.value.toUpperCase()))return null;
+                  // Fetch normalizes the six standard methods; PATCH is
+                  // case-sensitive, so accept its canonical spelling only.
+                  if(verb.value.toUpperCase()==='PATCH'&&verb.value!=='PATCH')return null;
+                  method=verb.value.toUpperCase();
+                }
+                const data=options.fields.get('body');
+                if(data&&!(data.kind==='literal'&&data.value===null)){
+                  if(['GET','HEAD'].includes(method))return null;
+                  if(data.kind==='literal'&&typeof data.value==='string'){
+                    // Use actual UTF-8 request bytes (lone surrogates are
+                    // replaced by Web/Node string-body encoding).
+                    body=Buffer.from(data.value,'utf8').toString('hex');
+                  }else if(data.kind==='observation'&&data.transform==='standard-string'){
+                    effectValues.push({member:data,action_site:call.site,target,action_path:['body']});
+                    body=undefined;
+                  }else return null;
+                }
+              }
+              url.hash='';
+              actions.push({capability:'network',identity:'network:'+target,target,site:call.site,call_path:callPath,
+                            request:{url:url.href,method,...(body===undefined?{}:{body})},request_complete:body!==undefined});
+              return {kind:'external-result',target,site:call.site,call_path:callPath};
             }
             if(call.resolution!=='direct-local-function') return null;
             const actual=n.arguments.map(flow);
             if(actual.some(a=>a===null)) return null;
-            const found=functionFlow(bodies.get(call.target_function),actual,[...callPath,call.site]);
+            const body=bodies.get(call.target_function);
+            // Do not mistake an async local helper's Promise for a value.
+            // Direct async roots are admitted; async helper composition
+            // remains unresolved until the awaited result can be modeled.
+            if(!body||asyncFunction(body))return null;
+            const found=functionFlow(body,actual,[...callPath,call.site]);
             return found===null?null:throughCall(found,call.site);
           }
           const next={returned:false};
@@ -452,7 +532,7 @@ try {
         if(member.kind==='observation'){
           const {kind,...observation}=member;
           observations.push({...observation,return_path});
-        }else if(member.kind==='external-result'){
+        }else if(['external-result','response','response-data-promise'].includes(member.kind)){
           external_result_observed=true;
         }else if(member.kind==='record'||member.kind==='array'){
           for(const [field,child] of member.fields)if(!collect(child,[...return_path,field]))return false;
@@ -460,6 +540,14 @@ try {
         return true;
       }
       if(!collect(value))return null;
+      for(const {member,...effect} of effectValues){
+        const {kind,...observation}=member;
+        observations.push({...observation,...effect,dependency:'action-data'});
+      }
+      // Async functions may fail or reject before their normal return.
+      // Preserve individual fulfilled-path evidence, never close that
+      // unmodeled exception/control space or prove all return records.
+      if(asyncFunction(fn))unresolved_external_control=true;
       function exact(member){
         if(--budget<0)return undefined;
         if(member.kind==='literal')return member.value;
@@ -477,7 +565,8 @@ try {
         return result===undefined?{key}:{key,value:result};
       })}:null;
       const exactResult=choice===null?undefined:exact(value);
-      return {module:root.module,symbol:root.symbol,function_id:root.function_id,observations,actions,record,external_result_observed,
+      return {module:root.module,symbol:root.symbol,function_id:root.function_id,observations,actions,record:unresolved_external_control?null:record,
+              external_result_observed,unresolved_external_control,
               ...(choice===null?{}:{control_result:value.kind==='void'?{kind:'void'}:
                 exactResult===undefined?null:{kind:'exact',value:exactResult}}),
               ...(inputValues===null?{}:{input_values:inputValues})};
@@ -495,7 +584,9 @@ try {
       if(!yes||!no||!yes.control_result||!no.control_result||
          JSON.stringify(yesProbe.decision)!==JSON.stringify(probe.decision)||
          JSON.stringify(noProbe.decision)!==JSON.stringify(probe.decision)||
-         yes.external_result_observed||no.external_result_observed)return null;
+         yes.external_result_observed||no.external_result_observed||
+         yes.unresolved_external_control||no.unresolved_external_control||
+         [...yes.actions,...no.actions].some(a=>!a.request_complete))return null;
       // Compare semantic ordinary values, not AST locations or record key order.
       function canonical(v){
         if(Array.isArray(v))return v.map(canonical);
@@ -503,7 +594,7 @@ try {
         return v;
       }
       const differs=JSON.stringify(canonical(yes.control_result))!==JSON.stringify(canonical(no.control_result))||
-        JSON.stringify(yes.actions.map(a=>a.target))!==JSON.stringify(no.actions.map(a=>a.target));
+        JSON.stringify(yes.actions.map(a=>a.request))!==JSON.stringify(no.actions.map(a=>a.request));
       const observations=differs?[{...probe.decision,dependency:'control'}]:[];
       // Preserve each actual abstract execution's raw return record. The
       // consumer must prove every alternative, not merge fields across paths
