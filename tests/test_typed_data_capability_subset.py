@@ -313,6 +313,76 @@ class TypedDataCapabilityTest(unittest.TestCase):
         self.assertFalse(r['violations'],r)
         self.assertEqual(r['status'],'inconclusive',r)
 
+    def test_composed_value_flow_preserves_record_and_observation_identity(self):
+        # A fresh constructed value, helper or alias does not change the
+        # identity of a returned observation. Unused data is not a violation.
+        for code, expected in [
+            ('function wrap(n:number){return {value:n};} export function check(){const packet=wrap(Date.now());return packet.value;}', [('clock', [])]),
+            ('export function check(){const packet={ignored:Date.now(),value:Math.random()};return {value:packet.value};}', [('random', ['value'])]),
+            ('const wrap=(n:number)=>{const value=n;return {value};};export const check=()=>wrap(Date.now());', [('clock', ['value'])]),
+            ('export function check(){const xs=[Date.now(),Math.random()];return xs[1];}', [('random', [])]),
+            ('export function check(){const chosen=true;return chosen?Date.now():Math.random();}', [('clock', [])]),
+            ('export function check(){const chosen=true;if(chosen){return Date.now();}return Math.random();}', [('clock', [])]),
+        ]:
+            with self.subTest(code=code):
+                r=self.observe(code)
+                self.assertEqual(r['refuted_obligation_ids'],['capability.closed-set'],r)
+                proof,=r['source_discovery']['direct_return_flows']
+                self.assertEqual([(o['capability'],o['return_path']) for o in proof['observations']],expected)
+        for code in (
+            'export function check(){const packet={unused:Date.now(),value:true};return packet.value;}',
+            'export function check(a:boolean){return a?Date.now():0;}',
+            'export function check(a:{value:number}){return a.value;}',
+            'export function check(){const packet={value:Date.now()};return packet.toString();}',
+            'export function check(){const flag=false;if(flag){return Date.now();}return 0;}',
+        ):
+            with self.subTest(code=code):
+                r=self.observe(code)
+                self.assertFalse(r['refuted_obligation_ids'],r)
+
+    def test_composed_literal_destination_is_not_an_unresolved_network_target(self):
+        for code, expected in [
+            ('function send(url:string){void fetch(url);} export function check(){const target="https://example.org/api";send(target);return true;}', True),
+            ('export function check(){const target={url:"https://example.org/api"};fetch(target.url);return true;}', True),
+            ('function send(url:string){void fetch(url);} export function check(url:string){send(url);return true;}', False),
+            ('export function check(){const enabled=false;if(enabled){fetch("https://example.org/api");}return true;}', False),
+        ]:
+            with self.subTest(code=code):
+                r=self.observe(code)
+                self.assertEqual(r['refuted_obligation_ids'],['capability.closed-set'] if expected else [],r)
+                if expected:
+                    proof,=r['violations']
+                    self.assertEqual(proof['proof']['target'],'https://example.org/api')
+
+    def test_composed_return_record_refutes_same_pi_fields(self):
+        pi=self.root/'PI.md'; bp=self.root/'binding.json'
+        source=PI.replace('| check | 受付 | 判定 |', '| check | 受付 | 判定 |\n| reply | 提供 | — |')
+        binding={'schema':'cat-typescript-conformance-binding/v1','repository':'app',
+                 'source_globs':['api.ts'],'public_entrypoints':['api.ts'],
+                 'interface_symbols':{'check':'reply'},'capabilities':{},
+                 'capability_analysis':'typed-data-functions/v1',
+                 'return_record_fields':{'check':{'result':'出力.結果'}}}
+        (self.repo/'package-lock.json').write_text(json.dumps({'packages':{'node_modules/typescript':{'version':self.version}}}))
+        try:
+            pi.write_text(source,encoding='utf-8'); bp.write_text(json.dumps(binding),encoding='utf-8')
+            for code, expected in [
+                ('function wrap(a:boolean){const result=a;return {result,debug:true};} export function check(a:boolean){return wrap(a);}', 'extra-field'),
+                ('export function check(){const output={};return output;}', 'missing-field'),
+                ('function wrap(value:string){return {result:value};} export function check(){return wrap("yes");}', 'out-of-domain'),
+                ('export function check(a:boolean){const output={result:a};return output;}', None),
+                ('export function check(a:boolean){const output={result:a};return a?output:{result:false,debug:true};}', None),
+                ('export function check(){const value={output:{result:null}};return value.output;}', 'null'),
+            ]:
+                with self.subTest(code=code):
+                    (self.repo/'api.ts').write_text(code,encoding='utf-8')
+                    r=inspector.inspect(self.repo,bp,self.root/'Process.md',pi)
+                    self.assertNotIn('interface.reply',r['covered_obligation_ids'],r)
+                    self.assertEqual(r['refuted_obligation_ids'],['interface.reply'] if expected else [],r)
+                    if expected:
+                        v,=[v for v in r['violations'] if v['kind']=='interface']
+                        self.assertEqual(v['proof']['mismatch'],expected,v)
+        finally:pi.write_text(PI,encoding='utf-8')
+
     def test_discovery_resolves_direct_const_functions_without_claiming_semantic_coverage(self):
         code = '\n'.join([
             'const readClock=()=>Date.now();',

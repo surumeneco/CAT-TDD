@@ -213,10 +213,10 @@ try {
   }
   for(const call of calls) call.direct_path_roots=reach.get(call.caller)??[];
   // Sufficient identity-flow and invocation proofs, not generic taint/reachability. In a
-  // straight-line ordinary-data callable, a returned standard observation
-  // must survive exact aliases, argument passing and literal construction.
-  // Unsupported control, arithmetic, dispatch and initialization produce no
-  // such proof. Merely calling/declaring an observation is not return flow.
+  // callable with exact ordinary-data flow, a returned standard observation
+  // survives aliases, argument passing, literal construction and projection.
+  // Only statically determined boolean control is followed; unsupported control,
+  // arithmetic, dispatch and initialization produce no such proof.
   // A resolved straight-line network invocation does not require a used result.
   function directCallableFlows(){
     const bodies=new Map();
@@ -243,6 +243,27 @@ try {
     function rootFlow(root){
       let budget=4096;
       const stack=new Set(), actions=[];
+      // Track exact constructed values rather than separate syntactic patterns
+      // for record shape, returned observations and literal destinations.
+      // Unknown input values stay opaque; no property read from an input,
+      // prototype, accessor, arbitrary call or mutable object is certified.
+      const unknown={kind:'unknown'};
+      const literal=value=>({kind:'literal',value});
+      const boolean=value=>value?.kind==='literal'&&typeof value.value==='boolean';
+      function throughCall(value,site){
+        if(--budget<0)return null;
+        if(value.kind==='observation')return {...value,call_path:[site,...value.call_path]};
+        if(value.kind==='record'||value.kind==='array'){
+          const fields=new Map();
+          for(const [key,member] of value.fields){
+            const next=throughCall(member,site);
+            if(next===null)return null;
+            fields.set(key,next);
+          }
+          return {...value,fields};
+        }
+        return value;
+      }
       function functionFlow(fn,args,callPath=[]){
         if(!fn||stack.has(fn)||stack.size>=32||fn.parameters.length!==args.length||
            fn.parameters.some(p=>!ts.isIdentifier(p.name)||
@@ -254,100 +275,122 @@ try {
           function flow(n){
             if(!n||--budget<0) return null;
             if(ts.isIdentifier(n)) return env.get(symbolAt(n))??null;
-            if(ts.isStringLiteral(n)||ts.isNumericLiteral(n)||
-               [ts.SyntaxKind.TrueKeyword,ts.SyntaxKind.FalseKeyword,ts.SyntaxKind.NullKeyword].includes(n.kind)) return [];
+            if(ts.isStringLiteral(n))return literal(n.text);
+            if(ts.isNumericLiteral(n))return Number.isSafeInteger(Number(n.text))?literal(Number(n.text)):unknown;
+            if(n.kind===ts.SyntaxKind.TrueKeyword)return literal(true);
+            if(n.kind===ts.SyntaxKind.FalseKeyword)return literal(false);
+            if(n.kind===ts.SyntaxKind.NullKeyword)return literal(null);
             if(ts.isParenthesizedExpression(n)) return flow(n.expression);
-            if(ts.isVoidExpression(n)) return flow(n.expression)===null?null:[];
+            if(ts.isVoidExpression(n)) return flow(n.expression)===null?null:unknown;
+            if(ts.isConditionalExpression(n)){
+              const condition=flow(n.condition);
+              return boolean(condition)?flow(condition.value?n.whenTrue:n.whenFalse):null;
+            }
+            if(ts.isPropertyAccessExpression(n)||ts.isElementAccessExpression(n)){
+              if(n.questionDotToken)return null;
+              const base=flow(n.expression);
+              if(!base||!['record','array'].includes(base.kind))return null;
+              const field=ts.isPropertyAccessExpression(n)?literal(n.name.text):flow(n.argumentExpression);
+              if(field?.kind!=='literal')return null;
+              // Do not coerce property keys or consult a prototype. Only
+              // exact, known own members of a freshly constructed value.
+              const key=field.value;
+              if(base.kind==='record'&&typeof key!=='string'||
+                 base.kind==='array'&&(!Number.isSafeInteger(key)||key<0))return null;
+              return base.fields.get(key)??null;
+            }
             if(ts.isObjectLiteralExpression(n)||ts.isArrayLiteralExpression(n)){
-              const record=ts.isObjectLiteralExpression(n),out=[],keys=new Set();
+              const record=ts.isObjectLiteralExpression(n),fields=new Map();
               for(const [i,el] of [...(record?n.properties:n.elements)].entries()){
-                if(record&&(!ts.isPropertyAssignment(el)||!(ts.isIdentifier(el.name)||ts.isStringLiteral(el.name)))) return null;
+                const shorthand=record&&ts.isShorthandPropertyAssignment(el)&&!el.objectAssignmentInitializer;
+                if(record&&(!shorthand&&(!ts.isPropertyAssignment(el)||!(ts.isIdentifier(el.name)||ts.isStringLiteral(el.name)))))return null;
                 const field=record?el.name.text:i;
-                if(field==='__proto__'||keys.has(field)) return null;
-                keys.add(field);
-                const found=flow(record?el.initializer:el);
-                if(found===null||out.length+found.length>4096) return null;
-                out.push(...found.map(o=>({...o,return_path:[field,...o.return_path]})));
+                if(field==='__proto__'||fields.has(field))return null;
+                const found=shorthand?env.get(checker.getShorthandAssignmentValueSymbol(el))??null:flow(record?el.initializer:el);
+                if(found===null)return null;
+                fields.set(field,found);
               }
-              return out;
+              return {kind:record?'record':'array',fields,site:location(n)};
             }
             if(!ts.isCallExpression(n)||n.questionDotToken||n.arguments.some(ts.isSpreadElement)) return null;
             const call=callNodes.get(n);
             if(!call) return null;
             if(n.arguments.length===0&&ts.isPropertyAccessExpression(n.expression)&&!n.expression.questionDotToken&&
                ['clock','random'].includes(call.capability_candidate)&&call.origin==='standard-library')
-              return [{capability:call.capability_candidate,site:call.site,return_path:[],call_path:[]}];
-            // An unconditional invocation is an action even if the result is
-            // unused. Limit the proof to an exact standard fetch and literal
-            // HTTP(S) destination; it establishes invocation, not delivery.
+              return {kind:'observation',capability:call.capability_candidate,site:call.site,call_path:[]};
+            // A definite invocation needs a known exact destination, which
+            // can be obtained through the same immutable data flow.
             if(call.origin==='standard-library'&&call.capability_candidate==='network'&&
-               ts.isIdentifier(n.expression)&&n.arguments.length===1&&ts.isStringLiteral(n.arguments[0])){
-              const target=n.arguments[0].text;
+               ts.isIdentifier(n.expression)&&n.arguments.length===1){
+              const value=flow(n.arguments[0]);
+              if(value?.kind!=='literal'||typeof value.value!=='string')return null;
+              const target=value.value;
               let url;
               try{url=new URL(target);}catch{return null;}
               if(!/^https?:\/\//i.test(target)||!['http:','https:'].includes(url.protocol)||url.username||url.password) return null;
               actions.push({capability:'network',target,site:call.site,call_path:callPath});
-              return [];
+              return unknown;
             }
             if(call.resolution!=='direct-local-function') return null;
-            const args=n.arguments.map(flow);
-            if(args.some(a=>a===null)) return null;
-            const found=functionFlow(bodies.get(call.target_function),args,[...callPath,call.site]);
-            return found===null?null:found.map(o=>({...o,call_path:[call.site,...o.call_path]}));
+            const actual=n.arguments.map(flow);
+            if(actual.some(a=>a===null)) return null;
+            const found=functionFlow(bodies.get(call.target_function),actual,[...callPath,call.site]);
+            return found===null?null:throughCall(found,call.site);
           }
-          if(!ts.isBlock(fn.body)) return flow(fn.body);
-          for(const [i,n] of [...fn.body.statements].entries()){
-            if(--budget<0) return null;
-            if(ts.isReturnStatement(n)&&i===fn.body.statements.length-1) return n.expression?flow(n.expression):[];
-            if(ts.isExpressionStatement(n)){
-              if(flow(n.expression)===null) return null;
-              continue;
+          const next={returned:false};
+          function statement(n){
+            if(--budget<0)return null;
+            if(ts.isBlock(n)){
+              for(const child of n.statements){
+                const result=statement(child);
+                if(result===null||result.returned)return result;
+              }
+              return next;
             }
+            if(ts.isIfStatement(n)){
+              const condition=flow(n.expression);
+              if(!boolean(condition))return null;
+              return condition.value?statement(n.thenStatement):n.elseStatement?statement(n.elseStatement):next;
+            }
+            if(ts.isReturnStatement(n)){
+              const value=n.expression?flow(n.expression):unknown;
+              return value===null?null:{returned:true,value};
+            }
+            if(ts.isExpressionStatement(n))return flow(n.expression)===null?null:next;
             if(!ts.isVariableStatement(n)||n.modifiers?.length||
-               !(n.declarationList.flags&ts.NodeFlags.Const)) return null;
+               !(n.declarationList.flags&ts.NodeFlags.Const))return null;
             for(const d of n.declarationList.declarations){
-              if(!ts.isIdentifier(d.name)||!d.initializer) return null;
+              if(!ts.isIdentifier(d.name)||!d.initializer)return null;
               const value=flow(d.initializer),id=symbolAt(d.name);
-              if(value===null||!id||env.has(id)) return null;
+              if(value===null||!id||env.has(id))return null;
               env.set(id,value);
             }
+            return next;
           }
-          return [];
+          if(!ts.isBlock(fn.body))return flow(fn.body);
+          const result=statement(fn.body);
+          return result===null?null:result.returned?result.value:unknown;
         }finally{stack.delete(fn);}
       }
       const fn=bodies.get(root.function_id);
-      if(!fn) return null;
-      // Exact own-key inventory of a direct ordinary object literal. This
-      // does not identify a semantic boundary; the Python inspector requires
-      // an explicit complete return-record correspondence to a PI operation.
-      function returnedRecord(){
-        let expr=fn.body;
-        if(ts.isBlock(expr)){
-          if(expr.statements.length!==1||!ts.isReturnStatement(expr.statements[0])) return null;
-          expr=expr.statements[0].expression;
+      if(!fn)return null;
+      const value=functionFlow(fn,fn.parameters.map(()=>unknown));
+      if(value===null)return null;
+      const observations=[];
+      function collect(member,return_path=[]){
+        if(--budget<0)return false;
+        if(member.kind==='observation'){
+          const {kind,...observation}=member;
+          observations.push({...observation,return_path});
+        }else if(member.kind==='record'||member.kind==='array'){
+          for(const [field,child] of member.fields)if(!collect(child,[...return_path,field]))return false;
         }
-        while(expr&&ts.isParenthesizedExpression(expr)) expr=expr.expression;
-        if(!expr||!ts.isObjectLiteralExpression(expr)) return null;
-        const fields=[], keys=new Set(), params=new Set(fn.parameters.map(p=>symbolAt(p.name)));
-        for(const prop of expr.properties){
-          if(!ts.isPropertyAssignment(prop)||!(ts.isIdentifier(prop.name)||ts.isStringLiteral(prop.name))) return null;
-          const name=prop.name.text;
-          if(name==='__proto__'||keys.has(name)) return null;
-          keys.add(name);
-          let n=prop.initializer;
-          while(ts.isParenthesizedExpression(n)) n=n.expression;
-          if(ts.isIdentifier(n)&&params.has(symbolAt(n))) fields.push({key:name});
-          else if(ts.isStringLiteral(n)) fields.push({key:name,value:n.text});
-          else if(ts.isNumericLiteral(n)&&Number.isSafeInteger(Number(n.text))) fields.push({key:name,value:Number(n.text)});
-          else if(n.kind===ts.SyntaxKind.TrueKeyword||n.kind===ts.SyntaxKind.FalseKeyword) fields.push({key:name,value:n.kind===ts.SyntaxKind.TrueKeyword});
-          else if(n.kind===ts.SyntaxKind.NullKeyword) fields.push({key:name,value:null});
-          else return null;
-        }
-        return {site:location(expr),fields};
+        return true;
       }
-      const observations=functionFlow(fn,fn.parameters.map(()=>[]));
-      return observations!==null?{module:root.module,symbol:root.symbol,function_id:root.function_id,
-        observations,actions,record:returnedRecord()}:null;
+      if(!collect(value))return null;
+      const record=value.kind==='record'?{site:value.site,fields:[...value.fields].map(([key,member])=>
+        member.kind==='literal'?{key,value:member.value}:{key})}:null;
+      return {module:root.module,symbol:root.symbol,function_id:root.function_id,observations,actions,record};
     }
     return exports.map(rootFlow).filter(Boolean);
   }
