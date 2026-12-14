@@ -157,6 +157,34 @@ class ImplementationTestCompletion(unittest.TestCase):
                 self.assertEqual(evaluated['tce_test_evidence'],result['tce_test_evidence'])
                 self.assertEqual(by['domain']['status'],'passed',evaluated)
 
+    def test_generic_technology_rejection_preserves_other_verdicts(self):
+        # Actual canonical Queue and regression receipt verification; isolate
+        # the independent technology result, not the semantic aggregation.
+        with tempfile.TemporaryDirectory() as td:
+            wp,w,m,v=self.prepare(Path(td));self.queue(wp,m,v,len(v['cases']))
+            self.regression(wp,w)
+            failure={'technology':'TypeScript','status':'blocked',
+                     'reason':'compiler rejected project','covered_obligation_ids':[]}
+            with patch.object(cat_flow,'technology_conformance',
+                              return_value={'status':'blocked','reason':'technology conformance violation',
+                                            'results':[failure]}):
+                result=self.gate(wp,w)
+                self.assertEqual(result['status'],'blocked',result)
+                self.assertEqual(result['reason'],'technology conformance violation',result)
+                self.assertEqual(result['tce_test_evidence']['status'],'passed',result)
+                self.assertIn(failure,result['technology_results'])
+                evaluated=json.loads(Path(result['evaluated_obligations']).read_bytes())
+                self.assertEqual(evaluated['tce_test_evidence'],result['tce_test_evidence'])
+                self.assertTrue(all(i['status']=='passed' for i in evaluated['items']),evaluated)
+                # Failed independent technology and invalid TCE evidence
+                # must both remain visible.
+                report=wp.parent/'.cat-flow'/'reports'/'regression.xml'
+                report.write_bytes(report.read_bytes()+b' ')
+                bad=self.gate(wp,w)
+                self.assertEqual(bad['status'],'blocked',bad)
+                self.assertNotEqual(bad['tce_test_evidence']['status'],'passed',bad)
+                self.assertIn(failure,bad['technology_results'])
+
     def test_canonical_markdown_model_supports_target_and_final_gate(self):
         with tempfile.TemporaryDirectory() as td:
             wp,w,m,v=self.prepare(Path(td),'.md')
