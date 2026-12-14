@@ -455,10 +455,23 @@ def inspect(repo, binding_path, process_path, pi_path, pi_extras=()):
     violations = []
     checks = []
     diagnostics = []
+    # An exact identity is a concrete correspondence to the already declared
+    # semantic capability, not a new CAT Source field or a class-name guess.
+    identities = {}
     for kind, semantic_ref in sorted(capabilities.items()):
+        exact_role = ('observation' if kind in ('clock:Date.now','random:Math.random')
+                      else 'action' if kind.startswith(('network:http://','network:https://'))
+                      else None)
+        if exact_role:
+            allowed = observations if exact_role=='observation' else actions
+            if semantic_ref not in allowed:
+                violations.append({'kind':'binding','item':kind,
+                                   'reason':'exact capability identity maps to the wrong or undeclared role: '+semantic_ref})
+            else:
+                identities[kind]=semantic_ref
         if semantic_ref not in capability_refs:
             violations.append({'kind': 'binding', 'item': kind, 'reason': 'capability maps to undeclared observation/action: ' + semantic_ref})
-        if kind not in KNOWN_CAPABILITIES:
+        if kind not in KNOWN_CAPABILITIES and kind not in identities:
             diagnostics.append({'kind': 'binding', 'item': kind, 'reason': 'no lexical candidate pattern for capability class'})
 
     detected = {}
@@ -576,6 +589,7 @@ def inspect(repo, binding_path, process_path, pi_path, pi_extras=()):
     covered=set()
     record_coverage={}
     record_proofs=[]
+    capability_proofs=[]
     if (not violations and binding.get('capability_analysis')==TYPED_DATA_CONTRACT
             and process.get('closed_world') is True
             and isinstance(discovery,dict) and discovery.get('status')=='candidate'):
@@ -610,11 +624,54 @@ def inspect(repo, binding_path, process_path, pi_path, pi_extras=()):
             # analysis may complete the capability set; legal tuples support
             # local refutation and provided-field containment.
             flow_ids={root_key(f) for f in flows}
-            if (not observations and not actions and not capabilities and roots
-                    and all(e.get('function_id') for e in roots)
-                    and len(root_ids)==len(roots)==len(flow_ids)==len(flows)
-                    and root_ids==flow_ids
-                    and all(not f['observations'] and not f['actions'] for f in flows)
+            complete_roots=(bool(roots) and all(e.get('function_id') for e in roots)
+                            and len(root_ids)==len(roots)==len(flow_ids)==len(flows)
+                            and root_ids==flow_ids)
+            capability_declarations={cap['id']:cap for cap in
+                                     process.get('observations',[])+process.get('actions',[])}
+            def mapped_root(flow):
+                return (root_key(flow) in root_ids and flow['module'] in actual
+                        and flow['symbol'] in interface_symbols
+                        and sum(e['symbol']==flow['symbol'] for e in roots)==1)
+            for declared, key, entries, method, kind, reason in (
+                    (observations, 'direct_return_flows', 'observations', 'direct-return-identity/v1', 'observation',
+                     'declared callable directly returns an external observation; closed Process declares none'),
+                    (actions, 'direct_action_calls', 'actions', 'direct-network-invocation/v1', 'action',
+                     'declared callable directly invokes an external destination; closed Process declares none')):
+                for flow in discovery.get(key,[])+[
+                        {**row,'method':method} for row in finite_rows if row[entries]]:
+                    if not mapped_root(flow) or flow.get('method')!=method:
+                        continue
+                    for used in flow[entries]:
+                        proof={'module':flow['module'],'symbol':flow['symbol'],'function_id':flow['function_id'],
+                               'method':method,**used,
+                               **({'input_values':flow['input_values']} if 'input_values' in flow else {})}
+                        if not declared:
+                            violations.append({'kind':kind,'item':used['capability'],
+                                'semantic_ref':interface_symbols[flow['symbol']], 'reason':reason,
+                                'proof':proof})
+                            continue
+                        semantic_ref=identities.get(used.get('identity'))
+                        if semantic_ref in declared:
+                            declaration=capability_declarations[semantic_ref]
+                            covered.add('capability.'+semantic_ref)
+                            capability_proofs.append({**proof,'semantic_ref':semantic_ref,'role':kind,
+                                'declared_identity':declaration['source' if kind=='observation' else 'target']})
+                        # An unbound actual identity may denote a semantic
+                        # capability by another representation. Do not infer
+                        # a contradiction, nor count it as covered.
+            def accounted(flow):
+                if flow.get('external_result_observed'):
+                    return False
+                for entries,declared in (('observations',observations),('actions',actions)):
+                    if any(not mapped_root(flow) or identities.get(used.get('identity')) not in declared
+                           for used in flow[entries]):
+                        return False
+                return True
+            # Only complete unconstrained callable flows can close actual
+            # usage. Finite legal rows may establish an individual use, never
+            # exclude other inputs or an unresolved external result.
+            if (complete_roots and all(accounted(f) for f in flows)
                     and (not analysis or analysis.get('status')!='passed')):
                 analysis={'contract':TYPED_DATA_CONTRACT,'status':'passed',
                           'proof_method':'complete-direct-callable-flows/v1',
@@ -624,28 +681,6 @@ def inspect(repo, binding_path, process_path, pi_path, pi_extras=()):
                           'export_candidates':[{'symbol':e['symbol'],'path':e['module'],
                                                 'line':e['declaration']['line'],'column':e['declaration']['column']}
                                                for e in roots]}
-            for declared, key, entries, method, kind, reason in (
-                    (observations, 'direct_return_flows', 'observations', 'direct-return-identity/v1', 'observation',
-                     'declared callable directly returns an external observation; closed Process declares none'),
-                    (actions, 'direct_action_calls', 'actions', 'direct-network-invocation/v1', 'action',
-                     'declared callable directly invokes an external destination; closed Process declares none')):
-                if declared:
-                    # A nonempty role needs actual source/target correspondence;
-                    # the class-to-ID candidate binding alone cannot prove it.
-                    continue
-                for flow in discovery.get(key,[])+[
-                        {**row,'method':method} for row in finite_rows if row[entries]]:
-                    matching=[e for e in discovery.get('exports',[]) if e['symbol']==flow['symbol']]
-                    if (flow['module'] not in actual or flow['symbol'] not in interface_symbols
-                            or len(matching)!=1 or matching[0].get('function_id')!=flow['function_id']
-                            or matching[0]['module']!=flow['module'] or flow.get('method')!=method):
-                        continue
-                    for used in flow[entries]:
-                        violations.append({'kind':kind,'item':used['capability'],
-                            'semantic_ref':interface_symbols[flow['symbol']], 'reason':reason,
-                            'proof':{'module':flow['module'],'symbol':flow['symbol'],'function_id':flow['function_id'],
-                                     'method':flow['method'],**used,
-                                     **({'input_values':flow['input_values']} if 'input_values' in flow else {})}})
             # A literal record can refute only the explicitly mapped provide
             # operation. Never infer a PI from a language export, DTO, or
             # projected test result, or infer general interface coverage.
@@ -741,6 +776,7 @@ def inspect(repo, binding_path, process_path, pi_path, pi_extras=()):
         'public_exports': sorted(observed_exports),
         'covered_obligation_ids': sorted(covered),
         'interface_record_proofs': [p for p in record_proofs if 'interface.'+p['operation'] in covered],
+        'capability_identity_proofs': [p for p in capability_proofs if 'capability.'+p['semantic_ref'] in covered],
         # Only the actual bounded contradiction above can refute closure;
         # lexical candidates and malformed bindings do not prove a violation.
         'refuted_obligation_ids': sorted({
@@ -799,7 +835,7 @@ def inspect_work(wpath, work, repo, binding_path, *, repository, technologies, s
             payload['status']='inconclusive'
             payload.setdefault('incomplete',[]).append(
                 'bounded capability proof does not cover the declared Work production scope')
-    if payload.get('interface_record_proofs'):
+    if payload.get('interface_record_proofs') or payload.get('capability_identity_proofs'):
         discovery=payload.get('source_discovery',{})
         inspected=set(discovery.get('source_files',[]))
         production=repository.get('production_paths',[])
@@ -808,12 +844,14 @@ def inspect_work(wpath, work, repo, binding_path, *, repository, technologies, s
                               (r.get('production_paths') or r.get('allowed_paths'))
                               for r in work.get('repositories',[])))
         if not complete:
-            removed={'interface.'+p['operation'] for p in payload['interface_record_proofs']}
+            removed=({'interface.'+p['operation'] for p in payload.get('interface_record_proofs',[])}
+                     | {'capability.'+p['semantic_ref'] for p in payload.get('capability_identity_proofs',[])})
             payload['covered_obligation_ids']=[x for x in payload['covered_obligation_ids'] if x not in removed]
             payload['interface_record_proofs']=[]
+            payload['capability_identity_proofs']=[]
             if payload['status']=='passed' and not payload['covered_obligation_ids']:
                 payload['status']='inconclusive'
-            payload.setdefault('incomplete',[]).append('return-record proof does not cover the declared Work production scope')
+            payload.setdefault('incomplete',[]).append('interface/capability identity proof does not cover the declared Work production scope')
     # Export already measured dependency hashes to the common Gate. Both
     # bounded proof and actual-project discovery may contribute; disagreement
     # is an input change, not an invitation to replace the older digest.
