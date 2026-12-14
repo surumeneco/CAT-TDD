@@ -612,9 +612,9 @@ def inspect(repo, binding_path, process_path, pi_path, pi_extras=()):
     # compiler's callable identity for connection preparation. This is a
     # candidate even when the actual output is wrong or incomplete (Red).
     # No return value, outcome, test result or coverage is needed to bind it.
+    connections=[]
     if not violations and isinstance(discovery,dict) and discovery.get('status')=='candidate':
         roots=discovery.get('exports',[])
-        connections=[]
         for symbol, entry in binding.get('input_parameter_fields',{}).items():
             if symbol not in mapped_records:
                 continue
@@ -630,7 +630,6 @@ def inspect(repo, binding_path, process_path, pi_path, pi_extras=()):
             connections.append({'process':process['process'],'pi':owner,'accept_operation':entry['operation'],
                 'provide_operation':provide,'module':root['module'],'symbol':symbol,
                 'function_id':root['function_id'],'parameters':entry['fields'],'return_fields':mapping})
-        discovery['raw_callable_connections']=connections
     # The explicit callable/scope correspondence is common to the bounded
     # refutations. Each contradiction has its own normative premise: a closed
     # observation set, a closed action set, or the mapped PI return record.
@@ -851,6 +850,7 @@ def inspect(repo, binding_path, process_path, pi_path, pi_extras=()):
              'resolved-control-dependency/v1')}),
         **({'capability_analysis': analysis} if analysis is not None else {}),
         **({'source_discovery': discovery} if discovery is not None else {}),
+        **({'raw_callable_connections':connections} if connections else {}),
     }
 
 
