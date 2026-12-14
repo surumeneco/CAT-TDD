@@ -590,7 +590,7 @@ try {
         process=self.root/'Process.md';pi=self.root/'PI.md';bp=self.root/'binding.json';api=self.repo/'api.ts'
         url='http://127.0.0.1:'+str(server.server_port)
         source=PROCESS.replace('## 作用能力','| 観測.時刻 | システム時計 | 整数 |\n| 観測.乱数 | システム乱数 | 実数 |\n\n## 作用能力')
-        source=source.replace('## 起点','| 作用.監査 | 監査通知先 | 真偽 |\n| 作用.通知 | 利用者通知先 | 真偽 |\n\n## 起点')
+        source=source.replace('## 起点','| 作用.監査 | 監査通知先 | 文字列 |\n| 作用.通知 | 利用者通知先 | 文字列 |\n\n## 起点')
         mapping={'clock:Date.now':'観測.時刻','random:Math.random':'観測.乱数',
                  'network:'+url+'/audit':'作用.監査','network:'+url+'/notify':'作用.通知'}
         clock='capability.観測.時刻';random='capability.観測.乱数';audit='capability.作用.監査';notify='capability.作用.通知'
@@ -614,7 +614,39 @@ try {
                 return inspector.inspect_work(self.root/'Work.json',work,self.repo,bp,
                     repository=repository,technologies={'TypeScript'},
                     sources={'process':str(process),'pis':[str(pi)]})[0]
+            # Generate the actual canonical obligation inventory, not a
+            # test-authored list of coverage IDs. The TCE is a synthetic
+            # acceptance specification; its behavior verdict remains separate.
+            import cat_implementation_obligations as obligations
+            tce=self.root/'capability-acceptance.tce.md'
+            tce.write_text("""---
+cat_version: '0.3'
+kind: tce
+id: demo.pure.tce
+status: confirmed
+process: demo.pure
+source_refs:
+  - https://example.org/spec
+refs:
+  - demo.pure.pi
+decision_ref: https://example.org/decision
+semantic_contract: markdown-v2
+language: ja
+---
+# TCE: pure
+網羅要求: closed
+## 振る舞い
+| ID | 起点 | 条件 | 結果 | 効果 |
+| --- | --- | --- | ---: | --- |
+| demo.audit | 判定 | `入力.値` | 1 | `出力.結果 = 真; 作用.監査 = result_where("string", "r", local.r != "", "0")` |
+| demo.notify | 判定 | `否定(入力.値)` | 1 | `出力.結果 = 偽; 作用.通知 = result_where("string", "r", local.r != "", "yes")` |
+""",encoding='utf-8')
+            skeleton=obligations.generate(process,pi,[tce],technologies=['TypeScript'])
+            def verdicts(report):
+                return {i['id']:i['status'] for i in obligations.aggregate(
+                    skeleton,technology_results=[report])['items'] if i['category']=='capability'}
             result=gate()
+            self.assertEqual(set(verdicts(result).values()),{'passed'},result)
             self.assertEqual(set(result['covered_obligation_ids'])-{ 'interface.reply'},
                 {clock,random,audit,notify,'capability.closed-set'},result)
             self.assertEqual(result['capability_analysis']['proof_method'],'conservative-ordinary-paths/v1',result)
@@ -638,6 +670,8 @@ try {
             self.assertNotIn('capability.closed-set',r['covered_obligation_ids'],r)
             self.assertFalse(r['refuted_obligation_ids'],r)
             self.assertTrue({clock,random,audit,notify}<=set(r['covered_obligation_ids']),r)
+            self.assertEqual(verdicts(r),{clock:'passed',random:'passed',audit:'passed',
+                                         notify:'passed','capability.closed-set':'inconclusive'})
             # Incomplete analysis is not a complete upper bound.
             api.write_text(correct.replace('if(a){','if(a){Math.abs(-1);'),encoding='utf-8')
             self.assertNotIn('capability.closed-set',gate()['covered_obligation_ids'])
@@ -648,7 +682,10 @@ try {
             r=gate()
             self.assertEqual(r['covered_obligation_ids'],['capability.closed-set'],r)
             self.assertFalse(r['capability_identity_proofs'],r)
+            self.assertEqual(verdicts(r),{clock:'inconclusive',random:'inconclusive',
+                audit:'inconclusive',notify:'inconclusive','capability.closed-set':'passed'})
         finally:
+            (self.root/'capability-acceptance.tce.md').unlink(missing_ok=True)
             server.shutdown();server.server_close();thread.join(timeout=5)
             process.write_text(PROCESS,encoding='utf-8')
             pi.write_text(PI,encoding='utf-8')
