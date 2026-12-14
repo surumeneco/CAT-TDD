@@ -140,7 +140,8 @@ try {
                         self.assertTrue(all(p.get('carrier')=='standard-response-json'
                             for p in result['interface_record_proofs']),result)
                     self.assertNotIn('interface-set.closed',result['covered_obligation_ids'],result)
-                    self.assertFalse(result.get('raw_callable_connections'),result)
+                    self.assertEqual([c.get('return_carrier') for c in result.get('raw_callable_connections',[])],
+                                     ['standard-response-json'],result)
             # Actual Response construction with an unsupported carrier or
             # unbound/incorrect correspondence cannot certify the raw PI.
             for code in ('export function check(a:boolean){return {result:a,other:a};}',
