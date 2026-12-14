@@ -912,13 +912,28 @@ def inspect(repo, binding_path, process_path, pi_path, pi_extras=()):
 
 def inspect_work(wpath, work, repo, binding_path, *, repository, technologies, sources):
     # Preserve the existing inspector and its independent CLI boundary.
-    from catlib.common import require as work_require
+    from catlib.common import require as work_require, scope_file_sets, sha
+    repo=Path(repo).resolve()
     binding=json.loads(Path(binding_path).read_text(encoding='utf-8'))
     work_require(binding.get('schema')=='cat-typescript-conformance-binding/v1',
             'wrong TypeScript conformance binding schema')
-    if binding.get('capability_analysis')=='typed-data-functions/v1':
-        work_require(set(binding.get('source_globs',[])) <= set(repository.get('production_paths',[])),
-                'typed data proof requires explicit Work production paths')
+    # Work selectors are permissions over actual files, not literal names of
+    # the inspector's selectors. Reuse the Guard inventory, including ignored
+    # matching files. Empty selectors and linked files cannot close the scope.
+    def inventory():
+        sets=scope_file_sets(repo,repository.get('production_paths',[]))
+        files=set().union(*sets.values()) if sets else set()
+        complete=bool(sets) and all(sets.values()) and all(p.resolve()==p for p in files)
+        return {p.relative_to(repo).as_posix() for p in files},complete
+    production,inventory_complete=inventory()
+    other_scope=any(r['name']!=repository['name'] and
+                    (r.get('production_paths') or r.get('allowed_paths'))
+                    for r in work.get('repositories',[]))
+    if binding.get('capability_analysis')==TYPED_DATA_CONTRACT:
+        selected={p.relative_to(repo).as_posix()
+                  for p in files_for(repo,binding.get('source_globs',['src/**/*.ts','src/**/*.tsx']))}
+        work_require(bool(selected) and selected<=production,
+                     'typed data proof requires inspected files inside Work production scope')
     pis=sources['pis']
     argv=[sys.executable,str(Path(__file__).resolve()),'--repo',str(repo),
           '--binding',str(binding_path),'--process',sources['process'],'--pi',pis[0]]
@@ -934,6 +949,16 @@ def inspect_work(wpath, work, repo, binding_path, *, repository, technologies, s
             payload={'status':'inconclusive','error':raw[-1600:]}
     if not isinstance(payload,dict):
         payload={'status':'inconclusive','error':'technology inspector produced no structured result'}
+    # A scope change while the inspector ran invalidates the positive proof.
+    # Hashes are also checked by the common Gate; check the inventory here.
+    current,current_complete=inventory()
+    scope_complete=inventory_complete and current_complete and production==current and not other_scope
+    def covers_scope(inspected,hashes,*,exact=False):
+        return (scope_complete and isinstance(hashes,dict) and
+                (production==inspected if exact else production<=inspected) and
+                inspected<=set(hashes) and
+                all((repo/path).is_file() and sha((repo/path).read_bytes())==hashes[path]
+                    for path in inspected))
     if 'capability.closed-set' in payload.get('covered_obligation_ids',[]):
         # A local proof is useful, but it is not evidence for production
         # files or repositories outside its inspected inventory. Both existing
@@ -943,28 +968,18 @@ def inspect_work(wpath, work, repo, binding_path, *, repository, technologies, s
         proof=payload.get('capability_analysis',{})
         hashes=proof.get('source_sha256',{})
         analyzed=set(proof.get('analyzed_source_files',[]))
-        production=repository.get('production_paths',[])
-        other_scope=any(r['name']!=repository['name'] and
-                        (r.get('production_paths') or r.get('allowed_paths'))
-                        for r in work.get('repositories',[]))
-        complete=(bool(production) and isinstance(hashes,dict)
-                  and analyzed.issubset(hashes)
-                  and all(Path(raw).as_posix() in analyzed for raw in production)
-                  and not other_scope)
+        complete=covers_scope(analyzed,hashes)
         if not complete:
             payload['covered_obligation_ids']=[x for x in payload['covered_obligation_ids']
                                               if x!='capability.closed-set']
-            payload['status']='inconclusive'
+            if payload['status']=='passed' and not payload['covered_obligation_ids']:
+                payload['status']='inconclusive'
             payload.setdefault('incomplete',[]).append(
                 'bounded capability proof does not cover the declared Work production scope')
     if payload.get('interface_record_proofs') or payload.get('capability_identity_proofs'):
         discovery=payload.get('source_discovery',{})
         inspected=set(discovery.get('source_files',[]))
-        production=repository.get('production_paths',[])
-        complete=(bool(production) and {Path(raw).as_posix() for raw in production}==inspected
-                  and not any(r['name']!=repository['name'] and
-                              (r.get('production_paths') or r.get('allowed_paths'))
-                              for r in work.get('repositories',[])))
+        complete=covers_scope(inspected,discovery.get('source_sha256',{}),exact=True)
         if not complete:
             removed=({'interface.'+p['operation'] for p in payload.get('interface_record_proofs',[])}
                      | {'capability.'+p['semantic_ref'] for p in payload.get('capability_identity_proofs',[])})
