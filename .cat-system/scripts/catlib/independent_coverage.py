@@ -95,8 +95,12 @@ def _independent_integer_cells(domain, field, clauses, allow_presence=False):
 def _independent_sequence_lengths(domain, field, clauses):
     if domain.get('type')!='sequence':return None
     constants=set()
+    # Literal-length partition has no semantics for a DomainRule call,
+    # including a call nested inside a Boolean composition. Do not pass
+    # such a subtree to used_refs with an empty definition environment.
+    def call_free(node):return node.get('op')!='call' and all(call_free(x) for x in node.get('args',[]))
+    if not all(call_free(c) for c in clauses):return None
     def legal(node):
-        if node.get('op')=='call':return False
         if field not in used_refs(node,{}):return True
         op=node.get('op');args=node.get('args',[])
         if op in ('and','or','not'):return all(legal(x) for x in args)
@@ -154,8 +158,12 @@ def _independent_sequence_index_lengths(domain,field,clauses,integer_domains):
 def _independent_utf16_lengths(domain, field, clauses):
     if domain!={'type':'string'}:return None
     constants=set()
+    # Literal-length partition has no semantics for a DomainRule call,
+    # including a call nested inside a Boolean composition. Do not pass
+    # such a subtree to used_refs with an empty definition environment.
+    def call_free(node):return node.get('op')!='call' and all(call_free(x) for x in node.get('args',[]))
+    if not all(call_free(c) for c in clauses):return None
     def legal(node):
-        if node.get('op')=='call':return False
         if field not in used_refs(node,{}):return True
         op=node.get('op');args=node.get('args',[])
         if op in ('and','or','not'):return all(legal(child) for child in args)
@@ -596,7 +604,8 @@ def _independent_integer_range_values(names, domains, inputs, current_presence, 
     """Independent Source-derived integer order cells across unequal Domains.
 
     The only admissible atoms use two distinct integer references or one
-    reference and an exact integer literal. Domain endpoints/literals are
+    reference and an exact integer literal, including integer differences
+    compared with zero. Domain endpoints/literals are
     singleton cells; all open cells are represented by up to N rank values.
     No Compiler proof receipt or sampled unknown state is consulted.
     """
@@ -627,6 +636,16 @@ def _independent_integer_range_values(names, domains, inputs, current_presence, 
             return all(safe(part) for part in args)
         if op not in ('eq','ne','lt','le','gt','ge') or not isinstance(args,list) or len(args)!=2:
             return False
+        for index in (0,1):
+            term,limit=args[index],args[1-index]
+            if (set(limit)=={'literal'} and type(limit['literal']) is int and limit['literal']==0
+                    and term.get('op')=='sub'):
+                operands=term.get('args',[])
+                if len(operands)==2 and all(set(v)=={'ref'} and v['ref'] in allowed for v in operands):
+                    # Every original difference-vs-zero truth value is
+                    # preserved by a rank map on these required integers.
+                    saw_pair=True
+                    return True
         if (all(isinstance(x,dict) and set(x)=={'ref'} and x['ref'] in allowed for x in args)
                 and args[0]['ref']!=args[1]['ref']):
             saw_pair=True
@@ -686,6 +705,10 @@ def _independent_record_cells(names,domains,roles,inputs,current_presence,clause
                 raise ValueError('invalid direct member Presence')
             key=(term[0]['ref'],term[1]['literal'])
             pairs.add(key);presence_pairs.add(key)
+        elif node.get('op')=='record-get':
+            if len(args)!=2 or set(args[0])!={'ref'} or set(args[1])!={'literal'} or type(args[1]['literal']) is not str:
+                raise ValueError('not a direct member projection')
+            pairs.add((args[0]['ref'],args[1]['literal']))
         else:
             for child in args:collect(child)
     try:
@@ -726,7 +749,7 @@ def _independent_record_cells(names,domains,roles,inputs,current_presence,clause
             a,b=args[0]['args'];key=(a['ref'],b['literal'])
             if key not in presence_pairs:raise ValueError('unresolved member Presence')
             return {**node,'args':[{'ref':mapping[key]}]}
-        if node.get('op')=='member':return {'ref':mapping[node['args'][0]['ref'],node['args'][1]['literal']]}
+        if node.get('op') in ('member','record-get'):return {'ref':mapping[node['args'][0]['ref'],node['args'][1]['literal']]}
         if node.get('ref') in parents or node.get('op')=='call':raise ValueError('opaque record relation')
         if 'args' in node:return dict(node,args=[normalize(x) for x in node['args']])
         return node
@@ -801,6 +824,44 @@ def _independent_record_cells(names,domains,roles,inputs,current_presence,clause
                 exact_indices={k:scalar_domains[k] for k in referenced if statuses.get(k,'required')=='required'
                                and k not in pair and k not in ranges}
                 v=_independent_sequence_index_lengths(d,n,predicates,exact_indices)
+        if v is None and pr=='optional' and n in {mapping[key] for key in presence_pairs}:
+            def on_present(node):
+                op,args=node.get('op'),node.get('args',[])
+                if op in ('is-present','is-missing','is-undefined') and args==[{'ref':n}]:
+                    return {'literal':op=='is-present'}
+                return dict(node,args=[on_present(c) for c in args]) if 'args' in node else node
+            present_predicates=[on_present(c) for c in predicates]
+            present=_independent_real_cells(d,n,present_predicates)
+            if present is not None:
+                # Reconstruct the actual unary comparisons before removing
+                # redundant boundary representatives from the exact cells.
+                comparisons=[]
+                def collect_atoms(node):
+                    if node.get('op') in ('and','or','not'):
+                        for child in node['args']:collect_atoms(child)
+                    elif n in used_refs(node,definitions):comparisons.append(node)
+                for clause in present_predicates:collect_atoms(clause)
+                seen=set();compact=[]
+                for value in present:
+                    signature=tuple(eval_expr(atom,{n:value},definitions) for atom in comparisons)
+                    if signature not in seen:seen.add(signature);compact.append(value)
+                present=compact
+            if present is None and d=={'type':'string'}:
+                from catlib import semantic_radix as radix
+                grammars=[]
+                def lexical(node):
+                    if node.get('op')=='call':return False
+                    if not _reads_value(node,n):return True
+                    op,args=node.get('op'),node.get('args',[])
+                    if op in ('and','or','not'):return all(lexical(c) for c in args)
+                    if op=='radix-match' and args and args[0]=={'ref':n}:
+                        profile=radix.profile(op,args)
+                        if profile is not None:grammars.append(profile);return True
+                    return False
+                if (all(lexical(c) for c in present_predicates) and grammars
+                        and all(g==grammars[0] for g in grammars)):
+                    present=['',radix.encode(grammars[0],0)]
+            if present is not None:v=[types.MISSING,*present]
         if v is None and pr=='required':
             for derive in (_independent_integer_cells,_independent_string_cells,_independent_real_cells,_independent_rational_cells):
                 v=derive(d,n,predicates)
@@ -1240,6 +1301,10 @@ def audit(process,pi_docs,tces,roles,domains,domain_rule=None,state_invariants=N
                         continue
                     matches=[item for item in operations if item['id']==ov['operation']
                              and item['source_pi']==op['source_pi']]
+                    if (len(matches)==1 and matches[0]['direction']=='accept'
+                            and matches[0].get('trigger') is not None and ov['presence']=='absent'):
+                        # Request-side absence does not describe result emission.
+                        continue
                     if (len(matches)!=1 or matches[0]['direction']!='provide'
                             or matches[0].get('trigger') in (None,ident)):
                         valid=False

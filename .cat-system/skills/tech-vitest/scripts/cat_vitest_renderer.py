@@ -6,6 +6,9 @@ Owned by the tech-vitest Skill. It does not parse CAT specifications or decide t
 from __future__ import annotations
 
 import json
+import hashlib
+import re
+from pathlib import Path
 
 
 def _ts(value):
@@ -68,9 +71,16 @@ function exactInstant(a: unknown,b: unknown): boolean {
 }"""
 
 
-def render_vitest(model, cases, binding):
+def render_vitest(model, cases, binding, runtime_sha256=None, fixed_exact=None):
     uses_observations=any('observations' in case for case in cases)
-    uses_relations=any(a.get('relations') for c in cases for a in c['allowed'])
+    uses_actions=binding.get('action_transport')=='cat-driver-actions/v1'
+    action_targets={f['id']:f['target'] for f in model['fields'] if f['role']=='action'} if uses_actions else {}
+    relations=[r for c in cases for a in c['allowed'] for r in a.get('relations',{}).values()]
+    uses_relations=bool(relations)
+    from catlib import runner_value
+    exact_runner=binding.get('semantic_value_transport')==runner_value.VERSION
+    general=[r for r in relations if r.get('schema')=='cat-result-membership/v1']
+    fixed_exact=fixed_exact or {}
     if uses_observations and binding.get('observation_transport')!='js-driver-observed/v1':
         raise ValueError('Vitest renderer cannot transport observed test environment witnesses')
     lines=[
@@ -100,17 +110,22 @@ def render_vitest(model, cases, binding):
         "  return alternatives.some(expected => declared.every(id => Object.prototype.hasOwnProperty.call(after,id) && equalCATValue(id,after[id],expected.state[id],stateSetFields)) && Object.keys(output).length === Object.keys(expected.output).length && Object.keys(output).every(id => Object.prototype.hasOwnProperty.call(expected.output,id) && equalCATValue(id,output[id],expected.output[id],outputSetFields)));",
         "}",
         "",
-        "describe(" + _ts(model["process"] + " CAT symbolic contract") + ", () => {",
+        "describe(" + _ts(suite_name(model)) + ", () => {",
     ]
     if uses_relations:
-        if any(r.get('carrier')=={'type':'bytes'} for c in cases for a in c['allowed'] for r in a.get('relations',{}).values()) and binding.get('bytes_transport')!='js-driver-octets/v1':
+        if any(r not in general and ('schema' in r or r.get('carrier') not in ({'type':'string'},{'type':'bytes'}))
+               for r in relations):
+            raise ValueError('Vitest renderer cannot transport unknown constructive result membership')
+        if general and not runtime_sha256:
+            raise ValueError('Vitest renderer cannot transport general constructive result membership without canonical runtime identity')
+        if any(r.get('carrier')=={'type':'bytes'} for c in cases for a in c['allowed'] for r in a.get('relations',{}).values()) and not exact_runner and binding.get('bytes_transport')!='js-driver-octets/v1':
             raise ValueError('constructive bytes relation requires explicit js-driver-octets/v1 transport')
         # JS strings collapse some distinct Python surrogate representations.
         # Restrict concrete comparison operands to ASCII until an explicit
         # exact Unicode carrier exists; never silently narrow observed strings.
         def ascii_predicate(node):
             return ('literal' not in node or type(node['literal']) is not str or node['literal'].isascii()) and all(ascii_predicate(a) for a in node.get('args',[]))
-        if any(not ascii_predicate(r['predicate']) for c in cases for a in c['allowed'] for r in a.get('relations',{}).values()):
+        if any(not ascii_predicate(r['predicate']) for r in relations if r not in general):
             raise ValueError('constructive relation renderer requires ASCII comparison literals or an exact Unicode transport')
         index=next(i for i,line in enumerate(lines) if line.startswith('function accept('))
         lines[index:index+3]=[r'''type ResultPredicate = {literal:string|boolean|number[]}|{ref:string}|{op:'eq'|'ne'|'bytes-equal'|'and'|'or'|'not',args:ResultPredicate[]};
@@ -164,9 +179,90 @@ function accept(after: Record<string,unknown>, output: Record<string,unknown>, a
       && relational.every(id=>owns(output,id)&&relationAccept(output[id],relations[id]));
   });
 }''']
+    if general or fixed_exact:
+        if not runtime_sha256:raise ValueError("exact value comparison requires canonical runtime identity")
+        from catlib import decimal_integer
+        # Keep the Source-derived descriptor as text: JSON.parse in JS would
+        # change large integers, real literals and potentially Unicode scalars.
+        # Only actual observations cross the existing exact CAT value boundary.
+        lines.insert(5,"import {spawnSync} from 'node:child_process'")
+        helper=r"""function resultValueJSON(value: unknown, active = new Set<object>()): string {
+  const invalid=()=>{throw new Error('CAT result membership transport: value is not losslessly representable');};
+  if(value===null||typeof value==='boolean')return JSON.stringify(value);
+  if(typeof value==='string'){
+    if(/[\uD800-\uDFFF]/.test(value))return invalid();
+    return JSON.stringify(value);
+  }
+  if(typeof value==='bigint')return value.toString(10);
+  if(typeof value==='number'){
+    if(!Number.isFinite(value)||(Number.isInteger(value)&&!Number.isSafeInteger(value)))return invalid();
+    return JSON.stringify(value);
+  }
+  if(typeof value!=='object'||active.has(value))return invalid();
+  active.add(value);
+  try {
+    if(Array.isArray(value)){
+      if(Reflect.ownKeys(value).length!==value.length+1)return invalid();
+      const items:string[]=[];
+      for(let i=0;i<value.length;i++){
+        const d=Object.getOwnPropertyDescriptor(value,String(i));
+        if(!d||!('value' in d)||!d.enumerable)return invalid();
+        items.push(resultValueJSON(d.value,active));
+      }
+      return '['+items.join(',')+']';
+    }
+    if(Object.getPrototypeOf(value)!==Object.prototype&&Object.getPrototypeOf(value)!==null)return invalid();
+    const entries:string[]=[];
+    for(const key of Reflect.ownKeys(value)){
+      const d=Object.getOwnPropertyDescriptor(value,key);
+      if(typeof key!=='string'||!d||!('value' in d)||!d.enumerable)return invalid();
+      entries.push(resultValueJSON(key)+':'+resultValueJSON(d.value,active));
+    }
+    return '{'+entries.join(',')+'}';
+  } finally {active.delete(value);}
+}
+function commonValueAccept(value:unknown,kind:string,descriptor:string):boolean {
+  const python=process.env.CAT_RESULT_MEMBERSHIP_PYTHON, compiler=process.env.CAT_RESULT_MEMBERSHIP_COMPILER;
+  if(!python||!compiler)throw new Error('CAT result membership transport: canonical runtime environment missing');
+  const request='{'+__WIRE__+'"'+kind+'":'+descriptor+',"value":'+resultValueJSON(value)+'}';
+  const p=spawnSync(python,['-E','-s',compiler,'result-membership','--runtime-sha256',__RUNTIME__],
+    {input:request,encoding:'utf8',windowsHide:true});
+  if(p.error||p.status!==0)throw new Error('CAT result membership transport: evaluator unavailable or rejected request: '+(p.error??p.stderr));
+  const result=p.stdout.trim();
+  if(result==='{"accepted":true}')return true;
+  if(result==='{"accepted":false}')return false;
+  throw new Error('CAT result membership transport: invalid evaluator response');
+}""".replace('__RUNTIME__',_ts(runtime_sha256)).replace('__WIRE__',_ts('\"transport\":\"'+runner_value.VERSION+'\",' if exact_runner else ''))
+        if uses_relations:
+            index=next(i for i,line in enumerate(lines) if line.startswith('type ResultPredicate'))
+            if general:
+                lines[index]=lines[index].replace("type CATResultRelation = {carrier:","type CATResultRelation = string | {carrier:").replace(
+                    'function relationAccept(value:unknown,relation:CATResultRelation): boolean {',
+                    "function relationAccept(value:unknown,relation:CATResultRelation): boolean {\n  if(typeof relation==='string')return commonValueAccept(value,'relation',relation);")
+            # A transport failure in one alternative cannot suppress another.
+            lines[index]=lines[index].replace('return alternatives.some(expected=>{',
+                'return acceptAlternatives(alternatives,expected=>{')
+        else:
+            index=next(i for i,line in enumerate(lines) if line.startswith('function accept('))
+            lines[index+1]=lines[index+1].replace('alternatives.some(expected =>','acceptAlternatives(alternatives,expected =>')
+        lines[index]=helper+'\n'+r"""function acceptAlternatives<T>(alternatives:T[],accept:(value:T)=>boolean):boolean {
+  let transportFailure: unknown;
+  for(const alternative of alternatives){
+    try { if(accept(alternative))return true; } catch(error) {transportFailure=error;}
+  }
+  if(transportFailure!==undefined)throw transportFailure;
+  return false;
+}"""+'\n'+lines[index]
+        if fixed_exact:
+            # Domain descriptors are text: arbitrary integer bounds must not
+            # be converted to binary64 on their way into the shared evaluator.
+            encoded={k:decimal_integer.dumps(runner_value.encode(d) if exact_runner else d,ensure_ascii=True,sort_keys=True,separators=(',',':')) for k,d in fixed_exact.items()}
+            lines[index]='const fixedExactDomains: Record<string,string> = '+_ts(encoded)+'\n'+lines[index]
+            equal_index=lines.index('  if (setFields.includes(id) && Array.isArray(observed) && Array.isArray(expected)) return sameCATSet(observed,expected);')
+            lines[equal_index:equal_index]=["  if(Object.prototype.hasOwnProperty.call(fixedExactDomains,id))return commonValueAccept(observed,'comparison','{\"domain\":'+fixedExactDomains[id]+',\"expected\":'+resultValueJSON(expected)+'}');"]
     def special(d):
         return d['type'] in ('json','instant','set') or any(special(d[k]) for k in ('of','element') if k in d) or any(special(f['domain']) for f in d.get('fields',[]))
-    domains={f['id']:f['domain'] for f in model['fields'] if special(f['domain'])}
+    domains={f['id']:f['domain'] for f in model['fields'] if f['id'] not in fixed_exact and special(f['domain'])}
     if domains:
         lines[5:5]=[_EXACT_HELPERS, 'const exactFields: Record<string,any> = '+_ts(domains), r"""function recursiveCAT(d: any,a: any,b: any): boolean {
   if(d.type==='reference')return recursiveCAT(d.of,a,b);
@@ -259,6 +355,33 @@ function accept(after: Record<string,unknown>, output: Record<string,unknown>, a
             "}",
             "",
         ]
+    if uses_actions:
+        lines[-1:-1]=[r"""const actionTargets: Record<string,string> = __TARGETS__;
+function executionResult(value: unknown, expected: Record<string,unknown>): {output:unknown,actions:unknown} {
+  const malformed=()=>{throw new Error('CAT result membership transport: invalid action execution receipt');};
+  const record=(v:unknown): v is Record<string,unknown> => v!==null && typeof v==='object' && !Array.isArray(v);
+  const own=(v:object,id:string)=>Object.prototype.hasOwnProperty.call(v,id);
+  if(!record(value)||Object.keys(value).length!==3||!['output','observations','actions'].every(k=>own(value,k)))return malformed();
+  if(!record(value.observations))return malformed();
+  const observed=value.observations;
+  expect(Object.keys(observed).sort()).toEqual(Object.keys(expected).sort());
+  for(const id of Object.keys(expected))expect(equalCATValue(id,observed[id],expected[id],[])).toBe(true);
+  return {output:value.output,actions:value.actions};
+}
+function mergeActions(output: Record<string,unknown>, raw:unknown): Record<string,unknown> {
+  const malformed=()=>{throw new Error('CAT result membership transport: invalid action observation');};
+  if(output===null||typeof output!=='object'||Array.isArray(output)||!Array.isArray(raw))return malformed();
+  const own=(v:object,id:string)=>Object.prototype.hasOwnProperty.call(v,id);
+  const values: Array<[string,unknown]>=[];
+  const ids=new Set<string>();
+  for(const row of raw){
+    if(!row||typeof row!=='object'||Array.isArray(row)||Object.keys(row).length!==3||!['id','target','value'].every(k=>own(row,k))||typeof row.id!=='string'||typeof row.target!=='string')return malformed();
+    expect(own(actionTargets,row.id)&&actionTargets[row.id]===row.target&&!ids.has(row.id)).toBe(true);
+    ids.add(row.id);values.push([row.id,row.value]);
+  }
+  expect(Object.keys(output).some(id=>own(actionTargets,id))).toBe(false);
+  return Object.fromEntries([...Object.entries(output),...values]);
+}""".replace('__TARGETS__',_ts(action_targets)), '']
     declared=[f["id"] for f in model["fields"] if f["role"]=="state"]
     def is_set_domain(domain):
         # A source-bound named alias and nullable wrapper preserve the same
@@ -271,9 +394,9 @@ function accept(after: Record<string,unknown>, output: Record<string,unknown>, a
                 domain=domain['of']
         return domain.get('type')=='set'
     set_fields=[f["id"] for f in model["fields"] if f["role"]=="state" and is_set_domain(f["domain"])]
-    output_set_fields=[f["id"] for f in model["fields"] if f["role"]=="output" and is_set_domain(f["domain"])]
+    output_set_fields=[f["id"] for f in model["fields"] if f["role"] in ("output","action") and is_set_domain(f["domain"])]
     for c in cases:
-        alt=[{"state":a["state"],"output":a["output"],**({"operations":a["output_operations"]} if explicit else {}),**({"relations":a["relations"]} if a.get("relations") else {})} for a in c["allowed"]]
+        alt=[{"state":a["state"],"output":a["output"],**({"operations":a["output_operations"]} if explicit else {}),**({"relations":{k:(decimal_integer.dumps(runner_value.encode(r) if exact_runner else r,ensure_ascii=True,sort_keys=True,separators=(",",":"),allow_nan=False) if r in general else r) for k,r in a["relations"].items()}} if a.get("relations") else {})} for a in c["allowed"]]
         undefined_fields=sorted(
             id_ for id_,v in c['input'].items() if v=={'$cat_presence':'undefined'})
         if undefined_fields:
@@ -327,9 +450,9 @@ function accept(after: Record<string,unknown>, output: Record<string,unknown>, a
             observation_lines=[
                 '    expect((driver as {observationTransport?: string}).observationTransport).toBe("js-driver-observed/v1")',
                 '    expect(typeof (driver as {prepareObservations?: unknown}).prepareObservations).toBe("function")',
-                '    expect(typeof (driver as {triggerObserved?: unknown}).triggerObserved).toBe("function")',
+                *([] if uses_actions else ['    expect(typeof (driver as {triggerObserved?: unknown}).triggerObserved).toBe("function")']),
                 '    const expectedObservations = ' + _ts(c['observations']) + ' as Record<string,unknown>',
-                '    await (driver as {prepareObservations:(scope: Record<string,unknown>, values: Record<string,unknown>) => Promise<void>}).prepareObservations(' + _ts(scope) + ', {...expectedObservations})',
+                '    await (driver as {prepareObservations:(scope: Record<string,unknown>, values: Record<string,unknown>) => Promise<void>}).prepareObservations(' + _ts(scope) + ', structuredClone(expectedObservations))',
             ]
             if framed_case:
                 observation_lines.insert(0,'    expect((driver as {outputOperationTransport?: string}).outputOperationTransport).toBe("js-driver-provides/v1")')
@@ -342,14 +465,26 @@ function accept(after: Record<string,unknown>, output: Record<string,unknown>, a
                   [('    const output = flattenProvidedOperations(actualOutput, ' + _ts(fields) + ')' if framed_case else
                    '    const output = actualOutput as Record<string,unknown>')]),
             ]
+        if uses_actions:
+            if 'observations' not in c:observation_lines=['    const expectedObservations: Record<string,unknown> = {}']
+            output_lines=[
+                '    expect((driver as {actionTransport?: string}).actionTransport).toBe("cat-driver-actions/v1")',
+                '    const execution = executionResult(await (driver as {triggerExecuted:(operations:string[], trigger:string, input:Record<string,unknown>)=>Promise<unknown>}).triggerExecuted('+_ts(provide_operations)+','+_ts(c['trigger'])+',input),expectedObservations)',
+                *(['    const inventory = '+_ts(fields)+' as Record<string,string[]>',
+                   '    const actualOperations = observedOperationIDs(execution.output, inventory)',
+                   '    const piOutput = flattenProvidedOperations(execution.output, selectedFields(actualOperations, inventory))'] if explicit else
+                  ['    const piOutput = flattenProvidedOperations(execution.output, '+_ts(fields)+')'] if framed_case else
+                  ['    const piOutput = execution.output as Record<string,unknown>']),
+                '    const output = mergeActions(piOutput,execution.actions)',
+            ]
         lines.extend([
             "  it(" + _ts(c["id"]) + ", async () => {",
             "    // TCE: " + c["source_tce"],
             "    const driver = createDriver()",
-            *(['    expect((driver as {semanticValueTransport?: string}).semanticValueTransport).toBe("cat-exact-values/v1")'] if binding.get('semantic_value_transport')=='cat-exact-values/v1' else []),
+            *(['    expect((driver as {semanticValueTransport?: string}).semanticValueTransport).toBe('+_ts(binding['semantic_value_transport'])+')'] if binding.get('semantic_value_transport') else []),
             "    const pre = " + _ts(c["initial_state"]) + " as Record<string,unknown>",
             *input_lines,
-            "    await driver.prepare(pre, input)",
+            "    await driver.prepare(structuredClone(pre), structuredClone(input))",
             *observation_lines,
             "    const before = await driver.observeState()",
             "    for (const id of " + _ts(declared) + ") { expect(equalCATValue(id,before[id],pre[id]," + _ts(set_fields) + ")).toBe(true); }",
@@ -361,3 +496,115 @@ function accept(after: Record<string,unknown>, output: Record<string,unknown>, a
         ])
     lines.append("})")
     return "\n".join(lines) + "\n"
+
+
+# Binding-specific validation formerly performed by the common compiler.
+def emit(model, vectors, binding, compiler):
+    from catlib import runner_value
+    exact_runner=binding.get('semantic_value_transport')==runner_value.VERSION
+    check_keys=compiler.check_keys
+    require=compiler.require
+    typed=compiler.typed
+    _check_observation_transport=compiler._check_observation_transport
+    _exact_value_kind=compiler._exact_value_kind
+    expand_cases=compiler.expand_cases
+    Blocked=compiler.Blocked
+    check_keys(binding,['schema','process','driver'],
+               optional=('undefined_transport','output_operation_transport','observation_transport','semantic_value_transport','bytes_transport','action_transport'),
+               where='driver binding')
+    require(binding['schema']=='cat-test-driver/v2' and binding['process']==model['process'],'driver binding incompatible')
+    rational=[f for f in model.get('fields',[]) if typed.has_rational_domain(f['domain'])]
+    semantic=[f for f in model.get('fields',[]) if typed.has_semantic_domain(f['domain'])]
+    require(binding.get('semantic_value_transport') in (None,'cat-exact-values/v1',runner_value.VERSION), 'unsupported semantic value transport')
+    require(not semantic or (binding.get('semantic_value_transport') in ('cat-exact-values/v1',runner_value.VERSION) and all(
+            f['role'] in ('input','state','output','observation','action') and _exact_value_kind(f['domain']) for f in semantic)),
+            'Vitest renderer requires explicit JSON/instant binding for supported recursive fields')
+    require(exact_runner or semantic or rational or binding.get('semantic_value_transport') is None, 'semantic transport requires semantic fields')
+    require(not semantic or vectors.get('semantic_value_transport')=='cat-exact-values/v1',
+            'exact semantic driver requires explicitly tagged vectors; regenerate or convert vectors explicitly')
+    require(isinstance(binding['driver'],str) and binding['driver'].startswith('./') and not '..' in Path(binding['driver']).parts,
+            'driver must be an explicit local relative module')
+    acted=compiler._check_action_transport(model,binding)
+    observed=_check_observation_transport(model,binding,'js-driver-observed/v1')
+    require((observed or not any(f['role']=='observation' for f in model['fields'])) and
+            (acted or not any(f['role']=='action' for f in model['fields'])),
+            'test-code generation for explicit observation/action capabilities requires a technology binding extension; TestModel remains valid')
+    cases=expand_cases(model,vectors)
+    require(not rational or (binding.get('semantic_value_transport') in ('cat-exact-values/v1',runner_value.VERSION)
+                and vectors.get('semantic_value_transport')=='cat-exact-values/v1'
+                and all(f['role'] in ('input','state','output','observation','action') and
+                        (exact_runner or not typed._has_domain(f['domain'],{'real','bytes'})) and
+                        (not typed.has_semantic_domain(f['domain']) or _exact_value_kind(f['domain'])) for f in rational)),
+            'Vitest renderer requires explicit supported rational transport')
+    fixed_exact={f['id']:f['domain'] for f in (model['fields'] if exact_runner else rational) if f['role'] in ('state','output','observation','action')}
+    if exact_runner:
+        require(binding.get('undefined_transport') is None,'exact runner transport cannot combine undefined binding')
+        cases=compiler.exact_runner_cases(model,vectors,cases)
+    byte_relations=any(r.get('carrier')=={'type':'bytes'} for case in cases
+                       for alternative in case['allowed'] for r in alternative.get('relations',{}).values())
+    require(binding.get('bytes_transport') in (None,'js-driver-octets/v1'),'unsupported bytes transport binding')
+    require(exact_runner or not byte_relations or binding.get('bytes_transport')=='js-driver-octets/v1',
+            'constructive bytes relation requires explicit js-driver-octets/v1 transport')
+    uses_output_operation=any('output_operation' in x or 'output_operations' in x for x in cases)
+    multiple=any('output_operations' in x for x in cases)
+    transport=binding.get('output_operation_transport')
+    if transport not in (None,'js-driver-provide/v1','js-driver-provides/v1'):
+        raise Blocked('unsupported output-operation transport binding')
+    if acted and uses_output_operation:
+        require(transport=='js-driver-provides/v1','action observation with operation frames requires js-driver-provides/v1')
+    if multiple and transport!='js-driver-provides/v1':
+        raise Blocked('Vitest renderer requires multi-output-operation identity transport')
+    if observed and any('observations' in c and ('output_operation' in c or 'output_operations' in c) for c in cases):
+        require(transport=='js-driver-provides/v1','observed operation frames require js-driver-provides/v1')
+    if uses_output_operation and transport not in ('js-driver-provide/v1','js-driver-provides/v1'):
+        raise Blocked('Vitest renderer lacks output-operation identity transport; cannot assert provider operation')
+    uses_undefined=any(any(v=={'$cat_presence':'undefined'} for v in c['input'].values()) for c in cases)
+    if binding.get('undefined_transport') not in (None,'js-undefined/v1'):
+        raise Blocked('unsupported undefined transport binding')
+    if uses_undefined and binding.get('undefined_transport')!='js-undefined/v1':
+        raise Blocked('Vitest renderer has no source-backed undefined transport binding; cannot generate a false oracle')
+    # The bundled Vitest renderer emits ordinary JavaScript number literals.
+    # Integers beyond Number.MAX_SAFE_INTEGER would silently lose precision;
+    # require a separately specified BigInt/transport contract instead.
+    # General relation descriptors are embedded as exact JSON text, not
+    # JavaScript numeric literals. Check only native values and legacy
+    # descriptors here, including every fixed alternative and input/state.
+    stack=[v for c in cases for k,v in c.items() if k!='allowed']
+    stack.extend(v for c in cases for a in c['allowed'] for k,v in a.items() if k!='relations')
+    stack.extend(r for c in cases for a in c['allowed'] for r in a.get('relations',{}).values()
+                 if r.get('schema')!=compiler.RESULT_MEMBERSHIP)
+    while stack:
+        item=stack.pop()
+        if type(item) is int and abs(item)>9007199254740991:
+            raise Blocked('Vitest renderer cannot safely encode integer outside JS safe range; explicit transport required')
+        if isinstance(item,dict):stack.extend(item.values())
+        elif isinstance(item,(list,tuple)):stack.extend(item)
+    general=[r for c in cases for a in c['allowed'] for r in a.get('relations',{}).values()
+             if r.get('schema')==compiler.RESULT_MEMBERSHIP]
+    for r in general:
+        carrier=r['carrier']
+        require(exact_runner or not typed._has_domain(carrier,{'real'}),
+                'general result membership requires exact real transport; JS Number is ambiguous')
+        require(not typed.has_semantic_domain(carrier) or _exact_value_kind(carrier),
+                'general result membership requires supported exact semantic carrier')
+        require(exact_runner or not typed._has_domain(carrier,{'bytes'}) or binding.get('bytes_transport')=='js-driver-octets/v1',
+                'general bytes membership requires explicit octet transport')
+    return render_vitest(model,cases,binding,compiler.result_membership_runtime_sha256() if general or fixed_exact else None,fixed_exact)
+
+
+def suite_filename(binding, identity):
+    safe = re.sub(r'[^a-z0-9]+', '_', identity.lower()).strip('_')[:40] or 'vector'
+    return 'cat_' + safe + '_' + hashlib.sha256(identity.encode()).hexdigest()[:12] + '.test.ts'
+
+
+def suite_name(model):
+    return model['process'] + ' CAT symbolic contract'
+
+
+def suite_report_id(model, binding, identity):
+    # Existing Vitest JUnit reporter full test name.
+    return suite_name(model) + ' > ' + identity
+
+
+def selected_report_ids(model, binding, identities):
+    return [suite_report_id(model,binding,identity) for identity in identities]

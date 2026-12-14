@@ -39,6 +39,25 @@ def slice_in_range(source,start,end,guard,minimum):
             reverse={'lt':'ge','le':'gt','gt':'le','ge':'lt'}
             if child.get('op') in reverse and len(child.get('args',[]))==2:
                 return implies(a,b,{'op':reverse[child['op']],'args':child['args']})
+        if op=='all-indices' and len(args)==3:
+            # Instantiate only a direct element/length comparison. The
+            # callers have already proved the queried projection total;
+            # an empty quantified source cannot justify an undefined read.
+            owner,name,body=args
+            if set(name)!={'literal'} or type(name['literal']) is not str:return False
+            if body.get('op') not in ('lt','le') or len(body.get('args',[]))!=2:return False
+            term,bound=body['args']
+            expected={'op':'sequence-at','args':[owner,{'ref':'local.'+name['literal']}]}
+            if not same(term,expected) or not isinstance(left,dict):return False
+            if left.get('op')!='sequence-at' or len(left.get('args',[]))!=2 or not same(left['args'][0],owner):return False
+            # A Guard binder and an Effect binder may use the same name in
+            # disjoint scopes. Do not identify their local references.
+            local='local.'+name['literal']
+            def mentions_local(node):
+                return node.get('ref')==local or any(mentions_local(child) for child in node.get('args',[]))
+            if mentions_local(owner) or mentions_local(bound):return False
+            if not same(bound,{'op':'length','args':[source]}):return False
+            return implies(a,b,{'op':body['op'],'args':[left,bound]})
         if len(args)!=2:return False
         # Only use a true comparison of the very same integer bases.
         # Strict integer x<y means x<=y-1, not a real-number rounding.

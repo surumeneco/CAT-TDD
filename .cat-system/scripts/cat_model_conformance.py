@@ -100,8 +100,18 @@ def split_list(value):
     return [x.strip() for x in value.split(',') if x.strip()]
 
 
-def _source_bind_member_refs(expr,roles,domains,presences):
+def _source_bind_member_refs(expr,roles,domains,presences,result_local=None):
     """Re-derive exact parent/member bindings from parsed Source declarations."""
+    if expr.get('op')=='result-where' and len(expr.get('args',[])) in (3,4):
+        _,name,predicate,*witness=expr['args']
+        require(set(name)=={'literal'} and type(name['literal']) is str and name['literal'].isidentifier(),
+                'invalid Source result binder')
+        local='local.'+name['literal']
+        require(local not in roles and result_local is None,'colliding Source result binder')
+        # The subsequent result scope type checker resolves its carrier and
+        # projections. It is not an accepted PI parent, nor visible in witness.
+        return (_source_bind_member_refs(predicate,roles,domains,presences,local)|
+                set().union(*(_source_bind_member_refs(w,roles,domains,presences) for w in witness)))
     if set(expr)=={'ref'} and expr['ref'] not in roles:
         text=expr['ref'];prefix,dot,name=text.rpartition('.')
         if dot and prefix in domains:
@@ -122,9 +132,10 @@ def _source_bind_member_refs(expr,roles,domains,presences):
     result=set()
     if expr.get('op')=='record-get' and len(expr.get('args',[]))==2 and set(expr['args'][0])=={'ref'}:
         root=expr['args'][0]['ref']
-        require(roles.get(root)=='input' and presences.get(root)=='required','Source record-get parent must be required PI input')
-        result.add(root)
-    for arg in expr.get('args',[]):result.update(_source_bind_member_refs(arg,roles,domains,presences))
+        if root!=result_local:
+            require(roles.get(root) in ('input','observation') and presences.get(root,'required')=='required','Source record-get parent must be required PI input or Observation')
+            result.add(root)
+    for arg in expr.get('args',[]):result.update(_source_bind_member_refs(arg,roles,domains,presences,result_local))
     return result
 
 
@@ -183,6 +194,9 @@ def source_semantics(process_path, pi_path, tce_path, domain_path=None, common_r
         tces.append((path, tf, tce))
     tf = tces[0][1]
     dfile, domain = read_artifact(domain_path, 'domain-rule', allow_draft) if domain_path else (None, None)
+    if domain:
+        try:domain['definitions']=[typed_domain_rule.resolve_signature(d,resolve_domain) for d in domain['definitions']]
+        except (ValueError,semantic_types.DomainError) as exc:raise Blocked(str(exc)) from exc
 
     files = [(process_path, pf), *[(path,fm) for path,fm,_ in pi_docs],
              *[(path, fm) for path, fm, _ in tces]]
@@ -225,31 +239,47 @@ def source_semantics(process_path, pi_path, tce_path, domain_path=None, common_r
         require(not domain or len(defs)==len(domain['definitions']),'duplicate Source DomainRule')
         try:typed_domain_rule.verify_definitions(defs,independent_effect_proof._typed_rule_symbolic,inspect_expr)
         except (ValueError,semantic_types.DomainError) as exc:raise Blocked(str(exc)) from exc
-        def bound(expr,target=None,guard=False):
+        source_operations=[{**op,'source_pi':fm['id']} for _,fm,pi in pi_docs for op in pi.get('operations',[])]
+        source_overrides=[{**ov,'source_pi':fm['id']} for _,fm,pi in pi_docs for ov in pi.get('operation_presence',[])]
+        proof_fields={name:({**f,'source_pi':field_owners[name]} if name in field_owners else f)
+                      for name,f in source_fields.items()}
+        def bound(expr,target=None,guard=False,trigger=None,condition=None):
             typed_call=typed_domain_rule.has_call(expr,defs)
             if typed_call:
-                require(guard or (target is not None and expr.get('op')=='call'
-                        and typed_domain_rule.is_typed(defs.get(expr.get('name'),{}))),
-                        'typed DomainRule requires TCE Guard or direct Effect invocation')
-            parents=_source_bind_member_refs(expr,fields,domains,presence)
+                require(guard or target is not None,
+                        'typed DomainRule requires TCE Guard or Effect invocation')
+            scoped=source_fields
+            scoped_presence=presence
+            if trigger is not None:
+                effective=independent_effect_proof._source_input_presence({'trigger':trigger},proof_fields,source_operations,source_overrides)
+                require(effective is not None,'ambiguous Source Operation Presence')
+                scoped_presence={**presence,**effective}
+                scoped={name:{**f,'presence':scoped_presence.get(name,f.get('presence','required'))} for name,f in proof_fields.items()}
+            parents=_source_bind_member_refs(expr,fields,domains,scoped_presence)
             if typed_call and guard:
-                try:proved=typed_domain_rule.prove_predicate(expr,source_fields,defs,independent_effect_proof._typed_rule_symbolic,inspect_expr)
+                try:proved=typed_domain_rule.prove_predicate(expr,scoped,defs,independent_effect_proof._typed_rule_symbolic,inspect_expr)
                 except (ValueError,semantic_types.DomainError,KeyError,TypeError):proved=False
                 require(proved,'Source typed DomainRule Guard totality or Boolean Domain unproved')
                 return parents
             def has_binder(node):return node.get('op') in ('sum-indices','all-indices','any-indices','min-indices','max-indices','filter-map-indices') or any(has_binder(a) for a in node.get('args',[]))
             def has_relation(node):return node.get('op')=='result-where' or any(has_relation(a) for a in node.get('args',[]))
             if has_relation(expr):
-                require(expr.get('op')=='result-where' and fields.get(target)=='output','result_where requires an output Effect')
+                require(expr.get('op')=='result-where' and fields.get(target) in ('output','action'),'result_where requires an output or action Effect')
                 from cat_compile_v2 import _result_relation_scope
-                _result_relation_scope(expr,source_fields,defs)
-            elif parents or has_binder(expr):inspect_expr(expr,source_fields,defs)
+                _result_relation_scope(expr,scoped,defs,independent_effect_proof._typed_rule_symbolic,guard=condition)
+            elif typed_call:
+                # The composed typed Effect is checked by the independent
+                # Effect proof on its actual Guard and accepted Operation.
+                # Untyped inspect_expr deliberately rejects typed calls.
+                return parents
+            elif parents or has_binder(expr):inspect_expr(expr,scoped,defs)
             return parents
         def require_active(parents,trigger):
             accepts=[(fm['id'],op) for _,fm,pi in pi_docs for op in pi.get('operations',[])
                      if op['direction']=='accept' and op.get('trigger')==trigger]
             require(not parents or len(accepts)<=1,'ambiguous Source record input Operation')
             for parent in parents:
+                if fields[parent]=='observation':continue
                 owner=field_owners[parent]
                 selected=[op for o,op in accepts if o==owner]
                 require(len(selected)==1,'Source record input not active at Trigger')
@@ -258,17 +288,24 @@ def source_semantics(process_path, pi_path, tce_path, domain_path=None, common_r
                 require(len(overrides)<=1 and (overrides or [presence[parent]])==['required'],
                         'Source record input not required on Operation')
         for _,fm,pi in pi_docs:
+            own_fields={f['id']:{**source_fields[f['id']],'source_pi':fm['id']} for f in pi['fields']}
+            operations=[{**op,'source_pi':fm['id']} for op in pi.get('operations',[])]
+            overrides=[{**ov,'source_pi':fm['id']} for ov in pi.get('operation_presence',[])]
+            from cat_compile_v2 import _inspect_tagged_pi_result_constraint
             for expr in pi.get('constraints',[]):
+                # Reconstruct the local type scope from Source declarations;
+                # the separate obligation inventory below remains unproved.
+                if _inspect_tagged_pi_result_constraint(expr,own_fields,operations,overrides,defs):continue
                 parents=bound(expr)
-                require(all(field_owners[p]==fm['id'] for p in parents),'Source record constraint crosses PI owner')
+                require(all(field_owners.get(p)==fm['id'] for p in parents),'Source record constraint crosses PI owner')
                 for op in pi.get('operations',[]):
                     if op['direction']=='accept':require_active(parents,op['trigger'])
         for _,_,tce in tces:
             for rule in tce['rules']:
-                parents=bound(rule['when'],guard=True)
+                parents=bound(rule['when'],guard=True,trigger=rule['trigger'])
                 for outcome in rule['allowed']:
                     require(sum(e['expr'].get('op')=='result-where' for e in outcome['write'])<=1,'only one result relation per Outcome is supported')
-                    for effect in outcome['write']:parents.update(bound(effect['expr'],effect['target']))
+                    for effect in outcome['write']:parents.update(bound(effect['expr'],effect['target'],trigger=rule['trigger'],condition=rule['when']))
                 require_active(parents,rule['trigger'])
 
     # Derive the PI-input availability constraint directly from Source. A
@@ -384,6 +421,10 @@ def source_semantics(process_path, pi_path, tce_path, domain_path=None, common_r
                 reason=(('non-input result relation' if not input_only
                          else 'no accepted Operation to bind PI constraint')
                         if not active else None)
+                if reason=='non-input result relation' and independent_effect_proof.certifies_tagged_result(
+                        expr,fm['id'],effect_fields,effect_operations,effect_presence,effect_rules,effect_definitions,
+                        {owner['id'] for _,owner,doc in pi_docs if doc.get('output_frames')}):
+                    reason=None
                 markdown_bindings.append((fm['id'],tuple(active),
                                           format_expr(expr,language=tf.get('language','en')),
                                           reason))
@@ -458,8 +499,8 @@ def source_semantics(process_path, pi_path, tce_path, domain_path=None, common_r
         'source_guard_audit':source_guard_audit,
         'constraint_scopes':sorted(constraint_scopes),
         'constraint_bindings':sorted(markdown_bindings),
-        # A result-time or ownerless PI constraint is not proved by local
-        # acceptance-Guard partitioning. Independently retain its exact Source.
+        # Unproved result-time or ownerless constraints remain independent of
+        # acceptance-Guard partitioning. Discharge only Source-certified results.
         'unbound_pi_constraints':(unbound_constraints
                                   if pf.get('semantic_contract')=='markdown-v2' else None),
         'sources': {

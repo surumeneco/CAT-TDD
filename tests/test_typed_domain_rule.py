@@ -159,7 +159,7 @@ class TypedDomainRule(unittest.TestCase):
                             ('sum_indices(xs,"i",0,Twice(sequence_at(xs,local.i+1)))',I),
                             ('sum_indices(xs,"i",0,Twice(sequence_at(xs,local.j)))',I),
                             ('sum_indices(xs,"i",rational(0,1),KeepQ(rational(1,local.i)))',Q),
-                            ('sum_indices(xs,"i",0,Twice(sequence_at(xs,local.i))+1)',I),
+                            ('sum_indices(xs,"i",0,Twice(sequence_at(ys,local.i))+1)',I),
                             ('sum_indices(xs,"i",0,Twice(true))',I)]:
             with self.subTest(body=body):
                 self.proof({**defs,'Bad':definition('Bad',['xs','ys'],[seq,seq],result,body)},False)
