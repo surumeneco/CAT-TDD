@@ -307,6 +307,60 @@ class TypedDataCapabilityTest(unittest.TestCase):
         self.assertEqual(differing['refuted_obligation_ids'],['capability.closed-set'],differing)
         self.assertTrue(any(v.get('proof',{}).get('dependency')=='control' for v in differing['violations']),differing)
 
+    def test_actual_network_argument_and_response_value_flow(self):
+        process=self.root/'Process.md';bp=self.root/'binding.json'
+        source=PROCESS.replace('## 作用能力','| 観測.時刻 | システム時計 | 整数 |\n| 観測.乱数 | システム乱数 | 実数 |\n| 観測.応答 | 外部応答 | 真偽 |\n\n## 作用能力')
+        source=source.replace('## 起点','| 作用.監査 | 監査通知先 | 真偽 |\n\n## 起点')
+        url='https://example.org/audit'
+        clock={'clock:Date.now':'観測.時刻'}
+        random={'random:Math.random':'観測.乱数'}
+        response={'network-response:'+url:'観測.応答'}
+        audit={'network:'+url:'作用.監査'}
+        c={'capability.観測.時刻'};r={'capability.観測.乱数'};o={'capability.観測.応答'}
+        a={'capability.作用.監査'};closed={'capability.closed-set'}
+        # Every comparison uses actual standard-library symbols. The same
+        # invocation and abstract member values feed both responsibilities.
+        cases=[
+            ("export function check(){fetch('https://example.org/audit',{method:'POST',body:'ok'});return true;}",a),
+            ("function send(v:string){fetch('https://example.org/audit',{method:'POST',body:v});} export function check(){send(String(Date.now()));return true;}",a|c),
+            ("export function check(){const body=Math.random()<0.5?'a':'b';fetch('https://example.org/audit',{method:'POST',body});return true;}",a|r),
+            ("export function check(){const body=Math.random()<0.5?'a':'a';fetch('https://example.org/audit',{method:'POST',body});return true;}",a),
+            ("export function check(){fetch('https://example.org/audit',{method:'GET',body:'x'});return true;}",set()),
+            ("export function check(){const options={method:'POST',body:'ok',redirect:'follow' as const};fetch('https://example.org/audit',options);return true;}",set()),
+            ("export async function check(){const reply=await fetch('https://example.org/audit');return await reply.json();}",a|o),
+            ("export const check=async()=>{const reply=await fetch('https://example.org/audit');return reply.ok;};",a|o),
+            ("export async function check(){const reply=await fetch('https://example.org/audit');const unused=await reply.text();return true;}",a),
+            ("export function check(){return fetch('https://example.org/audit');}",a),
+        ]
+        try:
+            process.write_text(source,encoding='utf-8')
+            for code,expected in cases:
+                with self.subTest(code=code):
+                    self.observe(code)
+                    binding=json.loads(bp.read_text(encoding='utf-8'))
+                    binding['capabilities']={**clock,**random,**response,**audit};bp.write_text(json.dumps(binding),encoding='utf-8')
+                    result=inspector.inspect(self.repo,bp,process,self.root/'PI.md')
+                    actual=set(result['covered_obligation_ids'])
+                    self.assertEqual(actual-closed,expected,result)
+                    self.assertFalse(result['refuted_obligation_ids'],result)
+                    if 'async' in code or 'return fetch' in code:
+                        self.assertNotIn('capability.closed-set',actual,result)
+                    if c<=expected:
+                        self.assertTrue(any(p.get('dependency')=='action-data' for p in result['capability_identity_proofs']),result)
+                    if o<=expected:
+                        self.assertTrue(any(p.get('identity')=='network-response:'+url for p in result['capability_identity_proofs']),result)
+            # With no observation declared, actual data and control usage
+            # both contradict closure despite having the same valid target.
+            process.write_text(PROCESS.replace('## 起点','| 作用.監査 | 監査通知先 | 真偽 |\n\n## 起点'),encoding='utf-8')
+            for code in (cases[1][0],cases[2][0],cases[6][0]):
+                with self.subTest(code=code):
+                    (self.repo/'api.ts').write_text(code,encoding='utf-8')
+                    binding=json.loads(bp.read_text(encoding='utf-8'));binding['capabilities']=audit
+                    bp.write_text(json.dumps(binding),encoding='utf-8')
+                    result=inspector.inspect(self.repo,bp,process,self.root/'PI.md')
+                    self.assertEqual(result['refuted_obligation_ids'],['capability.closed-set'],result)
+        finally:process.write_text(PROCESS,encoding='utf-8')
+
     def test_partitioned_return_records_share_capability_value_flow(self):
         process=self.root/'Process.md';pi=self.root/'PI.md';bp=self.root/'binding.json'
         source=PROCESS.replace('## 作用能力','| 観測.乱数 | システム乱数 | 実数 |\n\n## 作用能力')
