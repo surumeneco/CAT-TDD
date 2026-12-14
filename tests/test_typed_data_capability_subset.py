@@ -120,13 +120,43 @@ class TypedDataCapabilityTest(unittest.TestCase):
                         (self.repo/'api.ts').write_text(code,encoding='utf-8')
                         r=inspector.inspect(self.repo,binding_path,process,pi)
                         self.assertEqual(set(r['refuted_obligation_ids']),expected,r)
-                        self.assertNotIn('interface.reply',r['covered_obligation_ids'],r)
+                        self.assertEqual('interface.reply' in r['covered_obligation_ids'],
+                                         code=='export function check(){return {result:true};}',r)
                         if expected: self.assertEqual(r['status'],'blocked',r)
                         if has_observation or has_action:
                             self.assertNotIn('capability.closed-set',r['covered_obligation_ids'],r)
         finally:
             process.write_text(PROCESS,encoding='utf-8')
             pi.write_text(PI,encoding='utf-8')
+
+    def test_positive_exact_boundary_and_unused_capability_composition(self):
+        pi=self.root/'PI.md'; bp=self.root/'binding.json'
+        source=PI.replace('| check | 受付 | 判定 |', '| check | 受付 | 判定 |\n| reply | 提供 | — |')
+        binding={'schema':'cat-typescript-conformance-binding/v1','repository':'app',
+                 'source_globs':['api.ts'],'public_entrypoints':['api.ts'],
+                 'interface_symbols':{'check':'reply'},'capabilities':{},
+                 'capability_analysis':'typed-data-functions/v1',
+                 'return_record_fields':{'check':{'result':'出力.結果'}}}
+        (self.repo/'package-lock.json').write_text(json.dumps({'packages':{'node_modules/typescript':{'version':self.version}}}))
+        try:
+            pi.write_text(source,encoding='utf-8');bp.write_text(json.dumps(binding),encoding='utf-8')
+            for code,expected in [
+                ('export function check(){return {result:true};}', {'interface.reply','capability.closed-set'}),
+                ('function wrap(){const ignored=Date.now();return {result:false};} export const check=()=>wrap();', {'interface.reply','capability.closed-set'}),
+                ('export function check(a:boolean){return {result:a};}', {'capability.closed-set'}),
+                ('export function check(a:boolean){return a?{result:true}:{result:false};}', {'capability.closed-set'}),
+                ('export function check(){return {result:true};} export function extra(){return Date.now();}', set()),
+                ('export function check(){const data={result:true};return data;} export function extra(){return false;}', {'capability.closed-set'}),
+            ]:
+                with self.subTest(code=code):
+                    (self.repo/'api.ts').write_text(code,encoding='utf-8')
+                    r=inspector.inspect(self.repo,bp,self.root/'Process.md',pi)
+                    self.assertEqual(set(r['covered_obligation_ids']),expected,r)
+                    self.assertNotIn('interface-set.closed',r['covered_obligation_ids'],r)
+                    self.assertEqual(bool(r['interface_record_proofs']),'interface.reply' in expected,r)
+                    if r['interface_record_proofs']:
+                        self.assertEqual(r['interface_record_proofs'][0]['operation'],'reply')
+        finally: pi.write_text(PI,encoding='utf-8')
 
     def test_data_functions(self):
         for code in [
@@ -228,9 +258,9 @@ class TypedDataCapabilityTest(unittest.TestCase):
 
     def test_returned_observation_does_not_promote_candidates_or_dead_data(self):
         cases=[
-            ('export function check(){const unused=Date.now();return true;}', 'inconclusive'),
-            ('function unused(){return Date.now();} export function check(){return true;}', 'inconclusive'),
-            ('export function check(){return false?Date.now():0;}', 'inconclusive'),
+            ('export function check(){const unused=Date.now();return true;}', 'passed'),
+            ('function unused(){return Date.now();} export function check(){return true;}', 'passed'),
+            ('export function check(){return false?Date.now():0;}', 'passed'),
             ('export function check(){return Date.now()-Date.now();}', 'inconclusive'),
             ('function random(){return 1;} export function check(){return random();}', 'passed'),
             ('export function check(){return true;}', 'passed'),
