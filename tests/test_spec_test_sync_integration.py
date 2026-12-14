@@ -173,13 +173,13 @@ class ConfirmedSyncIntegration(unittest.TestCase):
     def test_record_argument_explicit_undefined_presence_real_vitest(self):
         self.assert_direct_argument_presence(True)
 
-    def assert_direct_argument_presence(self,explicit_undefined):
+    def test_confirmed_process_operation_presence_direct_real_vitest(self):
+        self.assert_direct_argument_presence(True,operation_overrides=True)
+
+    def assert_direct_argument_presence(self,explicit_undefined,operation_overrides=False):
         import xml.etree.ElementTree as ET
         with tempfile.TemporaryDirectory() as directory:
             root=Path(directory).resolve()
-            real=real_runner_fixture(root,'vitest')
-            if not real:self.skipTest('requires the installed real Vitest runner fixture')
-            argv,driver,_,_=real;driver.unlink()
             process,pi,tce=write_v2(root,False)
             process.write_text(process.read_text(encoding='utf-8').replace('| state.ready | boolean |\n',''),encoding='utf-8')
             pi.write_text(pi.read_text(encoding='utf-8').replace('input.enabled | receive | boolean | required',
@@ -192,6 +192,18 @@ class ConfirmedSyncIntegration(unittest.TestCase):
             for source in (process,pi,tce):
                 source.write_text(source.read_text(encoding='utf-8').replace('status: draft','status: confirmed')
                     .replace("decision_ref: ''",'decision_ref: https://example.org/approved'),encoding='utf-8')
+            if operation_overrides:
+                source=pi.read_text(encoding='utf-8')
+                for field,old,new in (
+                        ('enabled','optional','required'),('omit','absent','required'),
+                        ('undef','undefined','required'),('pos','undefined','absent')):
+                    source=source.replace(f'input.{field} | receive | boolean | {old}',
+                                          f'input.{field} | receive | boolean | {new}')
+                source+='\n## Operation presence\n| Operation | Field | Presence |\n| --- | --- | --- |\n'
+                source+=''.join(f'| submit_op | input.{field} | {presence} |\n'
+                                for field,presence in (('enabled','optional'),('omit','absent'),
+                                                       ('undef','undefined'),('pos','undefined')))
+                pi.write_text(source,encoding='utf-8')
             model=compiler.load(process,pi,tce,allow_draft=False)
             vectors=compiler.selection_vectors(model)
             subject=root/'subject.ts'; bp=root/'binding.json'
@@ -209,7 +221,22 @@ class ConfirmedSyncIntegration(unittest.TestCase):
                 correct=correct.replace('if(Object.hasOwn(request.payload,"omit"))',
                     'if(arguments.length!==2||pos!==undefined||!Object.hasOwn(request.payload,"undef")||request.payload.undef!==undefined)return {accepted:"invalid"};if(Object.hasOwn(request.payload,"omit"))')
             bp.write_bytes(cat_flow.json_bytes(binding))
-            (driver.parent/'current.test.ts').write_text(compiler.emit_vitest(model,vectors,bp),encoding='utf-8')
+            generated=compiler.emit_vitest(model,vectors,bp)
+            if operation_overrides:
+                # Optional/absent leaf omission is safe inside a record,
+                # never a positional argument. The declared base Presence
+                # cannot override the selected operation's input contract.
+                bad=json.loads(json.dumps(binding))
+                del bad['direct_callable']['parameters'][0]['payload']['enabled']
+                bad['direct_callable']['parameters'].append('input.enabled')
+                bp.write_bytes(cat_flow.json_bytes(bad))
+                with self.assertRaises(compiler.Blocked):
+                    compiler.emit_vitest(model,vectors,bp)
+                bp.write_bytes(cat_flow.json_bytes(binding))
+            real=real_runner_fixture(root,'vitest')
+            if not real:self.skipTest('generation verified; requires the installed real Vitest runner fixture')
+            argv,driver,_,_=real;driver.unlink()
+            (driver.parent/'current.test.ts').write_text(generated,encoding='utf-8')
             tests=[(correct,[]),(correct.replace('enabled:false','enabled:true'),['case.demo.missing'])]
             if explicit_undefined:
                 tests.append((correct.replace('!Object.hasOwn(request.payload,"undef")','Object.hasOwn(request.payload,"undef")'),
