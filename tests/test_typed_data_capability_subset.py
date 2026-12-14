@@ -503,6 +503,7 @@ try {
                     self.assertEqual(result['refuted_obligation_ids'],refuted,result)
                     self.assertNotIn('interface-set.closed',result['covered_obligation_ids'],result)
                     if covered:
+                        self.assertIn('capability.closed-set',result['covered_obligation_ids'],result)
                         proofs=result['interface_record_proofs']
                         self.assertEqual(sorted(p['input_values'][0] for p in proofs),inputs,result)
                         # Compare each exact static result against an actual
@@ -879,6 +880,17 @@ language: ja
             ('export function check(r:{payload:{enabled:boolean}}){if(r.payload.enabled){return true;}return false;}', True),
             ('export function check(r:{payload:{enabled:boolean}}){if(Date.now()<0){const x=r.payload.enabled;return true;}return true;}', False),
             ('export function check(r:{payload:{enabled:boolean}}){if(Object.hasOwn(r.payload,"enabled"))return Math.random()<0.5?true:false;return false;}', False),
+            # The same arithmetic/comparison expressions used by the exact
+            # legal-input interpreter must compose in the conservative
+            # capability upper bound. Unknown values are never witnesses.
+            ('function twice(x:number){return x*2;} export function check(r:{x:number}){if(twice(r.x+1)<=-2)return true;return false;}', True),
+            ('export function check(a:number){if((-a+1)%2>=-1 && (a*2)/2>-3)return true;return false;}', True),
+            ('export function check(a:string){return a<"b"?true:false;}', True),
+            ('export function check(a:number){if(a+1>0)return Date.now()>0;return false;}', False),
+            ('export function check(a:number){if(Date.now()<0){const x=a+1;return true;}return true;}', False),
+            ('export function check(a:any){return a+1>0;}', False),
+            ('export function check(a:number){return a+Date.now()>0;}', False),
+            ('export function check(a:number){if(a>0){fetch("https://example.org/extra");}return false;}', False),
         ]
         for code, expected in cases:
             with self.subTest(code=code):
