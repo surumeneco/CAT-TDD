@@ -291,11 +291,11 @@ try {
       }
       const stack=new Set(), actions=[], effectValues=[];
       let unresolved_external_control=false;
-      // Ordinary-data projections can terminate exceptionally for some
-      // unknown inputs. They add no external capability under the existing
-      // data-only premise, but their normal result cannot erase a possible
-      // external control dependency.
-      let uncertainOrdinaryProjection=false;
+      // Ordinary-data projections and scalar evaluations may terminate
+      // exceptionally for some unknown inputs. They add no external
+      // capability under the existing data-only premise, but their normal
+      // result cannot erase a possible external control dependency.
+      let uncertainOrdinaryEvaluation=false;
       const asyncFunction=fn=>!!fn.modifiers?.some(m=>m.kind===ts.SyntaxKind.AsyncKeyword);
       // Track exact constructed values rather than separate syntactic patterns
       // for record shape, returned observations and literal destinations.
@@ -306,6 +306,24 @@ try {
       const literal=value=>({kind:'literal',value});
       const boolean=value=>value?.kind==='literal'&&typeof value.value==='boolean';
       const integer=value=>value?.kind==='literal'&&Number.isSafeInteger(value.value);
+      // The existing exact scalar operators also have a conservative
+      // interpretation. An unknown typed ordinary scalar never becomes an
+      // exact value. Actual ordinary data outside the static type may coerce,
+      // round or throw; its effects are not a witness or inertness proof.
+      // Do not abstract away external observations, arbitrary calls or any.
+      function scalarType(n,flags){
+        function matches(type){
+          return !!(type.flags&flags)||!!type.isUnion?.()&&type.types.every(matches);
+        }
+        return matches(checker.getTypeAtLocation(n));
+      }
+      function abstractScalar(operands,flags){
+        if(possibleChoices===null||!operands.some(([value])=>value?.kind==='unknown')||
+           !operands.every(([value,n])=>value&&
+               ['unknown','literal','numeric-literal'].includes(value.kind)&&scalarType(n,flags)))return null;
+        uncertainOrdinaryEvaluation=true;
+        return unknown;
+      }
       // All resolved external predicates share the same decision and replay.
       // No independent second external choice or provider distribution is
       // assumed. The predicate's provenance stays tied to its actual read.
@@ -425,7 +443,8 @@ try {
             // result, or assumption about an unknown input is a proof.
             if(ts.isPrefixUnaryExpression(n)&&n.operator===ts.SyntaxKind.MinusToken){
               const value=flow(n.operand);
-              return integer(value)?literal(-value.value):null;
+              return integer(value)?literal(-value.value):
+                abstractScalar([[value,n.operand]],ts.TypeFlags.NumberLike);
             }
             if(ts.isBinaryExpression(n)&&[ts.SyntaxKind.LessThanToken,ts.SyntaxKind.LessThanEqualsToken,
                 ts.SyntaxKind.GreaterThanToken,ts.SyntaxKind.GreaterThanEqualsToken].includes(n.operatorToken.kind)){
@@ -436,6 +455,9 @@ try {
                  (left?.kind==='literal'&&right?.kind==='literal'&&
                   typeof left.value==='string'&&typeof right.value==='string'))
                 return literal(compare(left.value,right.value));
+              const operands=[[left,n.left],[right,n.right]];
+              if(abstractScalar(operands,ts.TypeFlags.NumberLike)||
+                 abstractScalar(operands,ts.TypeFlags.StringLike))return possibleDecision();
               const observation=left?.kind==='observation'?left:right?.kind==='observation'?right:null;
               const threshold=observation===left?right:left;
               // Use only resolved standard value domains. Endpoints must
@@ -462,7 +484,8 @@ try {
               if([ts.SyntaxKind.PlusToken,ts.SyntaxKind.MinusToken,ts.SyntaxKind.AsteriskToken,
                   ts.SyntaxKind.SlashToken,ts.SyntaxKind.PercentToken].includes(op)){
                 const left=flow(n.left),right=flow(n.right);
-                if(!integer(left)||!integer(right))return null;
+                if(!integer(left)||!integer(right))
+                  return abstractScalar([[left,n.left],[right,n.right]],ts.TypeFlags.NumberLike);
                 const a=left.value,b=right.value;
                 if((op===ts.SyntaxKind.SlashToken||op===ts.SyntaxKind.PercentToken)&&b===0)return null;
                 if(op===ts.SyntaxKind.SlashToken&&a%b!==0)return null;
@@ -511,7 +534,7 @@ try {
                 // A normal ordinary-data read supplies no known value.
                 // Do not infer presence or validity of the receiver; a
                 // throwing read is only a shorter path with no extra effect.
-                uncertainOrdinaryProjection=true;
+                uncertainOrdinaryEvaluation=true;
                 return unknown;
               }
               // Exact mode still requires a known own member. No coercion
@@ -549,7 +572,7 @@ try {
               if(key?.kind!=='literal'||typeof key.value!=='string')return null;
               if(possibleChoices!==null&&object?.kind==='unknown'){
                 if(!ordinaryData(checker.getTypeAtLocation(n.arguments[0]),new Set()))return null;
-                uncertainOrdinaryProjection=true;
+                uncertainOrdinaryEvaluation=true;
                 return possibleDecision();
               }
               if(object?.kind!=='record')return null;
@@ -730,7 +753,7 @@ try {
       const exactResult=choice===null&&possibleChoices===null?undefined:exact(raw);
       return {module:root.module,symbol:root.symbol,function_id:root.function_id,observations,actions,record:unresolved_external_control?null:record,
               external_result_observed,unresolved_external_control,
-              ...(choice===null&&possibleChoices===null?{}:{control_result:uncertainOrdinaryProjection?null:
+              ...(choice===null&&possibleChoices===null?{}:{control_result:uncertainOrdinaryEvaluation?null:
                 value.kind==='void'?{kind:'void'}:
                 exactResult===undefined?null:{kind:value.kind==='json-response'?'json-response':'exact',value:exactResult}}),
               ...(inputValues===null?{}:{input_values:inputValues,input_undefined_paths:undefinedPaths})};
