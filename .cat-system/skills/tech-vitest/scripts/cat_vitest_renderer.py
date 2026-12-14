@@ -160,9 +160,11 @@ def render_vitest(model, cases, binding, runtime_sha256=None, fixed_exact=None):
                 "  async prepare(_pre:Record<string,unknown>,_input:Record<string,unknown>) {}, async observeState() { return {}; },",
                 "  async trigger(_trigger:string,input:Record<string,unknown>) {",
                 "    const actual = await (catDirectInvoke as (...args:unknown[])=>unknown)(...catDirectParameters.map(id=>input[id]));",
-                ("    if (!(actual instanceof Response)) throw new Error('CAT test connection: direct Response missing');" if direct.get('return_carrier') else ""),
-                ("    let body:unknown; let parsed=false; try { body=await Response.prototype.json.call(actual); parsed=true; } catch {} expect(parsed).toBe(true);" if direct.get('return_carrier') else ""),
-                ("    return catDirectRecord(body,catDirectFields);" if direct.get('return_carrier') else "    return catDirectRecord(actual,catDirectFields);"),
+                *([
+                    "    if (!(actual instanceof Response)) throw new Error('CAT test connection: direct Response missing');",
+                    "    let body:unknown; let parsed=false; try { body=await Response.prototype.json.call(actual); parsed=true; } catch {} expect(parsed).toBe(true);",
+                    "    return catDirectRecord(body,catDirectFields);",
+                ] if direct.get('return_carrier') else ["    return catDirectRecord(actual,catDirectFields);"]),
                 "  } }; }","",
             ])
         lines[5:5]=connection
