@@ -917,6 +917,10 @@ def _symbolic(expr, target, fields, guard=None):
                 pending.extend(node['args'])
             else:return False
         return True
+    if op in ('filter-by','stable-sort-by'):
+        from catlib.semantic_collection_relation import operator_domain
+        source=operator_domain(expr,fields)
+        return source is not None and subtyping.subset(source,target) is True
     if op=='filter-map-indices':return _filter_map_proof(expr,target,fields,guard)
     if op in ('all-indices','any-indices'):
         d=_quantified_domain(expr,fields,guard)
@@ -1250,11 +1254,8 @@ def _certifies(rule,write,fields,definitions,presence_map,limit=4096):
             while member.get('type')=='reference' and member.get('resolved'):member=member['of']
             return subtyping.subset(member,domain) is True
         if expr.get('op') in ('filter-by','stable-sort-by'):
-            # Independent Source closure: pure selection/permutation never
-            # introduces an element outside the input collection Domain.
-            from catlib.semantic_collection_relation import operator_domain
-            source=operator_domain(expr,fields)
-            return source is not None and subtyping.subset(source,domain) is True
+            # Preserve the original direct-operator scope before narrowing.
+            return _symbolic(expr,domain,fields,rule['when'])
         guarded={ref:{**field,'domain':_guard_domain(field['domain'],rule['when'],ref)} for ref,field in fields.items()}
         if _symbolic(expr,domain,guarded,rule['when']):return True
         dimensions=[]
