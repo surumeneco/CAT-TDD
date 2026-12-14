@@ -244,7 +244,7 @@ try {
         }
       }
     }
-    function rootFlow(root, inputValues=null){
+    function evaluateRoot(root, inputValues, probe, choice=null){
       let budget=4096;
       const stack=new Set(), actions=[];
       // Track exact constructed values rather than separate syntactic patterns
@@ -294,12 +294,16 @@ try {
             if(!n||--budget<0) return null;
             if(ts.isIdentifier(n)) return env.get(symbolAt(n))??null;
             if(ts.isStringLiteral(n))return literal(n.text);
-            if(ts.isNumericLiteral(n))return Number.isSafeInteger(Number(n.text))?literal(Number(n.text)):unknown;
+            if(ts.isNumericLiteral(n)){
+              const number=Number(n.text);
+              return Number.isSafeInteger(number)?literal(number):
+                Number.isFinite(number)?{kind:'numeric-literal',value:number}:unknown;
+            }
             if(n.kind===ts.SyntaxKind.TrueKeyword)return literal(true);
             if(n.kind===ts.SyntaxKind.FalseKeyword)return literal(false);
             if(n.kind===ts.SyntaxKind.NullKeyword)return literal(null);
             if(ts.isParenthesizedExpression(n)) return flow(n.expression);
-            if(ts.isVoidExpression(n)) return flow(n.expression)===null?null:unknown;
+            if(ts.isVoidExpression(n)) return flow(n.expression)===null?null:{kind:'void'};
             if(ts.isConditionalExpression(n)){
               const condition=flow(n.condition);
               return boolean(condition)?flow(condition.value?n.whenTrue:n.whenFalse):null;
@@ -307,6 +311,29 @@ try {
             if(inputValues!==null&&ts.isPrefixUnaryExpression(n)&&n.operator===ts.SyntaxKind.ExclamationToken){
               const value=flow(n.operand);
               return boolean(value)?literal(!value.value):null;
+            }
+            if(ts.isBinaryExpression(n)&&[ts.SyntaxKind.LessThanToken,ts.SyntaxKind.LessThanEqualsToken,
+                ts.SyntaxKind.GreaterThanToken,ts.SyntaxKind.GreaterThanEqualsToken].includes(n.operatorToken.kind)){
+              const left=flow(n.left),right=flow(n.right);
+              const observation=left?.kind==='observation'?left:right?.kind==='observation'?right:null;
+              const threshold=observation===left?right:left;
+              // Use the unmodified intrinsic's standard Number range, not
+              // arbitrary guessed provider values or a distribution/occurrence
+              // claim. Only replay predicates with both truth values possible
+              // over that range; never assume a second independent decision.
+              if(observation?.identity!=='random:Math.random'||
+                 !['literal','numeric-literal'].includes(threshold?.kind)||
+                 typeof threshold.value!=='number'||!(threshold.value>0&&threshold.value<1))return null;
+              const operator=n.operatorToken.getText();
+              function at(value){
+                const a=observation===left?value:threshold.value,b=observation===left?threshold.value:value;
+                return operator==='<'?a<b:operator==='<='?a<=b:operator==='>'?a>b:a>=b;
+              }
+              if(at(0)===at(1-Number.EPSILON/2)||probe.decision)return null;
+              const {kind,...origin}=observation;
+              probe.decision={...origin,comparison_site:location(n),operator,
+                threshold:threshold.value,observation_operand:observation===left?'left':'right'};
+              return choice===null?null:literal(choice);
             }
             if(inputValues!==null&&ts.isBinaryExpression(n)){
               const left=flow(n.left),op=n.operatorToken.kind;
@@ -391,7 +418,7 @@ try {
               return condition.value?statement(n.thenStatement):n.elseStatement?statement(n.elseStatement):next;
             }
             if(ts.isReturnStatement(n)){
-              const value=n.expression?flow(n.expression):unknown;
+              const value=n.expression?flow(n.expression):{kind:'void'};
               return value===null?null:{returned:true,value};
             }
             if(ts.isExpressionStatement(n))return flow(n.expression)===null?null:next;
@@ -407,7 +434,7 @@ try {
           }
           if(!ts.isBlock(fn.body))return flow(fn.body);
           const result=statement(fn.body);
-          return result===null?null:result.returned?result.value:unknown;
+          return result===null?null:result.returned?result.value:{kind:'void'};
         }finally{stack.delete(fn);}
       }
       const fn=bodies.get(root.function_id);
@@ -449,7 +476,36 @@ try {
         const result=exact(member);
         return result===undefined?{key}:{key,value:result};
       })}:null;
+      const exactResult=choice===null?undefined:exact(value);
       return {module:root.module,symbol:root.symbol,function_id:root.function_id,observations,actions,record,external_result_observed,
+              ...(choice===null?{}:{control_result:value.kind==='void'?{kind:'void'}:
+                exactResult===undefined?null:{kind:'exact',value:exactResult}}),
+              ...(inputValues===null?{}:{input_values:inputValues})};
+    }
+    function rootFlow(root,inputValues=null){
+      const probe={};
+      const plain=evaluateRoot(root,inputValues,probe);
+      if(plain!==null||!probe.decision)return plain;
+      const yesProbe={},noProbe={};
+      const yes=evaluateRoot(root,inputValues,yesProbe,true),no=evaluateRoot(root,inputValues,noProbe,false);
+      if(!yes||!no||!yes.control_result||!no.control_result||
+         JSON.stringify(yesProbe.decision)!==JSON.stringify(probe.decision)||
+         JSON.stringify(noProbe.decision)!==JSON.stringify(probe.decision)||
+         yes.external_result_observed||no.external_result_observed)return null;
+      // Compare semantic ordinary values, not AST locations or record key order.
+      function canonical(v){
+        if(Array.isArray(v))return v.map(canonical);
+        if(v!==null&&typeof v==='object')return Object.fromEntries(Object.keys(v).sort().map(k=>[k,canonical(v[k])]));
+        return v;
+      }
+      const differs=JSON.stringify(canonical(yes.control_result))!==JSON.stringify(canonical(no.control_result))||
+        JSON.stringify(yes.actions.map(a=>a.target))!==JSON.stringify(no.actions.map(a=>a.target));
+      const observations=differs?[{...probe.decision,dependency:'control'}]:[];
+      // Alternative paths are only capability evidence, not a single exact
+      // PI record proof. Do not synthesize a return record or execution result.
+      const actions=[...new Map([...yes.actions,...no.actions].map(a=>[JSON.stringify(a),a])).values()];
+      return {module:root.module,symbol:root.symbol,function_id:root.function_id,observations,actions,record:null,
+              external_result_observed:false,control_dependency:true,
               ...(inputValues===null?{}:{input_values:inputValues})};
     }
     const defaults=exports.map(root=>rootFlow(root)).filter(Boolean);
@@ -466,9 +522,9 @@ try {
   }
   const callableFlows=directCallableFlows();
   const direct_return_flows=callableFlows.filter(f=>f.observations.length)
-    .map(({actions,record,...f})=>({...f,method:'direct-return-identity/v1'}));
+    .map(({actions,record,...f})=>({...f,method:f.control_dependency?'resolved-control-dependency/v1':'direct-return-identity/v1'}));
   const direct_action_calls=callableFlows.filter(f=>f.actions.length)
-    .map(({observations,record,...f})=>({...f,method:'direct-network-invocation/v1'}));
+    .map(({observations,record,...f})=>({...f,method:f.control_dependency?'resolved-control-dependency/v1':'direct-network-invocation/v1'}));
   const direct_return_records=callableFlows.filter(f=>f.record)
     .map(({observations,actions,record,...f})=>({...f,...record,method:'direct-return-record/v1'}));
   source_discovery={status:'candidate',scope:'compiler-resolved exports and calls in explicit source files; direct function paths only',
