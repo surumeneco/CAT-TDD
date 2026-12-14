@@ -1,5 +1,5 @@
 from __future__ import annotations
-import json, os, shutil, tempfile, unittest
+import json, os, shutil, subprocess, tempfile, unittest
 from pathlib import Path
 from test_typescript_capability_subset import PROCESS, PI, inspector
 
@@ -339,6 +339,65 @@ class TypedDataCapabilityTest(unittest.TestCase):
         self.assertEqual(differing['status'],'blocked',differing)
         self.assertEqual(differing['refuted_obligation_ids'],['capability.closed-set'],differing)
         self.assertTrue(any(v.get('proof',{}).get('dependency')=='control' for v in differing['violations']),differing)
+
+    def test_resolved_observation_predicates_use_actual_provider_and_clock(self):
+        # Reuse the same ordered/Boolean decision replay. Exercise a real
+        # HTTP provider, not a mock fetch result or a guessed declaration.
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        from threading import Thread
+        class Provider(BaseHTTPRequestHandler):
+            status=200
+            def do_GET(self):
+                self.send_response(self.status)
+                self.end_headers()
+            def log_message(self,*args):pass
+        server=ThreadingHTTPServer(('127.0.0.1',0),Provider)
+        thread=Thread(target=server.serve_forever,daemon=True);thread.start()
+        process=self.root/'Process.md';bp=self.root/'binding.json'
+        url='http://127.0.0.1:'+str(server.server_port)+'/audit'
+        source=PROCESS.replace('## 作用能力','| 観測.時刻 | システム時計 | 整数 |\n| 観測.応答 | 外部応答 | 真偽 |\n\n## 作用能力')
+        source=source.replace('## 起点','| 作用.監査 | 監査通知先 | 真偽 |\n\n## 起点')
+        mapping={'clock:Date.now':'観測.時刻','network-response:'+url:'観測.応答','network:'+url:'作用.監査'}
+        clock={'capability.観測.時刻'};response={'capability.観測.応答'}
+        action={'capability.作用.監査'};closed={'capability.closed-set'}
+        prefix="export async function check(){const reply=await fetch("+json.dumps(url)+");"
+        try:
+            process.write_text(source,encoding='utf-8')
+            for code,expected,actual in [
+                ('export function check(){return Date.now()>0;}',clock|closed,None),
+                ('function compare(x:number){return x>0;} export function check(){return compare(Date.now());}',clock|closed,None),
+                (prefix+'if(reply.ok)return true;return false;}',response|action,[True,False]),
+                (prefix+'const ok=reply.ok;return !ok;}',response|action,[False,True]),
+                (prefix+'return reply.ok===true;}',response|action,[True,False]),
+                (prefix+'if(reply.ok)return true;return true;}',action,[True,True]),
+                (prefix+'return reply.ok && false;}',action,[False,False]),
+            ]:
+                with self.subTest(code=code):
+                    self.observe(code)
+                    binding=json.loads(bp.read_text(encoding='utf-8'))
+                    binding['capabilities']=mapping;bp.write_text(json.dumps(binding),encoding='utf-8')
+                    result=inspector.inspect(self.repo,bp,process,self.root/'PI.md')
+                    self.assertEqual(set(result['covered_obligation_ids']),expected,result)
+                    self.assertFalse(result['refuted_obligation_ids'],result)
+                    if actual is not None:
+                        for status,expected_value in zip((200,503),actual):
+                            Provider.status=status
+                            run=subprocess.run(['node','--experimental-strip-types','--input-type=module','-e',
+                                "import {check} from './api.ts'; console.log(JSON.stringify(await check()));"],
+                                cwd=self.repo,text=True,capture_output=True,timeout=15,check=True)
+                            self.assertEqual(json.loads(run.stdout),expected_value,run.stdout+run.stderr)
+                    if clock<=expected or response<=expected:
+                        self.assertTrue(any(p.get('dependency')=='control' for p in result['capability_identity_proofs']),result)
+            process.write_text(PROCESS.replace('## 起点','| 作用.監査 | 監査通知先 | 真偽 |\n\n## 起点'),encoding='utf-8')
+            for code in ('export function check(){return Date.now()>0;}',prefix+'if(reply.ok)return true;return false;}'):
+                (self.repo/'api.ts').write_text(code,encoding='utf-8')
+                binding=json.loads(bp.read_text(encoding='utf-8'));binding['capabilities']={'network:'+url:'作用.監査'}
+                bp.write_text(json.dumps(binding),encoding='utf-8')
+                result=inspector.inspect(self.repo,bp,process,self.root/'PI.md')
+                self.assertIn('capability.closed-set',result['refuted_obligation_ids'],result)
+        finally:
+            server.shutdown();server.server_close();thread.join(timeout=5)
+            process.write_text(PROCESS,encoding='utf-8')
 
     def test_actual_network_argument_and_response_value_flow(self):
         process=self.root/'Process.md';bp=self.root/'binding.json'
