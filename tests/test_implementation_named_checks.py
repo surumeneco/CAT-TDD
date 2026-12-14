@@ -227,6 +227,92 @@ class ImplementationNamedChecks(unittest.TestCase):
             self.assertEqual(flow.check_evidence_status(path,work,work['checks'][0])['status'],'stale')
 
 
+    def test_real_browser_domain_check_on_scoped_product(self):
+        import os
+        import shutil
+        modules=os.environ.get('CAT_TEST_PLAYWRIGHT_MODULES')
+        if not modules:
+            self.skipTest('requires actual Playwright/Chromium')
+        with tempfile.TemporaryDirectory() as td:
+            path, work, repo, rule = self.setup_work(Path(td))
+            # The domain rule is independently defined for the complete
+            # static page, not inferred from the test or embedded in the runner.
+            rule.write_text(rule.read_text(encoding='utf-8').replace(
+                'Display links in the declared order',
+                'The rendered navigation has exactly two links in order a then c').replace(
+                'inspect actual displayed links','cat:check/browser-links'),encoding='utf-8')
+            html=repo/'links.html'
+            conforming='<nav><a href="/a">a</a><a href="/c">c</a></nav>'
+            alternative='<nav><ul><li><a href="/a">a</a></li><li><a href="/c">c</a></li></ul></nav>'
+            html.write_text(conforming,encoding='utf-8')
+            (repo/'node_modules').symlink_to(Path(modules).resolve(),target_is_directory=True)
+            shutil.copyfile(Path(modules).resolve().parent/'package-lock.json',repo/'package-lock.json')
+            (repo/'.gitignore').write_text('node_modules\\n',encoding='utf-8')
+            runner=repo/'browser.mjs'
+            runner.write_text("""import test from 'node:test';
+import assert from 'node:assert/strict';
+import {chromium} from 'playwright';
+test('ordered-links',async ()=>{
+  const browser=await chromium.launch({headless:true});
+  try {
+    const page=await browser.newPage();
+    await page.goto(new URL('./links.html',import.meta.url).href);
+    assert.deepEqual(await page.getByRole('navigation').getByRole('link').allTextContents(),['a','c']);
+  } finally { await browser.close(); }
+});
+""",encoding='utf-8')
+            work['technologies']=['Playwright']
+            work['repositories'][0].update(allowed_paths=['links.html'],
+                production_paths=['links.html'],test_paths=['browser.mjs'])
+            work['checks'][0].update(id='browser-links',argv=['node','--test','--test-reporter=junit',
+                '--test-reporter-destination={report}','--test-reporter=spec',
+                '--test-reporter-destination=stdout','browser.mjs'],
+                input_paths=['browser.mjs','links.html'],timeout_seconds=120)
+            path.write_bytes(flow.json_bytes(work))
+            subprocess.run(['git','init','-q',str(repo)],check=True)
+            subprocess.run(['git','-C',str(repo),'add','.'],check=True)
+            subprocess.run(['git','-C',str(repo),'-c','user.name=CAT test','-c','user.email=cat@example.invalid',
+                            'commit','-qm','fixture'],check=True)
+            self.assertEqual(flow.validate(work),[])
+            self.refresh_spec(path)
+            def evaluate():
+                _, gate=self.cli(path,'conformance','--kind','implementation-conformance')
+                items=json.loads(Path(gate['evaluated_obligations']).read_bytes())['items']
+                ob=next(x for x in items if x['id']=='normative-rule.demo.view')
+                # No arbitrary runner success can become a proof of prose,
+                # nor can browser constraint success discharge TCE execution.
+                self.assertEqual(ob['status'],'inconclusive')
+                self.assertNotEqual(gate['tce_test_evidence']['status'],'passed')
+                self.assertNotIn('unrelated',gate['implementation_checks'])
+                return gate,ob
+            for value, expected in (
+                    (conforming,'passed'),(alternative,'passed'),
+                    ('<nav><a href="/c">c</a><a href="/a">a</a></nav>','blocked'),
+                    ('<nav><a href="/a">a</a></nav>','blocked'),
+                    (conforming,'passed')):
+                with self.subTest(value=value):
+                    html.write_text(value,encoding='utf-8')
+                    before,ob=evaluate()
+                    self.assertIn(ob['domain_check']['status'],('not-run','stale'))
+                    code,receipt=self.cli(path,'run','--id','browser-links','--execute')
+                    self.assertEqual((code,receipt['verdict']),(0 if expected=='passed' else 2,expected),receipt)
+                    gate,ob=evaluate()
+                    self.assertEqual(ob['domain_check']['status'],expected,ob)
+                    self.assertEqual(ob['domain_check']['source_sha256'],flow.sha(rule.read_bytes()))
+                    self.assertEqual(ob['domain_check']['test_ids'],['ordered-links'])
+                    if expected=='passed':
+                        self.assertEqual(gate['status'],'inconclusive',gate)
+                        self.assertEqual(next(x['status'] for x in gate['technology_results']
+                                              if x['technology']=='Playwright'),'passed')
+                    else:
+                        self.assertEqual(gate['status'],'blocked',gate)
+                    self.assertEqual(flow.conformance_evidence_status(path,work,'process-closure')['status'],'passed')
+            report=Path(ob['domain_check']['report']['path'])
+            report.write_bytes(report.read_bytes()+b'\\n')
+            gate,ob=evaluate()
+            self.assertEqual(ob['domain_check']['status'],'stale')
+            self.assertNotIn('report',ob['domain_check'])
+
     def test_source_selected_domain_check_is_linked_without_semantic_promotion(self):
         with tempfile.TemporaryDirectory() as td:
             path, work, repo, rule = self.setup_work(Path(td))
