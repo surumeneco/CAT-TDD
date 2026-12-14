@@ -691,6 +691,28 @@ language: ja
             process.write_text(PROCESS,encoding='utf-8')
             pi.write_text(PI,encoding='utf-8')
 
+    def test_conservative_control_ignores_only_proven_inert_observations(self):
+        # Unknown ordinary input makes the exact single-path analysis
+        # incomplete. The all-path proof must distinguish control that
+        # actually changes the returned value or request from a redundant
+        # observation. Neither guessed input values nor possible paths are
+        # evidence of an individual use.
+        closed = 'capability.closed-set'
+        cases = [
+            ('export function check(a:boolean){if(a){return Math.random()<0.5?true:true;}return false;}', True),
+            ('export function check(a:boolean){if(a){return Math.random()<0.5?true:false;}return false;}', False),
+            ('export function check(a:boolean){if(a){return Math.random()<0.5?a:false;}return false;}', False),
+            ('export function check(a:boolean){if(a){return Date.now()<0?{x:true,y:false}:{y:false,x:true};}return {x:false,y:false};}', True),
+            ('export function check(a:boolean){if(a){if(Date.now()<0)return true;return true;}return Math.random()<0.5?true:false;}', False),
+            ('export function check(a:boolean){if(a){if(Math.random()<0.5)throw Error();return true;}return false;}', False),
+        ]
+        for code, expected in cases:
+            with self.subTest(code=code):
+                result = self.observe(code)
+                self.assertEqual(closed in result['covered_obligation_ids'], expected, result)
+                self.assertFalse(result['refuted_obligation_ids'], result)
+                self.assertFalse(result['capability_identity_proofs'], result)
+
     def test_actual_network_argument_and_response_value_flow(self):
         process=self.root/'Process.md';bp=self.root/'binding.json'
         source=PROCESS.replace('## 作用能力','| 観測.時刻 | システム時計 | 整数 |\n| 観測.乱数 | システム乱数 | 実数 |\n| 観測.応答 | 外部応答 | 真偽 |\n\n## 作用能力')
