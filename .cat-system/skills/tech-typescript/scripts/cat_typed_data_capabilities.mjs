@@ -275,11 +275,17 @@ try {
       }
       const stack=new Set(), actions=[], effectValues=[];
       let unresolved_external_control=false;
+      // Ordinary-data projections can terminate exceptionally for some
+      // unknown inputs. They add no external capability under the existing
+      // data-only premise, but their normal result cannot erase a possible
+      // external control dependency.
+      let uncertainOrdinaryProjection=false;
       const asyncFunction=fn=>!!fn.modifiers?.some(m=>m.kind===ts.SyntaxKind.AsyncKeyword);
       // Track exact constructed values rather than separate syntactic patterns
       // for record shape, returned observations and literal destinations.
-      // Unknown input values stay opaque; no property read from an input,
-      // prototype, accessor, arbitrary call or mutable object is certified.
+      // Unknown values stay opaque. Only the conservative upper bound
+      // may carry an unknown ordinary-data projection; it never certifies
+      // a concrete read, prototype/accessor, arbitrary call or mutation.
       const unknown={kind:'unknown'};
       const literal=value=>({kind:'literal',value});
       const boolean=value=>value?.kind==='literal'&&typeof value.value==='boolean';
@@ -479,12 +485,21 @@ try {
                         identity:'network-response:'+base.target,source_site:base.site,
                         site:location(n),member:n.name.text};
               }
-              if(!base||!['record','array'].includes(base.kind))return null;
+              if(!base||!['record','array','unknown'].includes(base.kind))return null;
               const field=ts.isPropertyAccessExpression(n)?literal(n.name.text):flow(n.argumentExpression);
               if(field?.kind!=='literal')return null;
-              // Do not coerce property keys or consult a prototype. Only
-              // exact, known own members of a freshly constructed value.
               const key=field.value;
+              if(base.kind==='unknown'){
+                if(possibleChoices===null||key==='__proto__'||
+                   !(typeof key==='string'||Number.isSafeInteger(key)&&key>=0))return null;
+                // A normal ordinary-data read supplies no known value.
+                // Do not infer presence or validity of the receiver; a
+                // throwing read is only a shorter path with no extra effect.
+                uncertainOrdinaryProjection=true;
+                return unknown;
+              }
+              // Exact mode still requires a known own member. No coercion
+              // or prototype lookup is used to establish concrete values.
               if(base.kind==='record'&&typeof key!=='string'||
                  base.kind==='array'&&(!Number.isSafeInteger(key)||key<0))return null;
               return base.fields.get(key)??null;
@@ -515,7 +530,12 @@ try {
                lib(symbolAt(n.expression.expression))&&symbolAt(n.expression.expression)?.getName()==='Object'&&
                n.arguments.length===2){
               const object=flow(n.arguments[0]),key=flow(n.arguments[1]);
-              if(object?.kind!=='record'||key?.kind!=='literal'||typeof key.value!=='string')return null;
+              if(key?.kind!=='literal'||typeof key.value!=='string')return null;
+              if(possibleChoices!==null&&object?.kind==='unknown'){
+                uncertainOrdinaryProjection=true;
+                return possibleDecision();
+              }
+              if(object?.kind!=='record')return null;
               return literal(object.fields.has(key.value));
             }
             // Resolved standard conversion preserves a clock/RNG value's
@@ -693,7 +713,8 @@ try {
       const exactResult=choice===null&&possibleChoices===null?undefined:exact(raw);
       return {module:root.module,symbol:root.symbol,function_id:root.function_id,observations,actions,record:unresolved_external_control?null:record,
               external_result_observed,unresolved_external_control,
-              ...(choice===null&&possibleChoices===null?{}:{control_result:value.kind==='void'?{kind:'void'}:
+              ...(choice===null&&possibleChoices===null?{}:{control_result:uncertainOrdinaryProjection?null:
+                value.kind==='void'?{kind:'void'}:
                 exactResult===undefined?null:{kind:value.kind==='json-response'?'json-response':'exact',value:exactResult}}),
               ...(inputValues===null?{}:{input_values:inputValues,input_undefined_paths:undefinedPaths})};
     }
