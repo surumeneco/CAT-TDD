@@ -652,7 +652,10 @@ public class SyncDriver {
     def test_confirmed_process_independent_http_boundary_and_tce_aggregate(self):
         self.assert_final_regression('vitest',independent_boundary=True)
 
-    def assert_final_regression(self,framework,exact_action=False,independent_boundary=False):
+    def test_confirmed_process_real_structural_and_tce_aggregate(self):
+        self.assert_final_regression('vitest',typed_boundary=True)
+
+    def assert_final_regression(self,framework,exact_action=False,independent_boundary=False,typed_boundary=False):
         # This is a synthetic Confirmed source and a real application subject.
         # The thin Driver only delegates; the oracle remains in generated code.
         with tempfile.TemporaryDirectory() as directory:
@@ -716,6 +719,43 @@ public class SyncDriver {
                 self.assertEqual(runner.read_text(encoding='utf-8').count(old),1)
                 runner.write_text(runner.read_text(encoding='utf-8').replace(old,old+" + sorted((root/'src').glob('*.java'))"),encoding='utf-8')
                 runner_inputs=[runner.name]
+            if typed_boundary:
+                # Reuse the installed official runner, but the TypeScript
+                # inspector must have an actual repository-local compiler.
+                modules=root/'node_modules'
+                toolchain=modules.resolve()
+                ts_package=toolchain/'typescript'
+                if not (ts_package/'lib/typescript.js').is_file():
+                    self.skipTest('requires the installed real TypeScript compiler')
+                modules.unlink();modules.mkdir()
+                (modules/'vitest').symlink_to(toolchain/'vitest',target_is_directory=True)
+                shutil.copytree(ts_package,modules/'typescript')
+                version=json.loads((modules/'typescript/package.json').read_text(encoding='utf-8'))['version']
+                (root/'package-lock.json').write_text(json.dumps({'packages':{'node_modules/typescript':{'version':version}}}),encoding='utf-8')
+                (root/'tsconfig.json').write_text(json.dumps({'compilerOptions':{'strict':True},'files':['src/subject.ts']}),encoding='utf-8')
+                correct="""function decide(enabled:boolean){return enabled;}
+export function submit(enabled:boolean){return {accepted:decide(enabled)};}
+"""
+                driver.write_text("""import {submit} from '../../src/subject';
+export function createDriver(){
+  return {async prepare(){},async observeState(){return {};},
+    async trigger(_id:string,input:Record<string,unknown>){
+      return {'output.accepted':submit(input['input.enabled'] as boolean).accepted};
+    }};
+}
+""",encoding='utf-8')
+                # These are technical correspondences of the actual raw
+                # callable, not an alternate Source or manufactured proof.
+                (root/'Conformance.json').write_text(json.dumps({
+                    'schema':'cat-typescript-conformance-binding/v1','repository':'app',
+                    'source_globs':['src/subject.ts'],'public_entrypoints':['src/subject.ts'],
+                    'interface_symbols':{'submit':'reply'},'capabilities':{},
+                    'capability_analysis':'typed-data-functions/v1',
+                    'input_parameter_fields':{'submit':{'operation':'submit_op','fields':['input.enabled']}},
+                    'return_record_fields':{'submit':{'accepted':'output.accepted'}}}),encoding='utf-8')
+                (root/'Typecheck.json').write_text(json.dumps({
+                    'schema':'cat-project-typecheck/v1','repository':'app',
+                    'projects':[{'config':'tsconfig.json','compiler':'tsc'}]}),encoding='utf-8')
             if independent_boundary:
                 # Actual loopback HTTP boundary. The TCE driver projects the
                 # declared output; the independent Check inspects the whole
@@ -768,6 +808,11 @@ describe('raw boundary',()=>{
             production.write_text(correct.replace(needle,'return false;'),encoding='utf-8')
             process,pi,tce=write_v2(root,False)
             if exact_action:add_exact_action_source(process,pi,tce)
+            if typed_boundary:
+                process.write_text(process.read_text(encoding='utf-8').replace('| state.ready | boolean |\n',''),encoding='utf-8')
+                tce.write_text(tce.read_text(encoding='utf-8').replace('state.ready = true; ',''),encoding='utf-8')
+                pi.write_text(pi.read_text(encoding='utf-8').replace('| submit_op | accept | submit |',
+                    '| submit_op | accept | submit |\n| reply | provide | — |'),encoding='utf-8')
             for source in (process,pi,tce):
                 source.write_text(source.read_text(encoding='utf-8').replace('status: draft','status: confirmed').replace(
                     "decision_ref: ''",'decision_ref: https://example.org/synthetic-test-only'),encoding='utf-8')
@@ -787,6 +832,11 @@ describe('raw boundary',()=>{
                   'compilation':{'schema':'cat-compile/v2','process':process.name,'pi':pi.name,'tce':tce.name,
                                  'model':'Model.json','vectors':'Vectors.json','queue':'Queue.json','binding':bp.name,
                                  'tests_output':generated,'obligations':'Obligations.json','allow_draft':False}}
+            if typed_boundary:
+                work['technologies'].append('TypeScript')
+                work['repositories']=work['repositories'][:1]
+                work['repositories'][0]['production_paths']=['src/subject.ts']
+                work['compilation'].update(conformance_binding='Conformance.json',technology_constraints='Typecheck.json')
             wp.write_bytes(cat_flow.json_bytes(work))
             def gate(kind):
                 return cat_flow.record_conformance_evidence(wp,work,kind,cat_flow.conformance_work(wp,work,kind))
@@ -873,6 +923,11 @@ describe('raw boundary',()=>{
             self.assertEqual(failed['tce_test_evidence']['status'],'blocked',failed)
             self.assertEqual(failed['tce_test_evidence']['history_status'],'passed',failed)
             self.assertEqual(failed['status'],'blocked',failed)
+            if typed_boundary:
+                items={i['id']:i['status'] for i in json.loads(Path(failed['evaluated_obligations']).read_bytes())['items']}
+                self.assertEqual(items['interface.reply'],'passed',failed)
+                self.assertEqual(items['capability.closed-set'],'passed',failed)
+                self.assertEqual(items['implementation-constraint.typescript'],'passed',failed)
             # Repair the actual selected-vector failure with the existing
             # production-only Agent guard. The completed Queue is not reset.
             self.assertEqual(cat_flow.route(work,'regression')['on_result']['failed'],'implementation')
@@ -925,12 +980,45 @@ describe('raw boundary',()=>{
                     '{accepted:!!subject.submit(enabled)}'),encoding='utf-8')
                 self.assertEqual(cat_flow.command_work(wp,work,'final-regression',True)['verdict'],'passed')
                 self.assertEqual(cat_flow.command_work(wp,work,'raw-boundary',True)['verdict'],'passed')
+            if typed_boundary:
+                # Same actual TCE output, but extra raw return coordinate.
+                production.write_text(correct.replace('{accepted:decide(enabled)}','{accepted:decide(enabled),debug:true}'),encoding='utf-8')
+                stale=gate('implementation-conformance')
+                self.assertNotEqual(stale['tce_test_evidence']['status'],'passed',stale)
+                self.assertEqual(cat_flow.command_work(wp,work,'final-regression',True)['verdict'],'passed')
+                excess=gate('implementation-conformance')
+                self.assertEqual(excess['status'],'blocked',excess)
+                self.assertEqual(excess['tce_test_evidence']['status'],'passed',excess)
+                items={i['id']:i['status'] for i in json.loads(Path(excess['evaluated_obligations']).read_bytes())['items']}
+                self.assertEqual(items['interface.reply'],'failed',excess)
+                self.assertEqual(items['implementation-constraint.typescript'],'passed',excess)
+                # The transpiling runtime can execute the same behavior
+                # despite a real compiler error. Independent tech rejection
+                # is not an Interface refutation or failed TCE.
+                production.write_text(correct+'\nconst invalid:boolean="wrong";\n',encoding='utf-8')
+                self.assertEqual(cat_flow.command_work(wp,work,'final-regression',True)['verdict'],'passed')
+                rejected=gate('implementation-conformance')
+                self.assertEqual(rejected['status'],'blocked',rejected)
+                self.assertEqual(rejected['tce_test_evidence']['status'],'passed',rejected)
+                self.assertTrue(any(x['technology']=='TypeScript' and x.get('constraint_contract')=='cat-project-typecheck/v1'
+                                    and x['status']=='blocked' for x in rejected['technology_results']),rejected)
+                items={i['id']:i['status'] for i in json.loads(Path(rejected['evaluated_obligations']).read_bytes())['items']}
+                self.assertEqual(items['interface.reply'],'inconclusive',rejected)
+                self.assertEqual(items['implementation-constraint.typescript'],'inconclusive',rejected)
+                production.write_text(correct,encoding='utf-8')
+                self.assertEqual(cat_flow.command_work(wp,work,'final-regression',True)['verdict'],'passed')
             result=gate('implementation-conformance')
             if independent_boundary:
                 self.assertEqual(result['implementation_checks']['raw-boundary']['status'],'passed',result)
             self.assertEqual(result['tce_test_evidence']['status'],'passed',result)
             self.assertEqual(result['tce_test_evidence']['verified'],2,result)
-            self.assertEqual(result['status'],'inconclusive',result)  # no semantic boundary inspector
+            self.assertEqual(result['status'],'inconclusive',result)  # remaining boundary obligations are unproved
+            if typed_boundary:
+                items={i['id']:i['status'] for i in json.loads(Path(result['evaluated_obligations']).read_bytes())['items']}
+                self.assertEqual(items['interface.reply'],'passed',result)
+                self.assertEqual(items['capability.closed-set'],'passed',result)
+                self.assertEqual(items['implementation-constraint.typescript'],'passed',result)
+                self.assertEqual(items['interface-set.closed'],'inconclusive',result)
             if framework=='vitest':
                 tech=next(x for x in result['technology_results'] if x['technology']=='Vitest')
                 self.assertEqual(tech['status'],'passed',tech)
@@ -940,11 +1028,12 @@ describe('raw boundary',()=>{
             self.assertEqual(cat_flow.check_evidence_status(wp,work,regression)['status'],'passed')
             # The regression must be fresh across declared repositories, even
             # when the test command runs in only one repository.
-            dependency.write_text('modified',encoding='utf-8')
-            self.assertEqual(cat_flow.check_evidence_status(wp,work,regression)['status'],'stale')
-            self.assertEqual(gate('implementation-conformance')['tce_test_evidence']['status'],'inconclusive')
-            dependency.write_text('dependency',encoding='utf-8')
-            self.assertEqual(cat_flow.check_evidence_status(wp,work,regression)['status'],'passed')
+            if not typed_boundary:
+                dependency.write_text('modified',encoding='utf-8')
+                self.assertEqual(cat_flow.check_evidence_status(wp,work,regression)['status'],'stale')
+                self.assertEqual(gate('implementation-conformance')['tce_test_evidence']['status'],'inconclusive')
+                dependency.write_text('dependency',encoding='utf-8')
+                self.assertEqual(cat_flow.check_evidence_status(wp,work,regression)['status'],'passed')
             result=gate('implementation-conformance')
             receipt=root/'.cat-flow/evidence/final-regression.json'
             report=root/'.cat-flow/reports/final-regression.xml'
