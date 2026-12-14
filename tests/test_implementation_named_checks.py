@@ -247,7 +247,7 @@ class ImplementationNamedChecks(unittest.TestCase):
             html.write_text(conforming,encoding='utf-8')
             (repo/'node_modules').symlink_to(Path(modules).resolve(),target_is_directory=True)
             shutil.copyfile(Path(modules).resolve().parent/'package-lock.json',repo/'package-lock.json')
-            (repo/'.gitignore').write_text('node_modules\\n',encoding='utf-8')
+            (repo/'.gitignore').write_text('node_modules\n',encoding='utf-8')
             runner=repo/'browser.mjs'
             runner.write_text("""import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -308,7 +308,7 @@ test('ordered-links',async ()=>{
                         self.assertEqual(gate['status'],'blocked',gate)
                     self.assertEqual(flow.conformance_evidence_status(path,work,'process-closure')['status'],'passed')
             report=Path(ob['domain_check']['report']['path'])
-            report.write_bytes(report.read_bytes()+b'\\n')
+            report.write_bytes(report.read_bytes()+b'\n')
             gate,ob=evaluate()
             self.assertEqual(ob['domain_check']['status'],'stale')
             self.assertNotIn('report',ob['domain_check'])
