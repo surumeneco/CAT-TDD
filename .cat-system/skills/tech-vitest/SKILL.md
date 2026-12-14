@@ -21,6 +21,8 @@ description: "Generate, run and review Vitest unit or integration tests from app
 
 同じ `cat-test-driver/v2` Bindingの任意 `direct_callable` は、実装の実callableと仕様のPI fieldが明示的に対応する単一Trigger・通常データ境界だけに使う。`driver` は生成テストから実production moduleへの拡張子付き相対path、`direct_callable` は `{"export":"submit","parameters":["input.enabled"],"return_fields":{"accepted":"output.accepted"}}` のような実export・引数順・実record key→PI field IDの完全対応。既存の実装抽出と仕様を照合してAIが対応を決める。export名から意味を推定しない。生成器は実moduleを直接importし、実引数を渡し、実record全体を対応付けて既存Oracleに渡す。余剰key・欠落・誤値は正規assertionで拒否し、欠落module/exportは接続エラーであり期待Redとしない。手書きDriverを要求しない。実production scope外・test supportへの接続はWorkで拒否し、実行Checkには対象sourceを明示inputとして束縛する。stateを持つ場合は、同じ `direct_callable` の `export` に代えて `method` と `receiver` を指定する。例：`{"method":"submit","parameters":["input.enabled"],"return_fields":{"accepted":"output.accepted"},"receiver":{"export":"Subject","kind":"constructor","parameters":["state.ready"],"observe":"observe","return_fields":{"ready":"state.ready"}}}`。`receiver.kind` は実constructorまたはfactory（`factory`）。準備は実constructor/factoryへ全state引数を渡し、Trigger前後とも同じ実instanceの観測methodを呼び、実recordを完全対応でOracleに渡す。期待stateの保持・模倣・echoは行わない。実receiver・method・観測methodの欠落は接続エラーである。対応できない状態準備・観測/作用・operation frame・特殊carrierは既存Driver/搬送を利用する。これは新しい技術Skillや実装方式の強制ではない。
 
+直接接続の初期化失敗・接続先欠落・実初期状態の不一致は `CAT test connection:` による実行不能証拠として扱い、JUnit交換形式で意味的なTCE Redから区別する。実初期状態が成立して初めて対象Triggerの結果を判定する。接続失敗でimplementationへのhandoffを開始しない。
+
 ## JUnit evidence adapter
 
 Workの`checks`に、現行Vitestの対象テストを実行し`{report}`へJUnit XMLを書き出す**実際に検証したargv配列**を定義する。`cat_flow.py run --id <check-id> --execute`はテスト名を一意照合し、欠損・skip・error・対象外失敗を区別する。Redにおける失敗理由の同一性は機械だけでは確定しない。実WebAppで実行する場合はDocker/DB fixture・本番データ非破壊を正本文書とTESTING.mdで確認する。
