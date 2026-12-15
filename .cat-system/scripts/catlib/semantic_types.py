@@ -548,7 +548,8 @@ def direct_json_shape(expr, fields):
     op, args = expr['op'], expr['args']
     if (len(args) != (3 if op in ('json-member-kind-is','json-member-equals') else 2)
             or set(args[0]) != {'ref'}
-            or set(args[1]) != {'literal'} or type(args[1]['literal']) is not str
+            or set(args[1]) != {'literal'}
+            or (not json_time.literal_key_set(args[1]['literal']) if op=='json-keys-equal' else type(args[1]['literal']) is not str)
             or any(set(a) != {'literal'} for a in args[2:])):
         return False
     f = fields.get(args[0]['ref'], {})
@@ -559,13 +560,13 @@ def direct_json_shape(expr, fields):
         # if every legal carrier is a JSON object. Do not erase its Domain,
         # coerce sibling values or read an undeclared/undefined member.
         from catlib import semantic_subtyping
-        carrier = (any(m['id'] == args[1]['literal'] and m['presence'] in ('required', 'optional')
-                       and m['domain'].get('type') == 'json' for m in domain['fields'])
+        carrier = ((op=='json-keys-equal' or any(m['id'] == args[1]['literal'] and m['presence'] in ('required', 'optional')
+                       and m['domain'].get('type') == 'json' for m in domain['fields']))
                    and semantic_subtyping.subset(domain, {'type':'json','root':'object'}) is True)
     return (f.get('role') in ('input', 'state', 'observation')
             and f.get('presence', 'required') == 'required'
             and carrier
-            and (op == 'json-has-member'
+            and (op in ('json-has-member','json-keys-equal')
                  or (op == 'json-member-equals' and type(args[-1]['literal']) in (type(None),bool,int,str))
                  or (op in ('json-kind-is','json-member-kind-is') and args[-1]['literal'] in json_time.JSON_KINDS)))
 

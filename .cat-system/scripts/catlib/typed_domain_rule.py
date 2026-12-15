@@ -14,7 +14,7 @@ OPS = frozenset(('add', 'sub', 'mul', 'rational', 'div', 'abs', 'floor', 'mod',
                  'record-get', 'record-value', 'sequence-at', 'length', 'concat',
                  'sequence-slice', 'sequence-concat', 'partition-offsets','sequence-flatten',
                  'bytes-octets','octets-bytes','bytes-equal', 'utf16-all-in', 'utf16-length',
-                 'json-kind-is','json-has-member','json-member-kind-is','json-member-equals',
+                 'json-kind-is','json-has-member','json-member-kind-is','json-member-equals','json-keys-equal',
                  'ecma-regex-test','ascii-lower','sequence-append','set-add','set-remove',
                  'filter-by','stable-sort-by','ordered-permutation'))
 BINDERS = frozenset(('sum-indices', 'all-indices', 'any-indices', 'min-indices',
@@ -288,7 +288,7 @@ def truth_facts(expr, truth, fields, definitions):
             return node
         if set(node)=={'ref'}:
             return env.get(node['ref']) if node['ref'].startswith('param.') else node
-        if node.get('op') in ('length','record-get','member','ecma-regex-test','json-has-member','json-member-kind-is', *_ORDERS):
+        if node.get('op') in ('length','record-get','member','ecma-regex-test','json-has-member','json-member-kind-is','json-keys-equal', *_ORDERS):
             args=[bind(a,env) for a in node.get('args',[])]
             if all(a is not None for a in args):
                 return _canonical_projection({'op':node['op'],'args':args},fields)
