@@ -177,10 +177,24 @@ def candidates(domain, clauses, definitions=None):
             # legal missing/present witness, plus bounded combinations.
             predicates=[n for c in clauses for n in nodes(c) if n.get('op') in ('json-has-member','json-member-kind-is','json-member-equals')
                         and len(n.get('args',[])) >= 2 and type(n['args'][1].get('literal')) is str]
-            keys=sorted({n['args'][1]['literal'] for n in predicates})
+            exact_sets=[n['args'][1]['literal'] for c in clauses for n in nodes(c)
+                        if n.get('op')=='json-keys-equal' and len(n.get('args',[]))==2
+                        and json_time.literal_key_set(n['args'][1].get('literal'))]
+            keys=sorted({n['args'][1]['literal'] for n in predicates}|{k for group in exact_sets for k in group})
             examples=_json_member_examples(predicates)
             raw=_json_kind_examples()
             raw.extend({k:v} for k in keys for v in examples)
+            strings=palette({'type':'string'},depth+1)
+            raw.extend({k:v} for k in keys for v in strings)
+            if exact_sets:
+                fresh=''
+                while fresh in keys:fresh+='x'
+                for group in exact_sets:
+                    # Exact and extra-key witnesses, including an empty
+                    # declared key set. Values are search hints, not proof.
+                    for value in examples:
+                        row=dict.fromkeys(group,value)
+                        raw.extend((row,{**row,fresh:None}))
             if keys:
                 raw.append(dict.fromkeys(keys,None))
                 absent=object()
@@ -277,8 +291,8 @@ def candidates(domain, clauses, definitions=None):
                 valid=[''.join(chr(v) for v in dict.fromkeys(units) if not 0xd800<=v<=0xdfff)
                        for units in unit_sets]
                 raw=[*(s for s in valid if 0<len(s)<=4096),'\u0085','\u001c','\u180e','\u200b',*raw]
-                # The literal length cut is UTF-16; these BMP witnesses have
-                # precisely the requested length. Keep the palette bounded.
+            if unit_sets or any(n.get('op')=='utf16-length' for c in clauses for n in nodes(c)):
+                # Witnesses for the actual UTF-16 cut, never a universal partition.
                 lengths=sorted({n+k for n in constants[:32] for k in (-1,0,1) if 0<=n+k<=4096})
                 raw.extend('a'*length for length in lengths)
 
@@ -301,28 +315,54 @@ def candidates(domain, clauses, definitions=None):
         return []
 
 
-def present_refs(expr, truth, fields):
-    """Optional input coordinates known present after a Boolean was evaluated.
-
-    Intersect alternative truth branches, union jointly required branches;
-    use only explicit same-coordinate Presence predicates. Never infer a
-    value from a sibling, an unexecuted suffix, or an absent/undefined cut.
-    """
+def evaluated_facts(expr, truth, atom):
+    """Facts common to every alternative of an established Boolean polarity."""
     op,args=expr.get('op'),expr.get('args',[])
-    if op=='not' and len(args)==1:return present_refs(args[0],not truth,fields)
+    if op=='not' and len(args)==1:return evaluated_facts(args[0],not truth,atom)
     if op in ('and','or') and args:
-        facts=[present_refs(a,truth,fields) for a in args]
-        return (set().union(*facts) if (op=='and')==truth else set.intersection(*facts))
-    if ((op=='is-present' and truth) or (op=='is-missing' and not truth)) and len(args)==1 and set(args[0])=={'ref'}:
-        ref=args[0]['ref']; f=fields.get(ref,{})
-        if f.get('role')=='input' and f.get('presence')=='optional':return {ref}
-    return set()
+        facts=[evaluated_facts(a,truth,atom) for a in args]
+        return set().union(*facts) if (op=='and')==truth else set.intersection(*facts)
+    return atom(expr,truth)
+
+
+def present_refs(expr, truth, fields):
+    """Optional input coordinates known present after an evaluated Boolean."""
+    def atom(node,polarity):
+        op,args=node.get('op'),node.get('args',[])
+        if ((op=='is-present' and polarity) or (op=='is-missing' and not polarity)) and len(args)==1 and set(args[0])=={'ref'}:
+            ref=args[0]['ref']; f=fields.get(ref,{})
+            if f.get('role')=='input' and f.get('presence')=='optional':return {ref}
+        return set()
+    return evaluated_facts(expr,truth,atom)
+
+
+def json_member_facts(expr, truth, fields):
+    """Kind evidence for the exact raw JSON coordinate/member, not a closed record."""
+    def atom(node,polarity):
+        op,args=node.get('op'),node.get('args',[])
+        if polarity and op=='json-keys-equal' and len(args)==2 and set(args[0])=={'ref'} and set(args[1])=={'literal'} and json_time.literal_key_set(args[1]['literal']):
+            f=fields.get(args[0]['ref'],{})
+            if f.get('role') in ('input','observation') and f.get('domain',{}).get('type')=='json':
+                return {(args[0]['ref'],key,'value') for key in args[1]['literal']}
+            return set()
+        if not polarity or op not in ('json-has-member','json-member-kind-is') or len(args)!=(3 if op=='json-member-kind-is' else 2):return set()
+        if set(args[0])!={'ref'} or set(args[1])!={'literal'} or type(args[1]['literal']) is not str:return set()
+        f=fields.get(args[0]['ref'],{})
+        if f.get('role') not in ('input','observation') or f.get('domain',{}).get('type')!='json':return set()
+        if op=='json-member-kind-is' and (set(args[2])!={'literal'} or args[2]['literal'] not in json_time.JSON_KINDS):return set()
+        return {(args[0]['ref'],args[1]['literal'],args[2]['literal'] if op=='json-member-kind-is' else 'value')}
+    return evaluated_facts(expr,truth,atom)
 
 
 def present_scope(fields, premise, truth=True):
     present=present_refs(premise or {},truth,fields)
-    return ({**fields,**{ref:{**fields[ref],'presence':'required'} for ref in present}}
-            if present else fields)
+    members=json_member_facts(premise or {},truth,fields)
+    if not present and not members:return fields
+    scope={**fields,**{ref:{**fields[ref],'presence':'required'} for ref in present}}
+    for ref,key,kind in sorted(members):
+        f=scope[ref];facts=set(f.get('_proof_json_members',()))
+        facts.add((key,kind));scope[ref]={**f,'_proof_json_members':tuple(sorted(facts))}
+    return scope
 
 
 def guarded_presence_reads(expr,fields):
@@ -583,16 +623,30 @@ def _json_atom_profiles(atoms, fields):
     profiles=[]
     for ref, entries in grouped.items():
         roots=[(i,n) for i,n in entries if n['op']=='json-kind-is']
+        exact=[(i,n) for i,n in entries if n['op']=='json-keys-equal']
         by_key={}
         for i,n in entries:
-            if n['op']!='json-kind-is':by_key.setdefault(n['args'][1]['literal'],[]).append((i,n))
+            if n['op'] not in ('json-kind-is','json-keys-equal'):
+                by_key.setdefault(n['args'][1]['literal'],[]).append((i,n))
+        sets={frozenset(n['args'][1]['literal']) for _,n in exact}
+        fresh=''
+        mentioned=set(by_key).union(*sets)
+        while fresh in mentioned:fresh+='x'
         for key,members in (by_key.items() if by_key else [(None,[])]):
-            # Closed JSON-compatible record carriers are objects. The JSON
-            # object quotient overapproximates their declared member domains
-            # and Presence; never narrow it using an unproved correlation.
+            # All other object key sets are indistinguishable to the exact
+            # equality predicates; use a fresh key outside every literal set.
+            # Within each class, the one observed member is absent/present
+            # with its full existing kind/scalar-literal quotient.
             cells=_json_kind_examples() if fields[ref]['domain'].get('root')=='value' else [{}]
-            if key is not None:cells.extend({key:v} for v in _json_member_examples([n for _,n in members]))
-            selected=roots+members
+            if not exact:
+                if key is not None:cells.extend({key:v} for v in _json_member_examples([n for _,n in members]))
+            else:
+                for keys in [*sets,frozenset((fresh,))]:
+                    base=dict.fromkeys(keys,None)
+                    cells.append(base)
+                    if key is not None and (key in keys or keys==frozenset((fresh,))):
+                        cells.extend({**base,key:v} for v in _json_member_examples([n for _,n in members]))
+            selected=roots+exact+members
             possible={tuple(json_time.json_shape_predicate(n['op'],[v,*[a['literal'] for a in n['args'][1:]]])
                             for _,n in selected) for v in cells}
             profiles.append(([i for i,_ in selected],possible))

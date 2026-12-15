@@ -51,7 +51,7 @@ OPS = {'eq','ne','lt','le','gt','ge','and','or','not','add','sub','mul',
        'radix-match','radix-decode','radix-encode',
        'bytes-equal','bytes-octets','octets-bytes','sequence-slice','sequence-concat','partition-offsets','sequence-flatten',
        'div','mod','rational','floor','abs','length','utf16-length','utf16-all-in','ecma-regex-test','ascii-lower','concat','to-int','set-add','set-remove','sequence-at','sequence-append','sequence-swap','sequence-replace-member','record-value','call',
-       'json-kind-is','json-has-member','json-member-kind-is','json-member-equals','is-missing','is-undefined','is-present','member','record-get','filter-by','stable-sort-by','ordered-permutation','sum-indices','all-indices','any-indices','min-indices','max-indices','filter-map-indices'}
+       'json-kind-is','json-has-member','json-member-kind-is','json-member-equals','json-keys-equal','is-missing','is-undefined','is-present','member','record-get','filter-by','stable-sort-by','ordered-permutation','sum-indices','all-indices','any-indices','min-indices','max-indices','filter-map-indices'}
 
 _PRESENT_GUARD_VALUE=object()
 
@@ -284,7 +284,7 @@ def parse_expr_text(text, params=()):
     builtin={'partition_offsets':'partition-offsets','sequence_flatten':'sequence-flatten','radix_match':'radix-match','radix_decode':'radix-decode','radix_encode':'radix-encode','sequence_slice':'sequence-slice','sequence_concat':'sequence-concat','bytes_equal':'bytes-equal','bytes_octets':'bytes-octets','octets_bytes':'octets-bytes','rational':'rational','length':'length','len':'length','utf16_length':'utf16-length','utf16_all_in':'utf16-all-in','ecma_regex_test':'ecma-regex-test','ascii_lower':'ascii-lower','abs':'abs','floor':'floor','to_int':'to-int',
              'concat':'concat','set_add':'set-add','set_remove':'set-remove','sequence_at':'sequence-at','record_get':'record-get','sequence_append':'sequence-append','sequence_swap':'sequence-swap','sequence_replace_member':'sequence-replace-member','not_fn':'not',
              'is_missing':'is-missing','is_undefined':'is-undefined','is_present':'is-present',
-             'json_kind_is':'json-kind-is','json_has_member':'json-has-member','json_member_kind_is':'json-member-kind-is','json_member_equals':'json-member-equals',
+             'json_kind_is':'json-kind-is','json_has_member':'json-has-member','json_member_kind_is':'json-member-kind-is','json_member_equals':'json-member-equals','json_keys_equal':'json-keys-equal',
              'filter_by':'filter-by','stable_sort_by':'stable-sort-by','ordered_permutation':'ordered-permutation','sum_indices':'sum-indices','filter_map_indices':'filter-map-indices','min_indices':'min-indices','max_indices':'max-indices','all_indices':'all-indices','any_indices':'any-indices','result_where':'result-where'}
     compare={ast.Eq:'eq',ast.NotEq:'ne',ast.Lt:'lt',ast.LtE:'le',ast.Gt:'gt',ast.GtE:'ge'}
     binary={ast.Add:'add',ast.Sub:'sub',ast.Mult:'mul',ast.Div:'div',ast.Mod:'mod'}
@@ -1350,13 +1350,13 @@ def inspect_expr(expr, fields, definitions, params=(), stack=()):
         _filter_map_scope(expr,fields)
         return 'sequence'
     if op=='ecma-regex-test':
-        require(typed.direct_ecma_regex(expr,fields),'ecma_regex_test requires a required direct string and admitted literal ECMAScript pattern/flags')
+        require(typed.direct_ecma_regex(expr,fields,lambda term:_record_get_domain(term,fields)),'ecma_regex_test requires a required direct string and admitted literal ECMAScript pattern/flags')
         return 'boolean'
     if op=='ascii-lower':
-        require(typed.direct_ascii_lower(expr,fields),'ascii_lower requires a required direct string')
+        require(typed.direct_ascii_lower(expr,fields,lambda term:_record_get_domain(term,fields)),'ascii_lower requires a required direct string')
         return 'string'
     if op=='utf16-all-in':
-        require(typed.direct_utf16_all_in(expr,fields),'utf16_all_in requires a required direct string and literal UTF-16 unit list')
+        require(typed.direct_utf16_all_in(expr,fields,lambda term:_record_get_domain(term,fields)),'utf16_all_in requires a required direct string and literal UTF-16 unit list')
         return 'boolean'
     if op in json_time.JSON_SHAPE_OPERATORS:
         require(typed.direct_json_shape(expr,fields),'JSON shape predicate requires a required direct JSON reference or declared JSON member of a JSON-compatible record and literal key/kind')
@@ -2493,6 +2493,11 @@ def _record_get_domain(expr,fields,guard=None,*,prove=False):
     if set(expr)!={'op','args'} or expr.get('op')!='record-get' or len(args)!=2:return None
     base,key=args
     if set(key)!={'literal'} or type(key['literal']) is not str:return None
+    if prove:
+        from catlib import logical_guard
+        fields=logical_guard.present_scope(fields,guard)
+    projected=typed.guarded_json_member_domain(expr,fields)
+    if projected is not None:return projected
     if set(base)=={'ref'}:
         field=fields.get(base['ref'],{})
         if (field.get('role') not in ('input','observation') and not (field.get('role')=='output' and field.get('_pi_result_type_scope') is True)) or field.get('presence','required')!='required':return None
@@ -2560,7 +2565,8 @@ def _total_index_predicate(expr,fields,guard):
     fields=logical_guard.present_scope(fields,guard)
     if not logical_guard.guarded_presence_reads(expr,fields):return False
     if logical_guard.direct_presence_predicate(expr,fields) or logical_guard.direct_nullable_comparison(expr,fields):return True
-    if typed.direct_ecma_regex(expr,fields) or typed.direct_json_shape(expr,fields) or typed.direct_utf16_all_in(expr,fields) or typed.direct_utf16_length_order(expr,fields) or typed.direct_record_tag_comparison(expr,fields):return True
+    resolve=lambda term:_record_get_domain(term,fields,guard,prove=True)
+    if typed.direct_ecma_regex(expr,fields,resolve) or typed.direct_json_shape(expr,fields) or typed.direct_utf16_all_in(expr,fields,resolve) or typed.direct_utf16_length_order(expr,fields,resolve) or typed.direct_record_tag_comparison(expr,fields):return True
     if set(expr)=={'literal'}:return type(expr['literal']) is bool
     if set(expr)=={'ref'}:
         f=fields.get(expr['ref'],{})
@@ -2653,7 +2659,9 @@ def _symbolic_effect_containment(expr, target_domain, fields, guard=None):
     from catlib import logical_guard
     if not logical_guard.guarded_presence_reads(expr,logical_guard.present_scope(fields,guard)):return False
     if target_domain.get('type')=='boolean' and _total_index_predicate(expr,fields,guard):return True
-    if typed.direct_ascii_lower(expr,fields):return semantic_subtyping.subset({'type':'string'},target_domain) is True
+    scope=logical_guard.present_scope(fields,guard)
+    resolve=lambda term:_record_get_domain(term,fields,guard,prove=True)
+    if typed.direct_ascii_lower(expr,scope,resolve):return semantic_subtyping.subset({'type':'string'},target_domain) is True
     rational_domain=_rational_expression_domain(expr,fields,guard)
     if rational_domain is not None:return semantic_subtyping.subset(rational_domain,target_domain) is True
     numeric_domain=_bounded_numeric_domain(expr,fields,guard,target_domain)
@@ -2693,11 +2701,8 @@ def _symbolic_effect_containment(expr, target_domain, fields, guard=None):
     if op=='sequence-at':
         element=_sequence_at_proved_domain(expr,fields,guard)
         return element is not None and semantic_subtyping.subset(element,target_domain) is True
-    if op=='utf16-length' and len(args)==1 and set(args[0])=={'ref'}:
-        source=fields.get(args[0]['ref'],{})
-        if source.get('role') in ('input','state','observation') and source.get('domain',{}).get('type')=='string':
-            return semantic_subtyping.subset({'type':'integer','min':0},target_domain) is True
-        return None
+    if op=='utf16-length' and len(args)==1:
+        return typed.required_direct_string(args[0],scope,resolve) and semantic_subtyping.subset({'type':'integer','min':0},target_domain) is True
     if op in collection_relation.PURE_OPERATORS:
         domain=collection_relation.operator_domain(expr,fields)
         return domain is not None and semantic_subtyping.subset(domain,target_domain) is True
@@ -3956,7 +3961,8 @@ def load(process_path,pi_path,tce_path,domain_path=None,allow_draft=False,common
                         # on its actual Operation/Guard; unproved remains Draft.
                         # Never treat its declared target as the inferred type.
                         targets.append(e['target']);continue
-                    produced=inspect_expr(e['expr'],scoped,definitions)
+                    from catlib import logical_guard
+                    produced=inspect_expr(e['expr'],logical_guard.present_scope(scoped,r['when']),definitions)
                     expected=fields[e['target']]['domain']['type']
                     # Direct references preserve their full declared Domain, not only
                     # the top-level type. Python == would equate enum true with 1.
@@ -4070,7 +4076,8 @@ def load(process_path,pi_path,tce_path,domain_path=None,allow_draft=False,common
             for parent in member_parents:
                 if fields[parent]['role']=='observation':continue
                 require(len(accepted)==1 and accepted[0]['source_pi']==fields[parent].get('source_pi') and
-                        _trigger_input_presence(fields[parent],input_owners,operation_presence)=='required',
+                        (_trigger_input_presence(fields[parent],input_owners,operation_presence)=='required' or
+                         fields[parent]['domain'].get('type')=='json' and _trigger_input_presence(fields[parent],input_owners,operation_presence)=='optional'),
                         'member projection parent unavailable or nonrequired on this Operation')
             refs=used_refs(rule['when'],definitions)
             for outcome in rule['allowed']:
