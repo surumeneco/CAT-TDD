@@ -2613,6 +2613,7 @@ def _total_index_predicate(expr,fields,guard):
                 if field.get('role') not in ('input','state','observation') or field.get('presence','required')!='required':return False
                 domain=field.get('domain',{})
             elif term.get('op')=='record-get':domain=_record_get_domain(term,fields,guard,prove=True) or {}
+            elif term.get('op')=='sequence-at':domain=_sequence_at_proved_domain(term,fields,guard) or {}
             else:return False
             while domain.get('type')=='reference' and domain.get('resolved'):domain=domain['of']
             return domain.get('type')=='string' or (domain.get('type')=='enum' and all(type(v) is str for v in domain['values']))
