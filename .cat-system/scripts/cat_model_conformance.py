@@ -133,7 +133,7 @@ def _source_bind_member_refs(expr,roles,domains,presences,result_local=None):
     if expr.get('op')=='record-get' and len(expr.get('args',[]))==2 and set(expr['args'][0])=={'ref'}:
         root=expr['args'][0]['ref']
         if root!=result_local:
-            require(roles.get(root) in ('input','observation') and presences.get(root,'required')=='required','Source record-get parent must be required PI input or Observation')
+            require(roles.get(root) in ('input','observation') and (presences.get(root,'required')=='required' or domains.get(root,{}).get('type')=='json' and presences.get(root)=='optional'),'Source record-get parent must be readable PI input or Observation')
             result.add(root)
     for arg in expr.get('args',[]):result.update(_source_bind_member_refs(arg,roles,domains,presences,result_local))
     return result
@@ -272,7 +272,9 @@ def source_semantics(process_path, pi_path, tce_path, domain_path=None, common_r
                 # Effect proof on its actual Guard and accepted Operation.
                 # Untyped inspect_expr deliberately rejects typed calls.
                 return parents
-            elif parents or has_binder(expr):inspect_expr(expr,scoped,defs)
+            elif parents or has_binder(expr):
+                from catlib import logical_guard
+                inspect_expr(expr,logical_guard.present_scope(scoped,condition),defs)
             return parents
         def require_active(parents,trigger):
             accepts=[(fm['id'],op) for _,fm,pi in pi_docs for op in pi.get('operations',[])
@@ -285,7 +287,7 @@ def source_semantics(process_path, pi_path, tce_path, domain_path=None, common_r
                 require(len(selected)==1,'Source record input not active at Trigger')
                 overrides=[ov['presence'] for _,fm,pi in pi_docs if fm['id']==owner for ov in pi.get('operation_presence',[])
                            if ov['operation']==selected[0]['id'] and ov['field']==parent]
-                require(len(overrides)<=1 and (overrides or [presence[parent]])==['required'],
+                require(len(overrides)<=1 and ((overrides or [presence[parent]])==['required'] or domains[parent].get('type')=='json' and (overrides or [presence[parent]])==['optional']),
                         'Source record input not required on Operation')
         for _,fm,pi in pi_docs:
             own_fields={f['id']:{**source_fields[f['id']],'source_pi':fm['id']} for f in pi['fields']}
