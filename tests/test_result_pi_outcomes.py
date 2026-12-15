@@ -90,6 +90,31 @@ class ResultPIOutcomes(unittest.TestCase):
                             self.assertEqual(case['output_operations'],expected)
                             self.assertEqual(case['allowed'][0]['output_operations'],expected)
 
+    def test_inactive_explicit_frame_preserves_result_constraint(self):
+        providers='| response | provide | submit |'
+        frames=('## Output frames\n| Trigger | Behavior | Outcome | Operation | Mode |\n'
+                '| --- | --- | --- | --- | --- |\n'
+                '| submit | demo.accept | 1 | response | zero-or-one |\n'
+                '| submit | demo.reject | 1 | — | zero-or-one |\n')
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td);p,pi,tce=self.bidirectional(root,providers,frames)
+            tce.write_text(tce.read_text(encoding='utf-8').replace(
+                'output.accepted = false; output.result = {"kind":"invalid","reason":"bad"}','state.ready = false'),
+                encoding='utf-8')
+            model=self.check(root,p,pi,tce,True)
+            for case in c.expand_cases(model,c.selection_vectors(model)):
+                expected=['response'] if case['input']['input.enabled'] else []
+                self.assertEqual(case['output_operations'],expected)
+                self.assertEqual(case['allowed'][0]['output_operations'],expected)
+
+    def test_foreign_frame_cannot_bind_owned_result_constraint(self):
+        from catlib.output_frame_contract import provided_operation_at_outcome
+        ops=[{'id':'reply','source_pi':'owner','direction':'provide','trigger':'submit'}]
+        rows=[{'source_pi':'owner','trigger':'submit','rule':'r','outcome':1,'operation':'reply'},
+              {'source_pi':'another','trigger':'submit','rule':'r','outcome':1,'operation':'another_reply'}]
+        self.assertEqual(provided_operation_at_outcome('owner',rows,ops,'submit','r',1)['id'],'reply')
+        self.assertIsNone(provided_operation_at_outcome('owner',rows,ops,'submit','r',2))
+
     def test_missing_result_does_not_prove(self):
         with tempfile.TemporaryDirectory() as td:
             root=Path(td);p,pis,tce=self.build(root)
