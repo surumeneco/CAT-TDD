@@ -97,6 +97,56 @@ class TypedSemanticRule(unittest.TestCase):
                 out=root/'Model.json';out.write_text(json.dumps(model),encoding='utf-8')
                 self.assertEqual(independent.validate(p,pi,tce,out,rule)['status'],'passed')
 
+    def test_scalar_comparison_preserves_semantic_carriers(self):
+        instant=codec.InstantValue(Fraction(0))
+        for typ in ('integer','instant','json','record<at:instant>'):
+            for expr in ('length(x)==0','length(x)!=1','length(x)+1==1'):
+                with self.subTest(typ=typ,expr=expr):
+                    defs={'Predicate':definition('Predicate',['x'],['sequence<'+typ+'>'],expr)}
+                    for symbolic in (c._typed_rule_symbolic,proof._typed_rule_symbolic):
+                        self.assertEqual(dr.verify_definitions(defs,symbolic,c.inspect_expr),{'Predicate'})
+                    self.assertIs(dr.evaluate('Predicate',[[]],defs,c.eval_expr),True)
+        for typ,value in [('integer',1),('instant',instant),('json',{'a':1}),
+                          ('record<at:instant>',{'at':instant})]:
+            for expr in ('x != null','not (x == null)','null != x'):
+                with self.subTest(typ=typ,expr=expr):
+                    defs={'Predicate':definition('Predicate',['x'],['nullable<'+typ+'>'],expr)}
+                    for symbolic in (c._typed_rule_symbolic,proof._typed_rule_symbolic):
+                        self.assertEqual(dr.verify_definitions(defs,symbolic,c.inspect_expr),{'Predicate'})
+                    self.assertIs(dr.evaluate('Predicate',[None],defs,c.eval_expr),False)
+                    self.assertIs(dr.evaluate('Predicate',[value],defs,c.eval_expr),True)
+        for typ in ('instant','json','sequence<instant>','record<at:instant>'):
+            fields={'input.x':{'id':'input.x','role':'input','presence':'required','domain':types.parse(typ)}}
+            with self.subTest(typ=typ),self.assertRaisesRegex(c.Blocked,'explicit domain binding'):
+                c.inspect_expr(c.parse_expr_text('input.x == input.x'),fields,{})
+        bad=definition('Bad',['x'],['union<record<kind:enum{none}>,record<kind:enum{rows},values:sequence<instant>>>'],
+                       'length(record_get(x,"values")) == 0')
+        for symbolic in (c._typed_rule_symbolic,proof._typed_rule_symbolic):
+            with self.assertRaises((dr.RuleError,c.Blocked)):
+                dr.verify_definitions({'Bad':bad},symbolic,c.inspect_expr)
+
+    def test_scalar_comparison_source_model_vectors(self):
+        for domain,expr in [
+            ('sequence<instant>','length(x)==0'),
+            ('sequence<record<at:instant>>','length(x)==0'),
+            ('nullable<instant>','x != null'),
+            ('nullable<json>','x != null'),
+            ('record<account:union<record<kind:enum{not_read}>,record<kind:enum{rows},values:sequence<record<at:instant>>>>>',
+             '(record_get(record_get(x,"account"),"kind")=="rows") and (length(record_get(record_get(x,"account"),"values"))==0)')]:
+            with self.subTest(domain=domain),tempfile.TemporaryDirectory() as td:
+                root=Path(td);p,pi,tce,rule=self.source(root,domain,'x: '+domain,expr,'Predicate(input.value)')
+                model=c.load(p,pi,tce,rule)
+                self.assertEqual(model['coverage_claim'],'closed')
+                self.assertEqual(len(c.selection_vectors(model)['cases']),2)
+                work={'id':'demo.work','scope':{'process_ids':['demo.process']},
+                      'compilation':{'process':p.name,'pi':pi.name,'tce':tce.name,'domain_rule':rule.name,
+                                     'allow_partial':False,'allow_draft':False}}
+                wp=root/'Work.json';wp.write_text(json.dumps(work),encoding='utf-8')
+                self.assertEqual(cat_flow.conformance_work(wp,work,'process-closure')['status'],'passed')
+                for name,body in [('Model.json',json.dumps(model)),('Model.md',c.render_model_markdown(model))]:
+                    dest=root/name;dest.write_text(body,encoding='utf-8')
+                    self.assertEqual(independent.validate(p,pi,tce,dest,rule)['status'],'passed')
+
     def test_deep_json_parameter(self):
         data={}
         for _ in range(1500):data=[data]
