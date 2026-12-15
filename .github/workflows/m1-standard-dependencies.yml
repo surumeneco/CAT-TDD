@@ -1,0 +1,34 @@
+name: M1 fixed standard dependency verification
+on:
+  push:
+    branches: ['verification/m1-standard-dependencies-20261215']
+permissions:
+  contents: read
+jobs:
+  public-dependencies:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.16.0'
+      - name: Fetch pinned public dependencies
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/cat-standards"
+          cd "$RUNNER_TEMP/cat-standards"
+          curl --fail --silent --show-error --location --retry 3 https://repo.maven.apache.org/maven2/com/typesafe/config/1.4.3/config-1.4.3.jar -o config-1.4.3.jar
+          curl --fail --silent --show-error --location --retry 3 https://repo.maven.apache.org/maven2/org/junit/platform/junit-platform-console-standalone/1.11.4/junit-platform-console-standalone-1.11.4.jar -o junit.jar
+          printf '{"private":true,"type":"module","devDependencies":{"vitest":"2.1.9","typescript":"5.8.3"},"overrides":{"rollup":"4.69.0"}}\n' > package.json
+          npm install --no-audit --no-fund
+          tar -czf node_modules.tar.gz node_modules
+          sha256sum config-1.4.3.jar junit.jar node_modules.tar.gz > SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: m1-fixed-public-standard-dependencies
+          path: |
+            ${{ runner.temp }}/cat-standards/config-1.4.3.jar
+            ${{ runner.temp }}/cat-standards/junit.jar
+            ${{ runner.temp }}/cat-standards/node_modules.tar.gz
+            ${{ runner.temp }}/cat-standards/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 1
