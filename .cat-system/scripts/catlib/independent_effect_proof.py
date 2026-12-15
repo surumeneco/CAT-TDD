@@ -753,7 +753,7 @@ def _index_predicate(expr,fields,guard):
     if not logical_guard.guarded_presence_reads(expr,fields):return False
     if logical_guard.direct_presence_predicate(expr,fields) or logical_guard.direct_nullable_comparison(expr,fields):return True
     resolve=lambda term:_record_projection(term,fields,guard)
-    if types.direct_ecma_regex(expr,fields,resolve) or types.direct_json_shape(expr,fields) or types.direct_utf16_all_in(expr,fields,resolve) or types.direct_utf16_length_order(expr,fields,resolve) or types.direct_record_tag_comparison(expr,fields):return True
+    if types.direct_ecma_regex(expr,fields,resolve) or types.direct_json_shape(expr,fields,lambda term:_indexed_element(term,fields,guard)) or types.direct_utf16_all_in(expr,fields,resolve) or types.direct_utf16_length_order(expr,fields,resolve) or types.direct_record_tag_comparison(expr,fields):return True
     if set(expr)=={'literal'}:return type(expr['literal']) is bool
     if set(expr)=={'ref'}:
         f=fields.get(expr['ref'],{})
@@ -953,7 +953,7 @@ def _symbolic(expr, target, fields, guard=None):
         domain=_record_projection(expr,fields,guard)
         return domain is not None and subtyping.subset(domain,target) is True
     if op=='sequence-at':
-        element=_indexed_element(expr,fields,guard)
+        element=types.json_kind_refined_domain(_indexed_element(expr,fields,guard),expr,guard)
         return element is not None and subtyping.subset(element,target) is True
     if op=='utf16-length' and isinstance(args,list) and len(args)==1:
         return types.required_direct_string(args[0],scope,resolve) and subtyping.subset({'type':'integer','min':0},target) is True
