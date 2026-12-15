@@ -186,7 +186,12 @@ def operator_domain(expr,fields,projection_proof=None):
         # observation witness scope are checked by their existing owners.
         acquired=(f['role']=='observation' and op=='filter-by' and set(args[2])=={'literal'}
                   and f.get('presence','required')=='required')
-        if (f['role'] not in ('input','state') and not acquired) or not copy_relation._supported_value(f['domain']):return None
+        if f['role'] not in ('input','state') and not acquired:return None
+        # Filtering retains whole elements. It only reads the selected key;
+        # non-key payloads need a resolved carrier, not the legacy copy profile.
+        if not copy_relation._supported_value(f['domain']):
+            from catlib.typed_domain_rule import _resolved_carrier
+            if op!='filter-by' or not _resolved_carrier(f['domain']):return None
         collection=_unwrap(f['domain'])
         if collection['type'] not in ('sequence','set') or (op=='stable-sort-by' and collection['type']!='sequence'):return None
         record=_unwrap(collection['element'])
@@ -338,13 +343,21 @@ def verify(scope,fields,pi_docs,tces,checks,rejected,invariants=()):
     return True
 
 
+def _row_example(element,variant):
+    # One structural witness suffices. Do not enumerate optional members or
+    # bounded combinations of an unrelated, possibly deeply nested payload.
+    value=copy_relation._example(element,variant,empty=not copy_relation._supported_value(element))
+    if not typed.contains(element,value):raise ValueError('no concrete collection element witness')
+    return value
+
+
 def example(domain,expr,fields=None,selection=None):
     """Discriminating finite test witness; never the proof of all lengths."""
     from copy import deepcopy
     collection=_unwrap(domain);element=collection['element'];record=_unwrap(element)
     key=expr['args'][1]['literal'];selector=expr['args'][2]
     value=selector['literal'] if 'literal' in selector else (selection[0] if selection is not None else copy_relation._example(fields[selector['ref']]['domain'],0))
-    a,b=copy_relation._example(element,0),copy_relation._example(element,1)
+    a,b=(_row_example(element,i) for i in (0,1))
     if expr['op']=='filter-by':
         # Include a selected row, a contrasting row when possible, and a
         # second selected row. Duplicates are meaningful for sequences.
@@ -352,7 +365,7 @@ def example(domain,expr,fields=None,selection=None):
         member=next(m['domain'] for m in record['fields'] if m['id']==key)
         options=[copy_relation._example(member,i) for i in (0,1)]
         different=next((v for v in options if not typed.same(v,value)),value)
-        b[key]=different;c=copy_relation._example(element,1);c[key]=value
+        b[key]=different;c=_row_example(element,1);c[key]=value
         items=[a,b,c,deepcopy(a)] if collection['type']=='sequence' else [a,b,c]
     else:
         if a[key]==b[key]:items=[a,b,deepcopy(a)]
@@ -363,7 +376,7 @@ def example(domain,expr,fields=None,selection=None):
     if collection['type']=='set':
         unique=[]
         for x in items:
-            if not any(typed.same(x,y) for y in unique):unique.append(x)
+            if not any(typed.same_in_domain(element,x,y) for y in unique):unique.append(x)
         items=unique
     if not typed.contains(domain,items):raise ValueError('invalid collection witness')
     return items
@@ -406,7 +419,7 @@ def contrast_values(domain,expr,fields):
     if len(values)>1:
         # Include a member for the second actual selector even when its
         # narrower Domain differs from the member Domain's own examples.
-        row=copy_relation._example(_unwrap(domain)['element'],1);row[key]=values[1]
+        row=_row_example(_unwrap(domain)['element'],1);row[key]=values[1]
         if not any(typed.same(x[key],values[1]) for x in items):
             items.append(row)
     full=[deepcopy(x) for x in items if typed.same(x[key],first)]

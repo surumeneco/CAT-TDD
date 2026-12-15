@@ -1175,7 +1175,7 @@ def result_membership_request(raw, runtime_sha256):
         check_keys(comparison,['domain','expected'],where='typed value comparison')
         domain=typed.validate(runner_value.decode(comparison['domain']) if exact_runner else comparison['domain'])
         require(exact_runner or not typed._has_domain(domain,{'real'}),'unsupported exact real comparison transport')
-        require(not typed.has_semantic_domain(domain) or _exact_value_kind(domain),
+        require(not typed.has_semantic_domain(domain) or _exact_value_kind(domain,exact_runner=exact_runner),
                 'unsupported exact semantic comparison transport')
         expected=_decode_vector_value(domain,runner_value.decode(comparison['expected']) if exact_runner else comparison['expected'])
         require(typed.contains(domain,expected),'comparison expectation outside Domain')
@@ -1184,7 +1184,7 @@ def result_membership_request(raw, runtime_sha256):
     check_keys(request,['relation','value'],where='result membership request')
     context=_result_relation_context(runner_value.decode(request['relation']) if exact_runner else request['relation'])
     carrier=context[0]
-    require(not typed.has_semantic_domain(carrier) or _exact_value_kind(carrier),
+    require(not typed.has_semantic_domain(carrier) or _exact_value_kind(carrier,exact_runner=exact_runner),
             'unsupported exact semantic result value transport')
     value=_decode_vector_value(carrier,request['value'])
     return {'accepted':_result_relation_matches(context,value)}
@@ -4634,9 +4634,19 @@ def _vector_field_presence(model,operation,field):
     return matched[0]['presence'] if matched else presence
 
 
-def _exact_value_kind(domain):
+def _exact_value_kind(domain, *, exact_runner=False):
     from catlib.semantic_structural_copy import _supported_value
-    return 'recursive' if typed.has_semantic_domain(domain) and _supported_value(domain) else None
+    if not typed.has_semantic_domain(domain):return None
+    if _supported_value(domain):return 'recursive'
+    if not exact_runner:return None
+    from catlib.typed_domain_rule import _resolved_carrier
+    # v2 delegates recursive equality to the canonical evaluator. The v1
+    # renderer profile is unchanged; nested undefined still has no wire form.
+    def nested_undefined(d):
+        return (any(f['presence']=='undefined' or nested_undefined(f['domain']) for f in d.get('fields',[]))
+                or any(nested_undefined(d[k]) for k in ('of','element') if k in d)
+                or any(nested_undefined(x) for x in d.get('variants',[])))
+    return 'recursive' if _resolved_carrier(domain) and not nested_undefined(domain) else None
 
 
 def _transport_value(domain,value,decode=False):
@@ -4646,7 +4656,8 @@ def _transport_value(domain,value,decode=False):
     if kind=='json':return (json_time.decode_json_transport if decode else json_time.encode_json_transport)(value)
     if kind=='instant':return (json_time.decode_instant_transport if decode else json_time.encode_instant_transport)(value)
     if kind=='rational':return (typed.decode_rational if decode else typed.encode_rational)(value)
-    if kind=='union' and typed.has_rational_domain(domain):
+    if kind=='bytes':return list(typed.octet_values(value))
+    if kind=='union' and (typed.has_rational_domain(domain) or typed.has_semantic_domain(domain)):
         results=[]
         for arm in domain['variants']:
             try:
@@ -4655,7 +4666,11 @@ def _transport_value(domain,value,decode=False):
                 if decode and not typed.contains(arm,converted):continue
                 results.append(converted)
             except (typed.DomainError,ValueError,TypeError,KeyError):continue
-        require(bool(results) and all(typed.same(x,results[0]) for x in results),'ambiguous or invalid exact rational Union carrier')
+        require(bool(results) and all(typed.same(x,results[0]) for x in results),'ambiguous or invalid exact Union carrier')
+        if not decode:
+            # Reject collisions between raw and tagged arm representations.
+            restored=_transport_value(domain,results[0],True)
+            require(typed.same_in_domain(domain,value,restored),'exact Union transport changes semantic value')
         return results[0]
     if kind in ('sequence','set') and isinstance(value,list):return [_transport_value(domain['element'],v,decode) for v in value]
     if kind=='record' and isinstance(value,dict):
@@ -4665,11 +4680,11 @@ def _transport_value(domain,value,decode=False):
 
 
 def _encode_vector_value(domain,value):
-    return _transport_value(domain,value) if _exact_value_kind(domain) or typed.has_rational_domain(domain) else value
+    return _transport_value(domain,value) if _exact_value_kind(domain,exact_runner=True) or typed.has_rational_domain(domain) else value
 
 
 def _decode_vector_value(domain,value):
-    return _transport_value(domain,value,True) if _exact_value_kind(domain) or typed.has_rational_domain(domain) else value
+    return _transport_value(domain,value,True) if _exact_value_kind(domain,exact_runner=True) or typed.has_rational_domain(domain) else value
 
 
 def _vector_input_value(domain,presence,payload,name,exact_values=False):
@@ -5343,7 +5358,7 @@ def selection_vectors(model, strategy='rule-witness/v1'):
     require(not missing,'test-selection produced no witness for TestModel rule(s): '+str(missing))
     vectors={'schema':V,'process':model['process'],'selection_rule':strategy,
             'cases':[],
-            **({'semantic_value_transport':'cat-exact-values/v1'} if any(_exact_value_kind(f['domain']) or typed.has_rational_domain(f['domain']) for f in fields.values()) else {})}
+            **({'semantic_value_transport':'cat-exact-values/v1'} if any(_exact_value_kind(f['domain'],exact_runner=True) or typed.has_rational_domain(f['domain']) for f in fields.values()) else {})}
     allocated={sample['id'] for sample in witnesses.values()}
     for rule in model['rules']:
         sample=witnesses[rule['id']];vectors['cases'].append(sample)
