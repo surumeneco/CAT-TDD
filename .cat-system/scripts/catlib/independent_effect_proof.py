@@ -742,12 +742,13 @@ def _quantified_domain(expr,fields,guard):
 
 def _index_predicate(expr,fields,guard):
     from catlib import logical_guard
+    fields=logical_guard.present_scope(fields,guard)
     if logical_guard.direct_presence_predicate(expr,fields) or logical_guard.direct_nullable_comparison(expr,fields):return True
     if types.direct_ecma_regex(expr,fields) or types.direct_json_shape(expr,fields) or types.direct_utf16_all_in(expr,fields) or types.direct_utf16_length_order(expr,fields) or types.direct_record_tag_comparison(expr,fields):return True
     if set(expr)=={'literal'}:return type(expr['literal']) is bool
     if set(expr)=={'ref'}:
         f=fields.get(expr['ref'],{})
-        return f.get('role') in ('input','state','observation') and f['domain'].get('type')=='boolean'
+        return f.get('role') in ('input','state','observation') and f.get('presence','required')=='required' and f['domain'].get('type')=='boolean'
     if set(expr)!={'op','args'}:return False
     op,args=expr['op'],expr['args']
     if op in ('is-missing','is-undefined','is-present') and len(args)==1 and args[0].get('op')=='record-get':
