@@ -1457,7 +1457,8 @@ def inspect_expr(expr, fields, definitions, params=(), stack=()):
                     require(len(kinds)==1,'heterogeneous enum member comparison unsupported')
                     return next(iter(kinds))
                 return t
-            require(comparable(args[0],types[0])==comparable(args[1],types[1]) or set(types)=={'integer','rational'},'member comparison type mismatch')
+            nullable_test=set(types)=={'nullable','null'} and any(a=={'literal':None} for a in args)
+            require(nullable_test or comparable(args[0],types[0])==comparable(args[1],types[1]) or set(types)=={'integer','rational'},'member comparison type mismatch')
         # The compared values, not every ancestor of their provenance,
         # determine whether legacy scalar equality is well-defined. Child
         # inspection has already checked operand types; totality and scope
@@ -1466,6 +1467,7 @@ def inspect_expr(expr, fields, definitions, params=(), stack=()):
         from catlib import logical_guard
         scalar_results={'integer','real','rational','boolean','string','enum','null'}
         require(logical_guard.direct_nullable_comparison(expr,fields) or
+                (set(types)=={'nullable','null'} and any(a=={'literal':None} for a in args)) or
                 not any(ref in fields and typed.has_semantic_domain(fields[ref]['domain'])
                         for arg, result_type in zip(args,types) if result_type not in scalar_results
                         for ref in _comparison_value_refs(arg,definitions,fields)),
@@ -2342,6 +2344,9 @@ def _integer_term_total(term,fields,guard):
     if op=='sequence-at':
         d=_sequence_at_proved_domain(term,fields,guard)
         return d is not None and d.get('type')=='integer'
+    if op in semantic_standard.OPS:
+        spec=semantic_standard.signature(op,args)
+        return spec is not None and spec[1].get('type')=='integer' and _symbolic_effect_containment(term,spec[1],fields,guard) is True
     if op=='radix-decode':return _radix_domain(term,fields,guard,prove=True) is not None
     if op=='floor':
         d=_bounded_numeric_domain(term,fields,guard)
@@ -2605,6 +2610,9 @@ def _record_get_domain(expr,fields,guard=None,*,prove=False):
     domain=member['domain']
     while domain.get('type')=='reference' and domain.get('resolved'):domain=domain['of']
     if domain.get('type') not in ('integer','real','rational','boolean','string','enum','record','sequence','bytes','union','instant','nullable','json') or _unresolved_domain(domain):return None
+    if domain.get('type')=='nullable':
+        from catlib import logical_guard
+        if logical_guard.projection_known_nonnull(expr,fields):domain=typed.resolved_domain(domain['of'])
     return domain
 
 
@@ -2658,6 +2666,9 @@ def _total_index_predicate(expr,fields,guard):
         if typed.direct_instant_order(expr,fields):return True
         if op in ('eq','ne'):
             for term,constant in (args,args[::-1]):
+                if constant=={'literal':None} and term.get('op')=='record-get':
+                    d=_record_get_domain(term,fields,guard,prove=True)
+                    if d is not None:return True
                 if constant=={'literal':None} and term.get('op') in semantic_standard.OPS:
                     spec=semantic_standard.signature(term['op'],term.get('args',[]))
                     if spec is not None and spec[1].get('type')=='nullable':

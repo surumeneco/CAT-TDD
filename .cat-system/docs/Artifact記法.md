@@ -405,6 +405,7 @@ Effectの `target = expression` は命令ではない。左辺が最終的に成
 以下はDomainRule・Effectの純粋な値演算であり、製品の実装関数、任意の外部関数、Gateを追加しない。各引数の全域性・型包含と結果Domainの包含を独立に検査する。規格実装の版を指定する引数は文字列literalとし、可変な「latest」は受理しない。
 
 - `unicode_nfkc(s, "node-22.16.0")` / `unicode_lower(s, "node-22.16.0")`: string → string。Unicode 16.0、ICU 77.1のNFKCとECMAScriptのdefault lowercase。locale依存の変換、casefold、DB照合順序とは異なる。
+- `utf8_byte_length(s, "node-22.16.0")`: string → integer[0..]。固定Nodeの`Buffer.byteLength(s, "utf8")`と同じUTF-8バイト長。孤立surrogateは置換文字のUTF-8長、正しいsurrogate対は補助文字のUTF-8長として数える。元文字列の変換・UTF-16長・code point数とは区別する。
 - `whatwg_usv_string(s, "node-22.16.0")`: string → string。WHATWG USVString変換（孤立surrogateをU+FFFDへ置換）。JavaScriptの文字列処理ではUTF-16の有効surrogate対を一つの補助文字として扱う。CAT stringの一般等値や値域を変更しない。
 - `whatwg_form_parse(s, "node-22.16.0")`: raw form文字列 → `sequence<record<name:string,value:string>>`。重複・順序を保持。`whatwg_form_encode(pairs, "node-22.16.0")` はその列 → string。原値への無条件往復は証明しない。`whatwg_form_usv(pairs, "node-22.16.0")` は各name/valueのUSVString変換と順序・多重度を保存する。全域性を確認済みの構成的証明では、同じ固定profile・実引数の `whatwg_form_parse(whatwg_form_encode(pairs, profile), profile)` と `whatwg_form_usv(pairs, profile)` の厳密型付き等値を証明できる。例えば復号結果の明示型付き等値を `result_where` で要求する場合、原文がwitnessとなり、別の合法な符号化も受理できる。
 - `whatwg_url_parse(s, base, "node-22.16.0")`: string と nullable<string> → `nullable<record<href:string,origin:string,protocol:string,username:string,password:string,host:string,hostname:string,port:string,pathname:string,search:string,hash:string,query:sequence<record<name:string,value:string>>>>`。base=nullは絶対URL解析。構文上解析不能ならnull。外部通信・URLの到達性・安全性・業務上のendpoint制約は含まない。
@@ -425,7 +426,7 @@ Effectの `target = expression` は命令ではない。左辺が最終的に成
 
 各操作の固定実装が未導入・不一致・実行不能なら評価不能として扱う。解析結果を任意の外部成功flagで代替せず、未証明の規格意味を不正や合格に変換しない。
 
-固定標準演算の結果を既存の型付き式に合成できる。`concat` は全域性とstring包含を証明した部分式を連結し、`record_get` は同じ標準演算の解決済み結果Domainから宣言済み項目を射影する。nullable結果の項目読取は同一式の非nullが真と証明された場合に限る。tagged unionのvariant固有項目は同じ式のタグを真Guard又は短絡評価の先行条件が限定する場合に限る。`json-object` 項目は元の厳密JSON値を保持し、既存の型付きJSON演算へ合成できる。例：`whatwg_url_parse(s, null, profile) != null and record_get(whatwg_url_parse(s, null, profile), "origin") == "https://example.org"`（profileは固定版literal）。異なる入力・設定・演算結果、成立しない極性や一部の選言からPresence・非null・タグを補完しない。入力の全域性・結果型包含と実際の評価可能性を区別し、これらの合成だけで規格全体の適合や結果存在を証明したとはしない。
+固定標準演算の結果を既存の型付き式に合成できる。`concat` は全域性とstring包含を証明した部分式を連結し、`record_get` は同じ標準演算の解決済み結果Domainから宣言済み項目を射影する。nullable結果の項目読取は同一式の非nullが真と証明された場合に限る。tagged unionのvariant固有項目は同じ式のタグを真Guard又は短絡評価の先行条件が限定する場合に限る。`json-object` 項目は元の厳密JSON値を保持し、既存の型付きJSON演算へ合成できる。例：`whatwg_url_parse(s, null, profile) != null and record_get(whatwg_url_parse(s, null, profile), "origin") == "https://example.org"`（profileは固定版literal）。宣言済みrecordのnullable項目も、同じ読取可能なliteral項目pathへの非null比較が真と証明された場合に限り非null型へ絞る。比較はnullとの等値・非等値のみを追加で受理し、欠落・undefinedをnullへ変換しない。異なる入力・設定・演算結果、成立しない極性や一部の選言からPresence・非null・タグを補完しない。入力の全域性・結果型包含と実際の評価可能性を区別し、これらの合成だけで規格全体の適合や結果存在を証明したとはしない。
 
 
 レコード値のkeyは重複のない文字列literalとし、宣言済み閉じたrecordの必須・任意・不在・undefinedを区別する。値にliteral、直接参照等の仕様式を置ける。
