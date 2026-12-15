@@ -678,6 +678,11 @@ def prove(fields, constraints, rules, definitions, total, evaluate, blocked):
             if set(node)=={'literal'} and type(node['literal']) is bool:
                 return ('constant',node['literal'])
             op,args=node.get('op'),node.get('args',[])
+            # Exact equality and inequality of the same operands are
+            # complements whenever evaluated. Total clauses preserve that
+            # fact even when other atoms are skipped by short circuit.
+            if op=='ne' and len(args)==2:
+                return ('not',(formula({'op':'eq','args':args}),))
             # Required integer or exact instant operands have complementary
             # order comparisons. No relation between different coordinates is assumed.
             if (op in ('ge','gt') and len(args)==2 and (types.direct_instant_order(node,fields) or types.direct_utf16_length_order(node,fields) or all(set(a)=={'ref'}
