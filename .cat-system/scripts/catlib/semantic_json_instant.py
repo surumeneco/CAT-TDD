@@ -51,7 +51,7 @@ def json_contains(value, object_root=False):
 # JSON kind is distinct from Python equality (bool is not number) and from
 # missing/undefined, which are not JSON values. Predicate inputs are complete
 # in-domain trees; no partial read or fallback value is introduced.
-JSON_SHAPE_OPERATORS = frozenset(('json-kind-is', 'json-has-member', 'json-member-kind-is', 'json-member-equals'))
+JSON_SHAPE_OPERATORS = frozenset(('json-kind-is', 'json-has-member', 'json-member-kind-is', 'json-member-equals', 'json-keys-equal'))
 JSON_KINDS = ('null', 'boolean', 'number', 'string', 'array', 'object')
 
 
@@ -61,7 +61,16 @@ def _json_kind(value):
             str:'string', list:'array', dict:'object'}[type(value)]
 
 
+def literal_key_set(value):
+    return (type(value) is list and all(type(k) is str for k in value)
+            and len(set(value)) == len(value))
+
+
 def json_shape_predicate(op, values):
+    if op == 'json-keys-equal':
+        if len(values) != 2 or not json_contains(values[0]) or not literal_key_set(values[1]):
+            raise BindingError('JSON key-set equality requires a JSON value and distinct literal string keys')
+        return type(values[0]) is dict and set(values[0]) == set(values[1])
     arity = 3 if op in ('json-member-kind-is','json-member-equals') else 2
     if (op not in JSON_SHAPE_OPERATORS or len(values) != arity
             or not json_contains(values[0]) or type(values[1]) is not str
