@@ -1,0 +1,26 @@
+name: M1 exact source export for isolated verification
+on:
+  push:
+    branches: ['verification/m1-exact-source-export-20261215']
+permissions:
+  contents: read
+jobs:
+  tracked-source-only:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Archive fixed public Git trees
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/cat-fixed-source"
+          git archive --format=zip --output="$RUNNER_TEMP/cat-fixed-source/develop-acceptance.zip" a491a9128940dead7459130f5b0e64c761cd4248
+          git archive --format=zip --output="$RUNNER_TEMP/cat-fixed-source/main-candidate.zip" dc8a39f6a5d78c8d12846149afa216d2bb7e6554
+      - uses: actions/upload-artifact@v4
+        with:
+          name: m1-fixed-public-source
+          path: ${{ runner.temp }}/cat-fixed-source/*.zip
+          if-no-files-found: error
+          retention-days: 1
