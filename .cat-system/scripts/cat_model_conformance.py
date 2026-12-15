@@ -401,6 +401,9 @@ def source_semantics(process_path, pi_path, tce_path, domain_path=None, common_r
         pi_operations=effect_operations,operation_presence=effect_presence)
     unverified_effect_ids=sorted(ident for ident,check in effect_checks.items()
                                  if check['result']!='proved')
+    from catlib.output_frame_contract import declarations, validate_declarations
+    explicit_frames=declarations(pi_docs)
+    validate_declarations(explicit_frames,effect_fields,effect_operations,effect_presence,effect_rules,p['triggers'])
     constraint_scopes=[]
     unbound_constraints=[]
     markdown_bindings=[]
@@ -425,7 +428,7 @@ def source_semantics(process_path, pi_path, tce_path, domain_path=None, common_r
                         if not active else None)
                 if reason=='non-input result relation' and independent_effect_proof.certifies_tagged_result(
                         expr,fm['id'],effect_fields,effect_operations,effect_presence,effect_rules,effect_definitions,
-                        {owner['id'] for _,owner,doc in pi_docs if doc.get('output_frames')}):
+                        explicit_frames):
                     reason=None
                 markdown_bindings.append((fm['id'],tuple(active),
                                           format_expr(expr,language=tf.get('language','en')),

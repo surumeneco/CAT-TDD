@@ -1287,7 +1287,7 @@ def _certifies(rule,write,fields,definitions,presence_map,limit=4096):
         return False
 
 
-def certifies_tagged_result(predicate,owner,fields,operations,overrides,rules,definitions,explicit_owners):
+def certifies_tagged_result(predicate,owner,fields,operations,overrides,rules,definitions,explicit_frames):
     """Independently bind the provided PI and certify every original Outcome.
 
     Only the syntax projector and interval/grammar primitives are shared.
@@ -1297,25 +1297,28 @@ def certifies_tagged_result(predicate,owner,fields,operations,overrides,rules,de
     from catlib import semantic_result_pi as result_pi
     from catlib import semantic_radix as radix
     from cat_compile_v2 import _inspect_tagged_pi_result_constraint
-    if owner in explicit_owners:return False
+    from catlib.output_frame_contract import provided_operation_at_outcome
     owned={k:f for k,f in fields.items() if f.get('source_pi')==owner}
     choices=[op for op in operations if op['source_pi']==owner]
     if not _inspect_tagged_pi_result_constraint(predicate,owned,choices,overrides,definitions):return False
     ref=result_pi.selector(predicate)[0]
-    cut=choices[0]['trigger'];count=0
+    proved=set()
     for rule in rules:
-        if rule['trigger']!=cut:
-            if any(w['target']==ref for out in rule['allowed'] for w in out['write']):return False
-            continue
-        if sum(op['direction']=='accept' and op.get('trigger')==cut for op in operations)>1:return False
-        pm=_source_input_presence(rule,fields,operations,overrides)
-        if pm is None or not rule['allowed']:return False
-        scoped={k:{**f,'presence':pm.get(k,f.get('presence','required')),
-                   'domain':_guard_domain(f['domain'],rule['when'],k)} for k,f in fields.items()}
-        for out in rule['allowed']:
+        cut=rule['trigger']
+        for n,out in enumerate(rule['allowed'],1):
             writes=[w for w in out['write'] if w['target']==ref]
+            try:operation=provided_operation_at_outcome(owner,explicit_frames,choices,cut,rule['id'],n)
+            except ValueError:return False
+            if operation is None:
+                if writes:return False
+                continue
+            if sum(op['direction']=='accept' and op.get('trigger')==cut for op in operations)>1:return False
+            pm=_source_input_presence(rule,fields,operations,overrides)
+            if pm is None:return False
+            scoped={k:{**f,'presence':pm.get(k,f.get('presence','required')),
+                       'domain':_guard_domain(f['domain'],rule['when'],k)} for k,f in fields.items()}
             if len(writes)!=1 or not _certifies(rule,writes[0],fields,definitions,pm):return False
-            count+=1
+            proved.add(operation['id'])
             projected=result_pi.atoms(predicate,writes[0]['expr'])
             if projected is None:return False
             for check in projected:
@@ -1330,7 +1333,7 @@ def certifies_tagged_result(predicate,owner,fields,operations,overrides,rules,de
                     elif not (result_pi.encoded_grammar_inclusion(term,grammar)
                               and _independent_radix_domain(term,scoped,rule['when'])=={'type':'string'}):return False
                 else:return False
-    return count>0
+    return proved=={op['id'] for op in choices if op['direction']=='provide'}
 
 
 def unjustified_positive(rules,fields,definitions,compiler_checks,
