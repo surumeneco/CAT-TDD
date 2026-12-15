@@ -99,6 +99,64 @@ class DynamicFilterTests(unittest.TestCase):
                 binding=root/'Binding.json';binding.write_text(json.dumps({'schema':'cat-test-driver/v2','process':'probe','driver':'./driver'}),encoding='utf8')
                 text=emit_vitest(m,v,binding);self.assertTrue(all(c['id'] in text for c in cases))
 
+    def test_selection_preserves_exact_union_payload(self):
+        from cat_compile_v2 import make_queue, validate_queue, emit_vitest, emit_junit, eval_expr, parse_expr_text
+        from catlib import semantic_types as typed
+        for kind in ('sequence','set'):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as td:
+                root=Path(td);p,pi,tce,_=fixture(root,kind=kind)
+                original=f'{kind}<record<id:integer[1..],enabled:boolean>>'
+                carrier=f'{kind}<record<id:integer[1..],enabled:boolean,payload:union<integer,string>>>'
+                for f in (p,pi):f.write_text(f.read_text(encoding='utf8').replace(original,carrier),encoding='utf8')
+                model=load(p,pi,tce);self.assertEqual(model['status'],'confirmed')
+                for name,body in [('M.json',json.dumps(model)),('M.md',render_model_markdown(model))]:
+                    f=root/name;f.write_text(body,encoding='utf8');self.assertEqual(validate(p,pi,tce,f)['status'],'passed')
+                v=selection_vectors(model);cases=expand_cases(model,v)
+                self.assertEqual(v,selection_vectors(model))
+                mb=json.dumps(model).encode();vb=json.dumps(v).encode()
+                validate_queue(make_queue(model,v,mb,vb),model,v,mb,vb)
+                self.assertTrue(any(case['state']['state.items'] for case in v['cases']))
+                for case,expanded in zip(v['cases'],cases):
+                    rows=case['state']['state.items'];selector=case['input']['input.selected']
+                    self.assertEqual(expanded['allowed'][0]['output']['output.items'],[r for r in rows if r['id']==selector])
+                rows=[{'id':1,'enabled':True,'payload':7},{'id':2,'enabled':False,'payload':'other'},{'id':1,'enabled':True,'payload':'7'}]
+                if kind=='sequence':rows.append(rows[0].copy())
+                actual=eval_expr(parse_expr_text('filter_by(state.items,"id",input.selected)'),{'state.items':rows,'input.selected':1},{})
+                self.assertEqual(actual,[r for r in rows if r['id']==1])
+                self.assertTrue(typed.contains(typed.parse(carrier),actual))
+                for framework,emit,binding in [('vitest',emit_vitest,{'schema':'cat-test-driver/v2','process':'probe','driver':'./driver'}),('junit',emit_junit,{'schema':'cat-junit-driver-binding/v1','process':'probe','test_package':'probe','test_class':'SelectTest','driver_class':'probe.Driver'})]:
+                    binding['semantic_value_transport']='cat-exact-values/v2'
+                    bp=root/'binding.json';bp.write_text(json.dumps(binding),encoding='utf8')
+                    self.assertTrue(emit(model,v,bp))
+
+    def test_composed_selection_preserves_union_carriers(self):
+        import cat_flow
+        from cat_compile_v2 import make_queue, validate_queue
+        for kind in ('sequence','set'):
+            with self.subTest(kind=kind),tempfile.TemporaryDirectory() as td:
+                root=Path(td);p,pi,tce,_=fixture(root,kind=kind)
+                original=f'{kind}<record<id:integer[1..],enabled:boolean>>'
+                carrier=f'{kind}<record<id:integer[1..],enabled:boolean,payload:union<integer,string>>>'
+                for f in (p,pi):f.write_text(f.read_text(encoding='utf8').replace(original,carrier),encoding='utf8')
+                d=root/'Rule.md';d.write_text(source('domain-rule','probe.domain',[],f"""# Domain Rule
+## Definitions
+| ID | Parameters | Expression | Result Domain | Precondition |
+| --- | --- | --- | --- | --- |
+| Select | rows: {carrier}, selected: integer[1..] | `filter_by(rows,"id",selected)` | {carrier} | — |
+"""),encoding='utf8')
+                tce.write_text(tce.read_text(encoding='utf8').replace('filter_by(state.items, "id", input.selected)','Select(state.items,input.selected)').replace('refs: ["probe.pi"]','refs: ["probe.pi", "probe.domain"]'),encoding='utf8')
+                model=load(p,pi,tce,d);self.assertEqual(model['status'],'confirmed')
+                work={'id':'probe.select','scope':{'process_ids':['probe']},'compilation':{'process':p.name,'pi':pi.name,'tce':tce.name,'domain_rule':d.name,'allow_draft':False}}
+                wp=root/'Work.json';wp.write_text(json.dumps(work),encoding='utf8')
+                self.assertEqual(cat_flow.conformance_work(wp,work,'process-closure')['status'],'passed')
+                for name,body in [('M.json',json.dumps(model)),('M.md',render_model_markdown(model))]:
+                    f=root/name;f.write_text(body,encoding='utf8');self.assertEqual(validate(p,pi,tce,f,d)['status'],'passed')
+                v=selection_vectors(model);cases=expand_cases(model,v);mb=json.dumps(model).encode();vb=json.dumps(v).encode()
+                validate_queue(make_queue(model,v,mb,vb),model,v,mb,vb)
+                self.assertTrue(any(case['state']['state.items'] for case in v['cases']))
+                for case,expanded in zip(v['cases'],cases):
+                    self.assertEqual(expanded['allowed'][0]['output']['output.items'],[r for r in case['state']['state.items'] if r['id']==case['input']['input.selected']])
+
     def test_scope_and_invalid_types(self):
         for opts in ({'selector_domain':'boolean'},{'selector_domain':'integer[0..]'},{'selector_domain':'nullable<integer[1..]>'},{'selector_presence':'optional'},{'rhs':'state.items'},{'rhs':'filter_by(state.items, "id", 1)'},{'peer':'wrong'}):
             with self.subTest(opts=opts),tempfile.TemporaryDirectory() as td:
