@@ -2277,6 +2277,9 @@ def _sequence_at_proved_domain(expr,fields,guard):
 
 def _integer_term_total(term,fields,guard):
     """Exact integer-only, total expression fragment used for explicit remainder."""
+    from catlib import logical_guard
+    fields=logical_guard.present_scope(fields,guard)
+    if not logical_guard.guarded_presence_reads(term,fields):return False
     if set(term)=={'literal'}:return type(term['literal']) is int
     if set(term)=={'ref'}:
         f=fields.get(term['ref'],{})
@@ -2555,6 +2558,7 @@ def _quantifier_domain(expr,fields,guard):
 def _total_index_predicate(expr,fields,guard):
     from catlib import logical_guard
     fields=logical_guard.present_scope(fields,guard)
+    if not logical_guard.guarded_presence_reads(expr,fields):return False
     if logical_guard.direct_presence_predicate(expr,fields) or logical_guard.direct_nullable_comparison(expr,fields):return True
     if typed.direct_ecma_regex(expr,fields) or typed.direct_json_shape(expr,fields) or typed.direct_utf16_all_in(expr,fields) or typed.direct_utf16_length_order(expr,fields) or typed.direct_record_tag_comparison(expr,fields):return True
     if set(expr)=={'literal'}:return type(expr['literal']) is bool
@@ -2645,6 +2649,8 @@ def _symbolic_effect_containment(expr, target_domain, fields, guard=None):
     nominal alias guesses, or arbitrary function-body assumptions are used.
     None means this fragment cannot establish the proof.
     """
+    from catlib import logical_guard
+    if not logical_guard.guarded_presence_reads(expr,logical_guard.present_scope(fields,guard)):return False
     if target_domain.get('type')=='boolean' and _total_index_predicate(expr,fields,guard):return True
     if typed.direct_ascii_lower(expr,fields):return semantic_subtyping.subset({'type':'string'},target_domain) is True
     rational_domain=_rational_expression_domain(expr,fields,guard)
