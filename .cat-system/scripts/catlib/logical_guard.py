@@ -781,6 +781,12 @@ def prove(fields, constraints, rules, definitions, total, evaluate, blocked):
             if set(node)=={'literal'} and type(node['literal']) is bool:
                 return ('constant',node['literal'])
             op,args=node.get('op'),node.get('args',[])
+            # Compose the existing unrestricted string-reference equality
+            # fragment with other total predicates. Do not extend the admitted
+            # proof domain to formatted strings, arithmetic or transformations.
+            if (op=='ne' and len(args)==2 and
+                    all(types.required_direct_string(a,fields) for a in args)):
+                return ('not',(formula({'op':'eq','args':args}),))
             # Required integer or exact instant operands have complementary
             # order comparisons. No relation between different coordinates is assumed.
             if (op in ('ge','gt') and len(args)==2 and (types.direct_instant_order(node,fields) or types.direct_utf16_length_order(node,fields) or all(set(a)=={'ref'}
