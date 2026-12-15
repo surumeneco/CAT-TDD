@@ -411,6 +411,10 @@ def _integer_term(term,fields,guard):
     if op=='sequence-at':
         d=_indexed_element(term,fields,guard)
         return d is not None and d.get('type')=='integer'
+    from catlib import semantic_standard
+    if op in semantic_standard.OPS:
+        spec=semantic_standard.signature(op,args)
+        return spec is not None and spec[1].get('type')=='integer' and _symbolic(term,spec[1],fields,guard) is True
     if op=='radix-decode':return _independent_radix_domain(term,fields,guard) is not None
     if op=='floor':
         d=_independent_numeric_domain(term,fields,guard)
@@ -661,6 +665,7 @@ def _record_projection(expr,fields,guard):
     while result.get('type')=='reference' and result.get('resolved'):result=result['of']
     from catlib.semantic_named_types import _resolved
     if result.get('type') not in ('integer','real','rational','boolean','string','enum','record','sequence','bytes','union','instant','nullable','json') or not _resolved(result):return None
+    if result.get('type')=='nullable' and logical_guard.projection_known_nonnull(expr,fields):result=types.resolved_domain(result['of'])
     return result
 
 
@@ -808,6 +813,9 @@ def _index_predicate(expr,fields,guard):
         if types.direct_instant_order(expr,fields):return True
         if op in ('eq','ne'):
             for term,constant in (args,args[::-1]):
+                if constant=={'literal':None} and term.get('op')=='record-get':
+                    d=_record_projection(term,fields,guard)
+                    if d is not None:return True
                 if constant=={'literal':None} and term.get('op') in semantic_standard.OPS:
                     spec=semantic_standard.signature(term['op'],term.get('args',[]))
                     if spec is not None and spec[1].get('type')=='nullable':

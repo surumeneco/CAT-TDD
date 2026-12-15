@@ -15,7 +15,7 @@ PROFILE = 'node-22.16.0'
 VERSIONS = {'node':'22.16.0','ada':'2.9.2','icu':'77.1','unicode':'16.0','cldr':'47.0','v8':'12.4.254.21-node.26'}
 PAIRS = 'sequence<record<name:string,value:string>>'
 URL = 'nullable<record<href:string,origin:string,protocol:string,username:string,password:string,host:string,hostname:string,port:string,pathname:string,search:string,hash:string,query:'+PAIRS+'>>'
-OPS = frozenset(('unicode-nfkc','unicode-lower','whatwg-usv-string','whatwg-form-parse','whatwg-form-encode','whatwg-form-usv','whatwg-url-parse','json-object-merge','exact-equal','json-encode','hocon-document','xml-document','css-document','raster-decode'))
+OPS = frozenset(('unicode-nfkc','unicode-lower','utf8-byte-length','whatwg-usv-string','whatwg-form-parse','whatwg-form-encode','whatwg-form-usv','whatwg-url-parse','json-object-merge','exact-equal','json-encode','hocon-document','xml-document','css-document','raster-decode'))
 
 
 def signature(op,args):
@@ -41,7 +41,7 @@ def signature(op,args):
     if op=='json-object-merge':
         return ([types.parse('json-object')]*2,types.parse('json-object')) if len(args)==2 else None
     contracts={
-        'unicode-nfkc':(['string'],'string'), 'unicode-lower':(['string'],'string'),
+        'unicode-nfkc':(['string'],'string'), 'unicode-lower':(['string'],'string'), 'utf8-byte-length':(['string'],'integer[0..]'),
         'whatwg-usv-string':(['string'],'string'), 'whatwg-form-parse':(['string'],PAIRS),
         'whatwg-form-encode':([PAIRS],'string'), 'whatwg-form-usv':([PAIRS],PAIRS), 'whatwg-url-parse':(['string','nullable<string>'],URL),
     }
@@ -67,6 +67,7 @@ let result;
 switch (op) {
   case 'unicode-nfkc': result = args[0].normalize('NFKC'); break;
   case 'unicode-lower': result = args[0].toLowerCase(); break;
+  case 'utf8-byte-length': result = Buffer.byteLength(args[0], 'utf8'); break;
   case 'whatwg-usv-string': result = toUSVString(args[0]); break;
   case 'whatwg-form-parse': result = pairs(new URLSearchParams('?'+args[0])); break;
   case 'whatwg-form-usv': result = args[0].map(r=>({name:toUSVString(r.name),value:toUSVString(r.value)})); break;
