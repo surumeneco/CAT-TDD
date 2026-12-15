@@ -51,6 +51,43 @@ class QueueStateFlowTest(unittest.TestCase):
             self.assertEqual(updated['items'][1]['status'],'current')
             self.assertEqual(updated['items'][0]['evidence_ref'],str(evidence.resolve()))
 
+    def test_completed_receipt_and_report_identity_cannot_be_reused(self):
+        import cat_queue
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td).resolve();work=self.work();wp=root/'Work.json';wp.write_bytes(flow.json_bytes(work))
+            qpath=root/'Queue.json';qpath.write_bytes(flow.json_bytes(self.queue()))
+            evidence=self.green(root,work,qpath,'case.one')
+            receipt=json.loads(evidence.read_bytes())
+            receipt['check_id']='green'
+            evidence.write_bytes(flow.json_bytes(receipt))
+            flow.queue_state_work(wp,work,str(evidence))
+            report=root/'.cat-flow/reports/green.xml';report.parent.mkdir()
+            report.write_bytes(b'<testsuite><testcase name="first"/></testsuite>')
+            marker=root/'executed'
+            work['checks']=[{'id':'green','stage':'green','runner':'junit','cwd':'@work',
+                             'argv':[sys.executable,'-c','from pathlib import Path; Path("executed").touch()', '{report}'],
+                             'test_ids':['second']}]
+            wp.write_bytes(flow.json_bytes(work))
+            before=(qpath.read_bytes(),evidence.read_bytes(),report.read_bytes())
+            with self.assertRaisesRegex(flow.Blocked,'completed Queue item'):
+                flow.command_work(wp,work,'green',True)
+            self.assertFalse(marker.exists())
+            self.assertEqual(before,(qpath.read_bytes(),evidence.read_bytes(),report.read_bytes()))
+            # A second receipt file using the same report identity cannot
+            # make another current item done via the state manager either.
+            copy=evidence.with_name('copy.json')
+            receipt['queue_context']={'current_item_id':'case.two','sha256':flow.sha(qpath.read_bytes())}
+            copy.write_bytes(flow.json_bytes(receipt))
+            with self.assertRaisesRegex(cat_queue.Blocked,'completed Queue item'):
+                flow.queue_state_work(wp,work,str(copy))
+            self.assertEqual(before,(qpath.read_bytes(),evidence.read_bytes(),report.read_bytes()))
+            # The direct state manager rejects a reused path, even when an
+            # external caller already overwrote the accepted receipt.
+            evidence.write_bytes(flow.json_bytes(receipt))
+            with self.assertRaisesRegex(cat_queue.Blocked,'completed Queue item'):
+                cat_queue.done_from_green(qpath,evidence)
+            self.assertEqual(qpath.read_bytes(),before[0])
+
     def test_stale_green_evidence_cannot_advance_queue(self):
         with tempfile.TemporaryDirectory() as td:
             root=Path(td);work=self.work();wp=root/'Work.json';wp.write_bytes(flow.json_bytes(work))
