@@ -10,7 +10,7 @@ from catlib import semantic_types as types, semantic_subtyping as subtyping
 SCALARS = frozenset(('integer', 'rational', 'boolean', 'bytes', 'string', 'json', 'instant', 'enum', 'null'))
 OPS = frozenset(('add', 'sub', 'mul', 'rational', 'div', 'abs', 'floor', 'mod',
                  'eq', 'ne', 'lt', 'le', 'gt', 'ge', 'and', 'or', 'not',
-                 'record-get', 'record-value', 'sequence-at', 'length',
+                 'record-get', 'record-value', 'sequence-at', 'length', 'concat',
                  'sequence-slice', 'sequence-concat', 'partition-offsets','sequence-flatten',
                  'bytes-octets','octets-bytes','bytes-equal', 'utf16-all-in', 'utf16-length',
                  'json-kind-is','json-has-member','json-member-kind-is','json-member-equals',
