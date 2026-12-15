@@ -157,6 +157,81 @@ class DynamicFilterTests(unittest.TestCase):
                 for case,expanded in zip(v['cases'],cases):
                     self.assertEqual(expanded['allowed'][0]['output']['output.items'],[r for r in case['state']['state.items'] if r['id']==case['input']['input.selected']])
 
+    def test_selection_preserves_tagged_record_and_real_payloads(self):
+        from cat_compile_v2 import make_queue, validate_queue, emit_vitest, emit_junit
+        payloads=('union<record<tag:enum{"a"},value:integer>,record<tag:enum{"b"},value:string>>','real')
+        for kind in ('sequence','set'):
+            for payload in payloads:
+                with self.subTest(kind=kind,payload=payload),tempfile.TemporaryDirectory() as td:
+                    root=Path(td);p,pi,tce,_=fixture(root,kind=kind)
+                    original=f'{kind}<record<id:integer[1..],enabled:boolean>>'
+                    carrier=f'{kind}<record<id:integer[1..],enabled:boolean,payload:{payload}>>'
+                    for f in (p,pi):f.write_text(f.read_text(encoding='utf8').replace(original,carrier),encoding='utf8')
+                    model=load(p,pi,tce);self.assertEqual(model['status'],'confirmed')
+                    for name,body in [('M.json',json.dumps(model)),('M.md',render_model_markdown(model))]:
+                        f=root/name;f.write_text(body,encoding='utf8');self.assertEqual(validate(p,pi,tce,f)['status'],'passed')
+                    v=selection_vectors(model);cases=expand_cases(model,v);mb=json.dumps(model).encode();vb=json.dumps(v).encode()
+                    validate_queue(make_queue(model,v,mb,vb),model,v,mb,vb)
+                    self.assertTrue(any(case['state']['state.items'] for case in v['cases']))
+                    for case,expanded in zip(v['cases'],cases):
+                        self.assertEqual(expanded['allowed'][0]['output']['output.items'],[r for r in case['state']['state.items'] if r['id']==case['input']['input.selected']])
+                    for emit,binding in [(emit_vitest,{'schema':'cat-test-driver/v2','process':'probe','driver':'./driver'}),(emit_junit,{'schema':'cat-junit-driver-binding/v1','process':'probe','test_package':'probe','test_class':'SelectTest','driver_class':'probe.Driver'})]:
+                        binding['semantic_value_transport']='cat-exact-values/v2'
+                        bp=root/'binding.json';bp.write_text(json.dumps(binding),encoding='utf8')
+                        self.assertTrue(emit(model,v,bp))
+
+    def test_selection_preserves_semantic_union_payload(self):
+        from cat_compile_v2 import make_queue, validate_queue, emit_vitest, emit_junit, _encode_vector_value, _decode_vector_value, result_membership_request, result_membership_runtime_sha256
+        from catlib import semantic_types as typed, runner_value
+        from catlib.semantic_json_instant import InstantValue
+        from fractions import Fraction
+        from decimal import Decimal
+        payload='union<record<tag:enum{"json"},value:json-object>,record<tag:enum{"instant"},value:instant>,record<tag:enum{"bytes"},value:bytes>>'
+        for kind in ('sequence','set'):
+            with self.subTest(kind=kind),tempfile.TemporaryDirectory() as td:
+                root=Path(td);p,pi,tce,_=fixture(root,kind=kind)
+                original=f'{kind}<record<id:integer[1..],enabled:boolean>>'
+                carrier=f'{kind}<record<id:integer[1..],enabled:boolean,payload:{payload}>>'
+                for f in (p,pi):f.write_text(f.read_text(encoding='utf8').replace(original,carrier),encoding='utf8')
+                model=load(p,pi,tce);self.assertEqual(model['status'],'confirmed')
+                for name,body in [('M.json',json.dumps(model)),('M.md',render_model_markdown(model))]:
+                    f=root/name;f.write_text(body,encoding='utf8');self.assertEqual(validate(p,pi,tce,f)['status'],'passed')
+                v=selection_vectors(model);cases=expand_cases(model,v);mb=json.dumps(model).encode();vb=json.dumps(v).encode()
+                validate_queue(make_queue(model,v,mb,vb),model,v,mb,vb)
+                self.assertEqual(v['semantic_value_transport'],'cat-exact-values/v1')
+                self.assertTrue(any(case['state']['state.items'] for case in v['cases']))
+                domain=typed.parse(carrier)
+                for case,expanded in zip(v['cases'],cases):
+                    expected=[r for r in case['state']['state.items'] if r['id']==case['input']['input.selected']]
+                    self.assertTrue(typed.same_in_domain(domain,_decode_vector_value(domain,expected),_decode_vector_value(domain,expanded['allowed'][0]['output']['output.items'])))
+                for emit,binding in [(emit_vitest,{'schema':'cat-test-driver/v2','process':'probe','driver':'./driver'}),(emit_junit,{'schema':'cat-junit-driver-binding/v1','process':'probe','test_package':'probe','test_class':'SelectTest','driver_class':'probe.Driver'})]:
+                    bp=root/'binding.json';bp.write_text(json.dumps({**binding,'semantic_value_transport':'cat-exact-values/v1'}),encoding='utf8')
+                    with self.assertRaises(Blocked):emit(model,v,bp)
+                    bp.write_text(json.dumps({**binding,'semantic_value_transport':'cat-exact-values/v2'}),encoding='utf8')
+                    self.assertTrue(emit(model,v,bp))
+                rows=[{'id':1,'enabled':True,'payload':{'tag':'json','value':{'n':Decimal('1.000000000000000000001')}}},{'id':1,'enabled':True,'payload':{'tag':'instant','value':InstantValue(Fraction(1,3))}},{'id':1,'enabled':True,'payload':{'tag':'bytes','value':[0,255]}}]
+                encoded=_encode_vector_value(domain,rows)
+                self.assertTrue(typed.same_in_domain(domain,rows,_decode_vector_value(domain,json.loads(json.dumps(encoded)))))
+                def compare(actual):
+                    request={'transport':runner_value.VERSION,'comparison':{'domain':runner_value.encode(domain),'expected':runner_value.encode(encoded)},'value':runner_value.encode(_encode_vector_value(domain,actual))}
+                    return result_membership_request(json.dumps(request),result_membership_runtime_sha256())['accepted']
+                self.assertTrue(compare(rows))
+                self.assertFalse(compare(rows[:-1]))
+                self.assertEqual(compare(list(reversed(rows))),kind=='set')
+
+    def test_ambiguous_semantic_union_transport_is_not_guessed(self):
+        from cat_compile_v2 import _encode_vector_value, _decode_vector_value
+        from catlib import semantic_types as typed
+        # The raw record arm could itself be a tagged Instant wire value.
+        record={'type':'record','resolved':True,'fields':[{'id':'$cat_instant','presence':'required','domain':typed.parse('record<n:string,d:string>')}]}
+        domain={'type':'union','variants':[typed.parse('instant'),record]}
+        wire={'$cat_instant':{'n':'1','d':'3'}}
+        with self.assertRaises(Blocked):_decode_vector_value(domain,wire)
+        with self.assertRaises(Blocked):_encode_vector_value(domain,wire)
+        from catlib.semantic_json_instant import InstantValue
+        from fractions import Fraction
+        with self.assertRaises(Blocked):_encode_vector_value(domain,InstantValue(Fraction(1,3)))
+
     def test_scope_and_invalid_types(self):
         for opts in ({'selector_domain':'boolean'},{'selector_domain':'integer[0..]'},{'selector_domain':'nullable<integer[1..]>'},{'selector_presence':'optional'},{'rhs':'state.items'},{'rhs':'filter_by(state.items, "id", 1)'},{'peer':'wrong'}):
             with self.subTest(opts=opts),tempfile.TemporaryDirectory() as td:
