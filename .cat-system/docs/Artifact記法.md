@@ -398,7 +398,7 @@ Effectの `target = expression` は命令ではない。左辺が最終的に成
 
 `rational` は厳密な有理数値のDomainであり、`rational(n,d)` は整数の分子nと非零整数の分母dから値を構築する。値は既約分数・正の分母で一意に表され、整数/realの値をそのままDomainに入れることはない。有理数を含む整数との `+ - * /`、比較、`abs`、`floor` は厳密に評価する（floorは整数を返す）。整数同士の従来の `/` とrealの意味は変更しない。有理数とrealの暗黙変換を認めない。分母の非零性はDomainまたはGuardから証明する必要があり、証明できない式は未証明とする。必須有理数参照と整数literalまたは定数 `rational(n,d)` との直接の等値・不等値・大小比較及びBoolean結合は、厳密な点・開区間のGuard分割とVector生成に対応する。任意の有理数範囲・参照間比較・算術を含むGuardの一般証明・丸め変換・製品言語への搬送は未対応。
 
-`length` の文字列長は従来どおりcode point数であり、bytes/sequence/setでは要素数を表す。`utf16_length` は文字列専用で、U+FFFF以下（受理されている孤立surrogateを含む）は1、U+10000以上は2として合計した非負整数を返す。原文の正規化、trim、書記素数、UTF-8 byte数とは別である。文字列の受理・搬送・正規化の契約自体は変更しない。
+`length` の文字列長は従来どおりcode point数であり、bytes/sequence/setでは要素数を表す。`utf16_length` は文字列専用で、U+FFFF以下（受理されている孤立surrogateを含む）は1、U+10000以上は2として合計した非負整数を返す。原文の正規化、trim、書記素数、UTF-8 byte数とは別である。文字列の受理・搬送・正規化の契約自体は変更しない。 `utf16_prefix(s,n)` は非負整数nに対して先頭min(n, UTF-16単位長)単位を返す。`utf16_trim(s,left_units,right_units)` はそれぞれ明示されたliteral整数単位集合（0..65535、空集合可）に属する最大の左右端部を除去し、内部単位と順序を保持する。両演算は入力のstring包含、countの非負整数包含又は明示集合の妥当性を証明し、結果をstringとして扱う。保持部分の元のコードポイント表現を保存し、補助文字が切断される場合だけ孤立surrogateを返す。文字列等値、暗黙の空白、Unicode正規化、実装方式を変更しない。入れ子の演算及び結果の `length` / `utf16_length` を合成できる。未証明の部分読取・負count・型外単位を拒否する。
 
 レコード値のkeyは重複のない文字列literalとし、宣言済み閉じたrecordの必須・任意・不在・undefinedを区別する。値にliteral、直接参照等の仕様式を置ける。
 

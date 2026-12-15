@@ -167,6 +167,8 @@ def candidates(domain, clauses, definitions=None):
                 lexical.extend(a['literal'] for a in n['args'] if type(a.get('literal')) is str)
             if n.get('op')=='utf16-all-in' and len(n.get('args',[]))==2 and types.utf16_alphabet(n['args'][1].get('literal')):
                 unit_sets.append(n['args'][1]['literal'])
+            if n.get('op')=='utf16-trim' and len(n.get('args',[]))==3:
+                unit_sets.extend(a['literal'] for a in n['args'][1:] if types.utf16_alphabet(a.get('literal')))
             if n.get('op')=='ecma-regex-test':
                 p=semantic_lexical.expression_profile(n.get('args',[]))
                 if p is not None:lexical.extend(semantic_lexical.witnesses(p))
