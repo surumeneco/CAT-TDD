@@ -22,7 +22,7 @@ jobs:
           python-version: '3.12'
       - name: Export exact develop source for local conformance verification
         if: matrix.os == 'ubuntu-latest'
-        run: git archive --format=zip --output=cat-develop-9f2260.zip 9f2260b2963def23315778aad28c74cbf057c078 .cat-system tests
+        run: git archive --format=zip --output=cat-develop-9f2260.zip HEAD .cat-system tests
       - uses: actions/upload-artifact@v4
         if: matrix.os == 'ubuntu-latest'
         with:
