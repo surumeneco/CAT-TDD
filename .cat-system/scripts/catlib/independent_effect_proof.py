@@ -381,6 +381,9 @@ def _indexed_element(expr,fields,guard):
 
 
 def _integer_term(term,fields,guard):
+    from catlib import logical_guard
+    fields=logical_guard.present_scope(fields,guard)
+    if not logical_guard.guarded_presence_reads(term,fields):return False
     if set(term)=={'literal'}:return type(term['literal']) is int
     if set(term)=={'ref'}:
         field=fields.get(term['ref'],{})
@@ -747,6 +750,7 @@ def _quantified_domain(expr,fields,guard):
 def _index_predicate(expr,fields,guard):
     from catlib import logical_guard
     fields=logical_guard.present_scope(fields,guard)
+    if not logical_guard.guarded_presence_reads(expr,fields):return False
     if logical_guard.direct_presence_predicate(expr,fields) or logical_guard.direct_nullable_comparison(expr,fields):return True
     resolve=lambda term:_record_projection(term,fields,guard)
     if types.direct_ecma_regex(expr,fields,resolve) or types.direct_json_shape(expr,fields) or types.direct_utf16_all_in(expr,fields,resolve) or types.direct_utf16_length_order(expr,fields,resolve) or types.direct_record_tag_comparison(expr,fields):return True
@@ -896,8 +900,9 @@ def _typed_rule_symbolic(expr,target,fields,guard=None):
 
 def _symbolic(expr, target, fields, guard=None):
     """An independent sufficient condition for exact integer/Set closure."""
-    if target.get('type')=='boolean' and _index_predicate(expr,fields,guard):return True
     from catlib import logical_guard
+    if not logical_guard.guarded_presence_reads(expr,logical_guard.present_scope(fields,guard)):return False
+    if target.get('type')=='boolean' and _index_predicate(expr,fields,guard):return True
     scope=logical_guard.present_scope(fields,guard)
     resolve=lambda term:_record_projection(term,fields,guard)
     if types.direct_ascii_lower(expr,scope,resolve):return subtyping.subset({'type':'string'},target) is True
