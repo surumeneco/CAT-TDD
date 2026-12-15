@@ -210,3 +210,22 @@ public final class Driver {
                 run=subprocess.run(['java','-jar',jar,'execute','--class-path',str(classes),'--scan-class-path','--reports-dir',str(report),'--fail-if-no-tests'],env={**runtime_env(),'CAT_STANDARD_MODE':mode},capture_output=True,text=True,timeout=60)
                 self.assertEqual(run.returncode==0,mode=='good',run.stdout+run.stderr)
                 actual,_=junit_evidence.report(report/'TEST-junit-jupiter.xml',[]);self.assertEqual(sorted(actual.values()),['passed','passed'] if mode=='good' else ['failed','passed'])
+
+    def test_form_roundtrip_normalization_existence(self):
+        self.require_node()
+        values=[{'name':'q','value':'a b'},{'name':'q','value':'\ud800'},{'name':'😀','value':'\ud83d\ude00'}]
+        encoded=c.eval_expr(expr('whatwg-form-encode',values,PROFILE),{}, {})
+        normalized=c.eval_expr(expr('whatwg-form-usv',values,PROFILE),{}, {})
+        self.assertEqual(normalized,[{'name':'q','value':'a b'},{'name':'q','value':'\ufffd'},{'name':'😀','value':'😀'}])
+        self.assertEqual(c.eval_expr(expr('whatwg-form-parse',encoded,PROFILE),{}, {}),normalized)
+        fields={'input.x':{'role':'input','presence':'required','domain':types.parse(PAIRS)},'output.y':{'role':'output','domain':types.parse('string')}}
+        witness=f'whatwg_form_encode(input.x,"{PROFILE}")'
+        pred=f'exact_equal("{PAIRS}",whatwg_form_parse(local.r,"{PROFILE}"),whatwg_form_usv(input.x,"{PROFILE}"))'
+        write={'target':'output.y','expr':c.parse_expr_text(f'result_where("string","r",{pred},{witness})')}
+        rule={'id':'r','source_artifact':'test','trigger':'t','when':{'literal':True},'allowed':[{'write':[write]}]}
+        self.assertEqual(next(iter(c._effect_totality_checks([rule],fields,{}).values()))['result'],'proved')
+        self.assertTrue(proof._certifies(rule,write,fields,{},{}))
+        # Removing the explicit USV transformation is not sound over CAT string.
+        write['expr']=c.parse_expr_text(f'result_where("string","r",exact_equal("{PAIRS}",whatwg_form_parse(local.r,"{PROFILE}"),input.x),{witness})')
+        self.assertEqual(next(iter(c._effect_totality_checks([rule],fields,{}).values()))['result'],'unproven')
+        self.assertFalse(proof._certifies(rule,write,fields,{},{}))

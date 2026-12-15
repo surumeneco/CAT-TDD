@@ -118,9 +118,11 @@ def prove(carrier, key, predicate, witness, fields, definitions, guard,
             if op in ('eq', 'ne', 'lt', 'le', 'gt', 'ge', 'bytes-equal') and len(args) == 2 and types._signature(args[0]) == types._signature(args[1]):
                 # Reflexivity of a total exact comparison at one coordinate.
                 return {'literal': op in ('eq', 'le', 'ge', 'bytes-equal')}
-            if op=='exact-equal' and len(args)==3 and types._signature(args[1])==types._signature(args[2]):
-                # Explicit typed equality has already been proved total on this substituted expression.
-                return {'literal': True}
+            if op=='exact-equal' and len(args)==3:
+                from catlib import semantic_standard
+                # Exact equality after a documented total standard round-trip law.
+                a,b=(semantic_standard.normalize_total_expression(x) for x in args[1:])
+                if types._signature(a)==types._signature(b):return {'literal':True}
             if not refs(node, definitions):
                 try:
                     value = evaluate(node, {}, definitions)

@@ -1141,7 +1141,7 @@ def result_membership_runtime_sha256():
     the serialized predicate changes. No runner or product path is embedded.
     """
     scripts=Path(__file__).resolve().parent
-    paths=[scripts/'cat_compile_v2.py', *sorted((scripts/'catlib').rglob('*.py'))]
+    paths=[scripts/'cat_compile_v2.py', *sorted(p for p in (scripts/'catlib').rglob('*') if p.suffix in ('.py','.java') and p.is_file())]
     inventory=[(p.relative_to(scripts).as_posix(),hashlib.sha256(p.read_bytes()).hexdigest()) for p in paths]
     return hashlib.sha256(json.dumps(inventory,separators=(',',':')).encode('utf-8')).hexdigest()
 
