@@ -189,6 +189,16 @@ class TypedSemanticRule(unittest.TestCase):
                 dest=root/name;dest.write_text(body,encoding='utf-8')
                 self.assertEqual(independent.validate(p,pi,tce,dest,rule)['status'],'passed')
 
+    def test_typed_parameter_presence_matches_proof(self):
+        for kind,values in [('string',['abc']),('nullable<string>',[None,'abc']),('json',[None,{},False,0,''])]:
+            for operator,want in [('is_present',True),('is_missing',False),('is_undefined',False)]:
+                defs={'Test':definition('Test',['x'],[kind],operator+'(x)')}
+                for symbolic in (c._typed_rule_symbolic,proof._typed_rule_symbolic):
+                    self.assertEqual(dr.verify_definitions(defs,symbolic,c.inspect_expr),{'Test'})
+                for value in values:
+                    with self.subTest(kind=kind,operator=operator,value=value):
+                        self.assertIs(dr.evaluate('Test',[value],defs,c.eval_expr),want)
+
     def test_guarded_presence_totality_and_type_binding(self):
         fields={name:{'id':name,'role':'input','presence':'optional','domain':types.parse(typ)}
                 for name,typ in [('input.body','json'),('input.other','json'),('input.flag','boolean')]}
