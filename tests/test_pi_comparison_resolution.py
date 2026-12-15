@@ -230,6 +230,41 @@ class StaticPIStateSpace(unittest.TestCase):
         m,links=self.setup_pair();self.assertEqual(self.proof(m,[])['model_inclusion_status'],'inconclusive')
 
 
+    def test_nonfinite_constraint_implication_preserves_declared_domains(self):
+        from catlib.semantic_types import parse
+        domain='union<record<kind:enum{ok},value:record<hex:string>>,record<kind:enum{invalid},reason:string>>'
+        predicate='record_get({r},"kind") != "ok" or radix_match(record_get(record_get({r},"value"),"hex"),"0123456789abcdef","0123456789abcdef",6,"#")'
+        for mode in ('provider-only','identical','stronger','no-provider','empty','presence','narrow'):
+            with self.subTest(mode=mode):
+                m,links=self.setup_pair()
+                for pid in ('a','b'):m[pid]['fields'][0]['domain']=parse(domain)
+                if mode!='no-provider':self.constraint(m,'a','a.pi',predicate.format(r='output.x'))
+                if mode in ('identical','stronger','no-provider','presence','narrow'):
+                    self.constraint(m,'b','b.pi',(predicate.replace('6,','7,') if mode=='stronger' else predicate).format(r='input.x'))
+                if mode=='empty':self.constraint(m,'a','a.pi','false')
+                if mode=='presence':m['a']['fields'][0]['presence']='optional'
+                if mode=='narrow':m['b']['fields'][0]['domain']=parse('record<kind:enum{invalid},reason:string>')
+                result=self.proof(m,links)
+                self.assertEqual(result['model_inclusion_status']=='proved',mode in ('provider-only','identical'),result)
+                if mode in ('provider-only','identical'):
+                    self.assertEqual(result['scope'],'declared-structural-constraint-implication-union-to-intersection')
+                    self.assertEqual(result['provider_nonempty_witnesses'],1)
+
+    def test_source_bound_nonfinite_constraint_does_not_require_tce_narrowing(self):
+        domain='union<record<kind:enum{ok},value:record<hex:string>>,record<kind:enum{invalid},reason:string>>'
+        predicate='record_get(output.x,"kind") != "ok" or radix_match(record_get(record_get(output.x,"value"),"hex"),"0123456789abcdef","0123456789abcdef",6,"#")'
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td);paths,bp,binding=self.source_pair(root)
+            for pid,role,direction in [('demo.a','output','send'),('demo.b','input','receive')]:
+                pi=root/pid/'PI.md';tce=root/pid/'TCE.md'
+                pi.write_text(pi.read_text(encoding='utf-8').replace(f'{role}.x | {direction} | boolean',f'{role}.x | {direction} | {domain}')+(f'| `{predicate}` |\n' if pid=='demo.a' else ''),encoding='utf-8')
+                tce.write_text(tce.read_text(encoding='utf-8').replace('output.x = true','output.x = {"kind":"ok","value":{"hex":"#abcdef"}}').replace('state.ready = input.x','state.ready = true'),encoding='utf-8')
+                self.refresh_assembly(root,paths,bp,binding,pid)
+            result=compose(paths,bp);g=result['pi_comparison_groups'][0]
+            self.assertEqual(g['static_inclusion_status'],'proved',g)
+            self.assertEqual(g['static_evidence_scope'],'source-bound')
+            self.assertFalse(result['bindings'][0]['external_effects_verified'])
+
     def test_unbounded_structural_inclusion_without_enumeration(self):
         from catlib.semantic_types import parse
         for source,target in [('integer[0..]' ,'integer'),('string','string'),

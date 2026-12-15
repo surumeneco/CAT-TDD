@@ -10,10 +10,11 @@ from catlib import semantic_types as types, semantic_subtyping as subtyping
 SCALARS = frozenset(('integer', 'rational', 'boolean', 'bytes', 'string', 'json', 'instant', 'enum', 'null'))
 OPS = frozenset(('add', 'sub', 'mul', 'rational', 'div', 'abs', 'floor', 'mod',
                  'eq', 'ne', 'lt', 'le', 'gt', 'ge', 'and', 'or', 'not',
-                 'record-get', 'record-value', 'sequence-at', 'length',
+                 'is-present', 'is-missing', 'is-undefined',
+                 'record-get', 'record-value', 'sequence-at', 'length', 'concat',
                  'sequence-slice', 'sequence-concat', 'partition-offsets','sequence-flatten',
-                 'bytes-octets','octets-bytes','bytes-equal', 'utf16-all-in', 'utf16-length',
-                 'json-kind-is','json-has-member','json-member-kind-is','json-member-equals',
+                 'bytes-octets','octets-bytes','bytes-equal', 'utf16-all-in', 'utf16-length', 'utf16-prefix', 'utf16-trim',
+                 'json-kind-is','json-has-member','json-member-kind-is','json-member-equals','json-keys-equal',
                  'ecma-regex-test','ascii-lower','sequence-append','set-add','set-remove',
                  'filter-by','stable-sort-by','ordered-permutation'))
 BINDERS = frozenset(('sum-indices', 'all-indices', 'any-indices', 'min-indices',
@@ -211,8 +212,11 @@ def _effect_premise(guard, readable, definitions, verified, symbolic, inspect):
     # Validate a typed Guard without assuming its own truth. Only then
     # project facts of its evaluated true branch onto Source coordinates.
     domains = {ref: field['domain'] for ref, field in readable.items()}
+    from catlib import logical_guard
     facts=[atom for atom in _conjuncts(guard or {'literal': True})
            if _condition_shape(atom, domains)]
+    facts.extend({'op':'is-present','args':[{'ref':r}]} for r in sorted(logical_guard.present_refs(guard or {},True,readable)))
+    facts.extend(_json_member_atoms(guard or {},True,readable))
     if guard is not None and has_call(guard, definitions):
         def project(node):
             scope=dict(readable)
@@ -239,6 +243,13 @@ def _effect_premise(guard, readable, definitions, verified, symbolic, inspect):
 _COMPLEMENT = {'lt':'ge', 'le':'gt', 'eq':'ne', 'ne':'eq', 'gt':'le', 'ge':'lt'}
 
 
+def _json_member_atoms(node,truth,fields):
+    from catlib import logical_guard
+    return [{'op':'json-has-member' if kind=='value' else 'json-member-kind-is',
+             'args':[{'ref':ref},{'literal':key},*([{'literal':kind}] if kind!='value' else [])]}
+            for ref,key,kind in sorted(logical_guard.json_member_facts(node,truth,fields))]
+
+
 def _evaluated_facts(node, truth, fields, lexical_facts):
     """Extract supported facts from an already evaluated Boolean operand.
 
@@ -259,7 +270,7 @@ def _evaluated_facts(node, truth, fields, lexical_facts):
         return [node if truth else {'op': _COMPLEMENT[op], 'args': args}]
     if truth and _lexical_precondition(node, fields):
         return [node]
-    return []
+    return _json_member_atoms(node,truth,fields)
 
 
 def truth_facts(expr, truth, fields, definitions):
@@ -277,7 +288,7 @@ def truth_facts(expr, truth, fields, definitions):
             return node
         if set(node)=={'ref'}:
             return env.get(node['ref']) if node['ref'].startswith('param.') else node
-        if node.get('op') in ('length','record-get','member','ecma-regex-test', *_ORDERS):
+        if node.get('op') in ('length','record-get','member','ecma-regex-test','json-has-member','json-member-kind-is','json-keys-equal', *_ORDERS):
             args=[bind(a,env) for a in node.get('args',[])]
             if all(a is not None for a in args):
                 return _canonical_projection({'op':node['op'],'args':args},fields)
@@ -395,11 +406,15 @@ def _contains(expr, target, fields, symbolic, inspect, guard=None):
     # Check the expression grammar before attempting containment. Its coarse
     # type tag is not the inclusion relation (e.g. enum ⊆ string, or a record
     # arm ⊆ union). Every positive path still proves the full target Domain.
+    from catlib import logical_guard
+    fields=logical_guard.present_scope(fields,guard)
+    if not logical_guard.guarded_presence_reads(expr,fields):return False
     inspect(expr, fields, {})
     if set(expr) == {'literal'}:
         return types.contains(target, expr['literal'])
     if set(expr) == {'ref'}:
-        return subtyping.subset(fields[expr['ref']]['domain'], target) is True
+        return (fields[expr['ref']].get('presence','required')=='required' and
+                subtyping.subset(fields[expr['ref']]['domain'], target) is True)
     def proves(domain):
         if symbolic(expr, domain, fields, guard or {'literal': True}) is True:
             return True
@@ -441,6 +456,12 @@ def _local_read(expr, fields, bound=frozenset()):
             dependencies.add(ref)
         return bool(dependencies - bound)
     op, args = expr.get('op'), expr.get('args', [])
+    from catlib.semantic_collection_relation import projection_split
+    split = projection_split(expr)
+    if split is not None:
+        local = 'local.' + args[split]['literal']
+        return (any(_local_read(arg, fields, bound) for arg in args[:split])
+                or _local_read(args[-1], fields, bound | {local}))
     if op in BINDERS:
         # The source and the sum identity are outside the new local scope.
         local = 'local.' + args[1]['literal']
@@ -519,6 +540,23 @@ def _normalize(expr, fields, refs, definitions, verify, symbolic, inspect, calls
                 lexical_facts[calls[key],truth]=truth_facts(call,truth,fields,definitions)
         return {'ref': calls[key]}
     require(set(expr) == {'op', 'args'}, 'invalid typed DomainRule expression')
+    from catlib import semantic_collection_relation as order
+    split = order.projection_split(expr)
+    if split is not None:
+        prefix = [normalize(arg) for arg in args[:split]]
+        shape = {'op': op, 'args': [*prefix, *args[split:]]}
+        binding = order.projection_scope(shape, {**fields, **local_fields},
+                         lambda term, domain, scope: _contains(term, domain, scope, symbolic, inspect))
+        require(binding is not None, 'unresolved projected ordering Domain')
+        _, local, row, key_domain = binding
+        require(local not in refs, 'typed ordering projection binder collision')
+        scoped = {**refs, local: local}
+        locals_ = {**local_fields, local: {'id': local, 'role': 'input', 'presence': 'required', 'domain': row}}
+        invariant = invariant_premise if local_fields else premise
+        body = normalize(args[-1], scoped, locals_, premise, invariant=invariant)
+        require(_contains(body, key_domain, {**fields, **locals_}, symbolic, inspect, premise),
+                'typed order key projection totality or Domain inclusion unproved')
+        return {'op': op, 'args': [*prefix, *args[split:split+2], body]}
     if op in BINDERS:
         arities = (4, 5) if op == 'sum-indices' else (4,) if op == 'filter-map-indices' else (3,)
         require(len(args) in arities, 'invalid typed DomainRule binder arity')
@@ -577,14 +615,30 @@ def _normalize(expr, fields, refs, definitions, verify, symbolic, inspect, calls
             # the preceding operand. Do not infer facts from its own result
             # before evaluation, or from just one possible alternative.
             scoped_fields = {**fields, **local_fields}
+            from catlib import logical_guard
             facts = _evaluated_facts(value, op == 'and', scoped_fields, lexical_facts)
+            facts.extend({'op':'is-present','args':[{'ref':r}]} for r in sorted(logical_guard.present_refs(value,op=='and',scoped_fields)))
             if facts and _contains(value, {'type': 'boolean'}, scoped_fields, symbolic, inspect, active):
                 active = {'op': 'and', 'args': [active, *facts]}
         return {'op': op, 'args': normalized}
     if op == 'record-get':
         require(len(args) == 2 and set(args[1]) == {'literal'} and type(args[1]['literal']) is str,
                 'typed DomainRule record_get requires a literal member name')
-        return {'op': op, 'args': [normalize(args[0]), args[1]]}
+        projection={'op': op, 'args': [normalize(args[0]), args[1]]}
+        from catlib import logical_guard
+        scope={**fields,**local_fields}
+        domain=types.guarded_json_member_domain(projection,logical_guard.present_scope(scope,premise))
+        if domain is not None:
+            # The proof-only coordinate is licensed only at this evaluated
+            # read. An overapproximation of its value is safe, including
+            # when the fact came from a previously proved typed predicate.
+            require(_contains(projection,domain,scope,symbolic,inspect,premise),
+                    'typed JSON member projection not proved at the read')
+            if local_fields:return {'ref':_fresh(fields,domain,local_fields)}
+            key=('json-member-projection',types._signature(projection),types._signature(domain))
+            if key not in calls:calls[key]=_fresh(fields,domain)
+            return {'ref':calls[key]}
+        return projection
     if op == 'record-value':
         require(len(args) % 2 == 0 and all(set(key) == {'literal'} and type(key['literal']) is str
                                           for key in args[::2]), 'typed DomainRule record keys must be literal names')
@@ -638,7 +692,7 @@ def prove_predicate(expr, fields, definitions, symbolic, inspect, *, guard=None,
     verified = verify_definitions(definitions, symbolic, inspect)
     readable = {ref: field for ref, field in fields.items()
                 if field.get('role') in ('input', 'state', 'observation')
-                and field.get('presence', 'required') == 'required'
+                and (field.get('presence', 'required') == 'required' or field.get('role')=='input')
                 and _resolved_carrier(field.get('domain'))}
     proof_fields = dict(readable)
     refs = {ref: ref for ref in readable}
@@ -664,7 +718,7 @@ def prove_value(expr, target, fields, definitions, symbolic, inspect, guard=None
     verified = verify_definitions(definitions, symbolic, inspect)
     readable = {ref: field for ref, field in fields.items()
                 if field.get('role') in ('input', 'state', 'observation')
-                and field.get('presence', 'required') == 'required'
+                and (field.get('presence', 'required') == 'required' or field.get('role')=='input')
                 and _resolved_carrier(field.get('domain'))}
     refs = {ref: ref for ref in readable}
     proof_fields = dict(readable)

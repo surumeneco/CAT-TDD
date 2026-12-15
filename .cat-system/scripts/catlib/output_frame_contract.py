@@ -52,3 +52,18 @@ def active_frames(rows,operations,trigger,rule,outcome):
     ops={op['id']:op for op in operations}
     return {row['source_pi']:ops[row['operation']] for row in rows
             if row['trigger']==trigger and row['rule']==rule and row['outcome']==outcome and row['operation'] is not None}
+
+
+def provided_operation_at_outcome(owner, rows, operations, trigger, rule, outcome):
+    """Resolve a declared output cut; None means inactive, not a guessed provider.
+
+    Callers validate the original frame inventory and independently prove all
+    Effects. The direction-wide PI predicate applies to every required provide
+    cut, never to an accept Operation or an inactive frame.
+    """
+    if owner in declared_owners(rows):
+        return active_frames([row for row in rows if row['source_pi']==owner],operations,trigger,rule,outcome).get(owner)
+    choices=[op for op in operations if op['source_pi']==owner
+             and op['direction']=='provide' and op.get('trigger')==trigger]
+    if len(choices)>1:raise ValueError('ambiguous provided Operation cut')
+    return choices[0] if choices else None

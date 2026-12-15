@@ -488,69 +488,112 @@ def utf16_alphabet(value):
     return type(value) is list and all(type(v) is int and 0 <= v <= 65535 for v in value)
 
 
-def required_direct_string(term, fields):
+def guarded_json_member_domain(expr,fields):
+    """A proof-only readable projection from a raw JSON value."""
+    args=expr.get('args',[])
+    if expr.get('op')!='record-get' or len(args)!=2 or set(args[0])!={'ref'} or set(args[1])!={'literal'} or type(args[1]['literal']) is not str:return None
+    field=fields.get(args[0]['ref'],{})
+    if field.get('role') not in ('input','observation') or field.get('presence','required')!='required' or field.get('domain',{}).get('type')!='json':return None
+    kinds={kind for key,kind in field.get('_proof_json_members',()) if key==args[1]['literal']}
+    if not kinds:return None
+    specific=kinds-{'value'}
+    if len(specific)>1:return None
+    kind=next(iter(specific),'value')
+    if kind in ('string','boolean','null'):return {'type':kind}
+    if kind=='array':return {'type':'sequence','element':{'type':'json','root':'value'}}
+    return {'type':'json','root':'object' if kind=='object' else 'value'}
+
+
+def required_direct_string(term, fields, resolve=None):
+    if resolve is not None and term.get('op')=='record-get':return resolve(term)=={'type':'string'}
     if set(term)!={'ref'}:return False
     f=fields.get(term['ref'],{})
     return (f.get('role') in ('input','state','observation') and f.get('presence','required')=='required'
             and f.get('domain')=={'type':'string'})
 
 
-def direct_ecma_regex(expr, fields):
+def direct_ecma_regex(expr, fields, resolve=None):
     from catlib import semantic_lexical as lexical
     args=expr.get('args',[])
     return (set(expr)=={'op','args'} and expr['op']=='ecma-regex-test'
-            and len(args)==3 and required_direct_string(args[0],fields)
+            and len(args)==3 and required_direct_string(args[0],fields,resolve)
             and lexical.expression_profile(args) is not None)
 
 
-def direct_ascii_lower(expr, fields):
+def direct_ascii_lower(expr, fields, resolve=None):
     args=expr.get('args',[])
     return (set(expr)=={'op','args'} and expr['op']=='ascii-lower'
-            and len(args)==1 and required_direct_string(args[0],fields))
+            and len(args)==1 and required_direct_string(args[0],fields,resolve))
 
 
-def direct_utf16_all_in(expr, fields):
+def direct_utf16_all_in(expr, fields, resolve=None):
     if set(expr)!={'op','args'} or expr['op']!='utf16-all-in' or len(expr['args'])!=2:return False
     term,alphabet=expr['args']
-    return (required_direct_string(term,fields) and set(alphabet)=={'literal'}
+    return (required_direct_string(term,fields,resolve) and set(alphabet)=={'literal'}
             and utf16_alphabet(alphabet['literal']))
 
 
-def direct_utf16_length_order(expr, fields):
+def direct_utf16_length_order(expr, fields, resolve=None):
     if set(expr)!={'op','args'} or expr['op'] not in ('lt','le','gt','ge') or len(expr['args'])!=2:return False
     left,right=expr['args']
     return (left.get('op')=='utf16-length' and len(left.get('args',[]))==1
-            and required_direct_string(left['args'][0],fields)
+            and required_direct_string(left['args'][0],fields,resolve)
             and set(right)=={'literal'} and type(right['literal']) is int)
 
 
-def direct_json_shape(expr, fields):
-    """Required JSON coordinates or declared JSON members of closed JSON-compatible records."""
+def direct_json_shape(expr, fields, resolve=None):
+    """JSON coordinates or projections with an independently established carrier."""
     if set(expr) != {'op', 'args'} or expr['op'] not in json_time.JSON_SHAPE_OPERATORS:
         return False
     op, args = expr['op'], expr['args']
     if (len(args) != (3 if op in ('json-member-kind-is','json-member-equals') else 2)
-            or set(args[0]) != {'ref'}
-            or set(args[1]) != {'literal'} or type(args[1]['literal']) is not str
+            or set(args[1]) != {'literal'}
+            or (not json_time.literal_key_set(args[1]['literal']) if op=='json-keys-equal' else type(args[1]['literal']) is not str)
             or any(set(a) != {'literal'} for a in args[2:])):
         return False
-    f = fields.get(args[0]['ref'], {})
-    domain = f.get('domain', {})
+    if set(args[0]) == {'ref'}:
+        f = fields.get(args[0]['ref'], {})
+        domain = f.get('domain', {})
+    elif resolve is not None and args[0].get('op') == 'sequence-at':
+        domain = resolve(args[0]) or {}
+        if domain.get('type') != 'json':return False
+        f = {'role':'state','presence':'required'}
+    else:return False
     carrier = domain.get('type') == 'json'
     if domain.get('type') == 'record' and domain.get('resolved') and op != 'json-kind-is':
         # The existing JSON predicate is total on the original record only
         # if every legal carrier is a JSON object. Do not erase its Domain,
         # coerce sibling values or read an undeclared/undefined member.
         from catlib import semantic_subtyping
-        carrier = (any(m['id'] == args[1]['literal'] and m['presence'] in ('required', 'optional')
-                       and m['domain'].get('type') == 'json' for m in domain['fields'])
+        carrier = ((op=='json-keys-equal' or any(m['id'] == args[1]['literal'] and m['presence'] in ('required', 'optional')
+                       and m['domain'].get('type') == 'json' for m in domain['fields']))
                    and semantic_subtyping.subset(domain, {'type':'json','root':'object'}) is True)
     return (f.get('role') in ('input', 'state', 'observation')
             and f.get('presence', 'required') == 'required'
             and carrier
-            and (op == 'json-has-member'
+            and (op in ('json-has-member','json-keys-equal')
                  or (op == 'json-member-equals' and type(args[-1]['literal']) in (type(None),bool,int,str))
                  or (op in ('json-kind-is','json-member-kind-is') and args[-1]['literal'] in json_time.JSON_KINDS)))
+
+
+def json_kind_refined_domain(domain, term, guard):
+    """Narrow an already-total JSON read using its exact evaluated kind fact."""
+    if domain is None or domain.get('type')!='json' or domain.get('root','value')!='value':return domain
+    from catlib.logical_guard import evaluated_facts
+    def atom(node,truth):
+        args=node.get('args',[])
+        if (truth and node.get('op')=='json-kind-is' and len(args)==2
+                and args[0]==term and set(args[1])=={'literal'}
+                and args[1]['literal'] in json_time.JSON_KINDS):
+            return {args[1]['literal']}
+        return set()
+    kinds=evaluated_facts(guard or {},True,atom)
+    if len(kinds)!=1:return domain
+    kind=next(iter(kinds))
+    if kind in ('string','boolean','null'):return {'type':kind}
+    if kind=='array':return {'type':'sequence','element':{'type':'json','root':'value'}}
+    if kind=='object':return {'type':'json','root':'object'}
+    return domain
 
 
 def direct_instant_order(expr,fields):
