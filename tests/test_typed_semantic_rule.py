@@ -189,6 +189,124 @@ class TypedSemanticRule(unittest.TestCase):
                 dest=root/name;dest.write_text(body,encoding='utf-8')
                 self.assertEqual(independent.validate(p,pi,tce,dest,rule)['status'],'passed')
 
+    def test_typed_parameter_presence_matches_proof(self):
+        for kind,values in [('string',['abc']),('nullable<string>',[None,'abc']),('json',[None,{},False,0,''])]:
+            for operator,want in [('is_present',True),('is_missing',False),('is_undefined',False)]:
+                defs={'Test':definition('Test',['x'],[kind],operator+'(x)')}
+                for symbolic in (c._typed_rule_symbolic,proof._typed_rule_symbolic):
+                    self.assertEqual(dr.verify_definitions(defs,symbolic,c.inspect_expr),{'Test'})
+                for value in values:
+                    with self.subTest(kind=kind,operator=operator,value=value):
+                        self.assertIs(dr.evaluate('Test',[value],defs,c.eval_expr),want)
+
+    def test_all_value_proof_paths_require_evaluated_presence(self):
+        # Presence is a read boundary, not a special case of JSON or Boolean.
+        checks=[('integer','input.x + 1','integer','input.x > 0'),
+                ('sequence<integer>','input.x','sequence<integer>','length(input.x) < 1'),
+                ('sequence<record<id:integer>>','stable_sort_by(input.x,"id","asc")','sequence<record<id:integer>>','length(input.x) < 1'),
+                ('string','concat(input.x,"x")','string','input.x == "x"'),
+                ('boolean','input.x','boolean','input.x'),
+                ('json','input.x','json','json_kind_is(input.x,"object")')]
+        for kind,effect,result,predicate in checks:
+            fields={n:{'id':n,'role':'input','presence':'optional','domain':types.parse(kind)}
+                    for n in ('input.x','input.other')}
+            target=types.parse(result);expr=c.parse_expr_text(effect)
+            for presence in ('optional','absent','undefined','required'):
+                fields['input.x']['presence']=presence
+                for guard in ('true','is_present(input.x)','is_present(input.other)',
+                              'is_present(input.x) or is_present(input.other)'):
+                    want=presence=='required' or (presence=='optional' and guard=='is_present(input.x)')
+                    premise=c.parse_expr_text(guard)
+                    for symbolic in (c._typed_rule_symbolic,proof._typed_rule_symbolic):
+                        with self.subTest(kind=kind,presence=presence,guard=guard,proof=symbolic):
+                            try:got=dr.prove_value(expr,target,fields,{},symbolic,c.inspect_expr,premise)
+                            except (ValueError,c.Blocked,KeyError,TypeError):got=False
+                            self.assertIs(got,want)
+                for guard in (predicate,'is_present(input.x) and '+predicate,
+                              'not is_present(input.x) or '+predicate,
+                              'is_present(input.other) and '+predicate,predicate+' and is_present(input.x)'):
+                    want=presence=='required' or (presence=='optional' and guard in
+                         ('is_present(input.x) and '+predicate,'not is_present(input.x) or '+predicate))
+                    premise=c.parse_expr_text(guard)
+                    for checker in (c._total_index_predicate,proof._index_predicate):
+                        with self.subTest(kind=kind,presence=presence,guard=guard,checker=checker):
+                            self.assertIs(checker(premise,fields,{'literal':True}),want)
+
+    def test_guarded_presence_totality_and_type_binding(self):
+        fields={name:{'id':name,'role':'input','presence':'optional','domain':types.parse(typ)}
+                for name,typ in [('input.body','json'),('input.other','json'),('input.flag','boolean')]}
+        defs={'IsObject':definition('IsObject',['x'],['json'],'json_kind_is(x,"object")')}
+        positive=['is_present(input.body) and json_kind_is(input.body,"object")',
+                  'not is_present(input.body) or json_kind_is(input.body,"object")',
+                  'is_missing(input.body) or json_member_kind_is(input.body,"content","string")',
+                  'is_present(input.body) and IsObject(input.body)',
+                  'not is_present(input.body) or IsObject(input.body)']
+        negative=['json_kind_is(input.body,"object")',
+                  'json_kind_is(input.body,"object") and is_present(input.body)',
+                  'is_present(input.other) and json_kind_is(input.body,"object")',
+                  'is_present(input.body) or json_kind_is(input.body,"object")',
+                  '(is_present(input.body) or is_present(input.other)) and json_kind_is(input.body,"object")',
+                  'IsObject(input.body)','is_present(input.other) and IsObject(input.body)',
+                  'IsObject(input.body) and is_present(input.body)','input.flag']
+        for source in positive+negative:
+            expr=c.parse_expr_text(source);want=source in positive
+            for symbolic in (c._typed_rule_symbolic,proof._typed_rule_symbolic):
+                with self.subTest(source=source,symbolic=symbolic):
+                    try:proved=dr.prove_predicate(expr,fields,defs,symbolic,c.inspect_expr)
+                    except (dr.RuleError,c.Blocked,ValueError,KeyError):proved=False
+                    self.assertIs(proved,want)
+            if not dr.has_call(expr,defs):
+                self.assertIs(c._total_index_predicate(expr,fields,{'literal':True}),want)
+                self.assertIs(proof._index_predicate(expr,fields,{'literal':True}),want)
+        expr=c.parse_expr_text(positive[0])
+        self.assertEqual([c.eval_expr(expr,{'input.body':v},{}) for v in
+                          (types.MISSING,types.UNDEFINED,None,[],{}, {'content':'x'})],
+                         [False,False,False,False,True,True])
+        self.assertEqual(fields['input.body']['presence'],'optional')
+
+    def test_guarded_presence_source_model_and_vectors(self):
+        guards=['is_present(input.value) and json_kind_is(input.value,"object")',
+                'not is_present(input.value) or json_kind_is(input.value,"object")',
+                'is_present(input.value) and Predicate(input.value)',
+                'not is_present(input.value) or Predicate(input.value)']
+        for i,guard in enumerate(guards):
+            with self.subTest(guard=guard),tempfile.TemporaryDirectory() as td:
+                root=Path(td);p,pi,tce,rule=self.source(root,'json','x: json','json_kind_is(x,"object")',guard)
+                pi.write_text(pi.read_text(encoding='utf-8').replace(
+                    'input.value | receive | json | required','input.value | receive | json | optional'),encoding='utf-8')
+                if i==0:
+                    text=tce.read_text(encoding='utf-8').replace(
+                        '`not ('+guard+')`','`not is_present(input.value)`')
+                    text+=('| demo.other | submit | `is_present(input.value) and not json_kind_is(input.value,"object") and not json_kind_is(input.value,"array")` | 1 | `output.accepted = false` |\n'
+                           '| demo.array | submit | `is_present(input.value) and json_kind_is(input.value,"array")` | 1 | `output.accepted = true` |\n')
+                    tce.write_text(text,encoding='utf-8')
+                if i==2:
+                    pi.write_text(pi.read_text(encoding='utf-8').replace(
+                        '| output.accepted | send | boolean | required |',
+                        '| output.accepted | send | boolean | required |\n| output.body | send | json | required |'),encoding='utf-8')
+                    tce.write_text(tce.read_text(encoding='utf-8').replace(
+                        'output.accepted = true`','output.accepted = true; output.body = Identity(input.value)`').replace(
+                        'output.accepted = false`','output.accepted = false; output.body = null`'),encoding='utf-8')
+                    rule.write_text(rule.read_text(encoding='utf-8')+'| Identity | x: json | `x` | json |\n',encoding='utf-8')
+                model=c.load(p,pi,tce,rule)
+                self.assertEqual(model['coverage_claim'],'closed')
+                self.assertFalse(model['unverified_effect_ids'])
+                self.assertEqual(next(f for f in model['fields'] if f['id']=='input.value')['presence'],'optional')
+                self.assertEqual(len(c.selection_vectors(model)['cases']),4 if i==0 else 2)
+                if i==2:
+                    for case in c.expand_cases(model,c.selection_vectors(model)):
+                        out=case['allowed'][0]['output']
+                        if out['output.accepted']:
+                            self.assertEqual(out['output.body'],case['input']['input.value'])
+                work={'id':'demo.work','scope':{'process_ids':['demo.process']},
+                      'compilation':{'process':p.name,'pi':pi.name,'tce':tce.name,'domain_rule':rule.name,
+                                     'allow_partial':False,'allow_draft':False}}
+                wp=root/'Work.json';wp.write_text(json.dumps(work),encoding='utf-8')
+                self.assertEqual(cat_flow.conformance_work(wp,work,'process-closure')['status'],'passed')
+                for name,body in [('Model.json',json.dumps(model)),('Model.md',c.render_model_markdown(model))]:
+                    dest=root/name;dest.write_text(body,encoding='utf-8')
+                    self.assertEqual(independent.validate(p,pi,tce,dest,rule)['status'],'passed')
+
     def test_deep_json_parameter(self):
         data={}
         for _ in range(1500):data=[data]
