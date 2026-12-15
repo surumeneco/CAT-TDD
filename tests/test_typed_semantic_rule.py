@@ -336,9 +336,12 @@ class TypedSemanticRule(unittest.TestCase):
                 self.assertEqual(field['domain'],types.parse('json'))
                 cases=c.expand_cases(model,c.selection_vectors(model))
                 self.assertEqual(len(cases),2)
+                self.assertEqual({case['allowed'][0]['output']['output.accepted'] for case in cases},{True,False})
                 for case in cases:
                     out=case['allowed'][0]['output']
-                    if out['output.accepted']:self.assertEqual(out['output.body'],case['input']['input.value']['content'])
+                    if out['output.accepted']:
+                        original=codec.decode_json_transport(case['input']['input.value'])
+                        self.assertEqual(out['output.body'],original['content'])
                 work={'id':'demo.work','scope':{'process_ids':['demo.process']},
                       'compilation':{'process':p.name,'pi':pi.name,'tce':tce.name,'domain_rule':rule.name,
                                      'allow_partial':False,'allow_draft':False}}
