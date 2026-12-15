@@ -67,6 +67,77 @@ def _json_member_examples(predicates):
     return [None,False,True,number,string,[],{},*sorted(numbers),*sorted(strings)]
 
 
+def _nested_json_witnesses(clauses, definitions):
+    """Compose concrete JSON shapes along source-bound projection/call paths.
+
+    These are bounded search hints only. They do not refine the Domain,
+    discharge a Guard, or establish that any candidate is reachable.
+    """
+    hints={}
+    remaining=4096
+    def path(node, bindings):
+        if set(node)=={'ref'}:
+            ref=node['ref']
+            return bindings.get(ref) if ref.startswith('param.') else (ref,)
+        args=node.get('args',[])
+        if (node.get('op')=='record-get' and len(args)==2 and set(args[1])=={'literal'}
+                and type(args[1]['literal']) is str):
+            parent=path(args[0],bindings)
+            if parent is not None and len(parent)<9:return (*parent,args[1]['literal'])
+        return None
+    def walk(node, bindings, active):
+        nonlocal remaining
+        if remaining<=0:return
+        remaining-=1
+        op,args=node.get('op'),node.get('args',[])
+        if op in json_time.JSON_SHAPE_OPERATORS and args:
+            owner=path(args[0],bindings)
+            if owner is not None:hints.setdefault(owner,[]).append(node)
+        for arg in args:walk(arg,bindings,active)
+        name=node.get('name') if op=='call' else None
+        if name in definitions and name not in active:
+            d=definitions[name]
+            bound={'param.'+p:path(a,bindings) for p,a in zip(d['params'],args)}
+            if any(v is not None for v in bound.values()):
+                walk(d['body'],bound,active|{name})
+                if 'precondition' in d:walk(d['precondition'],bound,active|{name})
+    for clause in clauses:walk(clause,{},set())
+    nested=[p for p in hints if len(p)>1]
+    if not nested:return []
+    children={}
+    for p in nested:
+        for i in range(1,len(p)):children.setdefault(p[:i],set()).add(p[i])
+    kind_example=dict(zip(('null','boolean','number','string','array','object'),_json_kind_examples()))
+    def objects(owner):
+        members={}
+        groups=[]
+        for node in hints.get(owner,[]):
+            op,args=node['op'],node['args']
+            if op=='json-keys-equal' and len(args)==2 and json_time.literal_key_set(args[1].get('literal')):
+                group=tuple(sorted(args[1]['literal']));groups.append(group)
+                for key in group:members.setdefault(key,[])
+            elif op in ('json-has-member','json-member-kind-is','json-member-equals') and len(args)>=2 and type(args[1].get('literal')) is str:
+                values=members.setdefault(args[1]['literal'],[])
+                if op=='json-member-kind-is' and len(args)==3 and type(args[2].get('literal')) is str and args[2]['literal'] in kind_example:
+                    values.append(kind_example[args[2]['literal']])
+                if op=='json-member-equals' and len(args)==3 and 'literal' in args[2]:values.append(args[2]['literal'])
+        for key in sorted(children.get(owner,())):
+            members[key]=objects((*owner,key))[:32]+members.get(key,[])
+        groups.extend([tuple(sorted(members)),*((key,) for key in sorted(members))])
+        rows=[]
+        for group in dict.fromkeys(groups):
+            options=[(members[k]+[None,'',False,0,[],{}])[:40] for k in group]
+            # Vary all children together before bounded Cartesian expansion.
+            rows.extend(dict(zip(group,(v[min(i,len(v)-1)] for v in options)))
+                        for i in range(min(32,max(map(len,options),default=1))))
+            rows.extend(dict(zip(group,v)) for v in itertools.islice(itertools.product(*options),32))
+            if len(rows)>=256:break
+        unique={}
+        for row in rows:unique.setdefault(types._signature(row),row)
+        return list(unique.values())[:256]
+    return list(itertools.islice((v for root in sorted({p[:1] for p in nested}) for v in objects(root)),256))
+
+
 def candidates(domain, clauses, definitions=None):
     """Finite search palette only: every value is checked against its Domain."""
     # Inspect each reachable definition once for concrete search candidates.
@@ -74,6 +145,7 @@ def candidates(domain, clauses, definitions=None):
     # different calls have related truth values.
     clauses=list(clauses)
     definitions=definitions or {}
+    nested_json=_nested_json_witnesses(clauses,definitions)
     seen=set()
     for clause in clauses:
         for node in nodes(clause):
@@ -182,7 +254,7 @@ def candidates(domain, clauses, definitions=None):
                         and json_time.literal_key_set(n['args'][1].get('literal'))]
             keys=sorted({n['args'][1]['literal'] for n in predicates}|{k for group in exact_sets for k in group})
             examples=_json_member_examples(predicates)
-            raw=_json_kind_examples()
+            raw=[*_json_kind_examples(),*nested_json]
             raw.extend({k:v} for k in keys for v in examples)
             strings=palette({'type':'string'},depth+1)
             raw.extend({k:v} for k in keys for v in strings)
