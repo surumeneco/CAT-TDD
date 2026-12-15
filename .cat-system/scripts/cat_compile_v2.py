@@ -1350,13 +1350,13 @@ def inspect_expr(expr, fields, definitions, params=(), stack=()):
         _filter_map_scope(expr,fields)
         return 'sequence'
     if op=='ecma-regex-test':
-        require(typed.direct_ecma_regex(expr,fields),'ecma_regex_test requires a required direct string and admitted literal ECMAScript pattern/flags')
+        require(typed.direct_ecma_regex(expr,fields,lambda term:_record_get_domain(term,fields)),'ecma_regex_test requires a required direct string and admitted literal ECMAScript pattern/flags')
         return 'boolean'
     if op=='ascii-lower':
-        require(typed.direct_ascii_lower(expr,fields),'ascii_lower requires a required direct string')
+        require(typed.direct_ascii_lower(expr,fields,lambda term:_record_get_domain(term,fields)),'ascii_lower requires a required direct string')
         return 'string'
     if op=='utf16-all-in':
-        require(typed.direct_utf16_all_in(expr,fields),'utf16_all_in requires a required direct string and literal UTF-16 unit list')
+        require(typed.direct_utf16_all_in(expr,fields,lambda term:_record_get_domain(term,fields)),'utf16_all_in requires a required direct string and literal UTF-16 unit list')
         return 'boolean'
     if op in json_time.JSON_SHAPE_OPERATORS:
         require(typed.direct_json_shape(expr,fields),'JSON shape predicate requires a required direct JSON reference or declared JSON member of a JSON-compatible record and literal key/kind')
@@ -2490,6 +2490,11 @@ def _record_get_domain(expr,fields,guard=None,*,prove=False):
     if set(expr)!={'op','args'} or expr.get('op')!='record-get' or len(args)!=2:return None
     base,key=args
     if set(key)!={'literal'} or type(key['literal']) is not str:return None
+    if prove:
+        from catlib import logical_guard
+        fields=logical_guard.present_scope(fields,guard)
+    projected=typed.guarded_json_member_domain(expr,fields)
+    if projected is not None:return projected
     if set(base)=={'ref'}:
         field=fields.get(base['ref'],{})
         if (field.get('role') not in ('input','observation') and not (field.get('role')=='output' and field.get('_pi_result_type_scope') is True)) or field.get('presence','required')!='required':return None
@@ -2556,7 +2561,8 @@ def _total_index_predicate(expr,fields,guard):
     from catlib import logical_guard
     fields=logical_guard.present_scope(fields,guard)
     if logical_guard.direct_presence_predicate(expr,fields) or logical_guard.direct_nullable_comparison(expr,fields):return True
-    if typed.direct_ecma_regex(expr,fields) or typed.direct_json_shape(expr,fields) or typed.direct_utf16_all_in(expr,fields) or typed.direct_utf16_length_order(expr,fields) or typed.direct_record_tag_comparison(expr,fields):return True
+    resolve=lambda term:_record_get_domain(term,fields,guard,prove=True)
+    if typed.direct_ecma_regex(expr,fields,resolve) or typed.direct_json_shape(expr,fields) or typed.direct_utf16_all_in(expr,fields,resolve) or typed.direct_utf16_length_order(expr,fields,resolve) or typed.direct_record_tag_comparison(expr,fields):return True
     if set(expr)=={'literal'}:return type(expr['literal']) is bool
     if set(expr)=={'ref'}:
         f=fields.get(expr['ref'],{})
@@ -2646,7 +2652,10 @@ def _symbolic_effect_containment(expr, target_domain, fields, guard=None):
     None means this fragment cannot establish the proof.
     """
     if target_domain.get('type')=='boolean' and _total_index_predicate(expr,fields,guard):return True
-    if typed.direct_ascii_lower(expr,fields):return semantic_subtyping.subset({'type':'string'},target_domain) is True
+    from catlib import logical_guard
+    scope=logical_guard.present_scope(fields,guard)
+    resolve=lambda term:_record_get_domain(term,fields,guard,prove=True)
+    if typed.direct_ascii_lower(expr,scope,resolve):return semantic_subtyping.subset({'type':'string'},target_domain) is True
     rational_domain=_rational_expression_domain(expr,fields,guard)
     if rational_domain is not None:return semantic_subtyping.subset(rational_domain,target_domain) is True
     numeric_domain=_bounded_numeric_domain(expr,fields,guard,target_domain)
@@ -2686,11 +2695,8 @@ def _symbolic_effect_containment(expr, target_domain, fields, guard=None):
     if op=='sequence-at':
         element=_sequence_at_proved_domain(expr,fields,guard)
         return element is not None and semantic_subtyping.subset(element,target_domain) is True
-    if op=='utf16-length' and len(args)==1 and set(args[0])=={'ref'}:
-        source=fields.get(args[0]['ref'],{})
-        if source.get('role') in ('input','state','observation') and source.get('domain',{}).get('type')=='string':
-            return semantic_subtyping.subset({'type':'integer','min':0},target_domain) is True
-        return None
+    if op=='utf16-length' and len(args)==1:
+        return typed.required_direct_string(args[0],scope,resolve) and semantic_subtyping.subset({'type':'integer','min':0},target_domain) is True
     if op in collection_relation.PURE_OPERATORS:
         domain=collection_relation.operator_domain(expr,fields)
         return domain is not None and semantic_subtyping.subset(domain,target_domain) is True
@@ -3944,7 +3950,8 @@ def load(process_path,pi_path,tce_path,domain_path=None,allow_draft=False,common
                         # on its actual Operation/Guard; unproved remains Draft.
                         # Never treat its declared target as the inferred type.
                         targets.append(e['target']);continue
-                    produced=inspect_expr(e['expr'],scoped,definitions)
+                    from catlib import logical_guard
+                    produced=inspect_expr(e['expr'],logical_guard.present_scope(scoped,r['when']),definitions)
                     expected=fields[e['target']]['domain']['type']
                     # Direct references preserve their full declared Domain, not only
                     # the top-level type. Python == would equate enum true with 1.
@@ -4058,7 +4065,8 @@ def load(process_path,pi_path,tce_path,domain_path=None,allow_draft=False,common
             for parent in member_parents:
                 if fields[parent]['role']=='observation':continue
                 require(len(accepted)==1 and accepted[0]['source_pi']==fields[parent].get('source_pi') and
-                        _trigger_input_presence(fields[parent],input_owners,operation_presence)=='required',
+                        (_trigger_input_presence(fields[parent],input_owners,operation_presence)=='required' or
+                         fields[parent]['domain'].get('type')=='json' and _trigger_input_presence(fields[parent],input_owners,operation_presence)=='optional'),
                         'member projection parent unavailable or nonrequired on this Operation')
             refs=used_refs(rule['when'],definitions)
             for outcome in rule['allowed']:
