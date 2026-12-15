@@ -64,7 +64,8 @@ def _ordered_record(record,keys):
             if nulls=='required':return False
             d=_unwrap(d['of'])
         elif nulls!='required':return False
-        if d['type'] not in ('integer','instant'):return False
+        if d['type'] not in ('integer','instant') and not (
+                d['type']=='sequence' and _unwrap(d['element'])['type']=='integer'):return False
     return True
 
 
@@ -112,16 +113,21 @@ def _ordered_permutation_domain(expr,fields,projection_proof=None):
     return {'type':'boolean'}
 
 
-def _compare_rows(a,b,spec):
+def _order_value(value):
     from catlib.semantic_json_instant import InstantValue
+    return (type(value) in (int,InstantValue) or
+            type(value) is list and all(type(v) is int for v in value))
+
+
+def _compare_rows(a,b,spec):
     for key,direction,nulls in spec:
         x,y=a[key],b[key]
         if x is None or y is None:
             if nulls=='required':raise ValueError('null at a required ordering key')
             if x is y:continue
             return (-1 if x is None else 1)*(1 if nulls=='first' else -1)
-        if type(x) is not type(y) or type(x) not in (int,InstantValue):
-            raise ValueError('ordering requires exact integer or instant values')
+        if type(x) is not type(y) or not _order_value(x) or not _order_value(y):
+            raise ValueError('ordering requires exact integer, instant or integer-sequence values')
         if x==y:continue
         return (-1 if x<y else 1)*(1 if direction=='asc' else -1)
     return 0
@@ -259,7 +265,6 @@ def evaluate(op,values):
         return _same_multiset(d['element'],candidate,source)
     if op=='stable-sort-by' and len(values)==2:
         from functools import cmp_to_key
-        from catlib.semantic_json_instant import InstantValue
         collection,keys=values;spec=_key_spec(keys)
         if type(collection) is not list or any(type(x) is not dict for x in collection):raise ValueError('ordering requires a record sequence')
         # Validate every key, including singleton sequences where sorting
@@ -268,7 +273,7 @@ def evaluate(op,values):
             for key,_,nulls in spec:
                 if key not in row:raise ValueError('missing ordering member')
                 value=row[key]
-                if (value is None and nulls=='required' or value is not None and type(value) not in (int,InstantValue)):
+                if (value is None and nulls=='required' or value is not None and not _order_value(value)):
                     raise ValueError('invalid ordering member value')
         return sorted(collection,key=cmp_to_key(lambda a,b:_compare_rows(a,b,spec)))
     collection,key,value=values

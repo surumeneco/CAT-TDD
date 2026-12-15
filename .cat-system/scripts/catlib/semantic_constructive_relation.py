@@ -111,18 +111,44 @@ def prove(carrier, key, predicate, witness, fields, definitions, guard,
         # and rechecks all calls and totality at the actual Guard premise.
         if not rules.prove_predicate(substituted, readable, definitions, symbolic, inspect, guard=guard):
             return False
+        # Expand only binder-free typed calls for this equality/existence
+        # proof, after invocation preconditions and totality have been checked.
+        # Calls containing local binders retain their ordinary opaque proof
+        # coordinates; never substitute through another lexical binder.
+        budget=1024
+        def instantiate(node,bindings):
+            nonlocal budget
+            budget-=1
+            if budget<0:return None
+            if set(node)=={'literal'}:return node
+            if set(node)=={'ref'}:return bindings.get(node['ref'])
+            from catlib.semantic_collection_relation import projection_split
+            if node.get('op') in rules.BINDERS or projection_split(node) is not None:return None
+            values=[instantiate(a,bindings) for a in node.get('args',[])]
+            if any(a is None for a in values):return None
+            return {**node,'args':values}
+
         def simplify(node):
+            nonlocal budget
+            if node.get('op')=='call' and budget>0:
+                definition=definitions[node['name']]
+                body=instantiate(definition['body'],dict(zip(
+                    ('param.'+p for p in definition['params']),node['args'])))
+                if body is not None and extensional(body):return simplify(body)
+            from catlib import semantic_standard
+            node=semantic_standard.normalize_total_expression(node)
             op, args = node.get('op'), node.get('args', [])
             if op in ('and', 'or', 'not'):
                 return {**node, 'args': [simplify(a) for a in args]}
+            if op in ('eq','ne','lt','le','gt','ge','bytes-equal','exact-equal','same-multiset'):
+                args=[semantic_standard.normalize_total_expression(a) for a in args]
+                node={**node,'args':args}
             if op in ('eq', 'ne', 'lt', 'le', 'gt', 'ge', 'bytes-equal') and len(args) == 2 and types._signature(args[0]) == types._signature(args[1]):
                 # Reflexivity of a total exact comparison at one coordinate.
                 return {'literal': op in ('eq', 'le', 'ge', 'bytes-equal')}
-            if op=='exact-equal' and len(args)==3:
-                from catlib import semantic_standard
-                # Exact equality after a documented total standard round-trip law.
-                a,b=(semantic_standard.normalize_total_expression(x) for x in args[1:])
-                if types._signature(a)==types._signature(b):return {'literal':True}
+            if op in ('exact-equal','same-multiset') and len(args)==3:
+                # Reflexivity after a documented standard round-trip law.
+                if types._signature(args[1])==types._signature(args[2]):return {'literal':True}
             if not refs(node, definitions):
                 try:
                     value = evaluate(node, {}, definitions)

@@ -15,7 +15,7 @@ PROFILE = 'node-22.16.0'
 VERSIONS = {'node':'22.16.0','ada':'2.9.2','icu':'77.1','unicode':'16.0','cldr':'47.0','v8':'12.4.254.21-node.26'}
 PAIRS = 'sequence<record<name:string,value:string>>'
 URL = 'nullable<record<href:string,origin:string,protocol:string,username:string,password:string,host:string,hostname:string,port:string,pathname:string,search:string,hash:string,query:'+PAIRS+'>>'
-OPS = frozenset(('unicode-nfkc','unicode-lower','utf8-byte-length','whatwg-usv-string','whatwg-form-parse','whatwg-form-encode','whatwg-form-usv','whatwg-url-parse','json-object-merge','exact-equal','json-encode','hocon-document','xml-document','css-document','raster-decode'))
+OPS = frozenset(('unicode-nfkc','unicode-lower','utf8-byte-length','whatwg-usv-string','whatwg-form-parse','whatwg-form-encode','whatwg-form-usv','whatwg-url-parse','json-object-merge','exact-equal','same-multiset','utf16-units','json-encode','hocon-document','xml-document','css-document','raster-decode'))
 
 
 def signature(op,args):
@@ -28,14 +28,17 @@ def signature(op,args):
         operand,profile,result=('string',document.HOCON,document.HOCON_RESULT) if op=='hocon-document' else ('bytes',document.XML,document.XML_RESULT)
         if len(args)!=2 or args[-1]!={'literal':profile}:return None
         return ([types.parse(operand),types.parse('string')],types.parse(result))
-    if op=='exact-equal':
+    if op in ('exact-equal','same-multiset'):
         if len(args)!=3 or set(args[0])!={'literal'} or type(args[0]['literal']) is not str:return None
         from catlib.semantic_collection_relation import _equality_total
         from catlib.typed_domain_rule import _resolved_carrier
         try:domain=types.parse(args[0]['literal'])
         except types.DomainError:return None
         if not _resolved_carrier(domain) or not _equality_total(domain):return None
+        if op=='same-multiset' and domain.get('type')!='sequence':return None
         return ([types.parse('string'),domain,domain],types.parse('boolean'))
+    if op=='utf16-units':
+        return ([types.parse('string')],types.parse('sequence<integer[0..65535]>')) if len(args)==1 else None
     if op=='json-encode':
         return ([types.parse('json')],types.parse('string')) if len(args)==1 else None
     if op=='json-object-merge':
@@ -114,6 +117,12 @@ def evaluate(op,values):
     if op=='hocon-document':return document.hocon_document(values[0])
     if op=='xml-document':return document.xml_document(values[0])
     if op=='exact-equal':return types.same_in_domain(spec[0][1],values[1],values[2])
+    if op=='same-multiset':
+        from catlib.semantic_collection_relation import _same_multiset
+        return len(values[1])==len(values[2]) and _same_multiset(spec[0][1]['element'],values[1],values[2])
+    if op=='utf16-units':
+        raw=values[0].encode('utf-16-be','surrogatepass')
+        return [int.from_bytes(raw[i:i+2],'big') for i in range(0,len(raw),2)]
     if op=='json-encode':return jt.json_dumps_exact(values[0])
     if op=='json-object-merge':return merge_objects(*values)
     node=shutil.which('node')
@@ -132,15 +141,46 @@ def evaluate(op,values):
     return result
 
 
-def normalize_total_expression(expr):
-    """WHATWG form parse(serialize(pairs)) = USVString of each pair.
+def _encoded_url_query(expr):
+    """Recognize an absolute HTTP(S) literal endpoint plus one encoded query.
 
-    Invoke only after typed totality of the substituted predicate; exact
-    profile and operands are retained. No assertion of raw string identity.
+    Only the closed prefix is evaluated by the pinned parser. Form
+    serialization cannot emit a raw URL fragment delimiter, control or space.
+    Thus adding it after the sole query delimiter preserves every endpoint
+    component besides href/search/query and yields precisely the USV pairs.
     """
     args=expr.get('args',[])
-    if expr.get('op')=='whatwg-form-parse' and len(args)==2 and args[1]=={'literal':PROFILE}:
+    if expr.get('op')!='whatwg-url-parse' or len(args)!=3 or args[1:]!=[{'literal':None},{'literal':PROFILE}]:
+        return None
+    source=args[0];parts=source.get('args',[])
+    if source.get('op')!='concat' or len(parts)!=2 or set(parts[0])!={'literal'}:return None
+    prefix=parts[0]['literal']
+    if type(prefix) is not str or not prefix.endswith('?') or prefix.count('?')!=1 or '#' in prefix:return None
+    encoded=parts[1];operands=encoded.get('args',[])
+    if encoded.get('op')!='whatwg-form-encode' or len(operands)!=2 or operands[1]!=args[2]:return None
+    try:base=evaluate('whatwg-url-parse',[prefix,None,PROFILE])
+    except ValueError:return None
+    if base is None or base['protocol'] not in ('http:','https:') or base['search'] or base['hash'] or base['query']:
+        return None
+    return base,{'op':'whatwg-form-usv','args':operands}
+
+
+def normalize_total_expression(expr):
+    """Sound, bounded exact standard laws after the original totality proof."""
+    op,args=expr.get('op'),expr.get('args',[])
+    if op=='whatwg-form-parse' and len(args)==2 and args[1]=={'literal':PROFILE}:
         source=args[0];operands=source.get('args',[])
         if source.get('op')=='whatwg-form-encode' and len(operands)==2 and operands[1]==args[1]:
             return {'op':'whatwg-form-usv','args':operands}
+    if op=='record-get' and len(args)==2 and set(args[1])=={'literal'}:
+        recognized=_encoded_url_query(args[0]);key=args[1]['literal']
+        if recognized is not None:
+            base,query=recognized
+            if key=='query':return query
+            if key in ('origin','protocol','username','password','host','hostname','port','pathname','hash'):
+                return {'literal':base[key]}
+    if op in ('eq','ne') and len(args)==2:
+        for value,constant in (args,args[::-1]):
+            if constant=={'literal':None} and _encoded_url_query(value) is not None:
+                return {'literal':op=='ne'}
     return expr
