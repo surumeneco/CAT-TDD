@@ -400,6 +400,19 @@ class TypedSemanticRule(unittest.TestCase):
                 except (ValueError,c.Blocked,KeyError,TypeError):got=False
                 self.assertIs(got,want,(source,symbolic))
 
+    def test_exact_json_keys_license_only_the_named_member_reads(self):
+        fields={'input.x':{'id':'input.x','role':'input','presence':'optional','domain':types.parse('json')}}
+        defs={'Keys':definition('Keys',['x'],['json'],'json_keys_equal(x,["a"])')}
+        for source,want in [('is_present(input.x) and json_keys_equal(input.x,["a"])',True),
+                            ('is_present(input.x) and Keys(input.x)',True),
+                            ('is_present(input.x) and json_keys_equal(input.x,["b"])',False),
+                            ('is_present(input.x) and (json_keys_equal(input.x,["a"]) or json_keys_equal(input.x,["b"]))',False)]:
+            for symbolic in (c._typed_rule_symbolic,proof._typed_rule_symbolic):
+                try:got=dr.prove_value(c.parse_expr_text('record_get(input.x,"a")'),types.parse('json'),
+                                       fields,defs,symbolic,c.inspect_expr,c.parse_expr_text(source))
+                except (ValueError,c.Blocked,KeyError,TypeError):got=False
+                self.assertIs(got,want,(source,symbolic))
+
     def test_exact_json_key_set_quotient_preserves_shape_correlations(self):
         import itertools
         from catlib import logical_guard as lg
