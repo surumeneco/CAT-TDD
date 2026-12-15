@@ -216,6 +216,7 @@ def _effect_premise(guard, readable, definitions, verified, symbolic, inspect):
     facts=[atom for atom in _conjuncts(guard or {'literal': True})
            if _condition_shape(atom, domains)]
     facts.extend({'op':'is-present','args':[{'ref':r}]} for r in sorted(logical_guard.present_refs(guard or {},True,readable)))
+    facts.extend(_json_member_atoms(guard or {},True,readable))
     if guard is not None and has_call(guard, definitions):
         def project(node):
             scope=dict(readable)
@@ -242,6 +243,13 @@ def _effect_premise(guard, readable, definitions, verified, symbolic, inspect):
 _COMPLEMENT = {'lt':'ge', 'le':'gt', 'eq':'ne', 'ne':'eq', 'gt':'le', 'ge':'lt'}
 
 
+def _json_member_atoms(node,truth,fields):
+    from catlib import logical_guard
+    return [{'op':'json-has-member' if kind=='value' else 'json-member-kind-is',
+             'args':[{'ref':ref},{'literal':key},*([{'literal':kind}] if kind!='value' else [])]}
+            for ref,key,kind in sorted(logical_guard.json_member_facts(node,truth,fields))]
+
+
 def _evaluated_facts(node, truth, fields, lexical_facts):
     """Extract supported facts from an already evaluated Boolean operand.
 
@@ -262,7 +270,7 @@ def _evaluated_facts(node, truth, fields, lexical_facts):
         return [node if truth else {'op': _COMPLEMENT[op], 'args': args}]
     if truth and _lexical_precondition(node, fields):
         return [node]
-    return []
+    return _json_member_atoms(node,truth,fields)
 
 
 def truth_facts(expr, truth, fields, definitions):
@@ -280,7 +288,7 @@ def truth_facts(expr, truth, fields, definitions):
             return node
         if set(node)=={'ref'}:
             return env.get(node['ref']) if node['ref'].startswith('param.') else node
-        if node.get('op') in ('length','record-get','member','ecma-regex-test', *_ORDERS):
+        if node.get('op') in ('length','record-get','member','ecma-regex-test','json-has-member','json-member-kind-is', *_ORDERS):
             args=[bind(a,env) for a in node.get('args',[])]
             if all(a is not None for a in args):
                 return _canonical_projection({'op':node['op'],'args':args},fields)
@@ -592,7 +600,21 @@ def _normalize(expr, fields, refs, definitions, verify, symbolic, inspect, calls
     if op == 'record-get':
         require(len(args) == 2 and set(args[1]) == {'literal'} and type(args[1]['literal']) is str,
                 'typed DomainRule record_get requires a literal member name')
-        return {'op': op, 'args': [normalize(args[0]), args[1]]}
+        projection={'op': op, 'args': [normalize(args[0]), args[1]]}
+        from catlib import logical_guard
+        scope={**fields,**local_fields}
+        domain=types.guarded_json_member_domain(projection,logical_guard.present_scope(scope,premise))
+        if domain is not None:
+            # The proof-only coordinate is licensed only at this evaluated
+            # read. An overapproximation of its value is safe, including
+            # when the fact came from a previously proved typed predicate.
+            require(_contains(projection,domain,scope,symbolic,inspect,premise),
+                    'typed JSON member projection not proved at the read')
+            if local_fields:return {'ref':_fresh(fields,domain,local_fields)}
+            key=('json-member-projection',types._signature(projection),types._signature(domain))
+            if key not in calls:calls[key]=_fresh(fields,domain)
+            return {'ref':calls[key]}
+        return projection
     if op == 'record-value':
         require(len(args) % 2 == 0 and all(set(key) == {'literal'} and type(key['literal']) is str
                                           for key in args[::2]), 'typed DomainRule record keys must be literal names')
