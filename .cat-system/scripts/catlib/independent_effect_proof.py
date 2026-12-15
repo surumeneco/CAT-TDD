@@ -418,6 +418,8 @@ def _integer_term(term,fields,guard):
     if op=='mod':return _positive_modulo(term,fields,guard) is not None
     if op=='sum-indices':return _sum_domain(term,fields,guard)=={'type':'integer'}
     if op in ('min-indices','max-indices'):return _extreme_domain(term,fields,guard)=={'type':'integer'}
+    if op in ('length','utf16-length') and len(args)==1 and args[0].get('op') in ('utf16-prefix','utf16-trim'):
+        return _symbolic(args[0],{'type':'string'},fields,guard) is True
     if op=='length' and len(args)==1:
         child=args[0]
         if child.get('op') in ('bytes-octets','sequence-slice','sequence-concat','record-get','partition-offsets','sequence-flatten','filter-map-indices'):
@@ -913,6 +915,22 @@ def _symbolic(expr, target, fields, guard=None):
     if numeric_domain is not None and subtyping.subset(numeric_domain,target) is True:return True
     op=expr.get('op')
     args=expr.get('args',[])
+    if op in ('utf16-prefix','utf16-trim'):
+        def contained(term,domain):
+            if set(term)=={'literal'}:return types.contains(domain,term['literal'])
+            if set(term)=={'ref'}:
+                source=scope.get(term['ref'],{})
+                if source.get('role') not in ('input','state','observation') or source.get('presence','required')!='required':return False
+                return subtyping.subset(_guard_domain(source['domain'],guard or {},term['ref']),domain) is True
+            return _symbolic(term,domain,fields,guard) is True
+        if subtyping.subset({'type':'string'},target) is not True:return False
+        if op=='utf16-prefix':
+            return len(args)==2 and contained(args[0],{'type':'string'}) and contained(args[1],{'type':'integer','min':0})
+        return (len(args)==3 and contained(args[0],{'type':'string'}) and
+                all(set(a)=={'literal'} and types.utf16_alphabet(a['literal']) for a in args[1:]))
+    if op in ('length','utf16-length') and len(args)==1 and args[0].get('op') in ('utf16-prefix','utf16-trim'):
+        return (_symbolic(args[0],{'type':'string'},fields,guard) is True
+                and subtyping.subset({'type':'integer','min':0},target) is True)
     if op in ('radix-match','radix-decode','radix-encode'):
         d=_independent_radix_domain(expr,fields,guard)
         return d is not None and subtyping.subset(d,target) is True
