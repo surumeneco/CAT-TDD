@@ -199,6 +199,39 @@ class TypedSemanticRule(unittest.TestCase):
                     with self.subTest(kind=kind,operator=operator,value=value):
                         self.assertIs(dr.evaluate('Test',[value],defs,c.eval_expr),want)
 
+    def test_all_value_proof_paths_require_evaluated_presence(self):
+        # Presence is a read boundary, not a special case of JSON or Boolean.
+        checks=[('integer','input.x + 1','integer','input.x > 0'),
+                ('sequence<integer>','input.x','sequence<integer>','length(input.x) < 1'),
+                ('sequence<record<id:integer>>','stable_sort_by(input.x,"id","asc")','sequence<record<id:integer>>','length(input.x) < 1'),
+                ('string','concat(input.x,"x")','string','input.x == "x"'),
+                ('boolean','input.x','boolean','input.x'),
+                ('json','input.x','json','json_kind_is(input.x,"object")')]
+        for kind,effect,result,predicate in checks:
+            fields={n:{'id':n,'role':'input','presence':'optional','domain':types.parse(kind)}
+                    for n in ('input.x','input.other')}
+            target=types.parse(result);expr=c.parse_expr_text(effect)
+            for presence in ('optional','absent','undefined','required'):
+                fields['input.x']['presence']=presence
+                for guard in ('true','is_present(input.x)','is_present(input.other)',
+                              'is_present(input.x) or is_present(input.other)'):
+                    want=presence=='required' or (presence=='optional' and guard=='is_present(input.x)')
+                    premise=c.parse_expr_text(guard)
+                    for symbolic in (c._typed_rule_symbolic,proof._typed_rule_symbolic):
+                        with self.subTest(kind=kind,presence=presence,guard=guard,proof=symbolic):
+                            try:got=dr.prove_value(expr,target,fields,{},symbolic,c.inspect_expr,premise)
+                            except (ValueError,c.Blocked,KeyError,TypeError):got=False
+                            self.assertIs(got,want)
+                for guard in (predicate,'is_present(input.x) and '+predicate,
+                              'not is_present(input.x) or '+predicate,
+                              'is_present(input.other) and '+predicate,predicate+' and is_present(input.x)'):
+                    want=presence=='required' or (presence=='optional' and guard in
+                         ('is_present(input.x) and '+predicate,'not is_present(input.x) or '+predicate))
+                    premise=c.parse_expr_text(guard)
+                    for checker in (c._total_index_predicate,proof._index_predicate):
+                        with self.subTest(kind=kind,presence=presence,guard=guard,checker=checker):
+                            self.assertIs(checker(premise,fields,{'literal':True}),want)
+
     def test_guarded_presence_totality_and_type_binding(self):
         fields={name:{'id':name,'role':'input','presence':'optional','domain':types.parse(typ)}
                 for name,typ in [('input.body','json'),('input.other','json'),('input.flag','boolean')]}
