@@ -53,6 +53,43 @@ class ResultPIOutcomes(unittest.TestCase):
                     f'| input.extra | receive | integer[0..{upper}] | required |'),encoding='utf-8')
                 self.check(root,p,pis,tce,passed)
 
+    def bidirectional(self,root,providers,frames='',**kwargs):
+        p,pis,tce=self.build(root,**kwargs)
+        pi,result=pis
+        p.write_text(p.read_text(encoding='utf-8').replace('| demo.result.pi |\n',''),encoding='utf-8')
+        text=pi.read_text(encoding='utf-8')
+        text=text.replace('| input.extra | receive | boolean | optional |\n','')
+        text=text.replace('## Operations\n',f'| output.result | send | {fixture_module.DOMAIN} | required |\n## Operations\n')
+        text=text.replace('| submit_op | accept | submit |','| submit_op | accept | submit |\n'+providers)
+        text=text.replace('## Constraints\n',frames+'\n## Constraints\n')
+        text=text.rstrip()+f'\n| `{fixture_module.PRED}` |\n'
+        pi.write_text(text,encoding='utf-8')
+        return p,pi,tce
+
+    def test_bidirectional_and_explicit_alternative_provide_cuts(self):
+        one='| response | provide | submit |'
+        two='| reply_ok | provide | submit |\n| reply_bad | provide | submit |'
+        frames=('## Output frames\n| Trigger | Behavior | Outcome | Operation | Mode |\n'
+                '| --- | --- | --- | --- | --- |\n'
+                '| submit | demo.accept | 1 | reply_ok | one |\n'
+                '| submit | demo.reject | 1 | reply_bad | one |\n')
+        for providers,rows,kwargs,passed in [
+                (one,'',{},True),(two,frames,{},True),(two,'',{},False),
+                (two,frames,{'code':'"#ABCDEF"'},False),(one,'',{'h':'360'},False)]:
+            with self.subTest(providers=providers,rows=rows,kwargs=kwargs),tempfile.TemporaryDirectory() as td:
+                root=Path(td);p,pi,tce=self.bidirectional(root,providers,rows,**kwargs)
+                model=self.check(root,p,pi,tce,passed)
+                if passed:
+                    self.assertEqual(model['coverage_claim'],'closed')
+                    vectors=c.selection_vectors(model)
+                    cases=c.expand_cases(model,vectors)
+                    self.assertTrue(cases)
+                    if rows:
+                        for case in cases:
+                            expected=['reply_ok'] if case['input']['input.enabled'] else ['reply_bad']
+                            self.assertEqual(case['output_operations'],expected)
+                            self.assertEqual(case['allowed'][0]['output_operations'],expected)
+
     def test_missing_result_does_not_prove(self):
         with tempfile.TemporaryDirectory() as td:
             root=Path(td);p,pis,tce=self.build(root)
