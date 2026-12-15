@@ -408,6 +408,7 @@ def _contains(expr, target, fields, symbolic, inspect, guard=None):
     # arm ⊆ union). Every positive path still proves the full target Domain.
     from catlib import logical_guard
     fields=logical_guard.present_scope(fields,guard)
+    if not logical_guard.guarded_presence_reads(expr,fields):return False
     inspect(expr, fields, {})
     if set(expr) == {'literal'}:
         return types.contains(target, expr['literal'])
