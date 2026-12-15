@@ -738,6 +738,11 @@ def _bind_member_refs(expr,fields):
 
 
 def _member_parents(expr):
+    split=collection_relation.projection_split(expr)
+    if split is not None:
+        args=expr['args'];name=args[split]
+        if set(name)=={'literal'} and type(name['literal']) is str:
+            return (_member_parents(args[-1])-{'local.'+name['literal']}) | set().union(*(_member_parents(a) for a in args[:split]))
     if expr.get('op')=='result-where' and len(expr.get('args',[])) in (3,4):
         _,name,predicate,*witness=expr['args']
         if set(name)=={'literal'} and type(name['literal']) is str:
@@ -1388,7 +1393,7 @@ def inspect_expr(expr, fields, definitions, params=(), stack=()):
         while domain.get('type')=='reference' and domain.get('resolved'):domain=domain['of']
         return domain['type']
     if op in collection_relation.PURE_OPERATORS:
-        result=collection_relation.operator_domain(expr,fields)
+        result=collection_relation.operator_domain(expr,fields,_order_projection_proved)
         require(result is not None,'unsupported or ill-typed collection relation')
         return result['type']
     if op=='record-value':
@@ -1618,6 +1623,15 @@ def eval_expr(expr, env, definitions, params=None):
                 'ordinary expression reads missing/undefined field '+v)
         return _copy_semantic_value(env[v])
     op=expr['op']
+    split=collection_relation.projection_split(expr)
+    if split is not None:
+        args=expr['args'];name,carrier,body=args[split:]
+        require(set(name)=={'literal'} and type(name['literal']) is str and name['literal'].isidentifier()
+                and set(carrier)=={'literal'} and type(carrier['literal']) is str,'invalid order projection binder')
+        key='local.'+name['literal'];require(key not in env,'order projection local name collides with environment')
+        values=[eval_expr(a,env,definitions,params) for a in args[:split]]
+        return collection_relation.evaluate_projected(op,values,carrier['literal'],
+                    lambda row:eval_expr(body,{**env,key:row},definitions,params))
     if op in ('all-indices','any-indices'):
         source,name,body=expr['args']
         sequence=eval_expr(source,env,definitions,params)
@@ -1877,6 +1891,13 @@ def used_refs(expr, definitions, result=None, stack=()):
     if 'ref' in expr:
         if not expr['ref'].startswith('param.'):result.add(expr['ref'])
     elif 'op' in expr:
+        split=collection_relation.projection_split(expr)
+        if split is not None:
+            for arg in expr['args'][:split]:used_refs(arg,definitions,result,stack)
+            body_refs=used_refs(expr['args'][-1],definitions,set(),stack)
+            name=expr['args'][split]
+            if set(name)=={'literal'} and type(name['literal']) is str:body_refs.discard('local.'+name['literal'])
+            result.update(body_refs);return result
         if expr['op']=='result-where' and len(expr['args'])==4:
             carrier,name,predicate,witness=expr['args']
             refs=used_refs(predicate,definitions,set(),stack)
@@ -2559,7 +2580,7 @@ def _record_get_domain(expr,fields,guard=None,*,prove=False):
         if prove and not _guard_member_present(expr,guard or {}):return None
     domain=member['domain']
     while domain.get('type')=='reference' and domain.get('resolved'):domain=domain['of']
-    if domain.get('type') not in ('integer','real','rational','boolean','string','enum','record','sequence','bytes','union') or _unresolved_domain(domain):return None
+    if domain.get('type') not in ('integer','real','rational','boolean','string','enum','record','sequence','bytes','union','instant','nullable') or _unresolved_domain(domain):return None
     return domain
 
 
@@ -2588,7 +2609,7 @@ def _total_index_predicate(expr,fields,guard):
     op,args=expr.get('op'),expr.get('args',[])
     if op in ('is-missing','is-undefined','is-present') and len(args)==1 and args[0].get('op')=='record-get':
         return _direct_presence_member(args[0],fields) is not None
-    if op=='ordered-permutation':return collection_relation.operator_domain(expr,fields)=={'type':'boolean'}
+    if op=='ordered-permutation':return collection_relation.operator_domain(expr,fields,_order_projection_proved)=={'type':'boolean'}
     if op=='radix-match':return _radix_domain(expr,fields,guard,prove=True)=={'type':'boolean'}
     if op=='bytes-equal':return _bytes_expression_domain(expr,fields,guard,prove=True)=={'type':'boolean'}
     if op=='member':
@@ -2654,6 +2675,10 @@ def _total_index_predicate(expr,fields,guard):
                  or all(string_value(a) for a in args)
                  or any(scalar_equality(a,b) for a,b in (args,args[::-1]))))
     return False
+
+
+def _order_projection_proved(expr,domain,fields):
+    return typed_domain_rule._contains(expr,domain,fields,_typed_rule_symbolic,inspect_expr)
 
 
 def _typed_rule_symbolic(expr, target, fields, guard=None):
@@ -2733,7 +2758,7 @@ def _symbolic_effect_containment(expr, target_domain, fields, guard=None):
     if op=='utf16-length' and len(args)==1:
         return typed.required_direct_string(args[0],scope,resolve) and semantic_subtyping.subset({'type':'integer','min':0},target_domain) is True
     if op in collection_relation.PURE_OPERATORS:
-        domain=collection_relation.operator_domain(expr,fields)
+        domain=collection_relation.operator_domain(expr,fields,_order_projection_proved)
         return domain is not None and semantic_subtyping.subset(domain,target_domain) is True
     if op=='member':
         try:return semantic_subtyping.subset(_member_domain(expr,fields),target_domain) is True
@@ -4015,7 +4040,7 @@ def load(process_path,pi_path,tce_path,domain_path=None,allow_draft=False,common
                         require(inclusion is True,
                                 f'Effect {e["target"]}: type mismatch, {produced} -> {expected}')
                     elif expression.get('op') in collection_relation.PURE_OPERATORS:
-                        require(semantic_subtyping.subset(collection_relation.operator_domain(expression,fields),target_domain) is True,
+                        require(semantic_subtyping.subset(collection_relation.operator_domain(expression,fields,_order_projection_proved),target_domain) is True,
                                 f'Effect {e["target"]}: collection Domain mismatch')
                     elif expression.get('op')=='record-get':
                         included=semantic_subtyping.subset(_record_get_domain(expression,fields),target_domain) is True

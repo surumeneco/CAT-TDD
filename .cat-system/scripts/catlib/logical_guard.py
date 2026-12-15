@@ -764,6 +764,20 @@ def _definition_partition(clauses, constraint_count, definitions, *, fields=None
                 expanded[invocation]=key(definition['body'],bound,{},depth,active|{name})
             return expanded[invocation]
         if set(node)!={'op','args'}:raise ValueError('unsupported expansion node')
+        from catlib.semantic_collection_relation import projection_split
+        split=projection_split(node)
+        if split is not None:
+            name=args[split];local='local.'+name['literal']
+            if local in locals_:raise ValueError('binder collision')
+            outer=tuple(key(a,parameters,locals_,depth,active) for a in args[:split])
+            carrier_key=key(args[split+1],parameters,locals_,depth,active)
+            scoped={**locals_,local:intern(('bound',depth))}
+            projected=key(args[-1],parameters,scoped,depth+1,active)
+            if op=='ordered-permutation':
+                candidate,source,_,keys=outer
+                if graph[candidate]==('projected-order','stable-sort-by',depth,(source,keys),carrier_key,projected):
+                    return intern(('literal','true'))
+            return intern(('projected-order',op,depth,outer,carrier_key,projected))
         if op in rules.BINDERS:
             source,name=args[:2];local='local.'+name['literal']
             if local in locals_:raise ValueError('binder collision')
