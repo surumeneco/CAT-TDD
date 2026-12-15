@@ -1417,7 +1417,13 @@ def inspect_expr(expr, fields, definitions, params=(), stack=()):
     if op in arity:require(len(args)==arity[op],f'{op} needs {arity[op]} args')
     elif op in ('and','or','concat','add','mul'):require(len(args)>=2,op+' needs >=2 args')
     else:require(len(args)==2,op+' needs exactly 2 args')
-    types=[inspect_expr(a,fields,definitions,params,stack) for a in args]
+    if op in ('and','or'):
+        from catlib import logical_guard
+        scope=fields;types=[]
+        for arg in args:
+            types.append(inspect_expr(arg,scope,definitions,params,stack))
+            scope=logical_guard.present_scope(scope,arg,op=='and')
+    else:types=[inspect_expr(a,fields,definitions,params,stack) for a in args]
     def types_are(permitted):
         require(all(t in permitted or t=='parameter' for t in types),
                 f'{op}: invalid operand types {types}; expected {sorted(permitted)}')
@@ -2547,12 +2553,13 @@ def _quantifier_domain(expr,fields,guard):
 
 def _total_index_predicate(expr,fields,guard):
     from catlib import logical_guard
+    fields=logical_guard.present_scope(fields,guard)
     if logical_guard.direct_presence_predicate(expr,fields) or logical_guard.direct_nullable_comparison(expr,fields):return True
     if typed.direct_ecma_regex(expr,fields) or typed.direct_json_shape(expr,fields) or typed.direct_utf16_all_in(expr,fields) or typed.direct_utf16_length_order(expr,fields) or typed.direct_record_tag_comparison(expr,fields):return True
     if set(expr)=={'literal'}:return type(expr['literal']) is bool
     if set(expr)=={'ref'}:
         f=fields.get(expr['ref'],{})
-        return f.get('role') in ('input','state','observation') and f['domain'].get('type')=='boolean'
+        return f.get('role') in ('input','state','observation') and f.get('presence','required')=='required' and f['domain'].get('type')=='boolean'
     op,args=expr.get('op'),expr.get('args',[])
     if op in ('is-missing','is-undefined','is-present') and len(args)==1 and args[0].get('op')=='record-get':
         return _direct_presence_member(args[0],fields) is not None
@@ -5119,10 +5126,13 @@ def selection_vectors(model, strategy='rule-witness/v1'):
         from catlib.semantic_structural_copy import witness_values
         copy_values=witness_values(model,trigger,fields,guard_names,observed,presence)
         ordered_values=_ordered_effect_witness_values(model,trigger,fields,guard_names,observed,presence,defs)
+        if logical_mode:
+            scope={n:{**fields[n],'presence':presence.get(n,'required')} for n in guard_names}
+            require(all(logical_guard.guarded_presence_reads(predicate,scope) for predicate in predicates),
+                    'logical Guard witness requires readable fields at their evaluated cuts')
         for field_id in variable_ids:
             if logical_mode and field_id in guard_names:
                 pr=presence.get(field_id,'required')
-                require(pr=='required' or logical_guard.presence_only(field_id,predicates),'logical Guard witness requires readable field')
                 values=logical_guard.field_candidates({**fields[field_id],'presence':pr},predicates,defs)
                 require(values,'logical Guard witness domain is empty: '+field_id)
                 domains.append(values);continue
