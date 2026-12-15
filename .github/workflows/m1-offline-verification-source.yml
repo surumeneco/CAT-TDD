@@ -26,10 +26,12 @@ jobs:
           git ls-tree -r HEAD > "$RUNNER_TEMP/cat-source/git-tree.txt"
           git rev-parse HEAD HEAD^{tree} > "$RUNNER_TEMP/cat-source/revision.txt"
           cd "$RUNNER_TEMP/cat-source"
-          sha256sum source.zip git-tree.txt revision.txt > SHA256SUMS
+          curl --fail --silent --show-error --location --retry 3 https://repo.maven.apache.org/maven2/com/typesafe/config/1.4.3/config-1.4.3.jar -o config-1.4.3.jar
+          echo '8ada4c185ce72416712d63e0b5afdc5f009c0cdf405e5f26efecdf156aa5dfb6  config-1.4.3.jar' | sha256sum -c -
+          sha256sum source.zip git-tree.txt revision.txt config-1.4.3.jar > SHA256SUMS
       - uses: actions/upload-artifact@v4
         with:
-          name: cat-tdd-fixed-3dae89e
+          name: cat-tdd-fixed-3dae89e-with-hocon
           path: ${{ runner.temp }}/cat-source/
           retention-days: 1
           if-no-files-found: error
