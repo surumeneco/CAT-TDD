@@ -232,6 +232,22 @@ class DynamicFilterTests(unittest.TestCase):
         from fractions import Fraction
         with self.assertRaises(Blocked):_encode_vector_value(domain,InstantValue(Fraction(1,3)))
 
+    def test_selection_witness_for_deep_resolved_payload(self):
+        from cat_compile_v2 import parse_expr_text, _encode_vector_value, _decode_vector_value
+        from catlib import semantic_types as typed, semantic_collection_relation as relation
+        payload='union<record<tag:enum{"a"},value:json-object>,record<tag:enum{"b"},value:instant>>'
+        for _ in range(12):payload=f'record<nested:{payload},optional[optional]:sequence<integer>>'
+        for kind in ('sequence','set'):
+            with self.subTest(kind=kind):
+                domain=typed.parse(f'{kind}<record<id:integer,payload:{payload}>>')
+                expr=parse_expr_text('filter_by(state.items,"id",0)')
+                self.assertEqual(relation.operator_domain(expr,{'state.items':{'role':'state','domain':domain}}),domain)
+                rows=relation.example(domain,expr)
+                self.assertTrue(typed.contains(domain,rows))
+                selected=relation.evaluate('filter-by',[rows,'id',0])
+                self.assertTrue(0<len(selected)<len(rows))
+                self.assertTrue(typed.same_in_domain(domain,selected,_decode_vector_value(domain,_encode_vector_value(domain,selected))))
+
     def test_scope_and_invalid_types(self):
         for opts in ({'selector_domain':'boolean'},{'selector_domain':'integer[0..]'},{'selector_domain':'nullable<integer[1..]>'},{'selector_presence':'optional'},{'rhs':'state.items'},{'rhs':'filter_by(state.items, "id", 1)'},{'peer':'wrong'}):
             with self.subTest(opts=opts),tempfile.TemporaryDirectory() as td:

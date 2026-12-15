@@ -344,12 +344,11 @@ def verify(scope,fields,pi_docs,tces,checks,rejected,invariants=()):
 
 
 def _row_example(element,variant):
-    if copy_relation._supported_value(element):return copy_relation._example(element,variant)
-    from catlib.logical_guard import candidates
-    palette=candidates(element,[])
-    if not palette:raise ValueError('no concrete collection element witness')
-    from copy import deepcopy
-    return deepcopy(palette[min(variant,len(palette)-1)])
+    # One structural witness suffices. Do not enumerate optional members or
+    # bounded combinations of an unrelated, possibly deeply nested payload.
+    value=copy_relation._example(element,variant,empty=not copy_relation._supported_value(element))
+    if not typed.contains(element,value):raise ValueError('no concrete collection element witness')
+    return value
 
 
 def example(domain,expr,fields=None,selection=None):

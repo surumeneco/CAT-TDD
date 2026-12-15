@@ -212,6 +212,8 @@ def _example(domain, variant=0, empty=False):
         a,b=(_example(domain['element'],i) for i in (0,1))
         return [a] if typed.same_in_domain(domain['element'],a,b) else [a,b]
     if kind=='nullable':return None if variant==0 else _example(domain['of'],variant,empty)
+    if kind=='union':return _example(domain['variants'][min(variant,len(domain['variants'])-1)],variant,empty)
+    if kind=='bytes':return [] if empty and variant==0 else [variant]
     if kind=='json':
         from decimal import Decimal
         return {} if empty else {'amount': Decimal('9007199254740993.125'), 'example':[1,True,None,1]}
@@ -223,7 +225,7 @@ def _example(domain, variant=0, empty=False):
     if kind=='rational':
         from fractions import Fraction
         return Fraction(variant,2)
-    if kind=='integer':
+    if kind in ('integer','real'):
         lo,hi=domain.get('min'),domain.get('max')
         base=lo if lo is not None else min(0,hi) if hi is not None else 0
         return base+variant if hi is None else min(base+variant,hi)
