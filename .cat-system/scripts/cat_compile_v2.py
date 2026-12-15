@@ -3385,10 +3385,11 @@ def _inspect_tagged_pi_result_constraint(expr, fields, operations, overrides, de
     while domain.get('type')=='reference' and domain.get('resolved'):domain=domain['of']
     if domain.get('type')!='union':return False
     require(used_refs(expr,definitions)=={ref['ref']},'tagged PI result constraint must reference its own output only')
-    require(len(operations)==1 and operations[0]['direction']=='provide' and operations[0].get('trigger'),
-            'tagged PI result constraint requires one explicit provide Operation')
-    require(_presence_for_field(field,operations[0],overrides)=='required',
-            'tagged PI result constraint requires result Presence required')
+    providers=[op for op in operations if op['direction']=='provide']
+    require(providers and all(op.get('trigger') for op in providers),
+            'tagged PI result constraint requires explicit provide Operations')
+    require(all(_presence_for_field(field,op,overrides)=='required' for op in providers),
+            'tagged PI result constraint requires result Presence required on every provide Operation')
     tags={}
     for variant in domain['variants']:
         shape=_record_shape(variant)
@@ -3410,30 +3411,34 @@ def _inspect_tagged_pi_result_constraint(expr, fields, operations, overrides, de
 
 
 def _prove_tagged_pi_result_constraint(item,fields,operations,overrides,rules,definitions,effect_checks,explicit_frames):
-    """Prove all declared writes on the single explicit result Operation."""
+    """Prove each Outcome at its actual provided result cut, not at acceptance."""
     from catlib import semantic_result_pi as result_pi
     from catlib import semantic_radix as radix
     predicate=item['expr'];owner=item['source_pi']
     owned={k:f for k,f in fields.items() if f.get('source_pi')==owner}
     ops=[op for op in operations if op['source_pi']==owner]
-    if item['reason']!='non-input result relation' or any(f['source_pi']==owner for f in explicit_frames):return False
+    from catlib.output_frame_contract import provided_operation_at_outcome
+    if item['reason']!='non-input result relation':return False
     if not _inspect_tagged_pi_result_constraint(predicate,owned,ops,overrides,definitions):return False
-    ref=result_pi.selector(predicate)[0];trigger=ops[0]['trigger']
-    # An explicit provide cut must not be inferred from an unrelated write.
-    selected=[r for r in rules if r['trigger']==trigger]
-    if not selected or any(w['target']==ref for r in rules if r['trigger']!=trigger
-                           for out in r['allowed'] for w in out['write']):return False
-    for rule in selected:
-        if not rule['allowed']:return False
-        accepted=[o for o in operations if o['direction']=='accept' and o.get('trigger')==trigger]
-        if len(accepted)>1:return False
-        bindings=_input_operation_bindings(operations,trigger)
-        scoped={k:({**f,'presence':_trigger_input_presence(f,bindings,overrides)} if f['role']=='input' else f)
-                for k,f in fields.items()}
-        scoped=_guarded_effect_fields(scoped,rule['when'])
+    ref=result_pi.selector(predicate)[0]
+    proved=set()
+    for rule in rules:
+        trigger=rule['trigger']
         for n,outcome in enumerate(rule['allowed'],1):
             matches=[(k,w) for k,w in enumerate(outcome['write'],1) if w['target']==ref]
+            try:operation=provided_operation_at_outcome(owner,explicit_frames,ops,trigger,rule['id'],n)
+            except ValueError:return False
+            if operation is None:
+                if matches:return False
+                continue
             if len(matches)!=1:return False
+            accepted=[o for o in operations if o['direction']=='accept' and o.get('trigger')==trigger]
+            if len(accepted)>1:return False
+            bindings=_input_operation_bindings(operations,trigger)
+            scoped={k:({**f,'presence':_trigger_input_presence(f,bindings,overrides)} if f['role']=='input' else f)
+                    for k,f in fields.items()}
+            scoped=_guarded_effect_fields(scoped,rule['when'])
+            proved.add(operation['id'])
             k,write=matches[0]
             ident=f"{rule['source_artifact']}#{rule['id']}:{n}:{k}:{ref}"
             if effect_checks.get(ident,{}).get('result')!='proved':return False
@@ -3450,7 +3455,7 @@ def _prove_tagged_pi_result_constraint(item,fields,operations,overrides,rules,de
                     elif not (result_pi.encoded_grammar_inclusion(term,profile)
                               and _radix_domain(term,scoped,rule['when'],prove=True)=={'type':'string'}):return False
                 else:return False
-    return True
+    return proved=={op['id'] for op in ops if op['direction']=='provide'}
 
 
 def _active_pi_constraints(model, trigger):
@@ -5498,7 +5503,7 @@ def _format_literal(v, language='en'):
     if v is True:return '真' if language=='ja' else 'true'
     if v is False:return '偽' if language=='ja' else 'false'
     if v is None:return 'なし' if language=='ja' else 'null'
-    if isinstance(v,str):return json.dumps(v,ensure_ascii=False)
+    if isinstance(v,str):return decimal_integer.dumps(v,ensure_ascii=False)
     if isinstance(v,list):return '['+', '.join(_format_literal(x,language) for x in v)+']'
     return decimal_integer.format_int(v) if type(v) is int else str(v)
 
