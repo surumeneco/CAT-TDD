@@ -288,7 +288,7 @@ def truth_facts(expr, truth, fields, definitions):
             return node
         if set(node)=={'ref'}:
             return env.get(node['ref']) if node['ref'].startswith('param.') else node
-        if node.get('op') in ('length','record-get','member','ecma-regex-test','json-has-member','json-member-kind-is', *_ORDERS):
+        if node.get('op') in ('length','record-get','member','ecma-regex-test','json-has-member','json-member-kind-is','json-keys-equal', *_ORDERS):
             args=[bind(a,env) for a in node.get('args',[])]
             if all(a is not None for a in args):
                 return _canonical_projection({'op':node['op'],'args':args},fields)
