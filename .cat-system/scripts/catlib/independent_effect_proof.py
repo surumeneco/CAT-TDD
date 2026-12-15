@@ -820,6 +820,7 @@ def _index_predicate(expr,fields,guard):
         def total_string(term):
             if set(term)=={'literal'}:return type(term['literal']) is str
             if term.get('op')=='record-get':d=_record_projection(term,fields,guard)
+            elif term.get('op')=='sequence-at':d=_indexed_element(term,fields,guard)
             elif set(term)=={'ref'}:
                 f=fields.get(term['ref'],{})
                 if f.get('role') not in ('input','state','observation') or f.get('presence','required')!='required':return False
