@@ -340,6 +340,11 @@ def json_member_facts(expr, truth, fields):
     """Kind evidence for the exact raw JSON coordinate/member, not a closed record."""
     def atom(node,polarity):
         op,args=node.get('op'),node.get('args',[])
+        if polarity and op=='json-keys-equal' and len(args)==2 and set(args[0])=={'ref'} and set(args[1])=={'literal'} and json_time.literal_key_set(args[1]['literal']):
+            f=fields.get(args[0]['ref'],{})
+            if f.get('role') in ('input','observation') and f.get('domain',{}).get('type')=='json':
+                return {(args[0]['ref'],key,'value') for key in args[1]['literal']}
+            return set()
         if not polarity or op not in ('json-has-member','json-member-kind-is') or len(args)!=(3 if op=='json-member-kind-is' else 2):return set()
         if set(args[0])!={'ref'} or set(args[1])!={'literal'} or type(args[1]['literal']) is not str:return set()
         f=fields.get(args[0]['ref'],{})
