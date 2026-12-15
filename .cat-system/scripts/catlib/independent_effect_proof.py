@@ -613,9 +613,17 @@ def _record_projection(expr,fields,guard):
         shape=field['domain']
     elif base.get('op')=='sequence-at':shape=_indexed_element(base,fields,guard)
     elif base.get('op')=='record-get':shape=_record_projection(base,fields,guard)
-    else:return None
+    else:
+        from catlib import semantic_standard
+        if base.get('op') not in semantic_standard.OPS:return None
+        spec=semantic_standard.signature(base['op'],base.get('args',[]))
+        if spec is None or _symbolic(base,spec[1],fields,guard) is not True:return None
+        shape=spec[1]
     if shape is None:return None
     while shape.get('type')=='reference' and shape.get('resolved'):shape=shape['of']
+    if shape.get('type')=='nullable':
+        if not _nonnull_term_on_true(guard or {},base):return None
+        shape=types.resolved_domain(shape['of'])
     if shape.get('type')=='union':
         # Derive the viable alternatives from Source and the independently
         # proved base. A declared possible type is not proof of a read.
@@ -652,7 +660,7 @@ def _record_projection(expr,fields,guard):
     result=selected[0]['domain']
     while result.get('type')=='reference' and result.get('resolved'):result=result['of']
     from catlib.semantic_named_types import _resolved
-    if result.get('type') not in ('integer','real','rational','boolean','string','enum','record','sequence','bytes','union','instant','nullable') or not _resolved(result):return None
+    if result.get('type') not in ('integer','real','rational','boolean','string','enum','record','sequence','bytes','union','instant','nullable','json') or not _resolved(result):return None
     return result
 
 
@@ -799,6 +807,11 @@ def _index_predicate(expr,fields,guard):
     if op in ('eq','ne','lt','le','gt','ge') and len(args)==2:
         if types.direct_instant_order(expr,fields):return True
         if op in ('eq','ne'):
+            for term,constant in (args,args[::-1]):
+                if constant=={'literal':None} and term.get('op') in semantic_standard.OPS:
+                    spec=semantic_standard.signature(term['op'],term.get('args',[]))
+                    if spec is not None and spec[1].get('type')=='nullable':
+                        return _symbolic(term,spec[1],fields,guard) is True
             for original,added in (args,args[::-1]):
                 if set(original)!={'ref'} or added.get('op')!='set-add':continue
                 parts=added.get('args',[])
@@ -960,20 +973,16 @@ def _symbolic(expr, target, fields, guard=None):
         d=_octet_expression(expr,fields,guard)
         return d is not None and subtyping.subset(d,target) is True
     if op=='concat':
-        if subtyping.subset({'type':'string'},target) is not True:return False
-        pending=[expr]
-        while pending:
-            node=pending.pop()
+        if len(args)<2 or subtyping.subset({'type':'string'},target) is not True:return False
+        for node in args:
             if set(node)=={'literal'}:
                 if type(node['literal']) is not str:return False
             elif set(node)=={'ref'}:
-                field=fields.get(node['ref'],{})
+                field=scope.get(node['ref'],{})
                 if (field.get('role') not in ('input','state','observation')
                         or field.get('presence','required')!='required'
-                        or field.get('domain',{}).get('type')!='string'):return False
-            elif set(node)=={'op','args'} and node['op']=='concat' and len(node['args'])>=2:
-                pending.extend(node['args'])
-            else:return False
+                        or subtyping.subset(field['domain'],{'type':'string'}) is not True):return False
+            elif _symbolic(node,{'type':'string'},fields,guard) is not True:return False
         return True
     if op in ('filter-by','stable-sort-by','ordered-permutation'):
         from catlib.semantic_collection_relation import operator_domain
@@ -1091,17 +1100,21 @@ def _symbolic(expr, target, fields, guard=None):
     return False
 
 
-def _nonnull_on_true(node, ref):
+def _nonnull_term_on_true(node, term):
     # Independently derive the sufficient implication from original Source.
     op=node.get('op'); children=node.get('args',[])
     if op in ('and','or'):
-        evidence=[_nonnull_on_true(child,ref) for child in children]
+        evidence=[_nonnull_term_on_true(child,term) for child in children]
         return any(evidence) if op=='and' else bool(evidence) and all(evidence)
     negated=op=='not' and len(children)==1 and children[0].get('op')=='eq'
     if negated: children=children[0].get('args',[])
     if op!='ne' and not negated: return False
     return len(children)==2 and any(
-        a=={'ref':ref} and b=={'literal':None} for a,b in (children,children[::-1]))
+        a==term and b=={'literal':None} for a,b in (children,children[::-1]))
+
+
+def _nonnull_on_true(node, ref):
+    return _nonnull_term_on_true(node, {'ref':ref})
 
 
 def _integer_guard_domain(domain,guard,ref):

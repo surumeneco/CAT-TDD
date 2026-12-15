@@ -425,6 +425,8 @@ Effectの `target = expression` は命令ではない。左辺が最終的に成
 
 各操作の固定実装が未導入・不一致・実行不能なら評価不能として扱う。解析結果を任意の外部成功flagで代替せず、未証明の規格意味を不正や合格に変換しない。
 
+固定標準演算の結果を既存の型付き式に合成できる。`concat` は全域性とstring包含を証明した部分式を連結し、`record_get` は同じ標準演算の解決済み結果Domainから宣言済み項目を射影する。nullable結果の項目読取は同一式の非nullが真と証明された場合に限る。tagged unionのvariant固有項目は同じ式のタグを真Guard又は短絡評価の先行条件が限定する場合に限る。`json-object` 項目は元の厳密JSON値を保持し、既存の型付きJSON演算へ合成できる。例：`whatwg_url_parse(s, null, profile) != null and record_get(whatwg_url_parse(s, null, profile), "origin") == "https://example.org"`（profileは固定版literal）。異なる入力・設定・演算結果、成立しない極性や一部の選言からPresence・非null・タグを補完しない。入力の全域性・結果型包含と実際の評価可能性を区別し、これらの合成だけで規格全体の適合や結果存在を証明したとはしない。
+
 
 レコード値のkeyは重複のない文字列literalとし、宣言済み閉じたrecordの必須・任意・不在・undefinedを区別する。値にliteral、直接参照等の仕様式を置ける。
 

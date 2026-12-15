@@ -1957,14 +1957,18 @@ def _guard_reads_value_before_presence(node, field):
         _guard_reads_value_before_presence(arg,field) for arg in node.get('args',[]))
 
 
-def _guard_guarantees_nonnull(expr, field):
-    """Sufficient truth implication for a direct, same-cut nullable read."""
+def _guard_nonnull_term(expr, term):
+    """Sufficient truth implication at the exact same evaluated value."""
     op=expr.get('op'); args=expr.get('args',[])
-    if op=='and': return any(_guard_guarantees_nonnull(x,field) for x in args)
-    if op=='or': return bool(args) and all(_guard_guarantees_nonnull(x,field) for x in args)
+    if op=='and': return any(_guard_nonnull_term(x,term) for x in args)
+    if op=='or': return bool(args) and all(_guard_nonnull_term(x,term) for x in args)
     if op=='not' and len(args)==1 and args[0].get('op')=='eq':
         args=args[0].get('args',[]); op='ne'
-    return op=='ne' and (args==[{'ref':field},{'literal':None}] or args==[{'literal':None},{'ref':field}])
+    return op=='ne' and (args==[term,{'literal':None}] or args==[{'literal':None},term])
+
+
+def _guard_guarantees_nonnull(expr, field):
+    return _guard_nonnull_term(expr, {'ref':field})
 
 
 def _guarded_source_domain(domain, guard, field):
@@ -2551,9 +2555,18 @@ def _record_get_domain(expr,fields,guard=None,*,prove=False):
     elif base.get('op')=='record-get':domain=_record_get_domain(base,fields,guard,prove=prove)
     elif base.get('op')=='sequence-at':
         domain=(_sequence_at_proved_domain(base,fields,guard) if prove else _sequence_at_element_domain(base,fields))
+    elif base.get('op') in semantic_standard.OPS:
+        spec=semantic_standard.signature(base['op'],base.get('args',[]))
+        if spec is None:return None
+        domain=spec[1]
+        if prove and _symbolic_effect_containment(base,domain,fields,guard) is not True:return None
+        if not prove:inspect_expr(base,fields,{})
     else:return None
     while domain is not None and domain.get('type')=='reference' and domain.get('resolved'):domain=domain['of']
     if domain is None:return None
+    if domain.get('type')=='nullable':
+        if prove and not _guard_nonnull_term(guard or {},base):return None
+        domain=typed.resolved_domain(domain['of'])
     if domain.get('type')=='union':
         # The type of a projection is the union of its declared member
         # types, not a requirement that all arms have identical types.
@@ -2591,7 +2604,7 @@ def _record_get_domain(expr,fields,guard=None,*,prove=False):
         if prove and not _guard_member_present(expr,guard or {}):return None
     domain=member['domain']
     while domain.get('type')=='reference' and domain.get('resolved'):domain=domain['of']
-    if domain.get('type') not in ('integer','real','rational','boolean','string','enum','record','sequence','bytes','union','instant','nullable') or _unresolved_domain(domain):return None
+    if domain.get('type') not in ('integer','real','rational','boolean','string','enum','record','sequence','bytes','union','instant','nullable','json') or _unresolved_domain(domain):return None
     return domain
 
 
@@ -2644,6 +2657,11 @@ def _total_index_predicate(expr,fields,guard):
     if op in ('eq','ne','lt','le','gt','ge') and len(args)==2:
         if typed.direct_instant_order(expr,fields):return True
         if op in ('eq','ne'):
+            for term,constant in (args,args[::-1]):
+                if constant=={'literal':None} and term.get('op') in semantic_standard.OPS:
+                    spec=semantic_standard.signature(term['op'],term.get('args',[]))
+                    if spec is not None and spec[1].get('type')=='nullable':
+                        return _symbolic_effect_containment(term,spec[1],fields,guard) is True
             for added,original in (args,args[::-1]):
                 parts=added.get('args',[])
                 if (added.get('op')=='set-add' and len(parts)==2 and parts[0]==original
@@ -2757,13 +2775,12 @@ def _symbolic_effect_containment(expr, target_domain, fields, guard=None):
         def total_string(node):
             if set(node)=={'literal'}:return type(node['literal']) is str
             if set(node)=={'ref'}:
-                field=fields.get(node['ref'],{})
+                field=scope.get(node['ref'],{})
                 return (field.get('role') in ('input','state','observation')
                         and field.get('presence','required')=='required'
-                        and field.get('domain',{}).get('type')=='string')
-            return (set(node)=={'op','args'} and node['op']=='concat'
-                    and len(node['args'])>=2 and all(total_string(x) for x in node['args']))
-        return total_string(expr) and semantic_subtyping.subset({'type':'string'},target_domain) is True
+                        and semantic_subtyping.subset(field['domain'],{'type':'string'}) is True)
+            return _symbolic_effect_containment(node,{'type':'string'},fields,guard) is True
+        return len(args)>=2 and all(total_string(arg) for arg in args) and semantic_subtyping.subset({'type':'string'},target_domain) is True
     if op=='filter-map-indices':return _filter_map_contains(expr,target_domain,fields,guard)
     if op in ('all-indices','any-indices'):
         d=_quantifier_domain(expr,fields,guard)
