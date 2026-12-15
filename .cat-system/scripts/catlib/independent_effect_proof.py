@@ -652,7 +652,7 @@ def _record_projection(expr,fields,guard):
     result=selected[0]['domain']
     while result.get('type')=='reference' and result.get('resolved'):result=result['of']
     from catlib.semantic_named_types import _resolved
-    if result.get('type') not in ('integer','real','rational','boolean','string','enum','record','sequence','bytes','union') or not _resolved(result):return None
+    if result.get('type') not in ('integer','real','rational','boolean','string','enum','record','sequence','bytes','union','instant','nullable') or not _resolved(result):return None
     return result
 
 
