@@ -488,39 +488,56 @@ def utf16_alphabet(value):
     return type(value) is list and all(type(v) is int and 0 <= v <= 65535 for v in value)
 
 
-def required_direct_string(term, fields):
+def guarded_json_member_domain(expr,fields):
+    """A proof-only readable projection from a raw JSON value."""
+    args=expr.get('args',[])
+    if expr.get('op')!='record-get' or len(args)!=2 or set(args[0])!={'ref'} or set(args[1])!={'literal'} or type(args[1]['literal']) is not str:return None
+    field=fields.get(args[0]['ref'],{})
+    if field.get('role') not in ('input','observation') or field.get('presence','required')!='required' or field.get('domain',{}).get('type')!='json':return None
+    kinds={kind for key,kind in field.get('_proof_json_members',()) if key==args[1]['literal']}
+    if not kinds:return None
+    specific=kinds-{'value'}
+    if len(specific)>1:return None
+    kind=next(iter(specific),'value')
+    if kind in ('string','boolean','null'):return {'type':kind}
+    if kind=='array':return {'type':'sequence','element':{'type':'json','root':'value'}}
+    return {'type':'json','root':'object' if kind=='object' else 'value'}
+
+
+def required_direct_string(term, fields, resolve=None):
+    if resolve is not None and term.get('op')=='record-get':return resolve(term)=={'type':'string'}
     if set(term)!={'ref'}:return False
     f=fields.get(term['ref'],{})
     return (f.get('role') in ('input','state','observation') and f.get('presence','required')=='required'
             and f.get('domain')=={'type':'string'})
 
 
-def direct_ecma_regex(expr, fields):
+def direct_ecma_regex(expr, fields, resolve=None):
     from catlib import semantic_lexical as lexical
     args=expr.get('args',[])
     return (set(expr)=={'op','args'} and expr['op']=='ecma-regex-test'
-            and len(args)==3 and required_direct_string(args[0],fields)
+            and len(args)==3 and required_direct_string(args[0],fields,resolve)
             and lexical.expression_profile(args) is not None)
 
 
-def direct_ascii_lower(expr, fields):
+def direct_ascii_lower(expr, fields, resolve=None):
     args=expr.get('args',[])
     return (set(expr)=={'op','args'} and expr['op']=='ascii-lower'
-            and len(args)==1 and required_direct_string(args[0],fields))
+            and len(args)==1 and required_direct_string(args[0],fields,resolve))
 
 
-def direct_utf16_all_in(expr, fields):
+def direct_utf16_all_in(expr, fields, resolve=None):
     if set(expr)!={'op','args'} or expr['op']!='utf16-all-in' or len(expr['args'])!=2:return False
     term,alphabet=expr['args']
-    return (required_direct_string(term,fields) and set(alphabet)=={'literal'}
+    return (required_direct_string(term,fields,resolve) and set(alphabet)=={'literal'}
             and utf16_alphabet(alphabet['literal']))
 
 
-def direct_utf16_length_order(expr, fields):
+def direct_utf16_length_order(expr, fields, resolve=None):
     if set(expr)!={'op','args'} or expr['op'] not in ('lt','le','gt','ge') or len(expr['args'])!=2:return False
     left,right=expr['args']
     return (left.get('op')=='utf16-length' and len(left.get('args',[]))==1
-            and required_direct_string(left['args'][0],fields)
+            and required_direct_string(left['args'][0],fields,resolve)
             and set(right)=={'literal'} and type(right['literal']) is int)
 
 

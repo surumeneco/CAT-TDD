@@ -601,6 +601,10 @@ def _record_projection(expr,fields,guard):
     args=expr['args']
     if len(args)!=2 or set(args[1])!={'literal'} or type(args[1]['literal']) is not str:return None
     base=args[0]
+    from catlib import logical_guard
+    fields=logical_guard.present_scope(fields,guard)
+    projected=types.guarded_json_member_domain(expr,fields)
+    if projected is not None:return projected
     if set(base)=={'ref'}:
         field=fields.get(base['ref'],{})
         if field.get('role') not in ('input','observation') or field.get('presence','required')!='required':return None
@@ -748,7 +752,8 @@ def _index_predicate(expr,fields,guard):
     fields=logical_guard.present_scope(fields,guard)
     if not logical_guard.guarded_presence_reads(expr,fields):return False
     if logical_guard.direct_presence_predicate(expr,fields) or logical_guard.direct_nullable_comparison(expr,fields):return True
-    if types.direct_ecma_regex(expr,fields) or types.direct_json_shape(expr,fields) or types.direct_utf16_all_in(expr,fields) or types.direct_utf16_length_order(expr,fields) or types.direct_record_tag_comparison(expr,fields):return True
+    resolve=lambda term:_record_projection(term,fields,guard)
+    if types.direct_ecma_regex(expr,fields,resolve) or types.direct_json_shape(expr,fields) or types.direct_utf16_all_in(expr,fields,resolve) or types.direct_utf16_length_order(expr,fields,resolve) or types.direct_record_tag_comparison(expr,fields):return True
     if set(expr)=={'literal'}:return type(expr['literal']) is bool
     if set(expr)=={'ref'}:
         f=fields.get(expr['ref'],{})
@@ -898,7 +903,9 @@ def _symbolic(expr, target, fields, guard=None):
     from catlib import logical_guard
     if not logical_guard.guarded_presence_reads(expr,logical_guard.present_scope(fields,guard)):return False
     if target.get('type')=='boolean' and _index_predicate(expr,fields,guard):return True
-    if types.direct_ascii_lower(expr,fields):return subtyping.subset({'type':'string'},target) is True
+    scope=logical_guard.present_scope(fields,guard)
+    resolve=lambda term:_record_projection(term,fields,guard)
+    if types.direct_ascii_lower(expr,scope,resolve):return subtyping.subset({'type':'string'},target) is True
     exact=_exact_arithmetic(expr,fields,guard)
     if exact is not None:return subtyping.subset(exact,target) is True
     numeric_domain=_independent_numeric_domain(expr,fields,guard,target)
@@ -947,11 +954,8 @@ def _symbolic(expr, target, fields, guard=None):
     if op=='sequence-at':
         element=_indexed_element(expr,fields,guard)
         return element is not None and subtyping.subset(element,target) is True
-    if op=='utf16-length' and isinstance(args,list) and len(args)==1 and set(args[0])=={'ref'}:
-        source=fields.get(args[0]['ref'],{})
-        return (source.get('role') in ('input','state','observation')
-                and source.get('domain',{}).get('type')=='string'
-                and subtyping.subset({'type':'integer','min':0},target) is True)
+    if op=='utf16-length' and isinstance(args,list) and len(args)==1:
+        return types.required_direct_string(args[0],scope,resolve) and subtyping.subset({'type':'integer','min':0},target) is True
     if op=='add' and isinstance(args,list) and len(args)>=2:
         bounds=[]
         for arg in args:
