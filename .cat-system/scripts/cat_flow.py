@@ -725,7 +725,7 @@ def conformance_runtime_fingerprint(kind, w):
         if conf.get(field) and adopted.intersection(row['technologies']):
             selected_scripts.add(relative.as_posix())
     files = [*scripts.rglob('*.py'), *((ROOT / 'skills').rglob('*.py')),
-             *scripts.rglob('*.mjs'), *((ROOT / 'skills').rglob('*.mjs')), routing]
+             *scripts.rglob('*.mjs'), *((ROOT / 'skills').rglob('*.mjs')), *scripts.rglob('*.java'), routing]
     inventory = []
     for path in sorted(files, key=lambda x: x.relative_to(ROOT).as_posix()):
         relative = path.relative_to(ROOT)

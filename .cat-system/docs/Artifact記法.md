@@ -406,13 +406,24 @@ Effectの `target = expression` は命令ではない。左辺が最終的に成
 
 - `unicode_nfkc(s, "node-22.16.0")` / `unicode_lower(s, "node-22.16.0")`: string → string。Unicode 16.0、ICU 77.1のNFKCとECMAScriptのdefault lowercase。locale依存の変換、casefold、DB照合順序とは異なる。
 - `whatwg_usv_string(s, "node-22.16.0")`: string → string。WHATWG USVString変換（孤立surrogateをU+FFFDへ置換）。JavaScriptの文字列処理ではUTF-16の有効surrogate対を一つの補助文字として扱う。CAT stringの一般等値や値域を変更しない。
-- `whatwg_form_parse(s, "node-22.16.0")`: raw form文字列 → `sequence<record<name:string,value:string>>`。重複・順序を保持。`whatwg_form_encode(pairs, "node-22.16.0")` はその列 → string。原値への無条件往復は証明しない。例えば復号結果の明示型付き等値を `result_where` で要求する場合、原文がwitnessとなり、別の合法な符号化も受理できる。
+- `whatwg_form_parse(s, "node-22.16.0")`: raw form文字列 → `sequence<record<name:string,value:string>>`。重複・順序を保持。`whatwg_form_encode(pairs, "node-22.16.0")` はその列 → string。原値への無条件往復は証明しない。`whatwg_form_usv(pairs, "node-22.16.0")` は各name/valueのUSVString変換と順序・多重度を保存する。全域性を確認済みの構成的証明では、同じ固定profile・実引数の `whatwg_form_parse(whatwg_form_encode(pairs, profile), profile)` と `whatwg_form_usv(pairs, profile)` の厳密型付き等値を証明できる。例えば復号結果の明示型付き等値を `result_where` で要求する場合、原文がwitnessとなり、別の合法な符号化も受理できる。
 - `whatwg_url_parse(s, base, "node-22.16.0")`: string と nullable<string> → `nullable<record<href:string,origin:string,protocol:string,username:string,password:string,host:string,hostname:string,port:string,pathname:string,search:string,hash:string,query:sequence<record<name:string,value:string>>>>`。base=nullは絶対URL解析。構文上解析不能ならnull。外部通信・URLの到達性・安全性・業務上のendpoint制約は含まない。
 - `json_object_merge(left,right)`: json-object × json-object → json-object。両側がobjectの同一キーのみ再帰結合し、それ以外は右値で置換する。有限木の厳密な部分木だけを辿り、数値精度・配列・未更新項目を保持する。
 - `json_encode(value)`: json → string。既存の厳密JSON符号化。HOCONの全解析・全候補所属を証明するものではない。
 - `exact_equal("Domain", a, b)`: 明示された解決済みの厳密比較可能な同一Domainの値 → boolean。既存の型別等値（JSON数値の数学的等値、booleanとの区別、集合/列等）を使用する。
 
 固定NodeプロファイルはNode 22.16.0、Ada 2.9.2、ICU 77.1、Unicode 16.0、CLDR 47.0、V8 12.4.254.21-node.26を照合する。必要な場合のみ利用し、未導入・不一致・実行不能は評価不能であって仕様上のfalse/nullではない。製品側RuntimeやDBの採用技術・版を指定するものではない。規格実装を用いる具体値評価と、全域性・包含・結果存在の証明を分離する。任意の規格呼出・HOCON外部文脈・SVGの全表示条件等価・不明なDB照合を自動的に証明済みとはしない。
+
+#### 標準文書の構造・具体値解析
+
+以下の演算は解析結果を型付き値として返す。`ok` / `parsed` / `decoded` は指定した処理の結果であり、別の規格、製品の許容集合、証明全体への合格証明ではない。
+
+- `hocon_document(s, "typesafe-config-1.4.3/closed")`: string → `union<record<kind:enum{ok},value:json-object,syntax:json-object>,record<kind:enum{invalid}>,record<kind:enum{context-required}>,record<kind:enum{unproved}>>`。HOCON object文書を固定Config 1.4.3で解析し、閉じた文書内のsubstitutionとobject mergeを解決する。外部include、必須の未解決参照はcontext-required。環境変数、file、URL、classpathを暗黙参照しない。閉じた文書での未解決optional substitutionは省略。syntaxは同一parserの構造、各代入path・順序・多重度・値構造を保持する（コメント等の原文は入力sが正本）。重複代入を解決後のvalueだけで隠さない。数値は元の数値字句を厳密値として取得する。実装が範囲外整数を文字列とする場合等、厳密な値解釈が不足する場合はunproved。JARは `CAT_STANDARD_HOCON_JAR` でホストが指定しSHA256 `8ada4c185ce72416712d63e0b5afdc5f009c0cdf405e5f26efecdf156aa5dfb6` を照合。Javaの固定ヘルパーも実行同一性に含む。製品の重複禁止、参照/shape、全候補membership、JSON符号化witnessの無条件往復は別。
+- `xml_document(b, "xml-1.0/expat-2.7.1")`: bytes → `union<record<kind:enum{ok},events:sequence<json-object>>,record<kind:enum{invalid}>,record<kind:enum{doctype}>,record<kind:enum{unproved}>>`。XML 1.0のnamespace付き構造を、展開名・prefix・属性値・テキスト・コメント・処理命令・namespace宣言の順序とともに保持する。DTDを認識した時点でdoctypeを返し、展開や外部読取はしない。doctypeは文書全体の妥当性を意味しない。対応外encoding/版・資源制約はunproved。SVGの要素・属性・CSS・参照・描画の意味は別。
+- `css_document(s, mode, "tinycss2-1.5.1")`: modeはstylesheet/declarations/values、結果 `record<kind:enum{parsed},nodes:sequence<json-object>>`。CSS構文木のtoken、関数・URL・at-rule・宣言・入れ子・parse errorを保持し、数値字句を丸めない。全CSS propertyの適用可能性・値域・cascade・描画は証明しない。
+- `raster_decode(b, format, "pillow-12.3.0/jpeg-turbo-3.1.4.1/webp-1.6.0/zlib-1.3.1")`: bytes、formatはJPEG/PNG/WEBP、結果 `union<record<kind:enum{decoded},frames:integer[1..]>,record<kind:enum{rejected}>,record<kind:enum{unproved}>>`。固定復号器の全フレーム読取結果。decoderのrejectedは規格上のinvalidの同義語ではなく、decodedはbyte全体のmarker/chunk・CRC・終端・全符号化構造の妥当性とは別。必要な構造条件を同じ元bytesに対する既存式で合成する。資源制約はunproved。復号器の成功だけで製品の画像妥当性を証明しない。
+
+各操作の固定実装が未導入・不一致・実行不能なら評価不能として扱う。解析結果を任意の外部成功flagで代替せず、未証明の規格意味を不正や合格に変換しない。
 
 
 レコード値のkeyは重複のない文字列literalとし、宣言済み閉じたrecordの必須・任意・不在・undefinedを区別する。値にliteral、直接参照等の仕様式を置ける。

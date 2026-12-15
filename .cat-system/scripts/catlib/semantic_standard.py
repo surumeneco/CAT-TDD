@@ -9,17 +9,25 @@ import json
 import os
 import shutil
 import subprocess
-from catlib import semantic_types as types, semantic_json_instant as jt
+from catlib import semantic_types as types, semantic_json_instant as jt, semantic_document as document
 
 PROFILE = 'node-22.16.0'
 VERSIONS = {'node':'22.16.0','ada':'2.9.2','icu':'77.1','unicode':'16.0','cldr':'47.0','v8':'12.4.254.21-node.26'}
 PAIRS = 'sequence<record<name:string,value:string>>'
 URL = 'nullable<record<href:string,origin:string,protocol:string,username:string,password:string,host:string,hostname:string,port:string,pathname:string,search:string,hash:string,query:'+PAIRS+'>>'
-OPS = frozenset(('unicode-nfkc','unicode-lower','whatwg-usv-string','whatwg-form-parse','whatwg-form-encode','whatwg-url-parse','json-object-merge','exact-equal','json-encode'))
+OPS = frozenset(('unicode-nfkc','unicode-lower','whatwg-usv-string','whatwg-form-parse','whatwg-form-encode','whatwg-form-usv','whatwg-url-parse','json-object-merge','exact-equal','json-encode','hocon-document','xml-document','css-document','raster-decode'))
 
 
 def signature(op,args):
     """Return argument/result Domains only for the explicitly admitted operation."""
+    if op in ('css-document','raster-decode'):
+        operand,choice,profile,result=('string','enum{stylesheet,declarations,values}',document.CSS,document.CSS_RESULT) if op=='css-document' else ('bytes','enum{JPEG,PNG,WEBP}',document.RASTER,document.RASTER_RESULT)
+        if len(args)!=3 or args[-1]!={'literal':profile}:return None
+        return ([types.parse(operand),types.parse(choice),types.parse('string')],types.parse(result))
+    if op in ('hocon-document','xml-document'):
+        operand,profile,result=('string',document.HOCON,document.HOCON_RESULT) if op=='hocon-document' else ('bytes',document.XML,document.XML_RESULT)
+        if len(args)!=2 or args[-1]!={'literal':profile}:return None
+        return ([types.parse(operand),types.parse('string')],types.parse(result))
     if op=='exact-equal':
         if len(args)!=3 or set(args[0])!={'literal'} or type(args[0]['literal']) is not str:return None
         from catlib.semantic_collection_relation import _equality_total
@@ -35,7 +43,7 @@ def signature(op,args):
     contracts={
         'unicode-nfkc':(['string'],'string'), 'unicode-lower':(['string'],'string'),
         'whatwg-usv-string':(['string'],'string'), 'whatwg-form-parse':(['string'],PAIRS),
-        'whatwg-form-encode':([PAIRS],'string'), 'whatwg-url-parse':(['string','nullable<string>'],URL),
+        'whatwg-form-encode':([PAIRS],'string'), 'whatwg-form-usv':([PAIRS],PAIRS), 'whatwg-url-parse':(['string','nullable<string>'],URL),
     }
     if op not in contracts:return None
     operands,result=contracts[op]
@@ -61,6 +69,7 @@ switch (op) {
   case 'unicode-lower': result = args[0].toLowerCase(); break;
   case 'whatwg-usv-string': result = toUSVString(args[0]); break;
   case 'whatwg-form-parse': result = pairs(new URLSearchParams('?'+args[0])); break;
+  case 'whatwg-form-usv': result = args[0].map(r=>({name:toUSVString(r.name),value:toUSVString(r.value)})); break;
   case 'whatwg-form-encode': result = new URLSearchParams(args[0].map(r=>[r.name,r.value])).toString(); break;
   case 'whatwg-url-parse': {
     let u;
@@ -99,6 +108,10 @@ def evaluate(op,values):
     spec=signature(op,[{'literal':v} for v in values])
     if spec is None or not all(types.contains(d,v) for d,v in zip(spec[0],values)):
         raise ValueError('invalid standard operation operands or literal profile')
+    if op=='css-document':return document.css_document(*values[:2])
+    if op=='raster-decode':return document.raster_decode(*values[:2])
+    if op=='hocon-document':return document.hocon_document(values[0])
+    if op=='xml-document':return document.xml_document(values[0])
     if op=='exact-equal':return types.same_in_domain(spec[0][1],values[1],values[2])
     if op=='json-encode':return jt.json_dumps_exact(values[0])
     if op=='json-object-merge':return merge_objects(*values)
@@ -116,3 +129,17 @@ def evaluate(op,values):
         raise ValueError('fixed standard evaluation unavailable: '+PROFILE) from exc
     if not types.contains(spec[1],result):raise ValueError('standard result outside declared Domain')
     return result
+
+
+def normalize_total_expression(expr):
+    """WHATWG form parse(serialize(pairs)) = USVString of each pair.
+
+    Invoke only after typed totality of the substituted predicate; exact
+    profile and operands are retained. No assertion of raw string identity.
+    """
+    args=expr.get('args',[])
+    if expr.get('op')=='whatwg-form-parse' and len(args)==2 and args[1]=={'literal':PROFILE}:
+        source=args[0];operands=source.get('args',[])
+        if source.get('op')=='whatwg-form-encode' and len(operands)==2 and operands[1]==args[1]:
+            return {'op':'whatwg-form-usv','args':operands}
+    return expr
