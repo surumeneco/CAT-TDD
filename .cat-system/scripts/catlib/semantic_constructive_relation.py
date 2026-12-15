@@ -118,6 +118,9 @@ def prove(carrier, key, predicate, witness, fields, definitions, guard,
             if op in ('eq', 'ne', 'lt', 'le', 'gt', 'ge', 'bytes-equal') and len(args) == 2 and types._signature(args[0]) == types._signature(args[1]):
                 # Reflexivity of a total exact comparison at one coordinate.
                 return {'literal': op in ('eq', 'le', 'ge', 'bytes-equal')}
+            if op=='exact-equal' and len(args)==3 and types._signature(args[1])==types._signature(args[2]):
+                # Explicit typed equality has already been proved total on this substituted expression.
+                return {'literal': True}
             if not refs(node, definitions):
                 try:
                     value = evaluate(node, {}, definitions)

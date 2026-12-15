@@ -400,6 +400,21 @@ Effectの `target = expression` は命令ではない。左辺が最終的に成
 
 `length` の文字列長は従来どおりcode point数であり、bytes/sequence/setでは要素数を表す。`utf16_length` は文字列専用で、U+FFFF以下（受理されている孤立surrogateを含む）は1、U+10000以上は2として合計した非負整数を返す。原文の正規化、trim、書記素数、UTF-8 byte数とは別である。文字列の受理・搬送・正規化の契約自体は変更しない。 `utf16_prefix(s,n)` は非負整数nに対して先頭min(n, UTF-16単位長)単位を返す。`utf16_trim(s,left_units,right_units)` はそれぞれ明示されたliteral整数単位集合（0..65535、空集合可）に属する最大の左右端部を除去し、内部単位と順序を保持する。両演算は入力のstring包含、countの非負整数包含又は明示集合の妥当性を証明し、結果をstringとして扱う。保持部分の元のコードポイント表現を保存し、補助文字が切断される場合だけ孤立surrogateを返す。文字列等値、暗黙の空白、Unicode正規化、実装方式を変更しない。入れ子の演算及び結果の `length` / `utf16_length` を合成できる。未証明の部分読取・負count・型外単位を拒否する。
 
+### 固定標準意味の値演算
+
+以下はDomainRule・Effectの純粋な値演算であり、製品の実装関数、任意の外部関数、Gateを追加しない。各引数の全域性・型包含と結果Domainの包含を独立に検査する。規格実装の版を指定する引数は文字列literalとし、可変な「latest」は受理しない。
+
+- `unicode_nfkc(s, "node-22.16.0")` / `unicode_lower(s, "node-22.16.0")`: string → string。Unicode 16.0、ICU 77.1のNFKCとECMAScriptのdefault lowercase。locale依存の変換、casefold、DB照合順序とは異なる。
+- `whatwg_usv_string(s, "node-22.16.0")`: string → string。WHATWG USVString変換（孤立surrogateをU+FFFDへ置換）。JavaScriptの文字列処理ではUTF-16の有効surrogate対を一つの補助文字として扱う。CAT stringの一般等値や値域を変更しない。
+- `whatwg_form_parse(s, "node-22.16.0")`: raw form文字列 → `sequence<record<name:string,value:string>>`。重複・順序を保持。`whatwg_form_encode(pairs, "node-22.16.0")` はその列 → string。原値への無条件往復は証明しない。例えば復号結果の明示型付き等値を `result_where` で要求する場合、原文がwitnessとなり、別の合法な符号化も受理できる。
+- `whatwg_url_parse(s, base, "node-22.16.0")`: string と nullable<string> → `nullable<record<href:string,origin:string,protocol:string,username:string,password:string,host:string,hostname:string,port:string,pathname:string,search:string,hash:string,query:sequence<record<name:string,value:string>>>>`。base=nullは絶対URL解析。構文上解析不能ならnull。外部通信・URLの到達性・安全性・業務上のendpoint制約は含まない。
+- `json_object_merge(left,right)`: json-object × json-object → json-object。両側がobjectの同一キーのみ再帰結合し、それ以外は右値で置換する。有限木の厳密な部分木だけを辿り、数値精度・配列・未更新項目を保持する。
+- `json_encode(value)`: json → string。既存の厳密JSON符号化。HOCONの全解析・全候補所属を証明するものではない。
+- `exact_equal("Domain", a, b)`: 明示された解決済みの厳密比較可能な同一Domainの値 → boolean。既存の型別等値（JSON数値の数学的等値、booleanとの区別、集合/列等）を使用する。
+
+固定NodeプロファイルはNode 22.16.0、Ada 2.9.2、ICU 77.1、Unicode 16.0、CLDR 47.0、V8 12.4.254.21-node.26を照合する。必要な場合のみ利用し、未導入・不一致・実行不能は評価不能であって仕様上のfalse/nullではない。製品側RuntimeやDBの採用技術・版を指定するものではない。規格実装を用いる具体値評価と、全域性・包含・結果存在の証明を分離する。任意の規格呼出・HOCON外部文脈・SVGの全表示条件等価・不明なDB照合を自動的に証明済みとはしない。
+
+
 レコード値のkeyは重複のない文字列literalとし、宣言済み閉じたrecordの必須・任意・不在・undefinedを区別する。値にliteral、直接参照等の仕様式を置ける。
 
 列要素参照は宣言済みの列sの0始まり整数位置iの要素値を返す。`0 <= i` かつ `i < length(s)` が成立する場合に限り定義され、範囲外の値をnull・末尾・既定値等に読み替えない。Guard/Domainによる全域性と要素Domainの包含を別々に検査する。現行fragmentは直接の必須列・必須recordの列memberと、`record_get`、`bytes_octets`、区間射影、連結、対応する内包、平坦化による型付き派生列を扱う。算出整数添字は添字式自体の全域性と同一sourceの範囲を別々に証明する。別の列から読んだ添字を使う場合も、その読取元の安全性を先に証明する。任意の式・Guardの一般閉包証明は含めない。

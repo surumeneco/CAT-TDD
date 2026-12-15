@@ -5,7 +5,7 @@ This module shares lexical scope, signature and invocation semantics, not a
 positive proof receipt. Definitions are not expanded into other proof bodies.
 """
 from contextvars import ContextVar
-from catlib import semantic_types as types, semantic_subtyping as subtyping
+from catlib import semantic_types as types, semantic_subtyping as subtyping, semantic_standard
 
 SCALARS = frozenset(('integer', 'rational', 'boolean', 'bytes', 'string', 'json', 'instant', 'enum', 'null'))
 OPS = frozenset(('add', 'sub', 'mul', 'rational', 'div', 'abs', 'floor', 'mod',
@@ -16,7 +16,7 @@ OPS = frozenset(('add', 'sub', 'mul', 'rational', 'div', 'abs', 'floor', 'mod',
                  'bytes-octets','octets-bytes','bytes-equal', 'utf16-all-in', 'utf16-length', 'utf16-prefix', 'utf16-trim',
                  'json-kind-is','json-has-member','json-member-kind-is','json-member-equals','json-keys-equal',
                  'ecma-regex-test','ascii-lower','sequence-append','set-add','set-remove',
-                 'filter-by','stable-sort-by','ordered-permutation'))
+                 'filter-by','stable-sort-by','ordered-permutation')) | semantic_standard.OPS
 BINDERS = frozenset(('sum-indices', 'all-indices', 'any-indices', 'min-indices',
                      'max-indices', 'filter-map-indices'))
 

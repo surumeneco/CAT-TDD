@@ -762,6 +762,8 @@ def _index_predicate(expr,fields,guard):
         return f.get('role') in ('input','state','observation') and f.get('presence','required')=='required' and f['domain'].get('type')=='boolean'
     if set(expr)!={'op','args'}:return False
     op,args=expr['op'],expr['args']
+    from catlib import semantic_standard
+    if op in semantic_standard.OPS:return _symbolic(expr,{'type':'boolean'},fields,guard) is True
     if op in ('is-missing','is-undefined','is-present') and len(args)==1 and args[0].get('op')=='record-get':
         return _independent_presence_member(args[0],fields) is not None
     if op=='ordered-permutation':
@@ -911,6 +913,20 @@ def _symbolic(expr, target, fields, guard=None):
     """An independent sufficient condition for exact integer/Set closure."""
     from catlib import logical_guard
     if not logical_guard.guarded_presence_reads(expr,logical_guard.present_scope(fields,guard)):return False
+    op,args=expr.get('op'),expr.get('args',[])
+    scope=logical_guard.present_scope(fields,guard)
+    from catlib import semantic_standard
+    if op in semantic_standard.OPS:
+        spec=semantic_standard.signature(op,args)
+        if spec is None or subtyping.subset(spec[1],target) is not True:return False
+        def contained_standard(term,domain):
+            if set(term)=={'literal'}:return types.contains(domain,term['literal'])
+            if set(term)=={'ref'}:
+                source=scope.get(term['ref'],{})
+                if source.get('role') not in ('input','state','observation') or source.get('presence','required')!='required':return False
+                return subtyping.subset(_guard_domain(source['domain'],guard or {},term['ref']),domain) is True
+            return _symbolic(term,domain,fields,guard) is True
+        return all(contained_standard(arg,d) for arg,d in zip(args,spec[0]))
     if target.get('type')=='boolean' and _index_predicate(expr,fields,guard):return True
     scope=logical_guard.present_scope(fields,guard)
     resolve=lambda term:_record_projection(term,fields,guard)
