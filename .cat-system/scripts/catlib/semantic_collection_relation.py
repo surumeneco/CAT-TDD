@@ -190,10 +190,8 @@ def operator_domain(expr,fields,projection_proof=None):
         # Filtering retains whole elements. It only reads the selected key;
         # non-key payloads need a resolved carrier, not the legacy copy profile.
         if not copy_relation._supported_value(f['domain']):
-            from catlib import typed_domain_rule
-            if (op!='filter-by' or not typed_domain_rule.supported(f['domain'])
-                    or not _equality_total(f['domain'])):return None
-            typed.validate(f['domain'])
+            from catlib.typed_domain_rule import _resolved_carrier
+            if op!='filter-by' or not _resolved_carrier(f['domain']):return None
         collection=_unwrap(f['domain'])
         if collection['type'] not in ('sequence','set') or (op=='stable-sort-by' and collection['type']!='sequence'):return None
         record=_unwrap(collection['element'])
