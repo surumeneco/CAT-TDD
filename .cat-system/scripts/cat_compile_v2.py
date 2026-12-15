@@ -1677,7 +1677,8 @@ def eval_expr(expr, env, definitions, params=None):
             value=record.get(operands[1]['literal'],typed.MISSING)
         else:
             require(set(arg)=={'ref'},'invalid Presence predicate shape')
-            value=env.get(arg['ref'],typed.MISSING)
+            ref=arg['ref']
+            value=(params or {}).get(ref[6:],typed.MISSING) if ref.startswith('param.') else env.get(ref,typed.MISSING)
         if op=='is-missing':return value is typed.MISSING
         if op=='is-undefined':return value is typed.UNDEFINED
         return value is not typed.MISSING and value is not typed.UNDEFINED
