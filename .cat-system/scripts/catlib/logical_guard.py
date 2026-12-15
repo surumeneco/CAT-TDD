@@ -301,6 +301,50 @@ def candidates(domain, clauses, definitions=None):
         return []
 
 
+def present_refs(expr, truth, fields):
+    """Optional input coordinates known present after a Boolean was evaluated.
+
+    Intersect alternative truth branches, union jointly required branches;
+    use only explicit same-coordinate Presence predicates. Never infer a
+    value from a sibling, an unexecuted suffix, or an absent/undefined cut.
+    """
+    op,args=expr.get('op'),expr.get('args',[])
+    if op=='not' and len(args)==1:return present_refs(args[0],not truth,fields)
+    if op in ('and','or') and args:
+        facts=[present_refs(a,truth,fields) for a in args]
+        return (set().union(*facts) if (op=='and')==truth else set.intersection(*facts))
+    if ((op=='is-present' and truth) or (op=='is-missing' and not truth)) and len(args)==1 and set(args[0])=={'ref'}:
+        ref=args[0]['ref']; f=fields.get(ref,{})
+        if f.get('role')=='input' and f.get('presence')=='optional':return {ref}
+    return set()
+
+
+def present_scope(fields, premise, truth=True):
+    present=present_refs(premise or {},truth,fields)
+    return ({**fields,**{ref:{**fields[ref],'presence':'required'} for ref in present}}
+            if present else fields)
+
+
+def guarded_presence_reads(expr,fields):
+    """Admission inventory for abstraction: all actual reads have Presence.
+
+    Separate from typing/totality. Direct Presence tests inspect states;
+    ordinary call arguments and member parents are still value reads.
+    """
+    if set(expr)=={'ref'}:
+        return fields.get(expr['ref'],{}).get('presence','required')=='required'
+    op,args=expr.get('op'),expr.get('args',[])
+    if op in ('is-present','is-missing','is-undefined') and len(args)==1 and set(args[0])=={'ref'}:
+        return fields.get(args[0]['ref'],{}).get('role')=='input'
+    if op in ('and','or'):
+        scope=fields
+        for arg in args:
+            if not guarded_presence_reads(arg,scope):return False
+            scope=present_scope(scope,arg,op=='and')
+        return True
+    return all(guarded_presence_reads(a,fields) for a in args)
+
+
 def presence_only(name, clauses):
     """Conservative direct Presence-use inventory; never assume opaque calls."""
     def check(node):
@@ -318,7 +362,7 @@ def field_candidates(field, clauses, definitions=None):
     if pr=='undefined':return [types.UNDEFINED]
     if pr=='optional':
         values=candidates(field['domain'],clauses,definitions)
-        return [types.MISSING,values[0]] if values else []
+        return [types.MISSING,*(values[:1] if field.get('id') and presence_only(field['id'],clauses) else values)] if values else []
     return []
 
 
@@ -526,8 +570,16 @@ def _json_atom_profiles(atoms, fields):
     grouped = {}
     for key,index in atoms.items():
         node=json.loads(key)
-        if not types.direct_json_shape(node,fields):continue
-        grouped.setdefault(node['args'][0]['ref'],[]).append((index,node))
+        # Totality and guarded reads are established before abstraction.
+        # An optional coordinate's evaluated shape atoms see a present
+        # carrier; at a missing cut they are skipped and may take any
+        # consistent hypothetical present-carrier profile.
+        args=node.get('args',[])
+        ref=args[0].get('ref') if args else None
+        f=fields.get(ref,{})
+        scope=({**fields,ref:{**f,'presence':'required'}} if f.get('role')=='input' and f.get('presence')=='optional' else fields)
+        if not types.direct_json_shape(node,scope):continue
+        grouped.setdefault(ref,[]).append((index,node))
     profiles=[]
     for ref, entries in grouped.items():
         roots=[(i,n) for i,n in entries if n['op']=='json-kind-is']
@@ -655,13 +707,10 @@ def prove(fields, constraints, rules, definitions, total, evaluate, blocked):
     own typed totality checker. No Compiler receipt is an input to this proof.
     """
     clauses = [*constraints, *(r['when'] for r in rules)]
-    # Totality, not an operator allow-list, is the admission boundary for
-    # Boolean abstraction. Nonrequired coordinates are admitted only when
-    # every reference is a Presence test, never as an ordinary value read.
-    if any(f.get('role') not in ('input','state','observation')
-           or (f.get('presence','required')!='required' and
-               not presence_only(n,clauses)) for n,f in fields.items()):
-        return None
+    # Totality and same-cut Presence of every evaluated value read are
+    # independent admission obligations. A skipped atom is not evaluated.
+    if any(f.get('role') not in ('input','state','observation') for f in fields.values()):return None
+    if not all(guarded_presence_reads(c,fields) for c in clauses):return None
     def identity(node):
         return json.dumps(node, sort_keys=True, separators=(',', ':'), ensure_ascii=False)
     def boolean_children(node):

@@ -10,6 +10,7 @@ from catlib import semantic_types as types, semantic_subtyping as subtyping
 SCALARS = frozenset(('integer', 'rational', 'boolean', 'bytes', 'string', 'json', 'instant', 'enum', 'null'))
 OPS = frozenset(('add', 'sub', 'mul', 'rational', 'div', 'abs', 'floor', 'mod',
                  'eq', 'ne', 'lt', 'le', 'gt', 'ge', 'and', 'or', 'not',
+                 'is-present', 'is-missing', 'is-undefined',
                  'record-get', 'record-value', 'sequence-at', 'length', 'concat',
                  'sequence-slice', 'sequence-concat', 'partition-offsets','sequence-flatten',
                  'bytes-octets','octets-bytes','bytes-equal', 'utf16-all-in', 'utf16-length',
@@ -211,8 +212,10 @@ def _effect_premise(guard, readable, definitions, verified, symbolic, inspect):
     # Validate a typed Guard without assuming its own truth. Only then
     # project facts of its evaluated true branch onto Source coordinates.
     domains = {ref: field['domain'] for ref, field in readable.items()}
+    from catlib import logical_guard
     facts=[atom for atom in _conjuncts(guard or {'literal': True})
            if _condition_shape(atom, domains)]
+    facts.extend({'op':'is-present','args':[{'ref':r}]} for r in sorted(logical_guard.present_refs(guard or {},True,readable)))
     if guard is not None and has_call(guard, definitions):
         def project(node):
             scope=dict(readable)
@@ -395,11 +398,15 @@ def _contains(expr, target, fields, symbolic, inspect, guard=None):
     # Check the expression grammar before attempting containment. Its coarse
     # type tag is not the inclusion relation (e.g. enum ⊆ string, or a record
     # arm ⊆ union). Every positive path still proves the full target Domain.
+    from catlib import logical_guard
+    fields=logical_guard.present_scope(fields,guard)
+    if not logical_guard.guarded_presence_reads(expr,fields):return False
     inspect(expr, fields, {})
     if set(expr) == {'literal'}:
         return types.contains(target, expr['literal'])
     if set(expr) == {'ref'}:
-        return subtyping.subset(fields[expr['ref']]['domain'], target) is True
+        return (fields[expr['ref']].get('presence','required')=='required' and
+                subtyping.subset(fields[expr['ref']]['domain'], target) is True)
     def proves(domain):
         if symbolic(expr, domain, fields, guard or {'literal': True}) is True:
             return True
@@ -577,7 +584,9 @@ def _normalize(expr, fields, refs, definitions, verify, symbolic, inspect, calls
             # the preceding operand. Do not infer facts from its own result
             # before evaluation, or from just one possible alternative.
             scoped_fields = {**fields, **local_fields}
+            from catlib import logical_guard
             facts = _evaluated_facts(value, op == 'and', scoped_fields, lexical_facts)
+            facts.extend({'op':'is-present','args':[{'ref':r}]} for r in sorted(logical_guard.present_refs(value,op=='and',scoped_fields)))
             if facts and _contains(value, {'type': 'boolean'}, scoped_fields, symbolic, inspect, active):
                 active = {'op': 'and', 'args': [active, *facts]}
         return {'op': op, 'args': normalized}
@@ -638,7 +647,7 @@ def prove_predicate(expr, fields, definitions, symbolic, inspect, *, guard=None,
     verified = verify_definitions(definitions, symbolic, inspect)
     readable = {ref: field for ref, field in fields.items()
                 if field.get('role') in ('input', 'state', 'observation')
-                and field.get('presence', 'required') == 'required'
+                and (field.get('presence', 'required') == 'required' or field.get('role')=='input')
                 and _resolved_carrier(field.get('domain'))}
     proof_fields = dict(readable)
     refs = {ref: ref for ref in readable}
@@ -664,7 +673,7 @@ def prove_value(expr, target, fields, definitions, symbolic, inspect, guard=None
     verified = verify_definitions(definitions, symbolic, inspect)
     readable = {ref: field for ref, field in fields.items()
                 if field.get('role') in ('input', 'state', 'observation')
-                and field.get('presence', 'required') == 'required'
+                and (field.get('presence', 'required') == 'required' or field.get('role')=='input')
                 and _resolved_carrier(field.get('domain'))}
     refs = {ref: ref for ref in readable}
     proof_fields = dict(readable)

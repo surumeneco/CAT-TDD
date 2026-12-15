@@ -381,6 +381,9 @@ def _indexed_element(expr,fields,guard):
 
 
 def _integer_term(term,fields,guard):
+    from catlib import logical_guard
+    fields=logical_guard.present_scope(fields,guard)
+    if not logical_guard.guarded_presence_reads(term,fields):return False
     if set(term)=={'literal'}:return type(term['literal']) is int
     if set(term)=={'ref'}:
         field=fields.get(term['ref'],{})
@@ -742,12 +745,14 @@ def _quantified_domain(expr,fields,guard):
 
 def _index_predicate(expr,fields,guard):
     from catlib import logical_guard
+    fields=logical_guard.present_scope(fields,guard)
+    if not logical_guard.guarded_presence_reads(expr,fields):return False
     if logical_guard.direct_presence_predicate(expr,fields) or logical_guard.direct_nullable_comparison(expr,fields):return True
     if types.direct_ecma_regex(expr,fields) or types.direct_json_shape(expr,fields) or types.direct_utf16_all_in(expr,fields) or types.direct_utf16_length_order(expr,fields) or types.direct_record_tag_comparison(expr,fields):return True
     if set(expr)=={'literal'}:return type(expr['literal']) is bool
     if set(expr)=={'ref'}:
         f=fields.get(expr['ref'],{})
-        return f.get('role') in ('input','state','observation') and f['domain'].get('type')=='boolean'
+        return f.get('role') in ('input','state','observation') and f.get('presence','required')=='required' and f['domain'].get('type')=='boolean'
     if set(expr)!={'op','args'}:return False
     op,args=expr['op'],expr['args']
     if op in ('is-missing','is-undefined','is-present') and len(args)==1 and args[0].get('op')=='record-get':
@@ -890,6 +895,8 @@ def _typed_rule_symbolic(expr,target,fields,guard=None):
 
 def _symbolic(expr, target, fields, guard=None):
     """An independent sufficient condition for exact integer/Set closure."""
+    from catlib import logical_guard
+    if not logical_guard.guarded_presence_reads(expr,logical_guard.present_scope(fields,guard)):return False
     if target.get('type')=='boolean' and _index_predicate(expr,fields,guard):return True
     if types.direct_ascii_lower(expr,fields):return subtyping.subset({'type':'string'},target) is True
     exact=_exact_arithmetic(expr,fields,guard)
