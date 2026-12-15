@@ -276,7 +276,9 @@ def candidates(domain, clauses, definitions=None):
                            for vs in itertools.islice(itertools.product([absent,*examples],repeat=len(keys)),256))
         elif t == 'instant':
             raw = [json_time.InstantValue(Fraction(n)) for n in (0, 1, -1)]
-        elif t == 'set' and d['element'].get('type') in ('integer','string'):
+        elif t == 'set':
+            # Every in-domain element is a legal singleton; no ordering or
+            # completeness assumption is made about the Set's carrier.
             raw = [[], *([v] for v in palette(d['element'],depth+1))]
         elif t == 'sequence':
             elements = palette(d['element'], depth+1)[:12]

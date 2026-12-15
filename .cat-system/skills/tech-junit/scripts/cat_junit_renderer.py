@@ -461,7 +461,7 @@ def emit(model, vectors, binding, compiler):
         carrier=r['carrier']
         require(exact_runner or not typed._has_domain(carrier,{'real'}),
                 'JUnit general result relation requires supported exact carrier')
-        require(not typed.has_semantic_domain(carrier) or compiler._exact_value_kind(carrier),
+        require(not typed.has_semantic_domain(carrier) or compiler._exact_value_kind(carrier,exact_runner=exact_runner),
                 'JUnit general result relation requires supported recursive exact carrier')
         require(not (typed.has_rational_domain(carrier) or typed.has_semantic_domain(carrier)) or
                 binding.get('semantic_value_transport') in ('cat-exact-values/v1',runner_value.VERSION),
@@ -469,7 +469,7 @@ def emit(model, vectors, binding, compiler):
     exact_fields={f['id']:f['domain'] for f in model['fields']
                   if f in tested_fields or (observed and f['role']=='observation')} if binding.get('semantic_value_transport') in ('cat-exact-values/v1',runner_value.VERSION) else {}
     require(not exact_fields or (all((exact_runner or not typed._has_domain(d,{'real'})) and
-                 (not typed.has_semantic_domain(d) or compiler._exact_value_kind(d)) for d in exact_fields.values())
+                 (not typed.has_semantic_domain(d) or compiler._exact_value_kind(d,exact_runner=exact_runner)) for d in exact_fields.values())
                 and (not any(typed.has_rational_domain(d) or typed.has_semantic_domain(d) for d in exact_fields.values())
                      or vectors.get('semantic_value_transport')=='cat-exact-values/v1')),
             'JUnit exact values require supported cat-exact-values/v1 transport')
