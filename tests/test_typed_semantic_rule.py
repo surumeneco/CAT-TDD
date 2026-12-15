@@ -147,6 +147,48 @@ class TypedSemanticRule(unittest.TestCase):
                     dest=root/name;dest.write_text(body,encoding='utf-8')
                     self.assertEqual(independent.validate(p,pi,tce,dest,rule)['status'],'passed')
 
+    def test_string_concat_composes_existing_typed_rules(self):
+        defs={'Join':definition('Join',['a','b'],['string','string'],'concat(a,b)','string'),
+              'Wrap':definition('Wrap',['x'],['string'],'concat("[",Join(x,"😀"),"]")','string')}
+        for symbolic in (c._typed_rule_symbolic,proof._typed_rule_symbolic):
+            self.assertEqual(dr.verify_definitions(defs,symbolic,c.inspect_expr),set(defs))
+        for value in ('','x','😀','é',' x\n'):
+            self.assertEqual(dr.evaluate('Wrap',[value],defs,c.eval_expr),'['+value+'😀]')
+        for bad in (definition('Bad',['a'],['integer'],'concat("x",a)','string'),
+                    definition('Bad',['a'],['string'],'concat(a,"!")','enum{x}'),
+                    definition('Bad',['a'],['nullable<string>'],'concat(a,"!")','string'),
+                    definition('Bad',['a'],['string'],'concat(a)','string')):
+            for symbolic in (c._typed_rule_symbolic,proof._typed_rule_symbolic):
+                with self.subTest(bad=bad,symbolic=symbolic),self.assertRaises((dr.RuleError,c.Blocked)):
+                    dr.verify_definitions({'Bad':bad},symbolic,c.inspect_expr)
+
+    def test_string_concat_source_model_vectors(self):
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td);p,pi,tce,rule=self.source(root,'string','x: string',
+                'concat("[",Join(x,"😀"),"]")','Predicate(input.value)')
+            pi.write_text(pi.read_text(encoding='utf-8').replace(
+                'output.accepted | send | boolean','output.accepted | send | string'),encoding='utf-8')
+            tce.write_text(tce.read_text(encoding='utf-8').split('| demo.accept |')[0]+
+                '| demo.accept | submit | `true` | 1 | `output.accepted = Predicate(input.value)` |\n',
+                encoding='utf-8')
+            rule.write_text(rule.read_text(encoding='utf-8').replace(
+                '| boolean |\n','| string |\n')+
+                '| Join | a: string, b: string | `concat(a,b)` | string |\n',encoding='utf-8')
+            model=c.load(p,pi,tce,rule)
+            self.assertEqual(model['coverage_claim'],'closed')
+            self.assertFalse(model['unverified_effect_ids'])
+            case=c.expand_cases(model,c.selection_vectors(model))[0]
+            self.assertEqual(case['allowed'][0]['output']['output.accepted'],
+                             '['+case['input']['input.value']+'😀]')
+            work={'id':'demo.work','scope':{'process_ids':['demo.process']},
+                  'compilation':{'process':p.name,'pi':pi.name,'tce':tce.name,'domain_rule':rule.name,
+                                 'allow_partial':False,'allow_draft':False}}
+            wp=root/'Work.json';wp.write_text(json.dumps(work),encoding='utf-8')
+            self.assertEqual(cat_flow.conformance_work(wp,work,'process-closure')['status'],'passed')
+            for name,body in [('Model.json',json.dumps(model)),('Model.md',c.render_model_markdown(model))]:
+                dest=root/name;dest.write_text(body,encoding='utf-8')
+                self.assertEqual(independent.validate(p,pi,tce,dest,rule)['status'],'passed')
+
     def test_deep_json_parameter(self):
         data={}
         for _ in range(1500):data=[data]
