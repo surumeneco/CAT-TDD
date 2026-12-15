@@ -1432,8 +1432,17 @@ def inspect_expr(expr, fields, definitions, params=(), stack=()):
                     return next(iter(kinds))
                 return t
             require(comparable(args[0],types[0])==comparable(args[1],types[1]) or set(types)=={'integer','rational'},'member comparison type mismatch')
-        require(not any(ref in fields and typed.has_semantic_domain(fields[ref]['domain'])
-                        for ref in _comparison_value_refs(expr,definitions,fields)),
+        # The compared values, not every ancestor of their provenance,
+        # determine whether legacy scalar equality is well-defined. Child
+        # inspection has already checked operand types; totality and scope
+        # remain separate proof obligations. A nullness test on a required
+        # nullable value never compares the non-null carrier's contents.
+        from catlib import logical_guard
+        scalar_results={'integer','real','rational','boolean','string','enum','null'}
+        require(logical_guard.direct_nullable_comparison(expr,fields) or
+                not any(ref in fields and typed.has_semantic_domain(fields[ref]['domain'])
+                        for arg, result_type in zip(args,types) if result_type not in scalar_results
+                        for ref in _comparison_value_refs(arg,definitions,fields)),
                 'typed JSON/instant expression requires explicit domain binding')
         return 'boolean'
     if op in ('lt','le','gt','ge'):
