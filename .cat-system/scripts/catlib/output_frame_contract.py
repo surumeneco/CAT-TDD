@@ -62,7 +62,7 @@ def provided_operation_at_outcome(owner, rows, operations, trigger, rule, outcom
     cut, never to an accept Operation or an inactive frame.
     """
     if owner in declared_owners(rows):
-        return active_frames(rows,operations,trigger,rule,outcome).get(owner)
+        return active_frames([row for row in rows if row['source_pi']==owner],operations,trigger,rule,outcome).get(owner)
     choices=[op for op in operations if op['source_pi']==owner
              and op['direction']=='provide' and op.get('trigger')==trigger]
     if len(choices)>1:raise ValueError('ambiguous provided Operation cut')
