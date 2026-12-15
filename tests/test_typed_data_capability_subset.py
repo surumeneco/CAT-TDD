@@ -1178,7 +1178,28 @@ language: ja
                     # Module initialization must not be ignored.
                     helper.write_text('Date.now(); export function decide(a:boolean){return a;}',encoding='utf-8')
                     self.assertFalse(gate()['covered_obligation_ids'])
-            helper.write_text('export function decide(a:boolean){return a;}',encoding='utf-8')
+            # A barrel re-export resolves the actual callable in the helper.
+            # Its duplicate language export is not a second declared PI.
+            helper.write_text('export function check(a:boolean){return {result:a};}',encoding='utf-8')
+            api.write_text("export {check} from './module-helper.ts';",encoding='utf-8')
+            result=gate()
+            self.assertEqual(set(result['covered_obligation_ids']),
+                             {'interface.reply','capability.closed-set'},result)
+            connection,=result['raw_callable_connections']
+            self.assertEqual(connection['module'],'api.ts')
+            self.assertTrue(connection['function_id'].startswith('module-helper.ts:'))
+            self.assertEqual({p['input_values'][0] for p in result['interface_record_proofs']},{False,True})
+            actual=subprocess.run(['node','--experimental-strip-types','--input-type=module','-e',
+                "import {check} from './api.ts'; console.log(JSON.stringify([check(false),check(true)]));"],
+                cwd=self.repo,capture_output=True,text=True,timeout=20,check=True)
+            self.assertEqual(json.loads(actual.stdout),[{'result':False},{'result':True}])
+            binding['public_entrypoints'].append('module-helper.ts')
+            bp.write_text(json.dumps(binding),encoding='utf-8')
+            ambiguous=gate()
+            self.assertNotIn('interface.reply',ambiguous['covered_obligation_ids'],ambiguous)
+            self.assertFalse(ambiguous.get('raw_callable_connections',[]),ambiguous)
+            self.assertFalse(ambiguous['refuted_obligation_ids'],ambiguous)
+            binding['public_entrypoints']=['api.ts']
             # A hashed but uninspected dependency is not closed Work scope.
             binding['source_globs']=['api.ts'];bp.write_text(json.dumps(binding),encoding='utf-8')
             self.assertFalse(gate()['covered_obligation_ids'])

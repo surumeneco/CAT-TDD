@@ -257,7 +257,8 @@ try {
         // boundaries. Runtime dependencies must themselves be selected,
         // inspected ordinary modules. Type-only hashing is not evidence of
         // runtime inspection. No package/loader/dynamic import is inferred.
-        if(ts.isImportDeclaration(n)){
+        if(ts.isExportDeclaration(n)&&!n.moduleSpecifier)continue;
+        if(ts.isImportDeclaration(n)||ts.isExportDeclaration(n)){
           const specifier=n.moduleSpecifier;
           const module=checker.getSymbolAtLocation(specifier);
           if(!ts.isStringLiteral(specifier)||!specifier.text.startsWith('.')||
@@ -861,7 +862,11 @@ try {
     possible_callable_flows=exports.filter(r=>!coveredRoots.has(r.module+'#'+r.symbol))
       .map(possibleRootFlow).filter(Boolean);
     for(const [symbol,input] of Object.entries(finiteInputs)){
-      const roots=exports.filter(root=>root.symbol===symbol);
+      const modules=input?.entrypoint_modules;
+      if(modules!==undefined&&(!Array.isArray(modules)||
+         !modules.every(p=>typeof p==='string')))continue;
+      const roots=exports.filter(root=>root.symbol===symbol&&
+        (modules===undefined||modules.includes(root.module)));
       const cases=input?.cases,undefinedPaths=input?.undefined_paths;
       if(roots.length!==1||!Array.isArray(cases)||cases.length>128||
          !Array.isArray(undefinedPaths)||!undefinedPaths.every(p=>Array.isArray(p)&&p.length&&
