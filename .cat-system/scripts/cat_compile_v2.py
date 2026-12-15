@@ -51,7 +51,7 @@ OPS = {'eq','ne','lt','le','gt','ge','and','or','not','add','sub','mul',
        'radix-match','radix-decode','radix-encode',
        'bytes-equal','bytes-octets','octets-bytes','sequence-slice','sequence-concat','partition-offsets','sequence-flatten',
        'div','mod','rational','floor','abs','length','utf16-length','utf16-all-in','ecma-regex-test','ascii-lower','concat','to-int','set-add','set-remove','sequence-at','sequence-append','sequence-swap','sequence-replace-member','record-value','call',
-       'json-kind-is','json-has-member','json-member-kind-is','json-member-equals','is-missing','is-undefined','is-present','member','record-get','filter-by','stable-sort-by','ordered-permutation','sum-indices','all-indices','any-indices','min-indices','max-indices','filter-map-indices'}
+       'json-kind-is','json-has-member','json-member-kind-is','json-member-equals','json-keys-equal','is-missing','is-undefined','is-present','member','record-get','filter-by','stable-sort-by','ordered-permutation','sum-indices','all-indices','any-indices','min-indices','max-indices','filter-map-indices'}
 
 _PRESENT_GUARD_VALUE=object()
 
@@ -284,7 +284,7 @@ def parse_expr_text(text, params=()):
     builtin={'partition_offsets':'partition-offsets','sequence_flatten':'sequence-flatten','radix_match':'radix-match','radix_decode':'radix-decode','radix_encode':'radix-encode','sequence_slice':'sequence-slice','sequence_concat':'sequence-concat','bytes_equal':'bytes-equal','bytes_octets':'bytes-octets','octets_bytes':'octets-bytes','rational':'rational','length':'length','len':'length','utf16_length':'utf16-length','utf16_all_in':'utf16-all-in','ecma_regex_test':'ecma-regex-test','ascii_lower':'ascii-lower','abs':'abs','floor':'floor','to_int':'to-int',
              'concat':'concat','set_add':'set-add','set_remove':'set-remove','sequence_at':'sequence-at','record_get':'record-get','sequence_append':'sequence-append','sequence_swap':'sequence-swap','sequence_replace_member':'sequence-replace-member','not_fn':'not',
              'is_missing':'is-missing','is_undefined':'is-undefined','is_present':'is-present',
-             'json_kind_is':'json-kind-is','json_has_member':'json-has-member','json_member_kind_is':'json-member-kind-is','json_member_equals':'json-member-equals',
+             'json_kind_is':'json-kind-is','json_has_member':'json-has-member','json_member_kind_is':'json-member-kind-is','json_member_equals':'json-member-equals','json_keys_equal':'json-keys-equal',
              'filter_by':'filter-by','stable_sort_by':'stable-sort-by','ordered_permutation':'ordered-permutation','sum_indices':'sum-indices','filter_map_indices':'filter-map-indices','min_indices':'min-indices','max_indices':'max-indices','all_indices':'all-indices','any_indices':'any-indices','result_where':'result-where'}
     compare={ast.Eq:'eq',ast.NotEq:'ne',ast.Lt:'lt',ast.LtE:'le',ast.Gt:'gt',ast.GtE:'ge'}
     binary={ast.Add:'add',ast.Sub:'sub',ast.Mult:'mul',ast.Div:'div',ast.Mod:'mod'}
