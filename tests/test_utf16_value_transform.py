@@ -29,7 +29,7 @@ class UTF16ValueTransform(unittest.TestCase):
             defs={'Value':definition('Value',['x','n'],domains,expr,result)}
             for sym in (c._typed_rule_symbolic,proof._typed_rule_symbolic):
                 with self.subTest(expr=expr,sym=sym):self.assertEqual(dr.verify_definitions(defs,sym,c.inspect_expr),set(defs))
-        for domains,expr,result in [(['string','integer'],'utf16_prefix(x,n)','string'),(['string','integer'],'utf16_prefix(x,-1)','string'),(['string','integer'],'utf16_prefix(x,true)','string'),(['string','integer'],'utf16_trim(x,[65536],[])','string'),(['string','integer'],'utf16_trim(x,[true],[])','string'),(['nullable<string>','integer'],'utf16_trim(x,[],[])','string'),(['string','integer'],'utf16_prefix(x,100)','enum["a"]')]:
+        for domains,expr,result in [(['string','integer'],'utf16_prefix(x,n)','string'),(['string','integer'],'utf16_prefix(x,-1)','string'),(['string','integer'],'utf16_prefix(x,true)','string'),(['string','integer'],'utf16_trim(x,[65536],[])','string'),(['string','integer'],'utf16_trim(x,[true],[])','string'),(['nullable<string>','integer'],'utf16_trim(x,[],[])','string'),(['string','integer'],'utf16_prefix(x,100)','enum{"a"}')]:
             for sym in (c._typed_rule_symbolic,proof._typed_rule_symbolic):
                 with self.subTest(expr=expr,sym=sym),self.assertRaises((dr.RuleError,c.Blocked,ValueError)):
                     dr.verify_definitions({'Value':definition('Value',['x','n'],domains,expr,result)},sym,c.inspect_expr)
