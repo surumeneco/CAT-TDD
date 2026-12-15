@@ -5479,7 +5479,7 @@ def _format_literal(v, language='en'):
     if v is True:return '真' if language=='ja' else 'true'
     if v is False:return '偽' if language=='ja' else 'false'
     if v is None:return 'なし' if language=='ja' else 'null'
-    if isinstance(v,str):return json.dumps(v,ensure_ascii=False)
+    if isinstance(v,str):return decimal_integer.dumps(v,ensure_ascii=False)
     if isinstance(v,list):return '['+', '.join(_format_literal(x,language) for x in v)+']'
     return decimal_integer.format_int(v) if type(v) is int else str(v)
 
