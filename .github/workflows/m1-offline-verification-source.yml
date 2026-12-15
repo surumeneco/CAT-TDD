@@ -1,0 +1,35 @@
+name: Temporary M1 fixed source transfer
+
+on:
+  push:
+    branches: ['feature/m1-offline-verification-source']
+    paths: ['.github/workflows/m1-offline-verification-source.yml']
+
+permissions:
+  contents: read
+
+jobs:
+  archive:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: '3dae89e1280cf0854cd70954d3bf89787450a0e9'
+          persist-credentials: false
+      - name: Archive only tracked public source at fixed revision
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = '3dae89e1280cf0854cd70954d3bf89787450a0e9'
+          mkdir -p "$RUNNER_TEMP/cat-source"
+          git archive --format=zip --output="$RUNNER_TEMP/cat-source/source.zip" HEAD
+          git ls-tree -r HEAD > "$RUNNER_TEMP/cat-source/git-tree.txt"
+          git rev-parse HEAD HEAD^{tree} > "$RUNNER_TEMP/cat-source/revision.txt"
+          cd "$RUNNER_TEMP/cat-source"
+          sha256sum source.zip git-tree.txt revision.txt > SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cat-tdd-fixed-3dae89e
+          path: ${{ runner.temp }}/cat-source/
+          retention-days: 1
+          if-no-files-found: error
