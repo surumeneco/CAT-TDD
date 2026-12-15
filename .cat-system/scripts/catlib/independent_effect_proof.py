@@ -766,7 +766,7 @@ def _index_predicate(expr,fields,guard):
         return _independent_presence_member(args[0],fields) is not None
     if op=='ordered-permutation':
         from catlib.semantic_collection_relation import operator_domain
-        return operator_domain(expr,fields)=={'type':'boolean'}
+        return operator_domain(expr,fields,_order_projection_proved)=={'type':'boolean'}
     if op=='radix-match':return _independent_radix_domain(expr,fields,guard)=={'type':'boolean'}
     if op=='bytes-equal':return _octet_expression(expr,fields,guard)=={'type':'boolean'}
     if op=='member':
@@ -894,6 +894,12 @@ def _filter_map_proof(expr,target,fields,guard):
     return fits(target)
 
 
+def _order_projection_proved(expr,domain,fields):
+    from cat_compile_v2 import inspect_expr
+    from catlib import typed_domain_rule
+    return typed_domain_rule._contains(expr,domain,fields,_typed_rule_symbolic,inspect_expr)
+
+
 def _typed_rule_symbolic(expr,target,fields,guard=None):
     # Independently establish total exact integer arithmetic when its
     # result is unbounded; finite endpoint inference is not required.
@@ -955,7 +961,7 @@ def _symbolic(expr, target, fields, guard=None):
         return True
     if op in ('filter-by','stable-sort-by','ordered-permutation'):
         from catlib.semantic_collection_relation import operator_domain
-        source=operator_domain(expr,fields)
+        source=operator_domain(expr,fields,_order_projection_proved)
         return source is not None and subtyping.subset(source,target) is True
     if op=='filter-map-indices':return _filter_map_proof(expr,target,fields,guard)
     if op in ('all-indices','any-indices'):

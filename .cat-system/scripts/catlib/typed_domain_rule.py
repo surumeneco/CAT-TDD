@@ -456,6 +456,12 @@ def _local_read(expr, fields, bound=frozenset()):
             dependencies.add(ref)
         return bool(dependencies - bound)
     op, args = expr.get('op'), expr.get('args', [])
+    from catlib.semantic_collection_relation import projection_split
+    split = projection_split(expr)
+    if split is not None:
+        local = 'local.' + args[split]['literal']
+        return (any(_local_read(arg, fields, bound) for arg in args[:split])
+                or _local_read(args[-1], fields, bound | {local}))
     if op in BINDERS:
         # The source and the sum identity are outside the new local scope.
         local = 'local.' + args[1]['literal']
@@ -534,6 +540,23 @@ def _normalize(expr, fields, refs, definitions, verify, symbolic, inspect, calls
                 lexical_facts[calls[key],truth]=truth_facts(call,truth,fields,definitions)
         return {'ref': calls[key]}
     require(set(expr) == {'op', 'args'}, 'invalid typed DomainRule expression')
+    from catlib import semantic_collection_relation as order
+    split = order.projection_split(expr)
+    if split is not None:
+        prefix = [normalize(arg) for arg in args[:split]]
+        shape = {'op': op, 'args': [*prefix, *args[split:]]}
+        binding = order.projection_scope(shape, {**fields, **local_fields},
+                         lambda term, domain, scope: _contains(term, domain, scope, symbolic, inspect))
+        require(binding is not None, 'unresolved projected ordering Domain')
+        _, local, row, key_domain = binding
+        require(local not in refs, 'typed ordering projection binder collision')
+        scoped = {**refs, local: local}
+        locals_ = {**local_fields, local: {'id': local, 'role': 'input', 'presence': 'required', 'domain': row}}
+        invariant = invariant_premise if local_fields else premise
+        body = normalize(args[-1], scoped, locals_, premise, invariant=invariant)
+        require(_contains(body, key_domain, {**fields, **locals_}, symbolic, inspect, premise),
+                'typed order key projection totality or Domain inclusion unproved')
+        return {'op': op, 'args': [*prefix, *args[split:split+2], body]}
     if op in BINDERS:
         arities = (4, 5) if op == 'sum-indices' else (4,) if op == 'filter-map-indices' else (3,)
         require(len(args) in arities, 'invalid typed DomainRule binder arity')
