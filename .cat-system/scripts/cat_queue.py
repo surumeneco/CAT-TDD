@@ -65,6 +65,21 @@ def _evidence(path):
     return p,data
 
 
+def require_unused_evidence(q, evidence_path, check_id=None, evidence_root=None):
+    """Do not overwrite an accepted item's receipt or its named report."""
+    path=Path(evidence_path).resolve()
+    root=Path(evidence_root).resolve() if evidence_root is not None else None
+    for item in q['items']:
+        if item['status']!='done' or not item['evidence_ref']:
+            continue
+        previous=Path(item['evidence_ref']).resolve()
+        require(previous!=path, 'Check evidence already belongs to a completed Queue item: '+item['id'])
+        if check_id is not None and (root is None or previous.is_relative_to(root)) and previous.is_file():
+            _,receipt=_evidence(previous)
+            require(receipt.get('check_id')!=check_id,
+                    'Check report already belongs to a completed Queue item: '+item['id'])
+
+
 def done_from_green(queue_path,evidence_path,expected_work_id=None,allowed_evidence_root=None):
     path,q=load(queue_path)
     before=hashlib.sha256(path.read_bytes()).hexdigest()
@@ -75,6 +90,7 @@ def done_from_green(queue_path,evidence_path,expected_work_id=None,allowed_evide
         root=Path(allowed_evidence_root).resolve()
         try: ep.relative_to(root)
         except ValueError as exc: raise Blocked('Queue evidence is outside script-owned evidence root') from exc
+    require_unused_evidence(q,ep,ev.get('check_id'),allowed_evidence_root)
     if expected_work_id is not None:
         require(ev.get('work_id')==expected_work_id,'Green evidence Work mismatch')
     require(ev.get('stage')=='green' and ev.get('verdict')=='passed',
@@ -95,6 +111,7 @@ def block_from_evidence(queue_path,evidence_path):
     before=hashlib.sha256(path.read_bytes()).hexdigest()
     item=current(q);require(item is not None,'Queue has no current item')
     ep,ev=_evidence(evidence_path)
+    require_unused_evidence(q,ep,ev.get('check_id'))
     context=ev.get('queue_context') or {}
     require(context.get('current_item_id')==item['id'],'evidence does not belong to current Queue item')
     require(context.get('sha256')==before,'Queue changed since transition evidence')

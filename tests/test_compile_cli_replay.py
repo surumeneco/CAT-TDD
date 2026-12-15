@@ -34,6 +34,23 @@ class SourceReplayCLITest(unittest.TestCase):
                                             '--queue',str(queue),*common,
                                             '-o',str(generated)]),0)
             self.assertIn(q['items'][0]['id'],generated.read_text(encoding='utf-8'))
+            # The queue already contains accepted lifecycle evidence. The
+            # canonical source replay must not destructively reset it.
+            import cat_queue
+            receipt=root/'green.json'
+            import hashlib
+            receipt.write_text(json.dumps({
+                'schema':'cat-flow-evidence/v1','stage':'green','verdict':'passed',
+                'check_id':'green','queue_context':{
+                    'current_item_id':q['items'][0]['id'],
+                    'sha256':hashlib.sha256(queue.read_bytes()).hexdigest()}}),encoding='utf-8')
+            cat_queue.done_from_green(queue,receipt)
+            before=queue.read_bytes()
+            self.assertEqual(compiler.main(['queue',paths['model'],str(output),*common,
+                                            '-o',str(queue)]),2)
+            self.assertEqual(queue.read_bytes(),before)
+            self.assertEqual(compiler.main(['queue',paths['model'],str(output),*common,
+                                            '-o',str(root/'NewQueue.json')]),0)
             self.assertEqual(compiler.main(['vectors',paths['model'],
                                             '--process',paths['process'],'--pi',paths['pi'],
                                             '--tce',tces[0],'-o',str(root/'wrong.json')]),2)
