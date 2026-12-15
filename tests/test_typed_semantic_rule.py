@@ -274,6 +274,80 @@ class TypedSemanticRule(unittest.TestCase):
                     dest=root/name;dest.write_text(body,encoding='utf-8')
                     self.assertEqual(independent.validate(p,pi,tce,dest,rule)['status'],'passed')
 
+    def test_guarded_json_member_projection_contract(self):
+        fields={n:{'id':n,'role':'input','presence':'optional','domain':types.parse('json')}
+                for n in ('input.body','input.other')}
+        prefix='is_present(input.body) and json_member_kind_is(input.body,"content","string")'
+        measure='utf16_length(record_get(input.body,"content")) <= 2000'
+        guard=prefix+' and '+measure+' and not utf16_all_in(record_get(input.body,"content"),[32,9,10,13])'
+        defs={'Identity':definition('Identity',['s'],['string'],'s','string'),
+              'Small':definition('Small',['s'],['string'],'utf16_length(s) <= 2000'),
+              'Readable':definition('Readable',['x'],['json'],'json_member_kind_is(x,"content","string")')}
+        positive=[guard,'not ('+guard+')',prefix+' and Small(record_get(input.body,"content"))',
+                  'not is_present(input.body) or not json_member_kind_is(input.body,"content","string") or '+measure,
+                  prefix+' and ecma_regex_test(record_get(input.body,"content"),"^[a-z]{2}$","")',
+                  'is_present(input.body) and Readable(input.body) and '+measure,
+                  'is_present(input.body) and Readable(input.body) and Small(record_get(input.body,"content"))']
+        negative=[measure,'is_present(input.body) and '+measure,
+                  prefix.replace('"content"','"other"')+' and '+measure,
+                  prefix.replace('"string"','"number"')+' and '+measure,
+                  prefix+' or '+measure,
+                  'is_present(input.body) and (json_member_kind_is(input.body,"content","string") or json_member_kind_is(input.body,"other","string")) and '+measure]
+        for source in positive+negative:
+            expr=c.parse_expr_text(source);want=source in positive
+            for symbolic in (c._typed_rule_symbolic,proof._typed_rule_symbolic):
+                with self.subTest(source=source,symbolic=symbolic):
+                    try:proved=dr.prove_predicate(expr,fields,defs,symbolic,c.inspect_expr)
+                    except (dr.RuleError,c.Blocked,ValueError,KeyError,TypeError):proved=False
+                    self.assertIs(proved,want)
+            if not dr.has_call(expr,defs):
+                self.assertIs(c._total_index_predicate(expr,fields,{'literal':True}),want)
+                self.assertIs(proof._index_predicate(expr,fields,{'literal':True}),want)
+        for source in ('record_get(input.body,"content")','Identity(record_get(input.body,"content"))'):
+            for symbolic in (c._typed_rule_symbolic,proof._typed_rule_symbolic):
+                self.assertTrue(dr.prove_value(c.parse_expr_text(source),types.parse('string'),fields,defs,symbolic,c.inspect_expr,c.parse_expr_text(guard)))
+        for value,want in [(types.MISSING,False),(types.UNDEFINED,False),(None,False),([],False),({},False),
+                           ({'content':None},False),({'content':12},False),({'content':' \t'},False),
+                           ({'content':'😀'*1000,'extra':0},True),({'content':'😀'*1000+'x'},False)]:
+            self.assertIs(c.eval_expr(c.parse_expr_text(guard),{'input.body':value},defs),want)
+
+    def test_guarded_json_projection_preserves_source_model_and_original_string(self):
+        prefix='is_present(input.value) and json_member_kind_is(input.value,"content","string")'
+        member='record_get(input.value,"content")'
+        for mode in ('direct','typed-guard','typed-effect','typed-kind'):
+            with self.subTest(mode=mode),tempfile.TemporaryDirectory() as td:
+                root=Path(td)
+                guard=prefix+' and utf16_length('+member+') <= 2000 and not utf16_all_in('+member+',[32,9,10,13])'
+                if mode=='typed-guard':guard=prefix+' and Small('+member+')'
+                if mode=='typed-kind':guard='is_present(input.value) and Predicate(input.value) and utf16_length('+member+') <= 2000'
+                p,pi,tce,rule=self.source(root,'json','x: json','json_member_kind_is(x,"content","string")',guard)
+                pi.write_text(pi.read_text(encoding='utf-8').replace(
+                    'input.value | receive | json | required','input.value | receive | json | optional').replace(
+                    '| output.accepted | send | boolean | required |','| output.accepted | send | boolean | required |\n| output.body | send | string | required |'),encoding='utf-8')
+                output='Identity('+member+')' if mode in ('typed-effect','typed-kind') else member
+                tce.write_text(tce.read_text(encoding='utf-8').replace(
+                    'output.accepted = true`','output.accepted = true; output.body = '+output+'`').replace(
+                    'output.accepted = false`','output.accepted = false; output.body = ""`'),encoding='utf-8')
+                rule.write_text(rule.read_text(encoding='utf-8')+'| Identity | x: string | `x` | string |\n| Small | x: string | `utf16_length(x) <= 2000` | boolean |\n',encoding='utf-8')
+                model=c.load(p,pi,tce,rule);self.assertEqual(model['coverage_claim'],'closed')
+                self.assertFalse(model['unverified_effect_ids'])
+                field=next(f for f in model['fields'] if f['id']=='input.value')
+                self.assertEqual(field['presence'],'optional')
+                self.assertEqual(field['domain'],types.parse('json'))
+                cases=c.expand_cases(model,c.selection_vectors(model))
+                self.assertEqual(len(cases),2)
+                for case in cases:
+                    out=case['allowed'][0]['output']
+                    if out['output.accepted']:self.assertEqual(out['output.body'],case['input']['input.value']['content'])
+                work={'id':'demo.work','scope':{'process_ids':['demo.process']},
+                      'compilation':{'process':p.name,'pi':pi.name,'tce':tce.name,'domain_rule':rule.name,
+                                     'allow_partial':False,'allow_draft':False}}
+                wp=root/'Work.json';wp.write_text(json.dumps(work),encoding='utf-8')
+                self.assertEqual(cat_flow.conformance_work(wp,work,'process-closure')['status'],'passed')
+                for name,body in [('Model.json',json.dumps(model)),('Model.md',c.render_model_markdown(model))]:
+                    dest=root/name;dest.write_text(body,encoding='utf-8')
+                    self.assertEqual(independent.validate(p,pi,tce,dest,rule)['status'],'passed')
+
     def test_deep_json_parameter(self):
         data={}
         for _ in range(1500):data=[data]
