@@ -16,7 +16,17 @@ HOCON_RESULT='union<record<kind:enum{ok},value:json-object,syntax:json-object>,r
 XML_RESULT='union<record<kind:enum{ok},events:sequence<json-object>>,record<kind:enum{invalid}>,record<kind:enum{doctype}>,record<kind:enum{unproved}>>'
 
 
+def exact_json_hocon(text):
+    """The duplicate-free JSON object subset of HOCON, with exact numbers."""
+    try:value,syntax=jt.json_loads_exact(text,unique_syntax=True)
+    except jt.BindingError:return None
+    if type(value) is not dict:return None
+    return {'kind':'ok','value':value,'syntax':syntax}
+
+
 def hocon_document(text):
+    exact=exact_json_hocon(text)
+    if exact is not None:return exact
     jar=os.environ.get('CAT_STANDARD_HOCON_JAR')
     java=shutil.which('java')
     if not java or not jar:raise ValueError('fixed HOCON runtime unavailable')

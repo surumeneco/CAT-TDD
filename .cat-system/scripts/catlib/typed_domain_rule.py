@@ -18,7 +18,7 @@ OPS = frozenset(('add', 'sub', 'mul', 'rational', 'div', 'abs', 'floor', 'mod',
                  'ecma-regex-test','ascii-lower','sequence-append','set-add','set-remove',
                  'filter-by','stable-sort-by','ordered-permutation')) | semantic_standard.OPS
 BINDERS = frozenset(('sum-indices', 'all-indices', 'any-indices', 'min-indices',
-                     'max-indices', 'filter-map-indices'))
+                     'max-indices', 'filter-map-indices','fold-sequence'))
 
 
 class RuleError(ValueError):
@@ -457,6 +457,10 @@ def _local_read(expr, fields, bound=frozenset()):
         return bool(dependencies - bound)
     op, args = expr.get('op'), expr.get('args', [])
     from catlib.semantic_collection_relation import projection_split
+    if op=='fold-sequence' and len(args)==7:
+        names={'local.'+args[i]['literal'] for i in (4,5)}
+        return (_local_read(args[0],fields,bound) or _local_read(args[2],fields,bound)
+                or _local_read(args[-1],fields,bound|names))
     split = projection_split(expr)
     if split is not None:
         local = 'local.' + args[split]['literal']
@@ -541,6 +545,18 @@ def _normalize(expr, fields, refs, definitions, verify, symbolic, inspect, calls
         return {'ref': calls[key]}
     require(set(expr) == {'op', 'args'}, 'invalid typed DomainRule expression')
     from catlib import semantic_collection_relation as order
+    if op=='fold-sequence':
+        shape=order.fold_shape(expr,{**fields,**local_fields})
+        require(shape is not None,'invalid fold_sequence Domain or binders')
+        seq,acc,newlocals=shape
+        require(not newlocals.keys() & refs.keys(),'typed fold binder collision')
+        source,carrier,seed,state,a,b,step=args
+        prefix=[normalize(source),carrier,normalize(seed),state,a,b]
+        locals_={**local_fields,**newlocals};scoped={**refs,**{n:n for n in newlocals}}
+        invariant=invariant_premise if local_fields else premise
+        body=normalize(step,scoped,locals_,premise,invariant=invariant)
+        require(_contains(body,acc,{**fields,**locals_},symbolic,inspect,premise),'typed fold step not total and closed')
+        return {'op':op,'args':[*prefix,body]}
     split = order.projection_split(expr)
     if split is not None:
         prefix = [normalize(arg) for arg in args[:split]]

@@ -14,8 +14,11 @@ from catlib import semantic_types as types, semantic_json_instant as jt, semanti
 PROFILE = 'node-22.16.0'
 VERSIONS = {'node':'22.16.0','ada':'2.9.2','icu':'77.1','unicode':'16.0','cldr':'47.0','v8':'12.4.254.21-node.26'}
 PAIRS = 'sequence<record<name:string,value:string>>'
+JSON_PATH = 'sequence<union<string,integer[0..]>>'
+JSON_ENTRIES = 'sequence<record<path:'+JSON_PATH+',value:json>>'
+GRAPH_EDGES = 'sequence<record<from:string,to:string>>'
 URL = 'nullable<record<href:string,origin:string,protocol:string,username:string,password:string,host:string,hostname:string,port:string,pathname:string,search:string,hash:string,query:'+PAIRS+'>>'
-OPS = frozenset(('unicode-nfkc','unicode-lower','utf8-byte-length','whatwg-usv-string','whatwg-form-parse','whatwg-form-encode','whatwg-form-usv','whatwg-url-parse','json-object-merge','exact-equal','same-multiset','utf16-units','json-encode','hocon-document','xml-document','css-document','raster-decode'))
+OPS = frozenset(('unicode-nfkc','unicode-lower','utf8-byte-length','whatwg-usv-string','whatwg-form-parse','whatwg-form-encode','whatwg-form-usv','whatwg-url-parse','json-object-merge','exact-equal','same-multiset','utf16-units','json-text-stable','json-tree-entries','directed-acyclic','json-encode','hocon-document','xml-document','css-document','raster-decode'))
 
 
 def signature(op,args):
@@ -37,6 +40,11 @@ def signature(op,args):
         if not _resolved_carrier(domain) or not _equality_total(domain):return None
         if op=='same-multiset' and domain.get('type')!='sequence':return None
         return ([types.parse('string'),domain,domain],types.parse('boolean'))
+    structural={'json-text-stable':('json','boolean'),'json-tree-entries':('json',JSON_ENTRIES),
+                'directed-acyclic':(GRAPH_EDGES,'boolean')}
+    if op in structural:
+        a,b=structural[op]
+        return ([types.parse(a)],types.parse(b)) if len(args)==1 else None
     if op=='utf16-units':
         return ([types.parse('string')],types.parse('sequence<integer[0..65535]>')) if len(args)==1 else None
     if op=='json-encode':
@@ -108,6 +116,35 @@ def merge_objects(left,right):
     return result
 
 
+def _json_entries(value):
+    # JSON objects have unordered members. Visit their keys by explicit
+    # Unicode code-point lexicographic order; arrays keep index order.
+    result=[];pending=[([],value)]
+    while pending:
+        path,item=pending.pop()
+        result.append({'path':path,'value':item})
+        children=sorted(item.items()) if type(item) is dict else list(enumerate(item)) if type(item) is list else []
+        pending.extend((path+[key],child) for key,child in reversed(children))
+    return result
+
+
+def _acyclic(edges):
+    # Kahn's finite graph test. Multiplicity cannot create or remove a cycle.
+    outgoing={};indegree={}
+    for edge in edges:
+        a,b=edge['from'],edge['to']
+        indegree.setdefault(a,0);indegree.setdefault(b,0)
+        targets=outgoing.setdefault(a,set())
+        if b not in targets:targets.add(b);indegree[b]+=1
+    ready=[v for v,n in indegree.items() if n==0];visited=0
+    while ready:
+        v=ready.pop();visited+=1
+        for w in outgoing.get(v,()):
+            indegree[w]-=1
+            if indegree[w]==0:ready.append(w)
+    return visited==len(indegree)
+
+
 def evaluate(op,values):
     spec=signature(op,[{'literal':v} for v in values])
     if spec is None or not all(types.contains(d,v) for d,v in zip(spec[0],values)):
@@ -123,6 +160,12 @@ def evaluate(op,values):
     if op=='utf16-units':
         raw=values[0].encode('utf-16-be','surrogatepass')
         return [int.from_bytes(raw[i:i+2],'big') for i in range(0,len(raw),2)]
+    if op=='json-text-stable':
+        # Exact JSON text may combine an explicitly represented UTF-16
+        # surrogate pair into a single scalar; never assume raw identity.
+        return jt.json_equal(values[0],jt.json_loads_exact(jt.json_dumps_exact(values[0])))
+    if op=='json-tree-entries':return _json_entries(values[0])
+    if op=='directed-acyclic':return _acyclic(values[0])
     if op=='json-encode':return jt.json_dumps_exact(values[0])
     if op=='json-object-merge':return merge_objects(*values)
     node=shutil.which('node')
@@ -165,7 +208,7 @@ def _encoded_url_query(expr):
     return base,{'op':'whatwg-form-usv','args':operands}
 
 
-def normalize_total_expression(expr):
+def normalize_total_expression(expr,guard=None,object_proof=None):
     """Sound, bounded exact standard laws after the original totality proof."""
     op,args=expr.get('op'),expr.get('args',[])
     if op=='whatwg-form-parse' and len(args)==2 and args[1]=={'literal':PROFILE}:
@@ -173,7 +216,22 @@ def normalize_total_expression(expr):
         if source.get('op')=='whatwg-form-encode' and len(operands)==2 and operands[1]==args[1]:
             return {'op':'whatwg-form-usv','args':operands}
     if op=='record-get' and len(args)==2 and set(args[1])=={'literal'}:
-        recognized=_encoded_url_query(args[0]);key=args[1]['literal']
+        source,key=args[0],args[1]['literal']
+        # JSON-compatible HOCON syntax is closed and duplicate-free only
+        # under an exact-text-stability premise on the SAME JSON object.
+        params=source.get('args',[])
+        if (source.get('op')=='hocon-document' and len(params)==2
+                and params[1]=={'literal':document.HOCON} and params[0].get('op')=='json-encode'
+                and len(params[0].get('args',[]))==1 and object_proof is not None):
+            obj=params[0]['args'][0]
+            from catlib import logical_guard
+            def atom(node,truth):
+                return {types._signature(node['args'][0])} if truth and node.get('op')=='json-text-stable' and len(node.get('args',[]))==1 else set()
+            if (types._signature(obj) in logical_guard.evaluated_facts(guard or {},True,atom)
+                    and object_proof(obj)):
+                if key=='kind':return {'literal':'ok'}
+                if key=='value':return obj
+        recognized=_encoded_url_query(source)
         if recognized is not None:
             base,query=recognized
             if key=='query':return query
