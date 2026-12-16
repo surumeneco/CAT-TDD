@@ -272,6 +272,28 @@ class InstallTest(unittest.TestCase):
             with self.assertRaisesRegex(flow.Blocked,'installed'):
                 test_renderers.load(root,name,selected)
 
+    def test_selected_renderer_loads_from_its_installed_skill(self):
+        for name, row in test_renderers.catalogue(installer.ROOT).items():
+            with self.subTest(renderer=name), tempfile.TemporaryDirectory() as td:
+                target = Path(td).resolve()
+                work = target / 'work.json'
+                adopted = [row['technology']]
+                work.write_text(json.dumps(dict(self.work, technologies=adopted)), encoding='utf-8')
+                with mock.patch('sys.stdout', new_callable=io.StringIO):
+                    self.assertEqual(installer.main(['--project-root', str(target),
+                                                     '--work', str(work), '--apply']), 0)
+                runtime = target / '.cat-system'
+                selected, descriptor = test_renderers.select(
+                    runtime, {'schema': row['binding_schema']}, technologies=adopted)
+                self.assertEqual(selected, name)
+                _, module = test_renderers.load(runtime, selected, descriptor)
+                skill = Path('skills') / row['skill']
+                self.assertEqual(module, runtime / skill / 'scripts' / row['module'])
+                for root in ('.cat-system', '.github', '.agents', '.claude'):
+                    for file in (skill / 'SKILL.md', module.relative_to(runtime)):
+                        self.assertEqual((target / root / file).read_bytes(),
+                                         (installer.ROOT / file).read_bytes())
+
     def test_retained_skill_is_not_selected_for_a_different_work(self):
         for adopted in (['Vitest'],['JUnit']):
             self.work['technologies']=adopted
