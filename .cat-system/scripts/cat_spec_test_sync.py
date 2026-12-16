@@ -3,10 +3,8 @@
 
 from __future__ import annotations
 import argparse
-import hashlib
 import fnmatch
 import json
-import re
 import subprocess
 import sys
 from pathlib import Path
@@ -22,6 +20,7 @@ class Blocked(ValueError):
     pass
 
 def source_paths(work_path, work):
+    cat_flow.require_test_preparation_finished(work_path,work)
     route = cat_flow.route(work, "suite-plan")
     if cat_flow.infer_flow(work) != "spec-test-sync" or route["status"] != "ready":
         raise Blocked("confirmed spec-test-sync Work is not ready")
@@ -43,7 +42,7 @@ def source_paths(work_path, work):
     return paths, tces, domain
 
 
-def render_suite(work_path, work, prefix, report_ids=None):
+def render_suite(work_path, work, prefix):
     paths, tces, domain = source_paths(work_path, work)
     model = compiler.load(paths["process"], paths.get("pis") or [paths["pi"]],
                           tces, domain, False,
@@ -73,24 +72,23 @@ def render_suite(work_path, work, prefix, report_ids=None):
         raise Blocked("vectors differ from canonical deterministic selection")
     if not vectors["cases"]:
         raise Blocked("no selected test vectors")
-    rendered, desired = {}, []
-    binding, renderer, _ = compiler.resolve_test_renderer(paths["binding"], framework="vitest", technologies=work.get("technologies"))
+    binding, renderer, renderer_path = compiler.resolve_test_renderer(paths['binding'], technologies=work.get('technologies', []))
+    rendered, desired, report_ids = {}, [], {}
 
     for vector in vectors["cases"]:
         identity = vector["id"]
-        if report_ids is not None:
-            report_ids[identity] = renderer.suite_report_id(model, binding, identity)
-        safe = re.sub(r"[^a-z0-9]+", "_", identity.lower()).strip("_")[:40] or "vector"
-        name = prefix + "cat_" + safe + "_" + hashlib.sha256(identity.encode()).hexdigest()[:12] + ".test.ts"
-        subset = {"schema": vectors["schema"], "process": vectors["process"],
-                  "cases": [vector]}
-        if "semantic_value_transport" in vectors:
-            subset["semantic_value_transport"] = vectors["semantic_value_transport"]
+        # Preserve the full vector carrier/selection metadata when narrowing to one case.
+        subset = {**vectors, "cases": [vector]}
         case = compiler.expand_cases(model, subset)[0]
-        data = compiler.emit_vitest(model, subset, paths["binding"]).encode("utf-8")
+        data = compiler.render_selected_tests(model, subset, binding, renderer).encode("utf-8")
+        name = prefix + renderer.suite_filename(binding, identity)
         if name in rendered:
             raise Blocked("generated test filename collision")
         rendered[name] = data
+        report_id = renderer.suite_report_id(model, binding, identity)
+        if not isinstance(report_id, str) or not report_id or report_id in report_ids.values():
+            raise Blocked('generated report target identity collision or missing identity')
+        report_ids[identity] = report_id
         desired.append({"test_id": identity, "model_ref": case["source_tce"],
                         "vector_ref": identity, "path": name,
                         "content_sha256": digest(data)})
@@ -104,14 +102,16 @@ def render_suite(work_path, work, prefix, report_ids=None):
                compiler.ROOT / "scripts/catlib/semantic_rules.py",
                compiler.ROOT / "scripts/catlib/semantic_observation_relation.py",
                compiler.ROOT / "scripts/catlib/semantic_intrinsic_rules.py",
-               compiler.ROOT / "skills/tech-vitest/scripts/cat_vitest_renderer.py"]
+               compiler.ROOT / "scripts/catlib/test_renderers.py",
+               compiler.ROOT / "config/routing.json",
+               renderer_path]
     inputs = {"source_sha256": digest(encoded(hashes)),
               "model_sha256": digest(model_bytes),
               "vectors_sha256": digest(vector_bytes),
               "selection_rule": vectors["selection_rule"],
               "renderer_version": "cat-v2:" + digest(b"".join(p.read_bytes() for p in scripts)),
               "binding_version": digest(Path(paths["binding"]).read_bytes())}
-    return desired, rendered, inputs
+    return desired, rendered, inputs, report_ids
 
 
 def repo_sha(root, expected):
@@ -136,30 +136,38 @@ def run_tests(root, argv, timeout):
 
 
 
-def run_declared_check(work_path, work, root, selected_ids, check_id, report_ids=None):
+def run_declared_check(work_path, work, root, selected_ids, check_id, direct_outputs=()):
     """Run a Work-declared JUnit check, not an arbitrary caller-supplied command."""
     check = next((item for item in work["checks"] if item["id"] == check_id), None)
     if not check or check["stage"] != "suite-run" or check["runner"] != "junit":
         raise Blocked("suite-run requires a declared JUnit check in Work")
     ids = check.get("test_ids", [])
-    expected = set(selected_ids)
-    canonical = set(report_ids.values()) if report_ids is not None else expected
-    if len(ids) != len(set(ids)) or set(ids) not in (expected, canonical):
+    if len(ids) != len(set(ids)) or set(ids) != set(selected_ids):
         raise Blocked("declared JUnit test IDs differ from the generated suite")
     if not check["cwd"].startswith("@repo:"):
         raise Blocked("suite runner must execute in a declared target repository")
     declared_root = cat_flow.resolve_dir(work_path, work, check["cwd"])
     if declared_root.resolve(strict=True) != root.resolve(strict=True):
         raise Blocked("declared suite-run repository does not match pinned target")
+    if direct_outputs:
+        binding=cat_flow.read_json(cat_flow.compilation_path(work_path,work,work['compilation'],'binding',True))
+        for output in direct_outputs:
+            cat_flow.direct_callable_source(work_path,work,binding,output,check)
     if cat_flow.route(work, "suite-run")["status"] != "ready":
         raise Blocked("suite-run stage is not ready")
     executed = cat_flow.command_work(work_path, work, check_id, True)
+    return execution_result(executed, Path(executed['evidence']))
+
+
+def execution_result(executed, evidence_path):
     verdict = executed["verdict"]
+    if verdict not in ('passed','blocked','inconclusive'):
+        raise Blocked('invalid suite execution verdict')
     state = ("test-execution-passed" if verdict == "passed" else
              "test-execution-failed" if verdict == "blocked" else
              "test-execution-not-run")
-    return {"status": state, "check_id": check_id,
-            "work_evidence_sha256": digest(Path(executed["evidence"]).read_bytes()),
+    return {"status": state, "check_id": executed["check_id"],
+            "work_evidence_sha256": digest(evidence_path.read_bytes()),
             "observed_targets": executed["observed_targets"],
             "reason": executed["reason"], "exit_code": executed["exit_code"]}
 
@@ -176,13 +184,16 @@ def execute(args):
     ]
     if len(declared) != 1:
         raise Blocked("target repository must be uniquely declared by Work")
-    report_ids = {}
-    desired, rendered, inputs = render_suite(work_path, work, args.prefix, report_ids)
+    desired, rendered, inputs, report_ids = render_suite(work_path, work, args.prefix)
+    binding=cat_flow.read_json(cat_flow.compilation_path(work_path,work,work['compilation'],'binding',True))
+    direct_outputs=[root/item["path"] for item in desired] if 'direct_callable' in binding else []
+    for output in direct_outputs:
+        cat_flow.direct_callable_source(work_path,work,binding,output)
     owned_paths = [item["path"] for item in desired]
     owned_paths += [args.manifest]
     if args.phase in ("run", "report"):
         owned_paths += [args.report_path]
-    allowed = declared[0].get("allowed_paths", [])
+    allowed = cat_flow.scope_patterns(root, declared[0].get("allowed_paths", []), owned_paths)
     if not allowed or any(not any(fnmatch.fnmatchcase(name, pattern)
                                    for pattern in allowed)
                           for name in owned_paths):
@@ -208,10 +219,21 @@ def execute(args):
     if args.phase == "run":
         if not args.check_id:
             raise Blocked("run requires --check-id for a declared Work JUnit check")
+        execution = run_declared_check(work_path, work, root, list(report_ids.values()), args.check_id, direct_outputs)
+        # Revalidate the already rendered suite against current disk/manifest;
+        # do not rerender all vectors merely to check freshness.
+        repo_sha(root, args.repo_revision)
+        live_paths, _, _ = source_paths(work_path, work)
+        for key, field in (("model", "model_sha256"), ("vectors", "vectors_sha256"),
+                           ("binding", "binding_version")):
+            if digest(Path(live_paths[key]).read_bytes()) != inputs[field]:
+                raise Blocked("suite input changed during execution: " + key)
+        live_plan, live_manifest = create_plan(root, args.manifest, args.prefix,
+                                               desired, rendered, inputs, args.repo_revision)
+        if verify_plan(live_plan, live_manifest) != verified:
+            raise Blocked("suite Manifest changed during execution")
         outcome = {**verified, "repo_revision": args.repo_revision,
-                   "test_execution": run_declared_check(
-                       work_path, work, root,
-                       [item["test_id"] for item in desired], args.check_id, report_ids)}
+                   "vector_report_ids": report_ids, "test_execution": execution}
         atomic_write(evidence_path, encoded(outcome))
         return outcome
     record = json.loads(evidence_path.read_text(encoding="utf-8"))
@@ -221,15 +243,29 @@ def execute(args):
     check_id = record.get("test_execution", {}).get("check_id")
     if not check_id:
         raise Blocked("run report requires declared suite-run evidence")
-    if not any(item["id"] == check_id and item["stage"] == "suite-run" for item in work["checks"]):
-        raise Blocked("unknown suite-run check in stored report")
+    check = next((item for item in work["checks"] if item["id"] == check_id
+                  and item["stage"] == "suite-run" and item["runner"] == "junit"), None)
+    if (not check or len(check.get('test_ids', [])) != len(report_ids)
+            or set(check.get('test_ids', [])) != set(report_ids.values())):
+        raise Blocked("unknown or wrong-target suite-run check in stored report")
+    for output in direct_outputs:
+        cat_flow.direct_callable_source(work_path,work,binding,output,check)
     expected = work_path.parent / ".cat-flow" / "evidence" / (check_id + ".json")
     if not expected.is_file() or digest(expected.read_bytes()) != record["test_execution"].get("work_evidence_sha256"):
         raise Blocked("declared JUnit evidence was replaced or removed")
     check_state = cat_flow.status_work(work_path, work)["checks"][check_id]["status"]
     if check_state not in ("passed", "blocked", "inconclusive"):
         raise Blocked("JUnit evidence freshness check failed: " + check_state)
-    return record
+    receipt = json.loads(expected.read_text(encoding='utf-8'))
+    if (receipt.get('schema') != 'cat-flow-evidence/v1' or receipt.get('work_id') != work['id']
+            or receipt.get('check_id') != check_id or receipt.get('stage') != 'suite-run'
+            or receipt.get('runner') != 'junit' or receipt.get('verdict') != check_state):
+        raise Blocked('suite execution receipt context mismatch')
+    actual = {**verified, "repo_revision": args.repo_revision, "vector_report_ids": report_ids,
+              "test_execution": execution_result(receipt, expected)}
+    if record != actual:
+        raise Blocked('suite execution summary differs from current named receipt')
+    return actual
 
 
 def main(argv=None):

@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
-"""Deterministic TypeScript implementation-boundary inspector for CAT.
+"""Bounded TypeScript source inspection and non-normative candidates for CAT.
 
-The inspector does not infer specification. A project binding declares which
-public TypeScript symbols implement PI operations and which known external
-capability classes implement declared observation/action semantic IDs. Known
-capability use or public exports outside that binding are violations.
+Lexical export/API matches do not establish semantic Interface or actual
+observation/effect identity. Only an existing bounded analysis may contribute
+capability-closure evidence for its explicit scope.
 """
 from __future__ import annotations
 
@@ -17,12 +16,14 @@ import subprocess
 from pathlib import Path
 
 PACKAGE = Path(__file__).resolve().parents[3]
-# A distributed .github Skill in the same checkout uses the canonical
-# CAT runtime parser, not a nonexistent .github/scripts copy.
-if PACKAGE.name == '.github':
+# Native harness Skills use the canonical CAT runtime in the same checkout.
+if PACKAGE.name in ('.github', '.agents', '.claude'):
     PACKAGE = PACKAGE.parent / '.cat-system'
 sys.path.insert(0, str(PACKAGE / 'scripts'))
-from cat_compile_v2 import Blocked, read_artifact
+from cat_compile_v2 import Blocked, read_artifact, inspect_expr, eval_expr
+from catlib.interface_values import (direct_scalar_domain, legal_tuples,
+                                     ordinary_exact_value, pi_constraint_partition)
+from catlib import semantic_types, runner_value
 
 
 KNOWN_CAPABILITIES = {
@@ -77,9 +78,10 @@ def files_for(repo: Path, globs):
     for pattern in globs:
         safe_rel(pattern, 'source_glob')
         for path in repo.glob(pattern):
-            if path.is_file() and not any(x in path.parts for x in ('node_modules', 'dist', 'build', '.git')):
+            if path.is_file() and not path.is_relative_to(repo / '.git'):
                 resolved = path.resolve()
-                require(resolved.is_relative_to(repo), "source path outside repository: " + str(path))
+                require(resolved.is_relative_to(repo) and resolved == path,
+                        "linked or escaped source path: " + str(path))
                 result.add(resolved)
     return sorted(result)
 
@@ -261,8 +263,7 @@ class PrimitivePureModule:
         return names
 
 
-def primitive_capability_analysis(repo, binding, sources, entrypoints, operations,
-                                  process, interface_symbols):
+def primitive_capability_analysis(repo, binding, sources, entrypoints, process):
     report = {'contract': PURE_CONTRACT, 'status': 'inconclusive',
               'scope': 'explicit public TypeScript source modules; excludes callers, loader and build transforms'}
     try:
@@ -277,23 +278,48 @@ def primitive_capability_analysis(repo, binding, sources, entrypoints, operation
             raise UnsupportedPureSource('requires exact source files equal to public entrypoints')
         names = set()
         hashes = {}
+        candidates = []
         for path in sources:
             data = path.read_bytes()
             found = PrimitivePureModule(data.decode('utf-8-sig')).module()
             if names & found:
                 raise UnsupportedPureSource('duplicate public symbol across modules')
             names.update(found)
-            hashes[path.relative_to(repo).as_posix()] = hashlib.sha256(data).hexdigest()
-        if names != set(interface_symbols) or set(interface_symbols.values()) != operations:
-            raise UnsupportedPureSource('pure module public symbols do not exactly cover the PI operations')
-        report.update(status='passed', source_sha256=hashes, public_symbols=sorted(names))
+            relative=path.relative_to(repo).as_posix()
+            hashes[relative] = hashlib.sha256(data).hexdigest()
+            candidates.extend({'symbol':name,'path':relative} for name in sorted(found))
+        # Absence of external capability use is independent of PI mapping.
+        report.update(status='passed', source_sha256=hashes, public_symbols=sorted(names),
+                      export_candidates=candidates, analyzed_source_files=sorted(hashes))
     except (UnsupportedPureSource, UnicodeError, RecursionError) as exc:
         report['reason'] = str(exc) or 'unsupported grammar depth'
     return report
 
 
-def typed_data_capability_analysis(repo, binding, sources, entrypoints, operations,
-                                   process, interface_symbols):
+def compiler_source_analysis(repo, sources, *, discovery_only=False, flow_inputs=None):
+    """Run the existing installed TypeScript compiler; candidates never pass a CAT obligation."""
+    checker = Path(__file__).resolve().with_name('cat_typed_data_capabilities.mjs')
+    require(flow_inputs is None or discovery_only,'finite callable inputs require discovery mode')
+    argv = ['node', str(checker), str(repo), *(['--discover'] if discovery_only else []),
+            *(['--flow-inputs'] if flow_inputs is not None else []), *map(str, sources)]
+    result = subprocess.run(argv, cwd=repo, input=json.dumps(flow_inputs) if flow_inputs is not None else None,
+                            capture_output=True, encoding='utf-8', timeout=45, check=False)
+    payload = json.loads(result.stdout)
+    discovery = payload.get('source_discovery')
+    if discovery is not None:
+        hashes = discovery.get('source_sha256', {})
+        actual = {p.relative_to(repo).as_posix() for p in sources}
+        if (discovery.get('status') != 'candidate'
+                or set(discovery.get('source_files', [])) != actual
+                or not actual.issubset(hashes)
+                or any(not (repo / name).resolve().is_relative_to(repo)
+                       or hashlib.sha256((repo / name).read_bytes()).hexdigest() != value
+                       for name,value in hashes.items())):
+            raise UnsupportedPureSource('TypeScript discovery source evidence missing or changed')
+    return result.returncode, payload
+
+
+def typed_data_capability_analysis(repo, binding, sources, entrypoints, process):
     report = {'contract': TYPED_DATA_CONTRACT, 'status': 'inconclusive',
               'scope': 'typed data arguments and standard intrinsics; excludes callers and build transforms'}
     try:
@@ -303,15 +329,15 @@ def typed_data_capability_analysis(repo, binding, sources, entrypoints, operatio
         actual = {p.relative_to(repo).as_posix() for p in sources}
         if len(paths) != len(set(paths)) or set(paths) != actual or {Path(p).as_posix() for p in entrypoints} != actual:
             raise UnsupportedPureSource('requires exact source files equal to public entrypoints')
-        checker = Path(__file__).resolve().with_name('cat_typed_data_capabilities.mjs')
-        result = subprocess.run(['node', str(checker), str(repo), *map(str, sources)],
-                                cwd=repo, capture_output=True, encoding="utf-8", timeout=45, check=False)
-        payload = json.loads(result.stdout)
-        if result.returncode != 0 or payload.get('status') != 'passed':
+        code, payload = compiler_source_analysis(repo, sources)
+        if payload.get('source_discovery') is not None:
+            report['source_discovery'] = payload['source_discovery']
+        if code != 0 or payload.get('status') != 'passed':
             raise UnsupportedPureSource(payload.get('reason', 'typed data inspector did not pass'))
-        if set(payload.get('public_symbols', [])) != set(interface_symbols) or set(interface_symbols.values()) != operations:
-            raise UnsupportedPureSource('typed data exports do not exactly cover the PI operations')
         hashes = payload.get('source_sha256', {})
+        analyzed = set(payload.get('analyzed_source_files', []))
+        if not actual.issubset(analyzed) or not analyzed.issubset(hashes):
+            raise UnsupportedPureSource('typed data runtime source analysis inventory missing')
         if not actual.issubset(hashes) or any((repo / name).resolve().is_relative_to(repo) is False or
               hashlib.sha256((repo / name).read_bytes()).hexdigest() != digest for name,digest in hashes.items()):
             raise UnsupportedPureSource('typed data source evidence missing or changed')
@@ -319,6 +345,78 @@ def typed_data_capability_analysis(repo, binding, sources, entrypoints, operatio
     except (UnsupportedPureSource, OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
         report['reason'] = str(exc) or 'typed data inspector unavailable'
     return report
+
+
+def finite_callable_inputs(binding, process, pi_docs, interface_symbols):
+    """Exact legal tuples for explicitly mapped ordinary input boundaries.
+
+    Do not use TS annotations, sampled tests, projected arguments or
+    stateful trigger's possibly infeasible combinations. For a single PI,
+    the canonical input-only constraints restrict the exact finite product.
+    """
+    raw=binding.get('input_parameter_fields',{})
+    require(isinstance(raw,dict),'input_parameter_fields must be an object')
+    if raw:
+        require(binding.get('capability_analysis')==TYPED_DATA_CONTRACT,
+                'input_parameter_fields requires the typed-data profile')
+    result={}
+    for symbol, entry in raw.items():
+        require(symbol in interface_symbols and isinstance(entry,dict)
+                and set(entry)=={'operation','fields'} and isinstance(entry['operation'],str)
+                and isinstance(entry['fields'],list),
+                'input_parameter_fields requires a mapped callable, accept operation and argument correspondence')
+        try:
+            field_ids=runner_value.argument_field_ids(entry['fields'])
+        except ValueError as exc:
+            raise Blocked(str(exc)) from exc
+        accept=entry['operation']
+        owners=[(pif,pi) for pif,pi in pi_docs if any(o['id']==accept and o['direction']=='accept'
+                                                      for o in pi.get('operations',[]))]
+        require(len(owners)==1,'input_parameter_fields requires a unique accept operation: '+accept)
+        pif,pi=owners[0]
+        require(any(o['id']==interface_symbols[symbol] for o in pi.get('operations',[])),
+                'input_parameter_fields must bind the same PI as its callable')
+        fields={f['id']:f for f in pi.get('fields',[]) if f['direction']=='receive'}
+        require(set(field_ids)==set(fields),
+                'input_parameter_fields must map every owning PI receive field exactly once')
+        overrides={e['field']:e['presence'] for e in pi.get('operation_presence',[]) if e['operation']==accept}
+        # Only a stateless, unique accepted trigger is covered. A cross-PI
+        # or output-dependent constraint is not an input admissibility proof.
+        triggers=process.get('triggers',[])
+        accepts=[o for o in pi.get('operations',[]) if o['direction']=='accept']
+        if (process.get('state_fields') or len(triggers)!=1 or len(accepts)!=1
+                or accepts[0]['trigger']!=triggers[0]['id']):
+            continue
+        constraints,_,unresolved=pi_constraint_partition(pi)
+        if unresolved:
+            continue
+        if constraints and (len(pi_docs)!=1 or set(process.get('interfaces',[]))!={pif['id']}):
+            continue
+        # A positional argument cannot be omitted like a record leaf.
+        if any(overrides.get(k,fields[k]['presence']) in ('optional','absent')
+               for k in field_ids if k in entry['fields']):
+            continue
+        tuples=legal_tuples(field_ids,fields,overrides,constraints)
+        if tuples:
+            # Interpret the existing CAT wire marker only at the Source
+            # argument leaves with undefined Presence, never by spelling
+            # alone inside an ordinary record value.
+            undefined_paths=[]
+            def collect_paths(node,path):
+                if isinstance(node,str):
+                    if overrides.get(node,fields[node]['presence'])=='undefined':
+                        undefined_paths.append(path)
+                else:
+                    for key,child in node.items():
+                        collect_paths(child,[*path,key])
+            for index,node in enumerate(entry['fields']):
+                collect_paths(node,[index])
+            result[symbol]={'undefined_paths':undefined_paths,
+                'cases':[runner_value.pack_arguments(entry['fields'],
+                {k:({'$cat_presence':'undefined'} if v is semantic_types.UNDEFINED else v)
+                 for k,v in zip(field_ids,values) if v is not semantic_types.MISSING})
+                for values in tuples]}
+    return result
 
 
 def inspect(repo, binding_path, process_path, pi_path, pi_extras=()):
@@ -349,11 +447,26 @@ def inspect(repo, binding_path, process_path, pi_path, pi_extras=()):
             'capabilities must map class to semantic ID')
     violations = []
     checks = []
+    diagnostics = []
+    # An exact identity is a concrete correspondence to the already declared
+    # semantic capability, not a new CAT Source field or a class-name guess.
+    identities = {}
     for kind, semantic_ref in sorted(capabilities.items()):
-        if kind not in KNOWN_CAPABILITIES:
-            violations.append({'kind': 'binding', 'item': kind, 'reason': 'unknown capability class'})
-        elif semantic_ref not in capability_refs:
+        exact_role = ('observation' if kind in ('clock:Date.now','random:Math.random')
+                      or kind.startswith(('network-response:http://','network-response:https://'))
+                      else 'action' if kind.startswith(('network:http://','network:https://'))
+                      else None)
+        if exact_role:
+            allowed = observations if exact_role=='observation' else actions
+            if semantic_ref not in allowed:
+                violations.append({'kind':'binding','item':kind,
+                                   'reason':'exact capability identity maps to the wrong or undeclared role: '+semantic_ref})
+            else:
+                identities[kind]=semantic_ref
+        if semantic_ref not in capability_refs:
             violations.append({'kind': 'binding', 'item': kind, 'reason': 'capability maps to undeclared observation/action: ' + semantic_ref})
+        if kind not in KNOWN_CAPABILITIES and kind not in identities:
+            diagnostics.append({'kind': 'binding', 'item': kind, 'reason': 'no lexical candidate pattern for capability class'})
 
     detected = {}
     for path in sources:
@@ -364,11 +477,8 @@ def inspect(repo, binding_path, process_path, pi_path, pi_extras=()):
                 detected.setdefault(kind, []).append(rel)
     for kind, paths in sorted(detected.items()):
         ref = capabilities.get(kind)
-        if not ref:
-            violations.append({'kind': 'capability', 'item': kind, 'paths': paths,
-                               'reason': 'known external capability used without CAT semantic binding'})
-        else:
-            checks.append({'kind': 'capability', 'item': kind, 'semantic_ref': ref, 'paths': paths, 'status': 'passed'})
+        checks.append({'kind': 'capability', 'item': kind, 'semantic_ref': ref, 'paths': paths,
+                       'status': 'candidate', 'reason': 'lexical API match; actual observation/effect not established'})
 
     entrypoints = binding.get('public_entrypoints', [])
     require(isinstance(entrypoints, list) and all(isinstance(x, str) and x for x in entrypoints),
@@ -381,6 +491,38 @@ def inspect(repo, binding_path, process_path, pi_path, pi_extras=()):
             violations.append({'kind': 'binding', 'item': symbol,
                                'reason': 'public symbol maps to undeclared PI operation: ' + ref})
 
+    return_fields = binding.get('return_record_fields', {})
+    require(isinstance(return_fields, dict), 'return_record_fields must map symbols to complete provided PI field mappings')
+    mapped_records = {}
+    record_constraints = {}
+    carriers=binding.get('return_record_carriers',{})
+    require(isinstance(carriers,dict) and set(carriers)<=set(return_fields)
+            and all(v=='standard-response-json' for v in carriers.values()),
+            'return_record_carriers requires mapped return records and a supported actual carrier')
+    if return_fields:
+        require(binding.get('capability_analysis') == TYPED_DATA_CONTRACT,
+                'return_record_fields requires the typed-data profile')
+        for symbol, mapping in return_fields.items():
+            require(symbol in interface_symbols and isinstance(mapping, dict) and
+                    all(isinstance(k, str) and isinstance(v, str) and v for k, v in mapping.items()),
+                    'return_record_fields requires an existing callable mapping and field IDs')
+            op = interface_symbols[symbol]
+            owners = [(pif, pi) for pif, pi in pi_docs if any(
+                o['id'] == op and o['direction'] == 'provide' for o in pi.get('operations', []))]
+            require(len(owners) == 1, 'return_record_fields requires a unique provide operation: ' + op)
+            pif, pi = owners[0]
+            fields = {f['id']: f for f in pi.get('fields', []) if f['direction'] == 'send'}
+            require(set(mapping.values()) == set(fields) and len(mapping) == len(fields),
+                    'return_record_fields must map every owning PI send field exactly once: ' + op)
+            overrides = {e['field']: e['presence'] for e in pi.get('operation_presence', [])
+                         if e['operation'] == op}
+            mapped_records[symbol] = (pif['id'], op, mapping, fields, overrides)
+            record_constraints[symbol]=pi_constraint_partition(pi)
+
+    public_paths={Path(p).as_posix() for p in entrypoints}
+    flow_inputs=finite_callable_inputs(binding,process,pi_docs,interface_symbols)
+    for entry in flow_inputs.values():
+        entry['entrypoint_modules']=sorted(public_paths)
     observed_exports = set()
     wildcard_exports = []
     for raw in entrypoints:
@@ -393,57 +535,454 @@ def inspect(repo, binding_path, process_path, pi_path, pi_extras=()):
         if wildcard:
             wildcard_exports.append(rel)
     for symbol in sorted(observed_exports):
-        if symbol not in interface_symbols:
-            violations.append({'kind': 'interface', 'item': symbol,
-                               'reason': 'public export has no PI operation binding'})
-        else:
-            checks.append({'kind': 'interface', 'item': symbol,
-                           'semantic_ref': interface_symbols[symbol], 'status': 'passed'})
+        checks.append({'kind': 'interface', 'item': symbol,
+                       'semantic_ref': interface_symbols.get(symbol), 'status': 'candidate',
+                       'reason': 'lexical export match; actual Process Interface not established'})
     observed_operations = {interface_symbols[symbol] for symbol in observed_exports
                            if symbol in interface_symbols}
     missing_ops = sorted(operations - observed_operations)
     missing_symbols = sorted(set(interface_symbols) - observed_exports)
-    incomplete = []
+    incomplete = ['actual Interface correspondence and individual observation/effect identity are not proved by lexical candidates']
     if wildcard_exports:
-        incomplete.append('wildcard exports cannot be enumerated deterministically: ' + ', '.join(wildcard_exports))
+        incomplete.append('wildcard exports require non-lexical boundary inspection: ' + ', '.join(wildcard_exports))
     if missing_ops:
-        incomplete.append('PI operations without observed public symbol: ' + ', '.join(missing_ops))
+        incomplete.append('PI operations without lexical symbol candidate: ' + ', '.join(missing_ops))
     if missing_symbols:
-        incomplete.append('bound public symbols not observed: ' + ', '.join(missing_symbols))
+        incomplete.append('bound symbol absent from lexical candidates: ' + ', '.join(missing_symbols))
     if operations and not entrypoints:
         incomplete.append('public_entrypoints not declared')
 
-    status = 'blocked' if violations else ('inconclusive' if incomplete else 'passed')
     analysis = None
     if 'capability_analysis' in binding:
         require(binding['capability_analysis'] in (PURE_CONTRACT, TYPED_DATA_CONTRACT), 'unknown capability analysis contract')
-        if status == 'passed':
+        if not violations:
             analyzer = primitive_capability_analysis if binding['capability_analysis'] == PURE_CONTRACT else typed_data_capability_analysis
-            analysis = analyzer(repo, binding, sources, entrypoints, operations, process, interface_symbols)
+            # The bounded parser/AST owns this proof. A comment, type export
+            # or API spelling cannot veto or discharge the analysis.
+            analysis = analyzer(repo, binding, sources, entrypoints, process)
         else:
             analysis = {'contract': binding['capability_analysis'], 'status': 'inconclusive',
-                        'reason': 'base inspector is not passing'}
-    covered = ({
-        'interface.'+x['semantic_ref'] for x in checks
-        if x['kind']=='interface' and x['status']=='passed'
-    } | {
-        'capability.'+x['semantic_ref'] for x in checks
-        if x['kind']=='capability' and x['status']=='passed'
-    }) if status == 'passed' else set()
-    if analysis and analysis['status'] == 'passed':
+                        'reason': 'invalid semantic mapping declaration'}
+    # Selected TypeScript Inspector only. Do not impose an installed compiler,
+    # npm lock or new binding on other flows or technologies. For existing
+    # npm-backed TS projects, reuse the same compiler for general candidates
+    # even when the narrow pure-function proof is not selected/applicable.
+    discovery = (analysis or {}).pop('source_discovery', None)
+    # When an actual project config exists, bounded proof discovery used
+    # different compiler options and cannot stand in for project resolution.
+    has_project_config=any((parent/'tsconfig.json').is_file()
+                           for source in sources for parent in source.parents
+                           if parent.is_relative_to(repo))
+    if ((discovery is None or has_project_config or flow_inputs) and not violations
+            and (repo/'node_modules/typescript/package.json').is_file()
+            and (repo/'package-lock.json').is_file()):
+        try:
+            _, payload = compiler_source_analysis(repo, sources, discovery_only=True,flow_inputs=flow_inputs or None)
+            discovery = payload.get('source_discovery') or {
+                'status':'inconclusive','reason':payload.get('reason','source discovery unavailable')}
+        except (UnsupportedPureSource,OSError,ValueError,KeyError,TypeError,subprocess.SubprocessError) as exc:
+            discovery = {'status':'inconclusive','reason':str(exc)}
+    # Reuse the validated explicit raw PI correspondences and the actual
+    # compiler's callable identity for connection preparation. This is a
+    # candidate even when the actual output is wrong or incomplete (Red).
+    # No return value, outcome, test result or coverage is needed to bind it.
+    connections=[]
+    if not violations and isinstance(discovery,dict) and discovery.get('status')=='candidate':
+        roots=discovery.get('exports',[])
+        for symbol, entry in binding.get('input_parameter_fields',{}).items():
+            if symbol not in mapped_records:
+                continue
+            matches=[e for e in roots if e['symbol']==symbol and e['module'] in public_paths]
+            if len(matches)!=1:
+                continue
+            root=matches[0]
+            if (not root.get('function_id') or root.get('fixed_arity')!=len(entry['fields'])
+                    or root.get('module') not in discovery.get('source_sha256',{})):
+                continue
+            # Reuse exact resolved carrier evidence; never infer a carrier
+            # from its type annotation or silently treat a Response as a record.
+            records=[record for row in (discovery.get('complete_callable_flows',[])
+                                       +discovery.get('finite_callable_flows',[]))
+                     if row.get('function_id')==root['function_id']
+                     and row.get('symbol')==symbol and row.get('module')==root['module']
+                     for record in row.get('return_records',[])]
+            carrier=carriers.get(symbol)
+            if (carrier and not records) or any(record.get('carrier')!=carrier for record in records):
+                continue
+            owner,provide,mapping,_,_=mapped_records[symbol]
+            connections.append({'process':process['process'],'pi':owner,'accept_operation':entry['operation'],
+                'provide_operation':provide,'module':root['module'],'symbol':symbol,
+                'function_id':root['function_id'],'parameters':entry['fields'],'return_fields':mapping,
+                **({'return_carrier':carrier} if carrier else {})})
+    # The explicit callable/scope correspondence is common to the bounded
+    # refutations. Each contradiction has its own normative premise: a closed
+    # observation set, a closed action set, or the mapped PI return record.
+    # A declaration in one category cannot suppress a proof in another.
+    # A complete exact output record may establish containment at an explicitly
+    # mapped provide boundary. Other interface and capability meanings remain
+    # independent; a language export is not itself an interface.
+    covered=set()
+    record_coverage={}
+    record_proofs=[]
+    capability_proofs=[]
+    if (not violations and binding.get('capability_analysis')==TYPED_DATA_CONTRACT
+            and process.get('closed_world') is True
+            and isinstance(discovery,dict) and discovery.get('status')=='candidate'):
+        actual={p.relative_to(repo).as_posix() for p in sources}
+        declared=[Path(p).as_posix() for p in source_globs]
+        if (len(declared)==len(set(declared)) and set(declared)==actual
+                and public_paths and public_paths<=actual):
+            # Inspect all selected runtime exports, even in helper modules,
+            # as an upper bound. Only declared entrypoint correspondence
+            # can provide individual PI/observation/actuation evidence.
+            # Reuse the same successful value flows for the empty capability
+            # set. Every exported runtime root must be inspected; no candidate,
+            # unknown path, or partially analyzed module can complete the set.
+            roots=discovery.get('exports',[])
+            flows=discovery.get('complete_callable_flows',[])
+            def root_key(row):
+                return (row.get('module'),row.get('symbol'),row.get('function_id'))
+            root_ids={root_key(e) for e in roots}
+            public_roots=[e for e in roots if e['module'] in public_paths]
+            public_root_ids={root_key(e) for e in public_roots}
+            # Validate exact argument tuples and callable identity independently
+            # before using any finite evaluation as an obligation proof.
+            finite={}
+            for f in discovery.get('finite_callable_flows',[]):
+                symbol=f.get('symbol')
+                candidate=flow_inputs.get(symbol,{})
+                candidates=candidate.get('cases',[])
+                if (root_key(f) in public_root_ids and sum(e['symbol']==symbol for e in public_roots)==1
+                        and f.get('input_undefined_paths',[])==candidate.get('undefined_paths',[])
+                        and sum(semantic_types.same(f.get('input_values'),v) for v in candidates)==1):
+                    finite.setdefault(symbol,[]).append(f)
+            complete_finite={symbol for symbol,rows in finite.items()
+                             if len(rows)==len(flow_inputs[symbol]['cases']) and all(
+                                 sum(semantic_types.same(row['input_values'],v) for row in rows)==1
+                                 for v in flow_inputs[symbol]['cases'])}
+            finite_rows=[row for symbol,rows in finite.items() for row in rows
+                         if sum(semantic_types.same(row['input_values'],v['input_values']) for v in rows)==1]
+            # Finite PI tuples do not prove that an actual JS caller rejects
+            # out-of-domain values. Only the unconstrained ordinary-data
+            # analysis may complete the capability set; legal tuples support
+            # local refutation and provided-field containment.
+            # The conservative ordinary-input path set is an independent
+            # sufficient upper bound for closure only. Its paths need not
+            # be feasible; never add them to individual refutation/coverage.
+            closure_flows=flows+discovery.get('possible_callable_flows',[])
+            flow_ids={root_key(f) for f in closure_flows}
+            complete_roots=(bool(roots) and all(e.get('function_id') for e in roots)
+                            and len(root_ids)==len(roots)==len(flow_ids)==len(closure_flows)
+                            and root_ids==flow_ids)
+            capability_declarations={cap['id']:cap for cap in
+                                     process.get('observations',[])+process.get('actions',[])}
+            def mapped_root(flow):
+                return (root_key(flow) in public_root_ids
+                        and flow['symbol'] in interface_symbols
+                        and sum(e['symbol']==flow['symbol'] for e in public_roots)==1)
+            for declared, key, entries, method, kind, reason in (
+                    (observations, 'direct_return_flows', 'observations', 'direct-return-identity/v1', 'observation',
+                     'declared callable depends on an external observation; closed Process declares none'),
+                    (actions, 'direct_action_calls', 'actions', 'direct-network-invocation/v1', 'action',
+                     'declared callable directly invokes an external destination; closed Process declares none')):
+                for flow in discovery.get(key,[])+[
+                        {**row,'method':'resolved-control-dependency/v1' if row.get('control_dependency') else method}
+                        for row in finite_rows if row[entries]]:
+                    if not mapped_root(flow) or flow.get('method') not in (method,'resolved-control-dependency/v1'):
+                        continue
+                    for used in flow[entries]:
+                        proof={'module':flow['module'],'symbol':flow['symbol'],'function_id':flow['function_id'],
+                               'method':flow['method'],**used,
+                               **{k:flow[k] for k in ('input_values','input_undefined_paths') if k in flow}}
+                        if not declared:
+                            violations.append({'kind':kind,'item':used['capability'],
+                                'semantic_ref':interface_symbols[flow['symbol']], 'reason':reason,
+                                'proof':proof})
+                            continue
+                        semantic_ref=identities.get(used.get('identity'))
+                        if semantic_ref in declared:
+                            declaration=capability_declarations[semantic_ref]
+                            covered.add('capability.'+semantic_ref)
+                            capability_proofs.append({**proof,'semantic_ref':semantic_ref,'role':kind,
+                                'declared_identity':declaration['source' if kind=='observation' else 'target']})
+                        # An unbound actual identity may denote a semantic
+                        # capability by another representation. Do not infer
+                        # a contradiction, nor count it as covered.
+            def accounted(flow):
+                if flow.get('external_result_observed') or flow.get('unresolved_external_control'):
+                    return False
+                for entries,declared in (('observations',observations),('actions',actions)):
+                    if any((flow['module'] in public_paths and not mapped_root(flow))
+                           or identities.get(used.get('identity')) not in declared
+                           for used in flow[entries]):
+                        return False
+                return True
+            # Only complete unconstrained exact flows or conservative
+            # all-path bounds can close actual usage. Finite legal rows
+            # alone cannot exclude other inputs or an external result.
+            if (complete_roots and set(identities.values())==capability_refs
+                    and all(accounted(f) for f in closure_flows)
+                    and (not analysis or analysis.get('status')!='passed')):
+                analysis={'contract':TYPED_DATA_CONTRACT,'status':'passed',
+                          'proof_method':('conservative-ordinary-paths/v1' if len(closure_flows)!=len(flows)
+                                          else 'complete-direct-callable-flows/v1'),
+                          'scope':'all selected runtime callable roots, ordinary data and unmodified standard intrinsics',
+                          'source_sha256':discovery['source_sha256'],
+                          'analyzed_source_files':sorted(actual),'compiler':discovery['compiler'],
+                          'export_candidates':[{'symbol':e['symbol'],'path':e['module'],
+                                                'line':e['declaration']['line'],'column':e['declaration']['column']}
+                                               for e in roots]}
+            # A literal record can refute only the explicitly mapped provide
+            # operation. Never infer a PI from a language export, DTO, or
+            # projected test result, or infer general interface coverage.
+            # Every exact input partition contributes its full set of
+            # return alternatives. Positive coverage requires every record
+            # in every complete partition; a single contradiction is local.
+            records=[]
+            expected_records={}
+            incomplete_records=set()
+            for row in [f for f in flows if f['symbol'] not in flow_inputs]+finite_rows:
+                if not mapped_root(row):continue
+                symbol=row['symbol']
+                alternatives=row.get('return_records',[])
+                if not alternatives or not row.get('return_records_complete'):
+                    incomplete_records.add(symbol)
+                expected_records[symbol]=expected_records.get(symbol,0)+len(alternatives)
+                records.extend({**row,**record,'method':'direct-return-record/v1'}
+                               for record in alternatives)
+            for record in records:
+                symbol = record['symbol']
+                if (symbol not in mapped_records or record['method'] != 'direct-return-record/v1'
+                        or not mapped_root(record)):
+                    continue
+                matching = [e for e in public_roots if e['symbol'] == symbol]
+                if (record['module'] not in actual or len(matching) != 1 or
+                        matching[0].get('function_id') != record['function_id'] or
+                        matching[0]['module'] != record['module']):
+                    continue
+                pi_id, op, mapping, fields, overrides = mapped_records[symbol]
+                if record.get('carrier')!=carriers.get(symbol):
+                    incomplete_records.add(symbol)
+                    continue
+                input_predicates,result_predicates,unresolved=record_constraints[symbol]
+                # A constrained input requires evidence of a legal execution.
+                # Do not use the unrestricted fallback for an empty or unproved partition.
+                if input_predicates and 'input_values' not in record:
+                    incomplete_records.add(symbol)
+                    continue
+                returned = {f['key']: f for f in record['fields']}
+                # Presence and value containment share the same exact facts
+                # for positive and negative decisions. Unknown values are not
+                # accepted from TypeScript annotations or samples.
+                complete = set(returned) <= set(mapping)
+                def refute(key, mismatch, field=None, predicate=None):
+                    proof = {'method': record['method'], 'module': record['module'],
+                             'symbol': symbol, 'function_id': record['function_id'], 'site': record['site'],
+                             'pi': pi_id, 'operation': op, 'key': key, 'mismatch': mismatch,
+                             **{k:record[k] for k in ('input_values','input_undefined_paths','control_branch','carrier','carrier_site') if k in record}}
+                    if field is not None:
+                        proof['field'] = field
+                    if predicate is not None:
+                        proof['predicate'] = predicate
+                    violations.append({'kind': 'interface', 'item': key, 'semantic_ref': op,
+                                       'reason': 'direct unprojected return record contradicts provided PI: ' + mismatch,
+                                       'proof': proof})
+                for key in sorted(set(returned) - set(mapping)):
+                    refute(key, 'extra-field')
+                for key, field in sorted(mapping.items()):
+                    declaration = fields[field]
+                    presence = overrides.get(field, declaration['presence'])
+                    if key not in returned:
+                        if presence in ('required', 'undefined'):
+                            complete=False
+                            refute(key, 'missing-field', field)
+                    elif presence == 'absent':
+                        complete=False
+                        refute(key, 'forbidden-field', field)
+                    elif 'value' in returned[key] and direct_scalar_domain(declaration['domain']):
+                        value = returned[key]['value']
+                        if not ordinary_exact_value(value):
+                            complete=False
+                            continue
+                        try:
+                            state, valid = semantic_types.check_presence(declaration['domain'], presence, value)
+                        except semantic_types.DomainError:
+                            complete=False
+                            continue
+                        if not valid:
+                            complete=False
+                            refute(key, state if presence != 'undefined' else 'forbidden-value', field)
+                    else:
+                        complete=False
+                # Individual fields are not the whole PI state space. Check
+                # all result-only predicates against the same exact raw record.
+                # Mixed/unresolved cuts cannot be silently interpreted as a
+                # synchronous request/response relation.
+                if complete and result_predicates:
+                    scoped={k:{**f,'presence':overrides.get(k,f['presence'])}
+                            for k,f in fields.items()}
+                    env={field:returned[key]['value'] if key in returned else semantic_types.MISSING
+                         for key,field in mapping.items()}
+                    for index,expr in enumerate(result_predicates,1):
+                        try:
+                            require(inspect_expr(expr,scoped,{})=='boolean','PI result predicate must be boolean')
+                            verdict=eval_expr(expr,env,{})
+                            require(type(verdict) is bool,'PI result predicate must evaluate to boolean')
+                        except (ValueError,KeyError,TypeError,ArithmeticError):
+                            complete=False
+                            continue
+                        if not verdict:
+                            complete=False
+                            refute('result-constraint:'+str(index),'pi-result-constraint',predicate=expr)
+                if unresolved:
+                    complete=False
+                # Positive coverage requires complete declared callable scope;
+                # a second candidate with no proved boundary cannot stand in
+                # for the mapped operation. Negative evidence remains local.
+                if complete and set(interface_symbols)=={e['symbol'] for e in public_roots}:
+                    counts=record_coverage.setdefault(op,{})
+                    counts[symbol]=counts.get(symbol,0)+1
+                    record_proofs.append({'method':record['method'],'module':record['module'],
+                                          'symbol':symbol,'function_id':record['function_id'],
+                                          'site':record['site'],'pi':pi_id,'operation':op,
+                                          'fields':record['fields'],
+                                          **{k:record[k] for k in ('input_values','input_undefined_paths','control_branch','carrier','carrier_site') if k in record}})
+            for op,counts in record_coverage.items():
+                symbols={s for s,target in interface_symbols.items() if target==op}
+                if (set(counts)==symbols and all(
+                        s not in incomplete_records and counts[s]==expected_records.get(s,0) and
+                        (s not in flow_inputs or s in complete_finite) for s in symbols)):
+                    covered.add('interface.'+op)
+    if violations:
+        covered.clear()
+    if not violations and analysis and analysis['status'] == 'passed':
         covered.add('capability.closed-set')
+    # Existing exact pure-module profiles prove their bounded capability set,
+    # not PI field types, operation semantics, or actual peer correspondence.
+    # No lexical match can yield individual interface/capability coverage.
+    status = 'blocked' if violations else ('passed' if covered else 'inconclusive')
     return {
         'schema': 'cat-typescript-conformance-evidence/v1',
         'status': status,
         'violations': violations,
         'incomplete': incomplete,
         'checks': checks,
+        'diagnostics': diagnostics,
         'detected_capabilities': detected,
         'source_files': [str(x.relative_to(repo)) for x in sources],
         'public_exports': sorted(observed_exports),
         'covered_obligation_ids': sorted(covered),
+        'interface_record_proofs': [p for p in record_proofs if 'interface.'+p['operation'] in covered],
+        'capability_identity_proofs': [p for p in capability_proofs if 'capability.'+p['semantic_ref'] in covered],
+        # Only the actual bounded contradiction above can refute closure;
+        # lexical candidates and malformed bindings do not prove a violation.
+        'refuted_obligation_ids': sorted({
+            'capability.closed-set' if v['kind'] in ('observation', 'action') else 'interface.' + v['semantic_ref']
+            for v in violations if v.get('proof', {}).get('method') in
+            ('direct-return-identity/v1', 'direct-network-invocation/v1', 'direct-return-record/v1',
+             'resolved-control-dependency/v1')}),
         **({'capability_analysis': analysis} if analysis is not None else {}),
+        **({'source_discovery': discovery} if discovery is not None else {}),
+        **({'raw_callable_connections':connections} if connections else {}),
     }
+
+
+def inspect_work(wpath, work, repo, binding_path, *, repository, technologies, sources):
+    # Preserve the existing inspector and its independent CLI boundary.
+    from catlib.common import require as work_require, scope_file_sets, sha
+    repo=Path(repo).resolve()
+    binding=json.loads(Path(binding_path).read_text(encoding='utf-8'))
+    work_require(binding.get('schema')=='cat-typescript-conformance-binding/v1',
+            'wrong TypeScript conformance binding schema')
+    # Work selectors are permissions over actual files, not literal names of
+    # the inspector's selectors. Reuse the Guard inventory, including ignored
+    # matching files. Empty selectors and linked files cannot close the scope.
+    def inventory():
+        sets=scope_file_sets(repo,repository.get('production_paths',[]))
+        files=set().union(*sets.values()) if sets else set()
+        complete=bool(sets) and all(sets.values()) and all(p.resolve()==p for p in files)
+        return {p.relative_to(repo).as_posix() for p in files},complete
+    production,inventory_complete=inventory()
+    other_scope=any(r['name']!=repository['name'] and
+                    (r.get('production_paths') or r.get('allowed_paths'))
+                    for r in work.get('repositories',[]))
+    if binding.get('capability_analysis')==TYPED_DATA_CONTRACT:
+        selected={p.relative_to(repo).as_posix()
+                  for p in files_for(repo,binding.get('source_globs',['src/**/*.ts','src/**/*.tsx']))}
+        work_require(bool(selected) and selected<=production,
+                     'typed data proof requires inspected files inside Work production scope')
+    pis=sources['pis']
+    argv=[sys.executable,str(Path(__file__).resolve()),'--repo',str(repo),
+          '--binding',str(binding_path),'--process',sources['process'],'--pi',pis[0]]
+    for pi in pis[1:]:
+        argv+=['--pi-extra',pi]
+    p=subprocess.run(argv,cwd=PACKAGE,text=True,capture_output=True,timeout=60,check=False)
+    payload=None
+    raw=(p.stdout or p.stderr).strip()
+    if raw:
+        try:
+            payload=json.loads(raw)
+        except ValueError:
+            payload={'status':'inconclusive','error':raw[-1600:]}
+    if not isinstance(payload,dict):
+        payload={'status':'inconclusive','error':'technology inspector produced no structured result'}
+    # A scope change while the inspector ran invalidates the positive proof.
+    # Hashes are also checked by the common Gate; check the inventory here.
+    current,current_complete=inventory()
+    scope_complete=inventory_complete and current_complete and production==current and not other_scope
+    def covers_scope(inspected,hashes,*,exact=False):
+        return (scope_complete and isinstance(hashes,dict) and
+                (production==inspected if exact else production<=inspected) and
+                inspected<=set(hashes) and
+                all((repo/path).is_file() and sha((repo/path).read_bytes())==hashes[path]
+                    for path in inspected))
+    if 'capability.closed-set' in payload.get('covered_obligation_ids',[]):
+        # A local proof is useful, but it is not evidence for production
+        # files or repositories outside its inspected inventory. Both existing
+        # bounded profiles distinguish runtime analysis from hashed type
+        # dependencies: hashing an imported type file does not inspect its
+        # runtime declarations or independently reachable entrypoints.
+        proof=payload.get('capability_analysis',{})
+        hashes=proof.get('source_sha256',{})
+        analyzed=set(proof.get('analyzed_source_files',[]))
+        complete=covers_scope(analyzed,hashes)
+        if not complete:
+            payload['covered_obligation_ids']=[x for x in payload['covered_obligation_ids']
+                                              if x!='capability.closed-set']
+            if payload['status']=='passed' and not payload['covered_obligation_ids']:
+                payload['status']='inconclusive'
+            payload.setdefault('incomplete',[]).append(
+                'bounded capability proof does not cover the declared Work production scope')
+    if payload.get('interface_record_proofs') or payload.get('capability_identity_proofs'):
+        discovery=payload.get('source_discovery',{})
+        inspected=set(discovery.get('source_files',[]))
+        complete=covers_scope(inspected,discovery.get('source_sha256',{}),exact=True)
+        if not complete:
+            removed=({'interface.'+p['operation'] for p in payload.get('interface_record_proofs',[])}
+                     | {'capability.'+p['semantic_ref'] for p in payload.get('capability_identity_proofs',[])})
+            payload['covered_obligation_ids']=[x for x in payload['covered_obligation_ids'] if x not in removed]
+            payload['interface_record_proofs']=[]
+            payload['capability_identity_proofs']=[]
+            if payload['status']=='passed' and not payload['covered_obligation_ids']:
+                payload['status']='inconclusive'
+            payload.setdefault('incomplete',[]).append('interface/capability identity proof does not cover the declared Work production scope')
+    # Export already measured dependency hashes to the common Gate. Both
+    # bounded proof and actual-project discovery may contribute; disagreement
+    # is an input change, not an invitation to replace the older digest.
+    observed={}
+    for evidence in (payload.get('capability_analysis'),payload.get('source_discovery')):
+        if not isinstance(evidence,dict):
+            continue
+        inputs=dict(evidence.get('source_sha256',{}))
+        if evidence.get('compiler',{}).get('sha256'):
+            inputs['node_modules/typescript/lib/typescript.js']=evidence['compiler']['sha256']
+        for path,digest in inputs.items():
+            work_require(path not in observed or observed[path]==digest,
+                         'TypeScript observed input changed between analyses: '+path)
+            observed[path]=digest
+    if observed:
+        payload['observed_input_sha256']=observed
+    return [{'technology':'TypeScript',**payload}]
 
 
 def main(argv=None):

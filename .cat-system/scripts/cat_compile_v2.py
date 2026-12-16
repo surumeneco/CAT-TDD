@@ -3497,12 +3497,12 @@ def _record_projection_values(fields,names,predicates,presence,definitions,membe
     return result
 
 
-def _presence_cases(domain,presence):
+def _presence_cases(domain,presence,max_values=65536):
     """Exact PI input-state enumeration, not a fabricated ordinary value."""
     require(presence in ('required','optional','absent','undefined'),'invalid input Presence')
     if presence=='absent':return [typed.MISSING]
     if presence=='undefined':return [typed.UNDEFINED]
-    values=typed.finite_values(domain)
+    values=typed.finite_values(domain,max_values)
     if values is None:return None
     return ([typed.MISSING,*values] if presence=='optional' else values)
 
@@ -4750,6 +4750,17 @@ def _vector_operation(model,test):
     return matching[0]
 
 
+def _vector_input_context(model,test):
+    """Resolve the same active input cut for evaluation and runner transport."""
+    operation=_vector_operation(model,test)
+    bindings=_input_operation_bindings(model.get('pi_operations',[]),test['trigger'])
+    if operation is not None:
+        bindings[operation['source_pi']]=operation
+    presence={f['id']:_trigger_input_presence(f,bindings,model.get('operation_presence',[]))
+              for f in model['fields'] if f['role']=='input'}
+    return operation,bindings,presence
+
+
 def _vector_field_presence(model,operation,field):
     presence=field.get('presence','required')
     if operation is None or field.get('source_pi')!=operation.get('source_pi'):
@@ -4840,10 +4851,10 @@ def exact_runner_cases(model,vectors,cases):
     result=[]
     for vector,case in zip(vectors['cases'],cases,strict=True):
         require(vector['id']==case['id'],'exact runner vector/case identity mismatch')
-        operation=_vector_operation(model,vector)
+        _,_,presence=_vector_input_context(model,vector)
         def encode_map(values):
             return {k:runner_value.encode(v) for k,v in values.items()}
-        inputs={k:(['undefined'] if _vector_field_presence(model,operation,fields[k])=='undefined'
+        inputs={k:(['undefined'] if presence[k]=='undefined'
                     else runner_value.encode(v)) for k,v in case['input'].items()}
         projected={**case,'input':inputs,'initial_state':encode_map(case['initial_state'])}
         if 'observations' in case:projected['observations']=encode_map(case['observations'])
@@ -5041,7 +5052,7 @@ def expand_cases(model, vectors):
         check_keys(test,['id','trigger','input','state'],optional=('operation','output_operation','output_operations','observations'),where='test vector')
         ident(test['id'],'test ID');require(test['trigger'] in {t['id'] for t in model['triggers']},'unknown vector trigger')
         require(isinstance(test['input'],dict) and isinstance(test['state'],dict),'vector input/state must be objects')
-        operation=_vector_operation(model,test)
+        operation,bindings,presence_by_id=_vector_input_context(model,test)
         require(set(test['input'])<=inputs and set(test['state'])==states,
                 'vector input includes undeclared fields or omits state')
         observation_ids,observation_constraints=_vector_observation_context(model,test['trigger'],fields)
@@ -5057,16 +5068,13 @@ def expand_cases(model, vectors):
         # operation without altering Source-level coverage/closure proofs.
         # The selected operation's Presence overrides must be used for this
         # witness, rather than discarding them because two accepts share a Trigger.
-        bindings=_input_operation_bindings(model.get('pi_operations',[]),test['trigger'])
-        if operation is not None:
-            bindings[operation['source_pi']]=operation
         active_inputs=(set(inputs) if 'pi_constraint_scopes' not in model or operation is None
                        else {name for name in inputs if fields[name].get('source_pi') in bindings})
         require(set(test['input'])<=active_inputs,
                 'vector contains input from an inactive PI Operation')
         for name in sorted(active_inputs):
             field=fields[name]
-            presence=_trigger_input_presence(field,bindings,model.get('operation_presence',[]))
+            presence=presence_by_id[name]
             val=_vector_input_value(field['domain'],presence,test['input'],name,exact_values)
             if val is not typed.MISSING:env[name]=val
         for name,val in test['state'].items():
@@ -5967,7 +5975,7 @@ def main(argv=None):
     m=sub.add_parser('model');m.add_argument('process');m.add_argument('pi');m.add_argument('--pi-extra',action='append',default=[]);m.add_argument('--common-rule',action='append',default=[]);m.add_argument('--domain-spec',action='append',default=[]);m.add_argument('--allow-partial',action='store_true');m.add_argument('tce',nargs='+');m.add_argument('--domain-rule');m.add_argument('--allow-draft',action='store_true');m.add_argument('--check',action='store_true');m.add_argument('-o','--output',required=True)
     v=sub.add_parser('vectors');v.add_argument('model');v.add_argument('--selection-rule',default='rule-witness/v1');v.add_argument('--process',required=True);v.add_argument('--pi',required=True);v.add_argument('--pi-extra',action='append',default=[]);v.add_argument('--common-rule',action='append',default=[]);v.add_argument('--domain-spec',action='append',default=[]);v.add_argument('--allow-partial',action='store_true');v.add_argument('--tce',action='append',required=True);v.add_argument('--domain-rule');v.add_argument('--allow-draft',action='store_true');v.add_argument('--check',action='store_true');v.add_argument('-o','--output',required=True)
     q=sub.add_parser('queue');q.add_argument('model');q.add_argument('vectors');q.add_argument('--process',required=True);q.add_argument('--pi',required=True);q.add_argument('--pi-extra',action='append',default=[]);q.add_argument('--common-rule',action='append',default=[]);q.add_argument('--domain-spec',action='append',default=[]);q.add_argument('--allow-partial',action='store_true');q.add_argument('--tce',action='append',required=True);q.add_argument('--domain-rule');q.add_argument('--allow-draft',action='store_true');q.add_argument('--check',action='store_true');q.add_argument('-o','--output',required=True)
-    t=sub.add_parser('tests');t.add_argument('model');t.add_argument('vectors');t.add_argument('binding');t.add_argument('--queue');t.add_argument('--framework',help='explicit registered renderer; default selects from the binding schema');t.add_argument('--process',required=True);t.add_argument('--pi',required=True);t.add_argument('--pi-extra',action='append',default=[]);t.add_argument('--common-rule',action='append',default=[]);t.add_argument('--domain-spec',action='append',default=[]);t.add_argument('--allow-partial',action='store_true');t.add_argument('--tce',action='append',required=True);t.add_argument('--domain-rule');t.add_argument('--allow-draft',action='store_true');t.add_argument('--check',action='store_true');t.add_argument('-o','--output',required=True)
+    t=sub.add_parser('tests');t.add_argument('model');t.add_argument('vectors');t.add_argument('binding');t.add_argument('--queue');t.add_argument('--regression',action='store_true',help='render all canonical vectors after the Queue is complete');t.add_argument('--framework',help='explicit registered renderer; default selects from the binding schema');t.add_argument('--process',required=True);t.add_argument('--pi',required=True);t.add_argument('--pi-extra',action='append',default=[]);t.add_argument('--common-rule',action='append',default=[]);t.add_argument('--domain-spec',action='append',default=[]);t.add_argument('--allow-partial',action='store_true');t.add_argument('--tce',action='append',required=True);t.add_argument('--domain-rule');t.add_argument('--allow-draft',action='store_true');t.add_argument('--check',action='store_true');t.add_argument('-o','--output',required=True)
     r=sub.add_parser('result-membership',help='evaluate one generated result relation and actual encoded value from stdin');r.add_argument('--runtime-sha256',required=True)
     args=cli.parse_args(argv)
     try:
@@ -6013,7 +6021,14 @@ def main(argv=None):
                                 'Queue contains completed items; retain it and use a new Queue destination for a new Work')
                     write(args.output,decimal_integer.dumps(result,sort_keys=True,ensure_ascii=False,indent=2)+'\n',args.check)
                 else:
-                    if args.queue:
+                    if args.regression:
+                        require(args.queue and not args.allow_draft,
+                                'regression generation requires a normative completed Queue')
+                        queue=json.loads(Path(args.queue).read_text(encoding='utf-8'))
+                        validate_queue(queue,model,vectors,model_bytes,vector_bytes)
+                        require(queue['items'] and all(x['status']=='done' for x in queue['items']),
+                                'regression generation requires all Queue items done')
+                    elif args.queue:
                         queue=json.loads(Path(args.queue).read_text(encoding='utf-8'))
                         vectors=current_vectors(model,vectors,queue,model_bytes,vector_bytes)
                     else:

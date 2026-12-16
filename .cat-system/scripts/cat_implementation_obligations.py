@@ -9,6 +9,7 @@ from pathlib import Path
 
 from cat_compile_v2 import Blocked, load, read_artifact
 from catlib import semantic_transition_relation
+from catlib.work import ID
 
 
 def item(identifier, category, source_ref, method):
@@ -52,6 +53,14 @@ def generate(process_path, pi_path, tce_paths, domain_path=None, technologies=()
                 'interface.boundary.' + pif['id'], 'interface',
                 pif['id'], 'technology-inspector:public-interface',
             ))
+
+    # Individual interface obligations establish required boundaries, not
+    # the absence of undeclared ones. This Process-wide obligation is not
+    # a language export inventory or an independent connection test.
+    obligations.append(item(
+        'interface-set.closed', 'interface', pf['id'],
+        'technology-inspector:interface-closed-set',
+    ))
 
     capabilities = list(process.get('observations', [])) + list(process.get('actions', []))
     for cap in capabilities:
@@ -97,6 +106,11 @@ def generate(process_path, pi_path, tce_paths, domain_path=None, technologies=()
         ))
         if rule.get('responsibility')=='domain-conformance':
             obligations[-1]['responsibility']='domain-conformance'
+            # A Source-selected Check identifies execution evidence, not
+            # a semantic proof of an arbitrary free-text requirement.
+            selector=rule.get('verification_contract','')
+            if selector.startswith('cat:check/') and ID.fullmatch(selector[len('cat:check/'):]):
+                obligations[-1]['verification_check_id']=selector[len('cat:check/'):]
 
     # DomainRule definitions are expressions in the Source/Model relation,
     # not required runtime functions. The existing semantic-map obligation
@@ -119,13 +133,6 @@ def generate(process_path, pi_path, tce_paths, domain_path=None, technologies=()
                 'technology:' + tech,
                 'technology-skill:' + tech,
             ))
-    else:
-        obligations.append(item(
-            'implementation-constraint.none-declared',
-            'implementation-constraint',
-            'technology:none-declared',
-            'project-constraint-review',
-        ))
 
     identifiers=[x['id'] for x in obligations]
     if len(identifiers)!=len(set(identifiers)):
@@ -244,9 +251,17 @@ def aggregate(document, queue=None, technology_results=(), model_conformance=Non
         elif method.startswith('technology-inspector:'):
             # A global inspector success is not proof that this particular
             # interface/capability was inspected. Require explicit coverage.
+            refuted=[x for x in tech if x.get('status')=='blocked'
+                     and ob['id'] in x.get('refuted_obligation_ids',[])]
             matched=[x for x in tech if x.get('status')=='passed'
                      and ob['id'] in x.get('covered_obligation_ids',[])]
-            if matched:
+            if refuted:
+                ob.update(status='failed',evidence=';'.join(
+                    'technology-inspector:'+x.get('technology','unknown')+':refuted:'+ob['id']
+                    for x in refuted))
+                ob.pop('reason',None)
+                limitation='explicit bounded contradiction of this obligation; detailed proof in technology results'
+            elif matched:
                 ob.update(status='passed',evidence=';'.join('technology-inspector:'+x.get('technology','unknown')
                                                          for x in matched))
                 ob.pop('reason',None)
@@ -307,7 +322,7 @@ def main(argv=None):
     ap.add_argument('--pi-extra', action='append', default=[])
     ap.add_argument('--common-rule', action='append', default=[])
     ap.add_argument('--domain-spec', action='append', default=[])
-    ap.add_argument('--technology', action='append', default=[])
+    ap.add_argument('--technology', action='append', default=[], help='explicit required technology constraint, not adopted inventory')
     ap.add_argument('-o', '--output', required=True)
     ap.add_argument('--check', action='store_true')
     args = ap.parse_args(argv)

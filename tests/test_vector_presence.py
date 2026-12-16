@@ -143,13 +143,90 @@ class ExplicitPresenceVectorTest(unittest.TestCase):
             p.write_text(json.dumps({'schema':compiler.D,'process':'demo.process',
                 'driver':'./driver','undefined_transport':'js-undefined/v1'}))
             content=compiler.emit_vitest(m,v,p)
-            self.assertIn('decodeUndefinedInput(rawInput)',content)
+            self.assertIn('decodeUndefinedInput(rawInput, ["input.flag"])',content)
             self.assertIn('decoded[id] = undefined',content)
             self.assertIn('driver as {undefinedTransport?: string}',content)
             self.assertIn('toBe("js-undefined/v1")',content)
             self.assertIn('hasOwnProperty.call(input, "input.flag")',content)
             self.assertIn('input["input.flag"]).toBeUndefined()',content)
             self.assertEqual(content,compiler.emit_vitest(m,v,p))
+
+    def test_exact_runner_preserves_received_peer_operation_presence(self):
+        # Real Source: one accepted PI and a second PI with a provided
+        # operation bound to the same Trigger. Its receive field is a reply,
+        # not a new accept. Both renderers use the common exact runner carrier.
+        from test_cat_compile_readable import write_v2
+        from cat_model_conformance import validate
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td)
+            p,pi,tce=write_v2(root,False)
+            peer=root/'PeerPI.md'
+            p.write_text(p.read_text(encoding='utf-8')
+                .replace('| state.ready | boolean |\n','')
+                .replace('\n| demo.process.pi |\n','\n| demo.process.pi |\n| demo.process.peer |\n'),encoding='utf-8')
+            peer.write_text(pi.read_text(encoding='utf-8')
+                .replace('id: demo.process.pi','id: demo.process.peer')
+                .replace('demo.user','demo.peer')
+                .replace('input.enabled','input.peer')
+                .replace('output.accepted','output.query')
+                .replace('| submit_op | accept | submit |','| peer_op | provide | submit |')
+                +'\n## Operation presence\n| Operation | Field | Presence |\n| --- | --- | --- |\n'
+                +'| peer_op | input.peer | undefined |\n',encoding='utf-8')
+            tce.write_text(tce.read_text(encoding='utf-8')
+                .replace('refs: ["demo.process.pi"]','refs: ["demo.process.pi", "demo.process.peer"]')
+                .replace('state.ready = true; ','')
+                .replace('output.accepted = true'+chr(96),'output.accepted = true; output.query = true'+chr(96))
+                .replace('output.accepted = false'+chr(96),'output.accepted = false; output.query = false'+chr(96)),encoding='utf-8')
+            for source in (p,pi,peer,tce):
+                source.write_text(source.read_text(encoding='utf-8').replace('status: draft','status: confirmed')
+                    .replace("decision_ref: ''",'decision_ref: https://example.org/approved'),encoding='utf-8')
+            m=compiler.load(p,[pi,peer],tce,allow_draft=False)
+            model_path=root/'Model.json';model_path.write_text(json.dumps(m),encoding='utf-8')
+            self.assertEqual(validate(p,[pi,peer],tce,model_path)['status'],'passed')
+            v=compiler.selection_vectors(m)
+            expanded=compiler.expand_cases(m,v)
+            self.assertEqual(len(expanded),2)
+            self.assertTrue(all(c['input']['input.peer']=={'$cat_presence':'undefined'} for c in expanded))
+            transported=compiler.exact_runner_cases(m,v,expanded)
+            self.assertEqual([c['input']['input.peer'] for c in transported],[['undefined'],['undefined']])
+            self.assertEqual([c['input']['input.enabled'] for c in transported],
+                             [['boolean',c['input']['input.enabled']] for c in expanded])
+
+    def test_direct_callable_cannot_collapse_unframed_operation_inventory(self):
+        # Compiler legacy vectors may omit output_operation even when
+        # the Source declares multiple provided operations. Absence of a
+        # vector transport tag is not a unique semantic direct-call cut.
+        from test_cat_compile_readable import write_v2
+        from cat_model_conformance import validate
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td)
+            p,pi,tce=write_v2(root,False)
+            p.write_text(p.read_text(encoding='utf-8').replace('| state.ready | boolean |\n',''),encoding='utf-8')
+            tce.write_text(tce.read_text(encoding='utf-8').replace('state.ready = true; ',''),encoding='utf-8')
+            for source in (p,pi,tce):
+                source.write_text(source.read_text(encoding='utf-8').replace('status: draft','status: confirmed')
+                    .replace("decision_ref: ''",'decision_ref: https://example.org/approved'),encoding='utf-8')
+            original=pi.read_text(encoding='utf-8')
+            binding=root/'Binding.json'
+            binding.write_text(json.dumps({'schema':compiler.D,'process':'demo.process','driver':'../subject.ts',
+                'direct_callable':{'export':'submit','parameters':['input.enabled'],
+                                   'return_fields':{'accepted':'output.accepted'}}}),encoding='utf-8')
+            for providers in ('','| reply | provide | — |',
+                              '| reply | provide | — |\n| other_reply | provide | — |'):
+                with self.subTest(providers=providers):
+                    pi.write_text(original.replace('| submit_op | accept | submit |',
+                        '| submit_op | accept | submit |'+('\n'+providers if providers else '')),encoding='utf-8')
+                    m=compiler.load(p,pi,tce,allow_draft=False)
+                    mp=root/'Model.json';mp.write_text(json.dumps(m),encoding='utf-8')
+                    self.assertEqual(validate(p,pi,tce,mp)['status'],'passed')
+                    v=compiler.selection_vectors(m)
+                    self.assertTrue(all('output_operation' not in c and 'output_operations' not in c
+                                        for c in compiler.expand_cases(m,v)))
+                    if 'other_reply' in providers:
+                        with self.assertRaisesRegex(compiler.Blocked,'direct callable requires a unique PI operation cut'):
+                            compiler.emit_vitest(m,v,binding)
+                    else:
+                        self.assertIn('subject.ts',compiler.emit_vitest(m,v,binding))
 
     def test_wrong_undefined_transport_is_blocked_even_with_correct_presence(self):
         m=model('undefined');v=vectors(case({'input.flag':{'$cat_presence':'undefined'}}))

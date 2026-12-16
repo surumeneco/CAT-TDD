@@ -4,6 +4,7 @@ import json
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -49,23 +50,6 @@ class TypeScriptImplementationConformanceTest(unittest.TestCase):
         path.write_text(json.dumps(data,ensure_ascii=False),encoding='utf-8')
         return path
 
-    def passed_obligations(self, root: Path):
-        items=[]
-        for category in CATEGORIES:
-            items.append({
-                'id':'demo.'+category,
-                'category':category,
-                'source_ref':'demo#'+category,
-                'method':'fixture',
-                'status':'passed',
-                'evidence':'fixture:'+category,
-                'limitation':'fixture-only',
-            })
-        path=root/'obligations.json'
-        path.write_text(json.dumps({'schema':'cat-implementation-obligations/v1','items':items},
-                                   ensure_ascii=False),encoding='utf-8')
-        return path
-
     def work(self, root: Path, process, pi, tce, binding, obligation_path):
         return {
             'schema':'cat-work/v1','id':'demo.typescript.conformance',
@@ -103,104 +87,148 @@ export function provideResult() { return false; }
             text += extra + '\n'
         (src/'api.ts').write_text(text,encoding='utf-8')
 
-    def test_undeclared_network_capability_blocks_gate_even_when_obligations_pass(self):
+    def test_api_name_is_candidate_not_normative_violation_or_coverage(self):
         with tempfile.TemporaryDirectory() as td:
             root=Path(td);repo=root/'app';self.write_api(
                 repo,capability='export async function internalNetwork() { return fetch("https://example.invalid"); }')
             process,pi,tce=self.confirmed_sources(root)
-            binding=self.binding(root);obs=self.passed_obligations(root)
+            binding=self.binding(root);obs=root/'obligations.json'
             w=self.work(root,process,pi,tce,binding,obs)
             wp=root/'Work.json';wp.write_bytes(flow.json_bytes(w))
+            self.assertEqual(flow.obligations_work(wp,w)['status'],'passed')
             result=flow.conformance_work(wp,w,'implementation-conformance')
-            self.assertEqual(result['status'],'blocked')
+            self.assertEqual(result['status'],'inconclusive',result)
             tech=result['technology_results'][0]
-            self.assertIn('violations',tech,tech)
-            self.assertTrue(any(x.get('item')=='network' for x in tech['violations']))
+            self.assertEqual(tech['violations'],[])
+            self.assertEqual(tech['covered_obligation_ids'],[])
+            self.assertTrue(any(x.get('item')=='network' and x['status']=='candidate' for x in tech['checks']))
 
-    def test_public_interface_not_in_pi_blocks_gate(self):
+    def test_export_candidates_do_not_establish_public_interface(self):
         with tempfile.TemporaryDirectory() as td:
             root=Path(td);repo=root/'app';self.write_api(
                 repo,extra='export function undocumentedInterface() { return 1; }')
             process,pi,tce=self.confirmed_sources(root)
-            binding=self.binding(root);obs=self.passed_obligations(root)
+            binding=self.binding(root);obs=root/'obligations.json'
             w=self.work(root,process,pi,tce,binding,obs)
             wp=root/'Work.json';wp.write_bytes(flow.json_bytes(w))
+            self.assertEqual(flow.obligations_work(wp,w)['status'],'passed')
             result=flow.conformance_work(wp,w,'implementation-conformance')
-            self.assertEqual(result['status'],'blocked')
+            self.assertEqual(result['status'],'inconclusive',result)
             tech=result['technology_results'][0]
-            self.assertIn('violations',tech,tech)
-            self.assertTrue(any(x.get('item')=='undocumentedInterface' for x in tech['violations']))
+            self.assertEqual(tech['violations'],[])
+            self.assertEqual(tech['covered_obligation_ids'],[])
+            self.assertTrue(any(x.get('item')=='undocumentedInterface' and x['status']=='candidate' for x in tech['checks']))
+            # A malformed explicit semantic mapping remains a genuine violation.
+            value=json.loads(binding.read_bytes())
+            value['interface_symbols']['undocumentedInterface']='unknown-operation'
+            binding.write_bytes(flow.json_bytes(value))
+            result=flow.conformance_work(wp,w,'implementation-conformance')
+            self.assertEqual(result['status'],'blocked',result)
+            self.assertTrue(any(x['kind']=='binding' for x in result['technology_results'][0]['violations']))
 
-    def test_declared_interface_with_no_external_capability_passes_inspector(self):
+    def test_symbol_binding_without_actual_boundary_evidence_is_inconclusive(self):
         with tempfile.TemporaryDirectory() as td:
             root=Path(td);repo=root/'app';self.write_api(repo)
             process,pi,_=self.confirmed_sources(root)
             binding=self.binding(root)
             result=inspector.inspect(repo,binding,process,pi)
-            self.assertEqual(result['status'],'passed',result)
-            self.assertEqual(set(result['covered_obligation_ids']),
-                             {'interface.送信要求','interface.結果提供'})
+            self.assertEqual(result['status'],'inconclusive',result)
+            self.assertEqual(result['covered_obligation_ids'],[])
             skeleton=obligations.generate(process,pi,[self.confirmed_sources(root)[2]],
                                           technologies=['TypeScript'])
             evaluated=obligations.aggregate(
                 skeleton,technology_results=[{'technology':'TypeScript',**result}])
             interfaces=[x for x in evaluated['items'] if x['category']=='interface']
             self.assertTrue(interfaces)
-            self.assertTrue(all(x['status']=='passed' for x in interfaces),interfaces)
+            self.assertTrue(all(x['status']=='inconclusive' for x in interfaces),interfaces)
             self.assertTrue(all(x['status']=='inconclusive'
                                 for x in evaluated['items'] if x['category'] in
                                 ('implementation-constraint')))
 
-    def test_technology_conformance_does_not_skip_other_declared_skills(self):
+    def test_inventory_does_not_create_independent_inspector_duties(self):
         with tempfile.TemporaryDirectory() as td:
             root=Path(td);repo=root/'app';self.write_api(repo)
             process,pi,tce=self.confirmed_sources(root)
-            binding=self.binding(root);obs=self.passed_obligations(root)
+            binding=self.binding(root);obs=root/'obligations.json'
             w=self.work(root,process,pi,tce,binding,obs)
-            wp=root/'Work.json';wp.write_bytes(flow.json_bytes(w))
-            typescript_only=flow.technology_conformance(wp,w,w['compilation'])
-            self.assertEqual(typescript_only['status'],'passed',typescript_only)
-            self.assertEqual({x['technology'] for x in typescript_only['results']}, {'TypeScript'})
-            # A successful TypeScript interface inspection cannot prove that
-            # an independently declared Docker/JUnit skill was also inspected.
-            for extra in ('Docker','JUnit'):
-                with self.subTest(extra=extra):
-                    w['technologies']=['TypeScript',extra]
-                    result=flow.technology_conformance(wp,w,w['compilation'])
-                    self.assertEqual(result['status'],'inconclusive',result)
-                    by_name={x['technology']:x for x in result['results']}
-                    self.assertEqual(by_name['TypeScript']['status'],'passed')
-                    self.assertEqual(by_name[extra]['status'],'inconclusive')
-                    self.assertIn('inspector',by_name[extra]['reason'])
-
-    def test_technology_results_account_for_every_declared_skill_even_when_binding_missing(self):
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
-            process, pi, tce = self.confirmed_sources(root)
-            binding = self.binding(root)
-            obligations_file = self.passed_obligations(root)
-            w = self.work(root, process, pi, tce, binding, obligations_file)
-            wp = root / 'Work.json'
+            wp=root/'Work.json'
+            w['technologies']=['TypeScript','Docker','JUnit']
             wp.write_bytes(flow.json_bytes(w))
-            conf = dict(w['compilation'])
-            conf.pop('conformance_binding')
-            w['technologies'] = ['TypeScript', 'JUnit', 'Docker']
-            result = flow.technology_conformance(wp, w, conf)
-            self.assertEqual(result['status'], 'inconclusive')
-            self.assertEqual({entry['technology'] for entry in result['results']},
-                             {'TypeScript', 'JUnit', 'Docker'}, result)
-            self.assertTrue(all(entry['status'] == 'inconclusive'
-                                for entry in result['results']))
+            result=flow.technology_conformance(wp,w,w['compilation'])
+            self.assertEqual(result['status'],'inconclusive',result)
+            self.assertEqual({x['technology'] for x in result['results']},{'TypeScript'})
+            self.assertEqual(flow.obligations_work(wp,w)['status'],'passed')
+            skeleton=json.loads(obs.read_text(encoding='utf-8'))
+            self.assertFalse(any(x['category']=='implementation-constraint' for x in skeleton['items']))
+            evaluated=obligations.aggregate(skeleton,technology_results=result['results'])
+            self.assertEqual(next(x for x in evaluated['items'] if x['id']=='capability.closed-set')['status'],'inconclusive')
+            self.assertEqual(flow.conformance_work(wp,w,'implementation-conformance')['status'],'inconclusive')
 
-            w['technologies'] = ['Docker']
-            unsupported = flow.technology_conformance(wp, w, conf)
-            self.assertEqual(unsupported['status'], 'inconclusive')
-            self.assertEqual([entry['technology'] for entry in unsupported['results']],
-                             ['Docker'])
-            w['technologies'] = []
-            absent = flow.technology_conformance(wp, w, conf)
-            self.assertEqual(absent['status'], 'passed')
-            self.assertEqual(absent['results'], [])
+    def test_unadopted_typescript_profile_is_not_loaded_or_required(self):
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td);repo=root/'app';self.write_api(repo)
+            process,pi,tce=self.confirmed_sources(root)
+            binding=self.binding(root);obs=root/'obligations.json'
+            w=self.work(root,process,pi,tce,binding,obs)
+            wp=root/'Work.json'
+            w['technologies']=['Java','JUnit']
+            w['compilation'].pop('conformance_binding')
+            wp.write_bytes(flow.json_bytes(w))
+            with patch.object(flow,'load_implementation_profile',side_effect=AssertionError('unadopted Inspector loaded')):
+                self.assertEqual(flow.technology_conformance(wp,w,w['compilation'])['results'],[])
+                self.assertEqual(flow.obligations_work(wp,w)['status'],'passed')
+                w['compilation']['conformance_binding']=binding.name
+                with self.assertRaisesRegex(flow.Blocked,'no matching adopted technology'):
+                    flow.technology_conformance(wp,w,w['compilation'])
+
+    def test_explicit_constraint_profile_retains_duty_and_missing_evidence(self):
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td);repo=root/'app';self.write_api(repo)
+            process,pi,tce=self.confirmed_sources(root)
+            binding=self.binding(root);obs=root/'obligations.json'
+            w=self.work(root,process,pi,tce,binding,obs)
+            w['technologies']=['TypeScript','Docker']
+            wp=root/'Work.json'
+            profile=root/'typecheck.json'
+            profile.write_text(json.dumps({'schema':'cat-project-typecheck/v1','repository':'app','projects':[{'config':'tsconfig.json','compiler':'tsc'}]}),encoding='utf-8')
+            w['compilation']['technology_constraints']=profile.name
+            wp.write_bytes(flow.json_bytes(w))
+            self.assertEqual(flow.obligations_work(wp,w)['status'],'passed')
+            skeleton=json.loads(obs.read_text(encoding='utf-8'))
+            self.assertEqual([x['id'] for x in skeleton['items'] if x['category']=='implementation-constraint'],['implementation-constraint.typescript'])
+            result=flow.technology_conformance(wp,w,w['compilation'])
+            evaluated=obligations.aggregate(skeleton,technology_results=result['results'])
+            self.assertEqual(next(x for x in evaluated['items'] if x['id']=='implementation-constraint.typescript')['status'],'inconclusive')
+            w['technologies']=['Docker']
+            with self.assertRaisesRegex(flow.Blocked,'no matching adopted technology'):
+                flow.obligations_work(wp,w)
+
+    def test_catalogue_selected_profile_drives_obligations_inspection_and_freshness(self):
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td);repo=root/'app';self.write_api(repo)
+            process,pi,tce=self.confirmed_sources(root)
+            binding=self.binding(root);obs=root/'obligations.json'
+            w=self.work(root,process,pi,tce,binding,obs)
+            wp=root/'Work.json';catalogue=root/'routing.json'
+            profile=root/'typecheck.json'
+            profile.write_text(json.dumps({'schema':'cat-project-typecheck/v1','repository':'app','projects':[{'config':'tsconfig.json','compiler':'tsc'}]}),encoding='utf-8')
+            config=json.loads(flow.CATALOG.read_text(encoding='utf-8'))
+            row=config['implementation_profiles'].pop('technology_constraints')
+            config['implementation_profiles']['fixture_typecheck']=row
+            catalogue.write_text(json.dumps(config),encoding='utf-8')
+            w['compilation']['fixture_typecheck']=profile.name
+            w['technologies']=['TypeScript','UnknownTool']
+            wp.write_bytes(flow.json_bytes(w))
+            with patch.object(flow,'CATALOG',catalogue):
+                self.assertEqual(flow.declared_constraint_technologies(wp,w,w['compilation']),{'TypeScript'})
+                self.assertEqual(flow.obligations_work(wp,w)['status'],'passed')
+                actual=flow.technology_conformance(wp,w,w['compilation'])
+                self.assertTrue(any(x.get('constraint_contract')=='cat-project-typecheck/v1' for x in actual['results']))
+                self.assertEqual(flow.compile_work(wp,w,'model',False)['status'],'passed')
+                self.assertIn('fixture_typecheck',flow.conformance_input_hashes(wp,w,'implementation-conformance'))
+                w['technologies']=['UnknownTool']
+                with self.assertRaisesRegex(flow.Blocked,'no matching adopted technology'):
+                    flow.technology_conformance(wp,w,w['compilation'])
 
     def test_obligation_generator_derives_all_categories_and_starts_not_run(self):
         with tempfile.TemporaryDirectory() as td:
@@ -223,7 +251,7 @@ export function provideResult() { return false; }
             result=flow.obligations_work(wp,w,False)
             self.assertEqual(result['status'],'passed',result)
             data=json.loads(target.read_text(encoding='utf-8'))
-            self.assertEqual({x['category'] for x in data['items']},set(CATEGORIES))
+            self.assertEqual({x['category'] for x in data['items']},set(CATEGORIES)-{'implementation-constraint'})
             self.assertTrue(all(x['status']=='not-run' for x in data['items']))
 
     def test_obligation_aggregator_does_not_reaggregate_tce_queue_evidence(self):
@@ -278,14 +306,26 @@ export function provideResult() { return false; }
         # PI operation scopes or claim different covered obligations.
         import runpy
         canonical = ROOT / '.cat-system' / 'skills' / 'tech-typescript' / 'scripts' / 'cat_typescript_conformance.py'
-        distributed = ROOT / '.github' / 'skills' / 'tech-typescript' / 'scripts' / 'cat_typescript_conformance.py'
+        import cat_install as installer
+        import shutil
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        target = Path(tmp.name)
+        agents, skills, extension = installer.sources({'technologies':['TypeScript']}, None)
+        for source,dest,state in installer.plan(target,agents,skills,False,extension,'copilot'):
+            self.assertEqual(state,'create')
+            dest.parent.mkdir(parents=True,exist_ok=True)
+            shutil.copyfile(source,dest)
+        distributed = target / '.github' / 'skills' / 'tech-typescript' / 'scripts' / 'cat_typescript_conformance.py'
         self.assertEqual(distributed.read_bytes(), canonical.read_bytes())
+        self.assertEqual(distributed.with_name('cat_typed_data_capabilities.mjs').read_bytes(),
+                         canonical.with_name('cat_typed_data_capabilities.mjs').read_bytes())
         # Direct invocation must resolve the core parser from the repository,
         # without relying on an inherited PYTHONPATH.
         import subprocess
         cli = subprocess.run(
             [sys.executable, '-I', str(distributed), '--help'],
-            cwd=ROOT, capture_output=True, text=True, check=False)
+            cwd=target, capture_output=True, text=True, check=False)
         self.assertEqual(cli.returncode, 0, cli.stderr)
         self.assertIn('--pi-extra', cli.stdout)
         published = runpy.run_path(str(distributed), run_name='published_typescript_inspector')
@@ -297,9 +337,9 @@ export function provideResult() { return false; }
             binding = self.binding(root)
             self.write_api(repo)
             for source, expected_status in (
-                ('', 'passed'),
+                ('', 'inconclusive'),
                 ('export * from "./other";', 'inconclusive'),
-                ('export async function internalNetwork() { return fetch("https://example.invalid"); }', 'blocked'),
+                ('export async function internalNetwork() { return fetch("https://example.invalid"); }', 'inconclusive'),
             ):
                 with self.subTest(expected_status=expected_status):
                     self.write_api(repo, extra=source)

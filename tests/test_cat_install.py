@@ -1,14 +1,39 @@
 from __future__ import annotations
 import sys
 import json
+import io
 import shutil
 import subprocess
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 sys.path.insert(0,str(Path(__file__).resolve().parents[1] / '.cat-system' / 'scripts'))
 import cat_install as installer
 import cat_flow as flow
+from catlib import test_renderers
+
+
+class CheckedInNativeCopiesTest(unittest.TestCase):
+    def test_checked_in_native_copies_match_bootstrap_plan(self):
+        repo = installer.ROOT.parent
+        checkout = subprocess.run(['git', 'rev-parse', '--show-toplevel'], cwd=repo,
+                                  capture_output=True, text=True)
+        if checkout.returncode or Path(checkout.stdout.strip()).resolve() != repo.resolve():
+            self.skipTest('requires the upstream Git checkout')
+        tracked = subprocess.check_output([
+            'git', 'ls-files', '-z', '--', '.github/agents', '.github/skills',
+            '.github/copilot-instructions.md'], cwd=repo).decode('utf-8').split('\0')
+        agents, skills, extension = installer.sources({}, None)
+        with tempfile.TemporaryDirectory() as td:
+            target = Path(td)
+            expected = {dst.relative_to(target).as_posix(): src for src, dst, _ in
+                        installer.plan(target, agents, skills, False, extension, 'copilot')}
+            for relative in filter(None, tracked):
+                with self.subTest(path=relative):
+                    self.assertIn(relative, expected)
+                    self.assertEqual((repo / relative).read_bytes(), expected[relative].read_bytes(),
+                                     f'{relative} differs from canonical bootstrap source')
 
 
 class InstallTest(unittest.TestCase):
@@ -141,6 +166,22 @@ class InstallTest(unittest.TestCase):
         self.assertEqual(selected.returncode, 0, selected.stderr)
         self.assertTrue((self.project/'.agents/skills/tech-vitest/SKILL.md').is_file())
 
+    def test_installed_skill_scripts_use_canonical_runtime_in_all_harnesses(self):
+        self.work['technologies']=['TypeScript']
+        with mock.patch.object(installer,'work_file',return_value=(self.workpath,self.work)),mock.patch('sys.stdout',new_callable=io.StringIO):
+            self.assertEqual(installer.main(['--project-root',str(self.project),'--work',str(self.workpath),'--apply']),0)
+        scripts=('cat-specification-gate/scripts/cat_artifact_lint.py',
+                 'tech-typescript/scripts/cat_typescript_conformance.py')
+        for root in ('.cat-system','.github','.agents','.claude'):
+            for script in scripts:
+                with self.subTest(root=root,script=script):
+                    path=self.project/root/'skills'/script
+                    self.assertTrue(path.is_file())
+                    result=subprocess.run([sys.executable,str(path),'--help'],
+                                          cwd=self.project,text=True,capture_output=True)
+                    self.assertEqual(result.returncode,0,result.stderr)
+                    self.assertIn('usage:',result.stdout)
+
     def test_copilot_only_installs_shared_contract(self):
         agents, skills, extension = self.selected()
         rows = installer.plan(self.project, agents, skills, False, extension, 'copilot')
@@ -175,9 +216,77 @@ class InstallTest(unittest.TestCase):
         self.assertIn(str(target), [str(dest) for _, dest, state in rows if state == 'conflict'])
         self.assertEqual(target.read_text(encoding='utf-8'), 'CUSTOM')
 
-    def test_unknown_technology_blocks(self):
+    def test_unknown_technology_keeps_common_install_and_known_selection(self):
         self.work['technologies']=['MadeUpFramework']
-        with self.assertRaises(flow.Blocked): installer.sources(self.work,None)
+        a,s,e=self.selected()
+        names={p.parent.name for p in s}
+        self.assertIn('cat-tdd-entry',names)
+        self.assertNotIn('tech-typescript',names)
+        self.assertNotIn('tech-vitest',names)
+        self.work['technologies'].append('Vitest')
+        a,s,e=self.selected()
+        names={p.parent.name for p in s}
+        self.assertIn('tech-vitest',names)
+        self.assertNotIn('tech-typescript',names)
+        self.assertEqual(installer.planned_reference_errors(self.project,installer.plan(self.project,a,s,False,e)),[])
+        with mock.patch.object(installer,'work_file',return_value=(self.workpath,self.work)), mock.patch('sys.stdout',new_callable=io.StringIO) as stdout:
+            self.assertEqual(installer.main(['--project-root',str(self.project),'--work',str(self.workpath),'--apply']),0)
+            result=json.loads(stdout.getvalue())
+        self.assertEqual(result['unknown_technologies'],['MadeUpFramework'])
+        self.assertEqual(result['installed_techs'],['Vitest'])
+        for dest in ('.cat-system/skills','.github/skills','.agents/skills','.claude/skills'):
+            self.assertTrue((self.project/dest/'tech-vitest/SKILL.md').is_file())
+            self.assertFalse((self.project/dest/'tech-typescript').exists())
+
+    def test_catalogue_only_registration_selects_existing_renderer(self):
+        # Test-only registration of an existing implementation: no new
+        # production technology, Skill, renderer or shared dispatch code.
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td)
+            shutil.copytree(installer.ROOT,root/'runtime',ignore=shutil.ignore_patterns('__pycache__','*.pyc'))
+            root=root/'runtime';catalogue=root/'config/routing.json'
+            config=json.loads(catalogue.read_bytes())
+            row=config['test_renderers'].pop('junit')
+            row['technology']='FixtureFramework'
+            config['test_renderers']['fixture']=row
+            config['technology_skills']['FixtureFramework']=row['skill']
+            catalogue.write_text(json.dumps(config),encoding='utf-8')
+            self.work['technologies']=['FixtureFramework','UnknownTool']
+            with mock.patch.object(installer,'ROOT',root),mock.patch.object(flow,'ROOT',root),mock.patch.object(flow,'CATALOG',catalogue):
+                _,skills,_=self.selected()
+                self.assertIn(row['skill'],{p.parent.name for p in skills})
+                self.assertNotIn('tech-vitest',{p.parent.name for p in skills})
+                routed=flow.route(self.work,'tests')
+                self.assertEqual(routed['status'],'ready',routed)
+                self.assertIn(row['skill'],routed['skills'])
+                self.assertEqual(routed['unknown_technologies'],['UnknownTool'])
+            binding={'schema':row['binding_schema'],'process':'demo','test_package':'probe','test_class':'ProbeTest','driver_class':'probe.Driver'}
+            name,selected=test_renderers.select(root,binding,technologies=self.work['technologies'])
+            self.assertEqual(name,'fixture')
+            renderer,path=test_renderers.load(root,name,selected)
+            self.assertTrue(path.is_file())
+            self.assertTrue(renderer.suite_report_id({'process':'demo'},binding,'case.demo').startswith('probe.'))
+            with self.assertRaisesRegex(flow.Blocked,'contradicts'):
+                test_renderers.select(root,binding,technologies=['UnknownTool'])
+            path.unlink()
+            with self.assertRaisesRegex(flow.Blocked,'installed'):
+                test_renderers.load(root,name,selected)
+
+    def test_retained_skill_is_not_selected_for_a_different_work(self):
+        for adopted in (['Vitest'],['JUnit']):
+            self.work['technologies']=adopted
+            with mock.patch.object(installer,'work_file',return_value=(self.workpath,self.work)),mock.patch('sys.stdout',new_callable=io.StringIO):
+                self.assertEqual(installer.main(['--project-root',str(self.project),'--work',str(self.workpath),'--apply']),0)
+        root=self.project/'.cat-system'
+        self.assertTrue((root/'skills/tech-vitest/SKILL.md').is_file())
+        self.assertTrue((root/'skills/tech-junit/SKILL.md').is_file())
+        with mock.patch.object(flow,'ROOT',root),mock.patch.object(flow,'CATALOG',root/'config/routing.json'):
+            routed=flow.route(self.work,'tests')
+        self.assertEqual(routed['status'],'ready',routed)
+        self.assertIn('tech-junit',routed['skills'])
+        self.assertNotIn('tech-vitest',routed['skills'])
+        with self.assertRaisesRegex(flow.Blocked,'contradicts'):
+            test_renderers.select(root,{'schema':'cat-test-driver/v2'},technologies=self.work['technologies'])
 
     def test_conflicts_are_not_silently_overwritten(self):
         agents,skills,ext=self.selected()

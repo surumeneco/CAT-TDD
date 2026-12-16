@@ -71,7 +71,8 @@ function exactInstant(a: unknown,b: unknown): boolean {
 }"""
 
 
-def render_vitest(model, cases, binding, runtime_sha256=None, fixed_exact=None):
+def render_vitest(model, cases, binding, runtime_sha256=None, fixed_exact=None, undefined_by_case=None):
+    undefined_by_case=undefined_by_case or {}
     uses_observations=any('observations' in case for case in cases)
     uses_actions=binding.get('action_transport')=='cat-driver-actions/v1'
     action_targets={f['id']:f['target'] for f in model['fields'] if f['role']=='action'} if uses_actions else {}
@@ -87,7 +88,7 @@ def render_vitest(model, cases, binding, runtime_sha256=None, fixed_exact=None):
         "// Deterministically generated from a symbolic CAT v2 model and explicit test vectors.",
         "// Draft/evidence oracles are NOT user-confirmed specifications." if model["status"] != "confirmed" else "// Based on confirmed CAT specification; implementation still requires testing.",
         "import {describe,it,expect} from 'vitest'",
-        "import {createDriver} from " + _ts(binding["driver"]),
+        ("import * as catDirectModule from " if 'direct_callable' in binding else "import {createDriver} from ") + _ts(binding["driver"]),
         "import {isDeepStrictEqual} from 'node:util'",
         "",
         "function sameCATSet(observed: unknown, expected: unknown): boolean {",
@@ -112,6 +113,74 @@ def render_vitest(model, cases, binding, runtime_sha256=None, fixed_exact=None):
         "",
         "describe(" + _ts(suite_name(model)) + ", () => {",
     ]
+    if 'direct_callable' in binding:
+        direct=binding['direct_callable']
+        receiver=direct.get('receiver')
+        presence_transport=(["  undefinedTransport: 'js-undefined/v1',"]
+                            if binding.get('undefined_transport')=='js-undefined/v1' else [])
+        # Invoke actual production boundaries; no allowed result is available
+        # to the connection, including the observed pre/post state.
+        connection=[
+            "const catDirectInvoke = (catDirectModule as Record<string,unknown>)[" + _ts(receiver['export'] if receiver else direct['export']) + "]",
+            "if (typeof catDirectInvoke !== 'function') throw new Error('CAT test connection: direct callable missing')",
+            "type CATArgument = string | {[key:string]:CATArgument};",
+            "function catDirectArgs(layout:CATArgument[],values:Record<string,unknown>):unknown[] {",
+            "    const own=(key:string)=>Object.prototype.hasOwnProperty.call(values,key);",
+            "    const pack=(node:CATArgument):unknown=>{",
+            "      if(typeof node==='string'){if(!own(node))throw new Error('CAT test connection: missing positional field');return values[node];}",
+            "      return Object.fromEntries(Object.entries(node).filter(([,arg])=>typeof arg!=='string'||own(arg)).map(([key,arg])=>[key,pack(arg)]));",
+            "    };return layout.map(pack);",
+            "}",
+            "const catDirectParameters:CATArgument[] = " + _ts(direct['parameters']),
+            "const catDirectFields = " + _ts(direct['return_fields']) + " as Record<string,string>",
+            "function catDirectRecord(actual:unknown,fields:Record<string,string>) {",
+            "    expect(actual !== null && typeof actual === 'object' && !Array.isArray(actual)).toBe(true);",
+            "    const entries=Object.entries(actual as Record<string,unknown>);",
+            "    expect(entries.every(([key])=>Object.prototype.hasOwnProperty.call(fields,key))).toBe(true);",
+            "    return Object.fromEntries(entries.map(([key,value])=>[fields[key],value]));",
+            "}",
+        ]
+        if receiver:
+            preparation=("Reflect.construct(catDirectInvoke as new (...args:unknown[])=>object,args)"
+                         if receiver['kind']=='constructor' else
+                         "await Reflect.apply(catDirectInvoke as (...args:unknown[])=>unknown,undefined,args)")
+            connection.extend([
+                "const catDirectPreParameters:CATArgument[] = " + _ts(receiver['parameters']),
+                "const catDirectStateFields = " + _ts(receiver['return_fields']) + " as Record<string,string>",
+                "function catDirectMember(subject:unknown,name:string) {",
+                "    if (subject === null || typeof subject !== 'object') throw new Error('CAT test connection: direct receiver missing');",
+                "    const member=(subject as Record<string,unknown>)[name];",
+                "    if (typeof member !== 'function') throw new Error('CAT test connection: direct receiver method missing: '+name);",
+                "    return member;",
+                "}",
+                "function createDriver() { let subject:unknown; return {",
+                *presence_transport,
+                "  async prepare(pre:Record<string,unknown>,_input:Record<string,unknown>) {",
+                "    const args=catDirectArgs(catDirectPreParameters,pre);",
+                "    subject = " + preparation + ";",
+                "    catDirectMember(subject," + _ts(receiver['observe']) + ");",
+                "    catDirectMember(subject," + _ts(direct['method']) + ");",
+                "  },",
+                "  async observeState() { return catDirectRecord(await Reflect.apply(catDirectMember(subject," + _ts(receiver['observe']) + "),subject,[]),catDirectStateFields); },",
+                "  async trigger(_trigger:string,input:Record<string,unknown>) {",
+                "    return catDirectRecord(await Reflect.apply(catDirectMember(subject," + _ts(direct['method']) + "),subject,catDirectArgs(catDirectParameters,input)),catDirectFields);",
+                "  } }; }","",
+            ])
+        else:
+            connection.extend([
+                "function createDriver() { return {",
+                *presence_transport,
+                "  async prepare(_pre:Record<string,unknown>,_input:Record<string,unknown>) {}, async observeState() { return {}; },",
+                "  async trigger(_trigger:string,input:Record<string,unknown>) {",
+                "    const actual = await (catDirectInvoke as (...args:unknown[])=>unknown)(...catDirectArgs(catDirectParameters,input));",
+                *([
+                    "    if (!(actual instanceof Response)) throw new Error('CAT test connection: direct Response missing');",
+                    "    let body:unknown; let parsed=false; try { body=await Response.prototype.json.call(actual); parsed=true; } catch {} expect(parsed).toBe(true);",
+                    "    return catDirectRecord(body,catDirectFields);",
+                ] if direct.get('return_carrier') else ["    return catDirectRecord(actual,catDirectFields);"]),
+                "  } }; }","",
+            ])
+        lines[5:5]=connection
     if uses_relations:
         if any(r not in general and ('schema' in r or r.get('carrier') not in ({'type':'string'},{'type':'bytes'}))
                for r in relations):
@@ -285,22 +354,20 @@ function commonValueAccept(value:unknown,kind:string,descriptor:string):boolean 
 }""", '']
         index=lines.index('  if (setFields.includes(id) && Array.isArray(observed) && Array.isArray(expected)) return sameCATSet(observed,expected);')
         lines[index:index]=["  if (Object.prototype.hasOwnProperty.call(exactFields,id)) return recursiveCAT(exactFields[id],observed,expected);"]
-    uses_undefined=any(
-        any(v=={'$cat_presence':'undefined'} for v in c['input'].values())
-        for c in cases)
+    uses_undefined=any(undefined_by_case.values())
     if uses_undefined:
         # This helper is injected only for the explicit JS-undefined binding;
         # a JSON sentinel must never be delivered as an ordinary input value.
         lines[-1:-1]=[
-            "function decodeUndefinedInput(raw: Record<string,unknown>): Record<string,unknown> {",
+            "function decodeUndefinedInput(raw: Record<string,unknown>, ids: string[]): Record<string,unknown> {",
             "  const decoded: Record<string,unknown> = {...raw};",
-            "  for (const id of Object.keys(decoded)) {",
+            "  for (const id of ids) {",
             "    const marker = decoded[id];",
             "    if (marker !== null && typeof marker === 'object' && !Array.isArray(marker)",
             "        && Object.keys(marker as Record<string,unknown>).length === 1",
             "        && (marker as Record<string,unknown>)[\"$cat_presence\"] === \"undefined\") {",
             "      decoded[id] = undefined;",
-            "    }",
+            "    } else throw new Error('CAT test connection: invalid undefined input marker');",
             "  }",
             "  return decoded;",
             "}",
@@ -403,13 +470,12 @@ function mergeActions(output: Record<string,unknown>, raw:unknown): Record<strin
     output_set_fields=[f["id"] for f in model["fields"] if f["role"] in ("output","action") and is_set_domain(f["domain"])]
     for c in cases:
         alt=[{"state":a["state"],"output":a["output"],**({"operations":a["output_operations"]} if explicit else {}),**({"relations":{k:(decimal_integer.dumps(runner_value.encode(r) if exact_runner else r,ensure_ascii=True,sort_keys=True,separators=(",",":"),allow_nan=False) if r in general else r) for k,r in a["relations"].items()}} if a.get("relations") else {})} for a in c["allowed"]]
-        undefined_fields=sorted(
-            id_ for id_,v in c['input'].items() if v=={'$cat_presence':'undefined'})
+        undefined_fields=undefined_by_case.get(c['id'],[])
         if undefined_fields:
             input_lines=[
                 "    expect((driver as {undefinedTransport?: string}).undefinedTransport).toBe(\"js-undefined/v1\")",
                 "    const rawInput = " + _ts(c["input"]) + " as Record<string,unknown>",
-                "    const input = decodeUndefinedInput(rawInput)",
+                "    const input = decodeUndefinedInput(rawInput, " + _ts(undefined_fields) + ")",
             ]
             for id_ in undefined_fields:
                 input_lines += [
@@ -490,10 +556,15 @@ function mergeActions(output: Record<string,unknown>, raw:unknown): Record<strin
             *(['    expect((driver as {semanticValueTransport?: string}).semanticValueTransport).toBe('+_ts(binding['semantic_value_transport'])+')'] if binding.get('semantic_value_transport') else []),
             "    const pre = " + _ts(c["initial_state"]) + " as Record<string,unknown>",
             *input_lines,
-            "    await driver.prepare(structuredClone(pre), structuredClone(input))",
+            ("    try { await driver.prepare(structuredClone(pre), structuredClone(input)); } catch (error) { throw new Error('CAT test connection: preparation failed', {cause:error}); }"
+             if 'direct_callable' in binding else
+             "    await driver.prepare(structuredClone(pre), structuredClone(input))"),
             *observation_lines,
-            "    const before = await driver.observeState()",
-            "    for (const id of " + _ts(declared) + ") { expect(equalCATValue(id,before[id],pre[id]," + _ts(set_fields) + ")).toBe(true); }",
+            ("    const before = await driver.observeState().catch(error => { throw new Error('CAT test connection: initial observation failed', {cause:error}); })"
+             if 'direct_callable' in binding else "    const before = await driver.observeState()"),
+            ("    for (const id of " + _ts(declared) + ") { if (!Object.prototype.hasOwnProperty.call(before,id) || !equalCATValue(id,before[id],pre[id]," + _ts(set_fields) + ")) throw new Error('CAT test connection: initial state differs: '+id); }"
+             if 'direct_callable' in binding else
+             "    for (const id of " + _ts(declared) + ") { expect(equalCATValue(id,before[id],pre[id]," + _ts(set_fields) + ")).toBe(true); }"),
             *output_lines,
             "    const after = await driver.observeState()",
             "    const allowed = " + _ts(alt) + ((" as Array<CATAlternative & {operations:string[]}> " if explicit else " as CATAlternative[] ") if uses_relations else (" as Array<{state:Record<string,unknown>,output:Record<string,unknown>,operations:string[]}> " if explicit else " as Array<{state:Record<string,unknown>,output:Record<string,unknown>}> ")),
@@ -505,6 +576,36 @@ function mergeActions(output: Record<string,unknown>, raw:unknown): Record<strin
 
 
 # Binding-specific validation formerly performed by the common compiler.
+def direct_operation_cut(model):
+    """One raw synchronous callable cannot represent distinct semantic cuts.
+
+    Legacy vectors need not carry provider IDs for ordinary required values.
+    Consult the Source-derived operation and PI owner inventory, not merely
+    the vector's transport tags. A unique legacy unscoped provide remains
+    eligible; actual peer identity is not proved by this optimization.
+    """
+    triggers=model.get('triggers',[])
+    if len(triggers)!=1:
+        return None
+    trigger=triggers[0]['id']
+    operations=model.get('pi_operations',[])
+    accepted=[op for op in operations if op['direction']=='accept']
+    provided=[op for op in operations if op['direction']=='provide']
+    if (len(accepted)>1 or len(provided)>1 or
+            len(accepted)+len(provided)!=len(operations) or
+            any(op.get('trigger')!=trigger for op in accepted) or
+            any(op.get('trigger') not in (None,trigger) for op in provided)):
+        return None
+    owners={f.get('source_pi') for f in model['fields'] if f['role'] in ('input','output')}
+    owners.update(op.get('source_pi') for op in operations)
+    owners.discard(None)
+    if len(owners)>1:
+        return None
+    return {'pi':next(iter(owners),None),
+            'accept_operation':accepted[0]['id'] if accepted else None,
+            'provide_operation':provided[0]['id'] if provided else None}
+
+
 def emit(model, vectors, binding, compiler):
     from catlib import runner_value
     exact_runner=binding.get('semantic_value_transport')==runner_value.VERSION
@@ -516,7 +617,7 @@ def emit(model, vectors, binding, compiler):
     expand_cases=compiler.expand_cases
     Blocked=compiler.Blocked
     check_keys(binding,['schema','process','driver'],
-               optional=('undefined_transport','output_operation_transport','observation_transport','semantic_value_transport','bytes_transport','action_transport'),
+               optional=('undefined_transport','output_operation_transport','observation_transport','semantic_value_transport','bytes_transport','action_transport','direct_callable'),
                where='driver binding')
     require(binding['schema']=='cat-test-driver/v2' and binding['process']==model['process'],'driver binding incompatible')
     rational=[f for f in model.get('fields',[]) if typed.has_rational_domain(f['domain'])]
@@ -528,14 +629,83 @@ def emit(model, vectors, binding, compiler):
     require(exact_runner or semantic or rational or binding.get('semantic_value_transport') is None, 'semantic transport requires semantic fields')
     require(not semantic or vectors.get('semantic_value_transport')=='cat-exact-values/v1',
             'exact semantic driver requires explicitly tagged vectors; regenerate or convert vectors explicitly')
-    require(isinstance(binding['driver'],str) and binding['driver'].startswith('./') and not '..' in Path(binding['driver']).parts,
-            'driver must be an explicit local relative module')
+    if 'direct_callable' in binding:
+        module=binding['driver']
+        direct=binding['direct_callable']
+        require(isinstance(module,str) and module.startswith(('./','../'))
+                and not any(c in module for c in ('\\\\',':','?','#','*','[',']'))
+                and all(module.split('/')) and Path(module).suffix in ('.ts','.tsx','.mts','.cts','.js','.mjs','.cjs'),
+                'direct callable requires an exact relative source module path')
+        check_keys(direct,['parameters','return_fields'],optional=('export','method','receiver','return_carrier'),where='direct callable')
+        def mapping_ok(parameters,fields):
+            try: runner_value.argument_field_ids(parameters)
+            except ValueError: return False
+            return (isinstance(fields,dict)
+                    and all(isinstance(k,str) and k and isinstance(v,str) for k,v in fields.items()))
+        def complete(parameters,fields,expected_parameters,expected_fields):
+            return (set(runner_value.argument_field_ids(parameters))==expected_parameters
+                    and set(fields.values())==expected_fields and len(fields)==len(expected_fields))
+        require(mapping_ok(direct['parameters'],direct['return_fields']),'invalid direct callable field mapping')
+        fields=model['fields']
+        inputs={f['id'] for f in fields if f['role']=='input'}
+        outputs={f['id'] for f in fields if f['role']=='output'}
+        states={f['id'] for f in fields if f['role']=='state'}
+        require(not any(f['role'] not in ('input','output','state') for f in fields)
+                and len(model.get('triggers',[]))==1
+                and all(f.get('presence','required')=='required' for f in fields if f['role']=='state')
+                and not any(key in binding for key in ('output_operation_transport','observation_transport',
+                                                       'semantic_value_transport','bytes_transport','action_transport')),
+                'direct callable only covers single-trigger ordinary-data PI; use the existing Driver otherwise')
+        require(direct_operation_cut(model) is not None,
+                'direct callable requires a unique PI operation cut; use the existing Driver otherwise')
+        require(complete(direct['parameters'],direct['return_fields'],inputs,outputs),
+                'direct callable requires complete one-to-one PI input and output correspondence')
+        if states:
+            require(set(direct)=={'receiver','method','parameters','return_fields'}
+                    and isinstance(direct['method'],str) and direct['method'],
+                    'stateful direct callable requires receiver and method')
+            receiver=direct['receiver']
+            check_keys(receiver,['export','kind','parameters','observe','return_fields'],where='direct receiver')
+            require(isinstance(receiver['export'],str) and receiver['export']
+                    and receiver['kind'] in ('constructor','factory')
+                    and isinstance(receiver['observe'],str) and receiver['observe']
+                    and receiver['observe']!=direct['method']
+                    and mapping_ok(receiver['parameters'],receiver['return_fields']),
+                    'invalid direct receiver connection')
+            require(complete(receiver['parameters'],receiver['return_fields'],states,states),
+                    'direct receiver requires complete one-to-one pre-state and observation correspondence')
+        else:
+            require(set(direct)-{'return_carrier'}=={'export','parameters','return_fields'}
+                    and isinstance(direct['export'],str) and direct['export'],
+                    'stateless direct callable requires a standalone export')
+            require('return_carrier' not in direct or direct['return_carrier']=='standard-response-json',
+                    'unsupported direct callable return carrier')
+    else:
+        require(isinstance(binding['driver'],str) and binding['driver'].startswith('./') and not '..' in Path(binding['driver']).parts,
+                'driver must be an explicit local relative module')
     acted=compiler._check_action_transport(model,binding)
     observed=_check_observation_transport(model,binding,'js-driver-observed/v1')
     require((observed or not any(f['role']=='observation' for f in model['fields'])) and
             (acted or not any(f['role']=='action' for f in model['fields'])),
             'test-code generation for explicit observation/action capabilities requires a technology binding extension; TestModel remains valid')
     cases=expand_cases(model,vectors)
+    # expand_cases validates the actual active input set and every value.
+    # Do not reimpose default field Presence on an operation-specific vector.
+    presence_by_case={v['id']:compiler._vector_input_context(model,v)[2] for v in vectors['cases']}
+    undefined_by_case={c['id']:sorted(k for k in c['input'] if presence_by_case[c['id']][k]=='undefined')
+                       for c in cases} if not exact_runner else {}
+    if 'direct_callable' in binding:
+        positional={p for p in direct['parameters'] if isinstance(p,str)}
+        def complete_input(c):
+            presence=presence_by_case[c['id']]
+            required={k for k,p in presence.items() if p in ('required','undefined')}
+            allowed={k for k,p in presence.items() if p!='absent'}
+            return required<=set(c['input'])<=allowed
+        require(all(complete_input(c) and positional<=set(c['input']) and
+                    all(presence_by_case[c['id']][k] in ('required','undefined') for k in positional)
+                    and 'output_operation' not in c and 'output_operations' not in c
+                    and 'observations' not in c for c in cases),
+                'direct callable cannot project or synthesize a framed/partial/observed execution or omit positional fields')
     require(not rational or (binding.get('semantic_value_transport') in ('cat-exact-values/v1',runner_value.VERSION)
                 and vectors.get('semantic_value_transport')=='cat-exact-values/v1'
                 and all(f['role'] in ('input','state','output','observation','action') and
@@ -564,7 +734,7 @@ def emit(model, vectors, binding, compiler):
         require(transport=='js-driver-provides/v1','observed operation frames require js-driver-provides/v1')
     if uses_output_operation and transport not in ('js-driver-provide/v1','js-driver-provides/v1'):
         raise Blocked('Vitest renderer lacks output-operation identity transport; cannot assert provider operation')
-    uses_undefined=any(any(v=={'$cat_presence':'undefined'} for v in c['input'].values()) for c in cases)
+    uses_undefined=any(undefined_by_case.values())
     if binding.get('undefined_transport') not in (None,'js-undefined/v1'):
         raise Blocked('unsupported undefined transport binding')
     if uses_undefined and binding.get('undefined_transport')!='js-undefined/v1':
@@ -595,7 +765,7 @@ def emit(model, vectors, binding, compiler):
                 'general result membership requires supported exact semantic carrier')
         require(exact_runner or not typed._has_domain(carrier,{'bytes'}) or binding.get('bytes_transport')=='js-driver-octets/v1',
                 'general bytes membership requires explicit octet transport')
-    return render_vitest(model,cases,binding,compiler.result_membership_runtime_sha256() if general or fixed_exact else None,fixed_exact)
+    return render_vitest(model,cases,binding,compiler.result_membership_runtime_sha256() if general or fixed_exact else None,fixed_exact,undefined_by_case)
 
 
 def suite_filename(binding, identity):
@@ -614,3 +784,105 @@ def suite_report_id(model, binding, identity):
 
 def selected_report_ids(model, binding, identities):
     return [suite_report_id(model,binding,identity) for identity in identities]
+
+
+def connection_candidate(wpath, work, prefix='tests/generated/'):
+    """Read-only preparation using the adopted inspector's actual raw PI mapping.
+
+    Reuse the current production binding when it exists. This command does not
+    create support files, decide semantic correspondence or grant a Gate pass.
+    """
+    import os
+    import cat_flow as flow
+    from catlib.common import require
+    require(flow.route(work,'test-preparation')['status']=='ready' and
+            'Vitest' in work['technologies'] and 'TypeScript' in work['technologies'],
+            'connection candidate requires adopted Vitest/TypeScript and ready test preparation')
+    destination,_=flow.preparation_paths(wpath,work)
+    require(not destination.exists(),'reuse or review the existing test binding first')
+    flow.preparation_inputs(wpath,work)
+    conf=work['compilation']
+    profiles=[p for p in flow.selected_implementation_profiles(wpath,work,conf)
+              if p[0]=='conformance_binding' and 'TypeScript' in p[2]]
+    require(len(profiles)==1,'no selected TypeScript PI correspondence; use ordinary test preparation')
+    _,row,technologies,bp=profiles[0]
+    declared=flow.read_json(bp)
+    repos=[r for r in work['repositories'] if r['name']==declared.get('repository')]
+    require(len(repos)==1,'conformance binding repository is not uniquely declared')
+    repo=repos[0]
+    root=flow.resolve_dir(wpath,work,'@repo:'+repo['name'])
+    inspector=flow.load_implementation_profile(row)
+    require(inspector is not None,'selected inspector not installed')
+    sources={'process':flow.compilation_path(wpath,work,conf,'process',True),
+             'pis':flow.compilation_pi_paths(wpath,work,conf,True)}
+    observed=inspector.inspect_work(wpath,work,root,bp,repository=repo,technologies=technologies,sources=sources)
+    reports=[r for r in observed if r.get('technology')=='TypeScript']
+    discovery=reports[0].get('source_discovery',{}) if len(reports)==1 else {}
+    rows=reports[0].get('raw_callable_connections',[]) if len(reports)==1 else []
+    if len(rows)!=1:
+        return {'status':'inconclusive','reason':'no unique actual raw callable correspondence'}
+    actual=rows[0]
+    model=flow.work_test_model(wpath,work)
+    vectors=flow.compiler.decimal_integer.loads(Path(flow.compilation_path(wpath,work,conf,'vectors',True)).read_bytes())
+    require(actual['process']==model['process'],'discovery refers to another Process')
+    cut=direct_operation_cut(model)
+    if cut is None or any(actual.get(key)!=value for key,value in cut.items()):
+        return {'status':'inconclusive','reason':'actual callable does not match a unique PI operation cut; use ordinary test preparation'}
+    source=root/actual['module']
+    if conf.get('tests_output'):
+        output=flow.compilation_location(wpath,work,conf,'tests_output')
+    else:
+        require(flow.infer_flow(work)=='spec-test-sync' and prefix.endswith('/') and
+                not Path(prefix).is_absolute() and not any(c in prefix for c in ('\\',':','?','#','*','[',']')) and
+                all(p not in ('','.','..') for p in prefix[:-1].split('/')),
+                'spec-test-sync requires the actual relative suite prefix')
+        output=root/prefix/suite_filename({},vectors['cases'][0]['id'])
+    relative=Path(os.path.relpath(source,output.parent)).as_posix()
+    binding={'schema':'cat-test-driver/v2','process':model['process'],
+             'driver':relative if relative.startswith('../') else './'+relative,
+             'direct_callable':{'export':actual['symbol'],'parameters':actual['parameters'],
+                                'return_fields':actual['return_fields'],
+                                **({'return_carrier':actual['return_carrier']} if 'return_carrier' in actual else {})}}
+    # Use the canonical operation-aware Source Presence, not the spelling
+    # of a value or a fabricated marker, to select existing JS transport.
+    if any(presence=='undefined' and field in v['input']
+           for v in vectors['cases'] for field,presence in flow.compiler._vector_input_context(model,v)[2].items()):
+        binding['undefined_transport']='js-undefined/v1'
+    require(flow.direct_callable_source(wpath,work,binding,output)==source and source.is_file(),
+            'candidate does not resolve to actual scoped production source')
+    # Use the same selected renderer and all canonical vectors. Its existing
+    # requirements reject stateful, framed, special-carrier or partial bindings.
+    _,descriptor=flow.test_renderers.select(flow.ROOT,binding,technologies=work['technologies'])
+    renderer,_=flow.test_renderers.load(flow.ROOT,'vitest',descriptor)
+    flow.compiler.render_selected_tests(model,vectors,binding,renderer)
+    hashes=discovery.get('source_sha256',{})
+    require(hashes.get(actual['module'])==flow.sha(source.read_bytes()),
+            'discovered production source changed')
+    return {'status':'candidate','binding':binding,'destination':str(destination),
+            'correspondence':actual,'source_sha256':hashes}
+
+
+def connection_main(argv=None):
+    import argparse
+    import sys
+    package=Path(__file__).resolve().parents[3]
+    if package.name in ('.github','.agents','.claude'):
+        package=package.parent/'.cat-system'
+    sys.path.insert(0,str(package/'scripts'))
+    import cat_flow as flow
+    parser=argparse.ArgumentParser(description='Read-only candidate from adopted TypeScript inspector')
+    parser.add_argument('--work',required=True)
+    parser.add_argument('--prefix',default='tests/generated/')
+    args=parser.parse_args(argv)
+    try:
+        wpath,work=flow.work_file(args.work)
+        result=connection_candidate(wpath,work,args.prefix)
+        print(flow.json_bytes(result).decode(),end='')
+        return 0 if result['status']=='candidate' else 3
+    except (flow.Blocked,flow.compiler.Blocked,OSError,ValueError,KeyError,TypeError) as exc:
+        print(flow.json_bytes({'status':'inconclusive','reason':str(exc)}).decode(),end='')
+        return 3
+
+
+if __name__=='__main__':
+    raise SystemExit(connection_main())

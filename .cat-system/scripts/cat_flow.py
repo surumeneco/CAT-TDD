@@ -11,19 +11,20 @@ import argparse
 import datetime as dt
 import fnmatch
 import hashlib
+import importlib.util
 import os
 import subprocess
 import sys
 import xml.etree.ElementTree as ET
 from pathlib import Path, PurePath
 
-from catlib.common import Blocked, json_bytes, read_json, require, sha
+from catlib.common import Blocked, json_bytes, read_json, require, sha, scope_patterns, git_file_names
 from catlib.markdown import parse_frontmatter
+from catlib import test_renderers, junit_evidence
 from catlib.work import RETIRED_EFFECT_FIELDS, ALL_GATES, CONFORMANCE_GATES, EXTERNAL_GATES, ID, STAGES, read_work_markdown, render_work_markdown, validate, work_file
 import cat_queue
-import cat_project_typecheck as project_typecheck
+import cat_compile_v2 as compiler
 import cat_test_technology as test_technology
-import cat_node_service_technology as node_service_technology
 import cat_queue_evidence as queue_evidence
 import cat_scope_order
 import cat_implementation_obligations as obligation_runtime
@@ -85,7 +86,7 @@ def git_snapshot(wpath, w):
             else:
                 changed.update(filter(None, git_cmd(repo, 'diff', '--name-only', 'HEAD').splitlines()))
             changed.update(filter(None, git_cmd(repo, 'ls-files', '--others', '--exclude-standard').splitlines()))
-            allowed = r.get('allowed_paths', [])
+            allowed = scope_patterns(repo, r.get('allowed_paths', []), changed)
             disallowed = sorted(p for p in changed if not any(fnmatch.fnmatchcase(p, pattern) for pattern in allowed))
             branch_ok = not r.get('branch_pattern') or fnmatch.fnmatchcase(branch, r['branch_pattern'])
             item.update(status='passed' if not disallowed and branch_ok else 'blocked',
@@ -112,6 +113,9 @@ def route(w, stage):
     require(c.get('schema') == 'cat-routing/v2', 'routing schema must be cat-routing/v2')
     s = c.get('stages', {}).get(stage)
     require(isinstance(s, dict), f'no routing for stage: {stage}')
+    flow = infer_flow(w)
+    if flow=='spec-implementation' and stage=='regression':
+        s={**s,**s['spec_implementation']}
     executor = s.get('executor')
     require(isinstance(executor, dict) and executor.get('type') and executor.get('id'),
             f'invalid executor for stage: {stage}')
@@ -138,17 +142,16 @@ def route(w, stage):
         if isinstance(cond, dict) and cond.get('type') == 'agent':
             agents.append(cond.get('id'))
     missing_agents = [a for a in agents if not (ROOT / 'agents' / f'{a}.agent.md').exists()]
-    flow = infer_flow(w)
     flows = c.get('flows', {})
     require(flow in flows, f'unknown Work flow: {flow}')
     permitted = stage in flows[flow].get('stages', []) or stage in ('git','ci','merge','deployment','real-use','test-review','promotion')
     guard_required = executor.get('type') == 'agent' and bool(s.get('permissions', {}).get('write'))
     on_result = dict(s.get('on_result', {}))
-    if flow == 'spec-test-sync' and stage == 'vectors':
+    if flow == 'spec-test-sync' and stage in ('vectors','test-preparation'):
         on_result['passed'] = 'suite-plan'
     # Normative test regeneration is not executable from observations or Drafts.
     spec = w.get('specification') or {}
-    normative_blocked = (flow == 'spec-test-sync' and
+    normative_blocked = ((flow == 'spec-test-sync' or stage=='test-preparation') and
                          (spec.get('status') != 'confirmed' or not spec.get('decision_ref')))
     return {'stage': stage, 'flow': flow, 'executor': executor, 'guard_required': guard_required,
             'conditional': s.get('conditional', {}), 'permissions': s.get('permissions', {}),
@@ -156,7 +159,7 @@ def route(w, stage):
             'on_result': on_result, 'skills': sorted(set(items)),
             'unknown_technologies': unknown, 'missing_skills': absent,
             'missing_agents': missing_agents, 'stage_in_flow': permitted,
-            'status': 'blocked' if unknown or absent or missing_agents or not permitted or normative_blocked else 'ready',
+            'status': 'blocked' if absent or missing_agents or not permitted or normative_blocked else 'ready',
             'adoption_authority': 'project technical documents, not this catalogue'}
 def execution_route(w, stage, conditional=None):
     r=route(w,stage)
@@ -167,9 +170,10 @@ def execution_route(w, stage, conditional=None):
             f'no conditional Agent for {stage}:{conditional}')
     result=dict(r)
     result['base_executor']=r['executor']
-    result['executor']=executor
+    result['executor']={k:v for k,v in executor.items() if k!='permissions'}
     result['conditional_key']=conditional
-    result['guard_required']=bool(r.get('permissions',{}).get('write'))
+    result['permissions']=executor.get('permissions',r['permissions'])
+    result['guard_required']=bool(result['permissions'].get('write'))
     result['evidence_policy']={
         'execution_evidence_owner':'none',
         'agent_may_edit_execution_evidence':False,
@@ -191,7 +195,7 @@ def workspace_root(wpath):
     return installed if under(resolved, installed) else resolved.parent.resolve()
 
 
-def compilation_path(wpath, w, conf, key, check):
+def compilation_location(wpath, w, conf, key):
     expr = conf[key]
     require(isinstance(expr, str) and expr, f'compilation.{key} path required')
     if expr.startswith('@work/'):
@@ -210,6 +214,11 @@ def compilation_path(wpath, w, conf, key, check):
     require(not Path(rel).is_absolute() and '..' not in Path(rel).parts, f'{key} escapes allowed compilation boundary')
     p = (base / rel).resolve()
     require(under(p, boundary), f'{key} escapes allowed compilation boundary')
+    return p
+
+
+def compilation_path(wpath, w, conf, key, check):
+    p=compilation_location(wpath,w,conf,key)
     require(p.is_file() or (not check and key in ('model', 'vectors', 'queue', 'tests_output', 'obligations')), f'{key} not found: {p}')
     return str(p)
 
@@ -251,13 +260,49 @@ def rule_cli_args(wpath,w,conf,check):
     return args
 
 
+def direct_callable_source(wpath,w,binding,output,check=None):
+    """Resolve the renderer's direct source against the actual Work scope."""
+    if 'direct_callable' not in binding:
+        return None
+    module=binding.get('driver')
+    require(isinstance(module,str) and module.startswith(('./','../'))
+            and not any(c in module for c in ('\\\\',':','?','#','*','[',']'))
+            and all(module.split('/')) and Path(module).suffix in ('.ts','.tsx','.mts','.cts','.js','.mjs','.cjs'),
+            'direct callable requires an exact relative source module path')
+    output=Path(output).resolve()
+    roots=[(r,resolve_dir(wpath,w,'@repo:'+r['name'])) for r in w['repositories']]
+    owners=[(r,root) for r,root in roots if output.is_relative_to(root)]
+    require(len(owners)==1,'direct callable generated test must be in one Work repository')
+    repo,root=owners[0]
+    source=Path(os.path.abspath(output.parent/module))
+    require(source.resolve()==source and source.is_relative_to(root)
+            and (not source.exists() or source.is_file()),
+            'direct callable source escapes or redirects its Work repository')
+    relative=source.relative_to(root).as_posix()
+    require(any(fnmatch.fnmatchcase(relative,p) for p in scope_patterns(root,repo.get('production_paths',[]),[relative])),
+            'direct callable source must be inside Work production scope')
+    require(not any(fnmatch.fnmatchcase(relative,p) for p in scope_patterns(root,repo.get('test_paths',[]),[relative])),
+            'direct callable source cannot be test support or generated code')
+    if check is not None:
+        cwd=resolve_dir(wpath,w,check['cwd'])
+        require(cwd==root and source.is_file() and
+                sum((cwd/name).resolve()==source for name in check.get('input_paths',[]))==1,
+                'direct callable production source must be an exact declared Check input')
+    return source
+
+
 def compile_work(wpath, w, kind, check):
     conf = w.get('compilation')
     require(conf is not None, 'no machine-readable compilation declared')
-    require(kind in ('model', 'vectors', 'queue', 'tests'), 'kind must be model, vectors, queue or tests')
+    require(kind in ('model', 'vectors', 'queue', 'tests', 'regression'), 'unknown compilation kind')
+    if kind in ('queue','tests','regression'):
+        require_test_preparation_finished(wpath,w)
+    if kind=='regression':
+        require(infer_flow(w)=='spec-implementation' and w['specification']['status']=='confirmed'
+                and not conf.get('allow_draft'), 'regression generation requires confirmed spec-implementation Work')
     def loc(key):
         return compilation_path(wpath, w, conf, key, check)
-    argv = [sys.executable, str(ROOT / 'scripts/cat_compile_v2.py'), kind]
+    argv = [sys.executable, str(ROOT / 'scripts/cat_compile_v2.py'), 'tests' if kind=='regression' else kind]
     if kind == 'model':
         process = loc('process')
         pis = compilation_pi_paths(wpath, w, conf, check)
@@ -271,22 +316,15 @@ def compile_work(wpath, w, kind, check):
         else:
             require(conf.get('vectors'), 'compilation.vectors missing')
             argv += [loc('model'), loc('vectors')]
-            if kind == 'tests':
+            if kind in ('tests','regression'):
                 for key in ('binding', 'queue', 'tests_output'):
                     require(conf.get(key), f'compilation.{key} missing')
                 binding_path = loc('binding')
                 binding = read_json(binding_path)
-                require(isinstance(binding, dict), 'driver binding must be an object')
-                schema = binding.get('schema')
-                frameworks = {'cat-test-driver/v2': 'vitest',
-                              'cat-junit-driver-binding/v1': 'junit'}
-                require(isinstance(schema, str) and schema in frameworks,
-                        'unsupported test driver binding schema')
-                framework = frameworks[schema]
-                declared = set(w.get('technologies', [])) & {'Vitest', 'JUnit'}
-                require(not declared or {'vitest': 'Vitest', 'junit': 'JUnit'}[framework] in declared,
-                        'test driver binding contradicts Work test technology')
+                framework, _ = test_renderers.select(ROOT, binding, technologies=w.get('technologies', []))
+                direct_callable_source(wpath,w,binding,loc('tests_output'))
                 argv += [binding_path, '--queue', loc('queue'), '--framework', framework]
+                if kind=='regression':argv.append('--regression')
         process = loc('process')
         pis = compilation_pi_paths(wpath, w, conf, check)
         tces = compilation_tce_paths(wpath, w, conf, check)
@@ -298,17 +336,91 @@ def compile_work(wpath, w, kind, check):
         argv += ['--domain-rule', loc('domain_rule')]
     argv += rule_cli_args(wpath,w,conf,check)
     if conf.get('allow_partial',True):argv.append('--allow-partial')
-    output_key = {'model':'model','vectors':'vectors','queue':'queue','tests':'tests_output'}[kind]
+    output_key = {'model':'model','vectors':'vectors','queue':'queue','tests':'tests_output','regression':'tests_output'}[kind]
     argv += ['-o', loc(output_key)]
     if conf['allow_draft']:
         argv.append('--allow-draft')
     if check:
         argv.append('--check')
     p = subprocess.run(argv, cwd=ROOT, text=True, capture_output=True, timeout=60, check=False)
-    return {'command': ['python', 'scripts/cat_compile_v2.py', kind, '...'],
+    extra={}
+    if kind=='regression' and p.returncode==0:
+        binding,renderer,_=compiler.resolve_test_renderer(loc('binding'),technologies=w['technologies'])
+        vectors=compiler.decimal_integer.loads(Path(loc('vectors')).read_bytes())
+        extra={'test_ids':regression_report_ids(work_test_model(wpath,w),vectors,binding,renderer),
+               'tests_output':loc('tests_output')}
+    return {'command': ['python', 'scripts/cat_compile_v2.py', 'tests' if kind=='regression' else kind, *(['--regression'] if kind=='regression' else []), '...'],
             'exit_code': p.returncode, 'status': 'passed' if p.returncode == 0 else 'blocked',
             'stdout': p.stdout.strip()[-1000:], 'stderr': p.stderr.strip()[-1800:],
-            'normative': not conf['allow_draft'], 'check_only': check}
+            'normative': not conf['allow_draft'], 'check_only': check,**extra}
+
+def selected_implementation_profiles(wpath,w,conf):
+    """Select existing bounded checks by the canonical catalogue and Work.
+
+    The Work declares a binding, never an executable module. Unregistered
+    inventory alone creates neither a check nor an obligation.
+    """
+    config=read_json(CATALOG)
+    rows=config.get('implementation_profiles')
+    require(isinstance(rows,dict) and rows,'invalid implementation profile catalogue')
+    adopted=set(w.get('technologies',[]))
+    selected=[]
+    for field,row in rows.items():
+        if not conf.get(field):
+            continue
+        require(isinstance(row,dict) and isinstance(row.get('technologies'),list)
+                and all(isinstance(t,str) and t for t in row['technologies'])
+                and isinstance(row.get('script'),str) and type(row.get('constraint')) is bool,
+                'invalid implementation profile: '+field)
+        technologies=adopted.intersection(row['technologies'])
+        require(technologies,field+' has no matching adopted technology')
+        script=Path(row['script'])
+        if len(script.parts)==4 and script.parts[0]=='skills':
+            for technology in technologies:
+                skills=config.get('technology_skills',{}).get(technology,[])
+                skills=[skills] if isinstance(skills,str) else skills
+                require(script.parts[1] in skills,'implementation profile Skill not mapped to adopted technology')
+        binding=Path(compilation_path(wpath,w,conf,field,True))
+        selected.append((field,row,technologies,binding))
+    return selected
+
+
+def declared_constraint_technologies(wpath, w, conf):
+    """Derive obligations from selected profiles, not technology inventory."""
+    required = set()
+    for _,row,technologies,_ in selected_implementation_profiles(wpath,w,conf):
+        if row['constraint']:
+            required.update(technologies)
+    required.update(test_technology.required_constraints(w,selected_renderer_technology(wpath,w,conf)))
+    return required
+
+
+def selected_renderer_technology(wpath,w,conf):
+    if conf.get('binding') and conf.get('tests_output'):
+        binding=read_json(Path(compilation_path(wpath,w,conf,'binding',True)))
+        _,renderer=test_renderers.select(ROOT,binding,technologies=w.get('technologies',[]))
+        return renderer['technology']
+    return None
+
+
+def test_execution_conformance(wpath,w,conf,queue,regression_check=None):
+    renderer=selected_renderer_technology(wpath,w,conf)
+    required=test_technology.required_constraints(w,renderer)
+    if not required:
+        return []
+    args=(None,None,None,None,None,None)
+    if queue and test_technology.queue_constraints(w,renderer):
+        output=Path(compilation_path(wpath,w,conf,'tests_output',True)).resolve()
+        roots=[resolve_dir(wpath,w,'@repo:'+r['name']) for r in w['repositories']]
+        # Select the generated test's declared repository, not the first
+        # repository or the number of repositories in the Work.
+        matches=[root for root in roots if output.is_relative_to(root)]
+        if len(matches)==1:
+            args=(matches[0],work_test_model(wpath,w),
+                  read_json(compilation_path(wpath,w,conf,'vectors',True)),queue,
+                  Path(compilation_path(wpath,w,conf,'binding',True)).resolve(),output)
+    return test_technology.inspect(wpath,w,*args,required=required,**({'regression_check':regression_check} if regression_check is not None else {}))
+
 
 def obligations_work(wpath, w, check=False):
     conf = w.get('compilation')
@@ -325,7 +437,7 @@ def obligations_work(wpath, w, check=False):
     if conf.get('domain_rule'):
         argv += ['--domain-rule', loc('domain_rule')]
     argv += rule_cli_args(wpath,w,conf,True)
-    for technology in sorted(set(w.get('technologies', []))):
+    for technology in sorted(declared_constraint_technologies(wpath, w, conf)):
         argv += ['--technology', technology]
     argv += ['-o', output]
     if check:
@@ -337,78 +449,65 @@ def obligations_work(wpath, w, check=False):
             'check_only': check, 'output': output}
 
 
+def load_implementation_profile(row):
+    root=ROOT.resolve()
+    raw=Path(row['script'])
+    require(not raw.is_absolute() and '..' not in raw.parts and raw.suffix=='.py'
+            and (len(raw.parts)==2 and raw.parts[0]=='scripts'
+                 or len(raw.parts)==4 and raw.parts[0]=='skills' and raw.parts[2]=='scripts'),
+            'invalid implementation profile script path')
+    path=root/raw
+    require(path.resolve()==path,'implementation profile must be a canonical regular file')
+    if not path.is_file():
+        return None
+    # Reuse a loaded canonical module where available; otherwise load only
+    # this selected, installed implementation, never a Work-provided path.
+    module=sys.modules.get(path.stem)
+    if module is None or Path(getattr(module,'__file__','')).resolve()!=path:
+        spec=importlib.util.spec_from_file_location('_cat_implementation_'+path.stem,path)
+        require(spec is not None and spec.loader is not None,'cannot load implementation profile')
+        module=importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+    require(callable(getattr(module,'inspect_work',None)),
+            'selected implementation profile has no inspect_work entrypoint')
+    return module
+
+
 def technology_conformance(wpath, w, conf):
     results = []
-    technologies = set(w.get('technologies', []))
-    # A declared Java implementation without a Java Inspector is not
-    # evidence of a checked public interface or capability. JUnit supplies
-    # generated-test execution, not a Java implementation Inspector.
-    if 'Java' in technologies:
-        results.append({'technology': 'Java', 'status': 'inconclusive',
-                        'reason': 'no source-bound Java implementation inspector available'})
-    if conf.get('technology_constraints'):
-        binding_path = Path(compilation_path(wpath, w, conf, 'technology_constraints', True))
-        binding = read_json(binding_path)
-        repo_name = binding.get('repository')
-        declared_repo = next((r for r in w['repositories'] if r['name'] == repo_name), None)
-        require(declared_repo is not None, 'project typecheck binding repository not declared')
-        # v1 deliberately covers a single production repository; it cannot
-        # silently claim another repository's source files were checked.
-        require(not any(r.get('production_paths') for r in w['repositories'] if r is not declared_repo),
-                'project typecheck v1 requires all production scope in the bound repository')
-        results.extend(project_typecheck.inspect(resolve_dir(wpath, w, '@repo:' + repo_name),
-                        binding_path, declared_repo.get('production_paths', []), technologies))
-    if 'TypeScript' in technologies:
-        if not conf.get('conformance_binding'):
-            if not conf.get('technology_constraints'):
-                results.append({'technology': 'TypeScript', 'status': 'inconclusive',
-                                'reason': 'Compilation Conformance binding missing'})
-        else:
-            binding_path = Path(compilation_path(wpath, w, conf, 'conformance_binding', True))
-            binding = read_json(binding_path)
-            require(binding.get('schema') == 'cat-typescript-conformance-binding/v1',
-                    'wrong TypeScript conformance binding schema')
-            repo_name = binding.get('repository')
-            require(isinstance(repo_name, str) and repo_name, 'TypeScript conformance binding repository required')
-            repo_root = resolve_dir(wpath, w, '@repo:' + repo_name)
-            if binding.get('capability_analysis') == 'typed-data-functions/v1':
-                declared = next((r for r in w['repositories'] if r['name'] == repo_name), None)
-                require(declared is not None and set(binding.get('source_globs', [])) <= set(declared.get('production_paths', [])),
-                        'typed data proof requires explicit Work production paths')
-            pis=compilation_pi_paths(wpath,w,conf,True)
-            argv = [sys.executable,
-                    str(ROOT / 'skills/tech-typescript/scripts/cat_typescript_conformance.py'),
-                    '--repo', str(repo_root), '--binding', str(binding_path),
-                    '--process', compilation_path(wpath, w, conf, 'process', True),
-                    '--pi', pis[0]]
-            for pi in pis[1:]:argv+=['--pi-extra',pi]
-            p = subprocess.run(argv, cwd=ROOT, text=True, capture_output=True, timeout=60, check=False)
-            payload = None
-            raw = (p.stdout or p.stderr).strip()
-            if raw:
-                try:
-                    payload = __import__('json').loads(raw)
-                except ValueError:
-                    payload = {'status': 'inconclusive', 'error': raw[-1600:]}
-            if not isinstance(payload, dict):
-                payload = {'status': 'inconclusive', 'error': 'technology inspector produced no structured result'}
-            results.append({'technology': 'TypeScript', **payload})
-    if conf.get('runtime_constraints') and technologies.intersection(node_service_technology.TECHNOLOGIES):
-        runtime_binding=Path(compilation_path(wpath,w,conf,'runtime_constraints',True)).resolve()
-        binding=read_json(runtime_binding)
+    declared_constraint_technologies(wpath,w,conf)
+    for field,row,technologies,binding_path in selected_implementation_profiles(wpath,w,conf):
+        binding=read_json(binding_path)
+        require(isinstance(binding,dict),'implementation profile binding must be an object')
         repo_name=binding.get('repository')
-        require(any(r['name']==repo_name for r in w['repositories']), 'service technology binding repository not declared')
-        results.extend(node_service_technology.inspect(wpath,w,resolve_dir(wpath,w,'@repo:'+repo_name),runtime_binding))
-    # A passing Inspector for one technology does not cover other declared
-    # technologies. In particular, JUnit runs tests but is not itself an
-    # implementation Inspector; a successful TypeScript check cannot cover it.
-    checked = {entry.get('technology') for entry in results}
-    for technology in sorted(technologies - checked):
-        results.append({'technology': technology, 'status': 'inconclusive',
-                        'reason': 'no deterministic implementation inspector available for declared technology'})
-    if not technologies:
+        declared_repo=next((r for r in w['repositories'] if r['name']==repo_name),None)
+        require(declared_repo is not None,'implementation profile repository not declared: '+field)
+        repo_root=resolve_dir(wpath,w,'@repo:'+repo_name)
+        module=load_implementation_profile(row)
+        if module is None:
+            results.extend({'technology':t,'status':'inconclusive','reason':'selected implementation profile is not installed',
+                            'covered_obligation_ids':[]} for t in sorted(technologies))
+            continue
+        sources={}
+        selection=row.get('source_inputs')
+        if selection is True or (selection in technologies and conf.get('process')):
+            sources={'process':compilation_path(wpath,w,conf,'process',True),
+                     'pis':compilation_pi_paths(wpath,w,conf,True)}
+        observed=module.inspect_work(wpath,w,repo_root,binding_path,
+                    repository=declared_repo,technologies=technologies,sources=sources)
+        require(isinstance(observed,list) and all(isinstance(x,dict) and x.get('technology') in technologies
+                                                  for x in observed),
+                'implementation profile returned evidence outside its selected technology scope')
+        for result in observed:
+            if 'observed_input_sha256' in result:
+                # The selected binding owns the repository, not the returned report.
+                result={**result,'observed_input_repository':repo_name}
+            results.append(result)
+    # Empty result inventory means no selected independent inspector ran.
+    # It is not implementation conformance; actual obligations are checked below.
+    if not results:
         return {'status': 'passed', 'results': [],
-                'reason': 'no technologies declared; no technology inspector obligations'}
+                'reason': 'no explicitly selected independent inspector results'}
     statuses = [x.get('status', 'inconclusive') for x in results]
     if any(x == 'blocked' for x in statuses):
         return {'status': 'blocked', 'results': results, 'reason': 'technology conformance violation'}
@@ -417,7 +516,17 @@ def technology_conformance(wpath, w, conf):
     return {'status': 'passed', 'results': results, 'reason': 'available technology inspectors passed'}
 
 
-def conformance_context_sha(w):
+def conformance_context_sha(w,kind=None):
+    if kind in ('process-closure','model-conformance'):
+        conf=w.get('compilation') or {}
+        # Resolved Source/Model paths and bytes belong to input_sha256.
+        # Test destinations and production scope are not semantic inputs.
+        policy={key:conf[key] for key in ('allow_draft','allow_partial')
+                if key in conf}
+        retired=sorted(set(conf) & (RETIRED_EFFECT_FIELDS | {'verifier_registry'}))
+        return sha(json_bytes({'id':w['id'],'specification':w['specification'],
+                               'process_ids':w['scope']['process_ids'],
+                               'compilation_policy':policy,'retired_fields':retired}))
     payload = {
         'id': w['id'],
         'flow': infer_flow(w),
@@ -427,6 +536,11 @@ def conformance_context_sha(w):
         'compilation': w.get('compilation'),
         'repositories': w.get('repositories', []),
     }
+    if kind=='implementation-conformance':
+        # The final implementation Gate consumes these declared commands.
+        # Changing a command is not a change to the normative specification.
+        payload['checks']=[c for c in w.get('checks',[])
+                           if c.get('stage') in ('green','regression','implementation-conformance')]
     return sha(json_bytes(payload))
 
 
@@ -436,13 +550,8 @@ def conformance_input_hashes(wpath, w, kind):
     if kind == 'model-conformance':
         keys.append('model')
     elif kind == 'implementation-conformance':
-        keys.extend(['model','vectors','queue','obligations'])
-        if conf.get('conformance_binding'):
-            keys.append('conformance_binding')
-        if conf.get('technology_constraints'):
-            keys.append('technology_constraints')
-        if conf.get('runtime_constraints') and set(w.get('technologies',[])).intersection(node_service_technology.TECHNOLOGIES):
-            keys.append('runtime_constraints')
+        keys.extend(['model','vectors','queue','obligations','binding'])
+        keys.extend(field for field,_,_,_ in selected_implementation_profiles(wpath,w,conf))
     if kind=='process-closure' and conf.get('composition_binding'):
         keys.append('composition_binding')
     result = {}
@@ -458,16 +567,51 @@ def conformance_input_hashes(wpath, w, kind):
     for index, raw in enumerate(compilation_tce_paths(wpath, w, conf, True), 1):
         path = Path(raw)
         result['tce:' + str(index)] = {'path': str(path), 'sha256': sha(path.read_bytes())}
-    if kind=='implementation-conformance' and conf.get('runtime_constraints') and set(w.get('technologies',[])).intersection(node_service_technology.TECHNOLOGIES):
-        binding=read_json(Path(compilation_path(wpath,w,conf,'runtime_constraints',True)))
-        check=next((c for c in w.get('checks',[]) if c['id']==binding.get('check') and c['stage']=='implementation-conformance'),None)
-        if check:
+    if kind=='implementation-conformance':
+        # Bind the actual independent Gate verdicts consumed by final acceptance.
+        for gate in ('process-closure','model-conformance'):
+            path=wpath.parent/'.cat-flow'/'conformance'/(gate+'.json')
+            if path.is_file():
+                require(not path.is_symlink() and path.resolve().is_relative_to(
+                    (wpath.parent/'.cat-flow').resolve()),
+                    'predecessor Gate evidence outside script-owned root')
+                result['predecessor:'+gate]={'path':str(path.resolve()),'sha256':sha(path.read_bytes())}
+        for _,row,_,binding_path in selected_implementation_profiles(wpath,w,conf):
+            prefix=row.get('receipt_prefix')
+            if not prefix:
+                continue
+            binding=read_json(binding_path)
+            check=next((c for c in w.get('checks',[]) if c['id']==binding.get('check') and c['stage']=='implementation-conformance'),None)
+            if check:
+                for role,relative in (('receipt','evidence/'+check['id']+'.json'),('report','reports/'+check['id']+'.xml')):
+                    path=wpath.parent/'.cat-flow'/relative
+                    if path.is_file():
+                        require(not path.is_symlink() and path.resolve().is_relative_to((wpath.parent/'.cat-flow').resolve()),'runtime check evidence must be regular and in the script-owned root')
+                        result[prefix+':'+role]={'path':str(path.resolve()),'sha256':sha(path.read_bytes())}
+    if kind=='implementation-conformance':
+        for check in w.get('checks',[]):
+            if check['stage']!='implementation-conformance':continue
             for role,relative in (('receipt','evidence/'+check['id']+'.json'),('report','reports/'+check['id']+'.xml')):
                 path=wpath.parent/'.cat-flow'/relative
                 if path.is_file():
-                    require(not path.is_symlink() and path.resolve().is_relative_to((wpath.parent/'.cat-flow').resolve()),'runtime check evidence must be regular and in the script-owned root')
-                    result['runtime-check:'+role]={'path':str(path.resolve()),'sha256':sha(path.read_bytes())}
+                    require(not path.is_symlink() and path.resolve().is_relative_to((wpath.parent/'.cat-flow').resolve()),
+                            'implementation Check evidence must be regular and in the script-owned root')
+                    result['check:'+check['id']+':'+role]={'path':str(path.resolve()),'sha256':sha(path.read_bytes())}
     if kind=='implementation-conformance' and conf.get('queue'):
+        for check in w.get('checks',[]):
+            if check['stage']!='regression':continue
+            for role,relative in (('receipt','evidence/'+check['id']+'.json'),('report','reports/'+check['id']+'.xml')):
+                path=wpath.parent/'.cat-flow'/relative
+                if path.is_file():
+                    require(not path.is_symlink() and path.resolve().is_relative_to((wpath.parent/'.cat-flow').resolve()),
+                            'regression evidence must be regular and in the script-owned root')
+                    result['regression:'+check['id']+':'+role]={'path':str(path.resolve()),'sha256':sha(path.read_bytes())}
+        if any(c['stage']=='regression' for c in w.get('checks',[])):
+            result['regression:work']={'path':str(wpath.resolve()),'sha256':sha(wpath.read_bytes())}
+            if conf.get('tests_output'):
+                path=compilation_location(wpath,w,conf,'tests_output')
+                if path.is_file():
+                    result['regression:generated']={'path':str(path),'sha256':sha(path.read_bytes())}
         queue_file=Path(compilation_path(wpath,w,conf,'queue',True))
         queue_data=read_json(queue_file)
         root=(wpath.parent/'.cat-flow'/'evidence').resolve()
@@ -482,6 +626,14 @@ def conformance_input_hashes(wpath, w, kind):
                     'Queue Green evidence must remain in script-owned root')
             result['green:'+item['id']]={'path':str(evidence.resolve()),
                                          'sha256':sha(evidence.read_bytes())}
+            try:
+                report=queue_evidence.report_path(root,read_json(evidence))
+                if report.is_file():
+                    result['green-report:'+item['id']]={'path':str(report.resolve()),'sha256':sha(report.read_bytes())}
+            except (Blocked,OSError,ValueError,TypeError):
+                # Invalid or missing reports cannot prove Green; preserve the
+                # receipt hash and let the canonical Gate return non-passed.
+                pass
     if kind=='process-closure':
         for key in ('composition_binding',):
             if conf.get(key):
@@ -502,7 +654,7 @@ def conformance_input_hashes(wpath, w, kind):
     return result
 
 
-def _implementation_repository_fingerprint(wpath, w):
+def _implementation_repository_snapshot(wpath, w):
     """Pin an implementation Gate to both working-tree bytes and Git HEAD.
 
     Different commits can have the same tracked/untracked file contents. A
@@ -510,42 +662,152 @@ def _implementation_repository_fingerprint(wpath, w):
     another commit, even when that checkout's file tree is unchanged. Write
     guards continue to compare file paths only (via _repo_state).
     """
-    state = _repo_state(wpath, w)
+    state = _repo_state(wpath, w, for_gate=True)
     heads = {}
     for repository in w.get('repositories', []):
         root = resolve_dir(wpath, w, '@repo:' + repository['name'])
         heads[repository['name']] = (git_cmd(root, 'rev-parse', 'HEAD')
                                      if (root / '.git').exists() else 'not-available')
-    return sha(json_bytes({'files': state, 'heads': heads}))
+    return {'files': state, 'heads': heads}
 
 
-def conformance_runtime_fingerprint():
-    """Content identity of the installed CAT Gate code and routing policy.
+def _implementation_repository_fingerprint(wpath,w):
+    return sha(json_bytes(_implementation_repository_snapshot(wpath,w)))
 
-    A Source/Work/implementation HEAD may be unchanged while a new compiler,
-    verifier, inspector, or Gate implementation would reach another result.
-    Pin the complete shipped Python and JavaScript runtime (including Technology Skills) and
-    routing config; the conservative inventory may invalidate evidence after
-    unrelated runtime changes, but cannot silently retain an old Gate result.
-    This is *not* an authenticity attestation or proof of Provider execution.
+
+def _verification_execution_state(wpath,w,check,state):
+    # Preserve legitimate declared output writes without exempting production
+    # source or declared inputs from the pre/post comparison.
+    cwd=resolve_dir(wpath,w,check['cwd'])
+    outputs={(cwd/raw).resolve() for raw in check.get('output_paths',[])}
+    files={}
+    for repository in w['repositories']:
+        name=repository['name'];root=resolve_dir(wpath,w,'@repo:'+name)
+        permitted={p.relative_to(root).as_posix() for p in outputs if under(p,root)}
+        production = scope_patterns(root, repository.get('production_paths',[]),
+                                    set(state['files'][name]) | permitted)
+        require(not any(fnmatch.fnmatchcase(p,pattern) for p in permitted
+                        for pattern in production),
+                'verification outputs cannot include production source')
+        files[name]={p:h for p,h in state['files'][name].items() if p not in permitted}
+    return {'files':files,'heads':state['heads']}
+
+
+def conformance_runtime_fingerprint(kind, w):
+    """Content identity of common Gate code and applicable technology runtime.
+
+    The catalogue owns technology selection. A technology Skill is not a
+    dependency of specification/Model closure; nor is an unadopted technology
+    a dependency of implementation acceptance. Retain the common runtime and
+    routing conservatively, and include adopted Skills / selected profile
+    scripts only for the implementation Gate.
     """
+    require(kind in CONFORMANCE_GATES, 'unknown conformance gate')
     scripts = ROOT / 'scripts'
     routing = ROOT / 'config' / 'routing.json'
     require((scripts / 'cat_flow.py').is_file() and routing.is_file(),
             'CAT Gate runtime scripts/routing missing')
+    catalogue = read_json(routing)
+    by_technology = catalogue.get('technology_skills', {})
+    profiles = catalogue.get('implementation_profiles', {})
+    adopted = set(w.get('technologies', [])) if kind == 'implementation-conformance' else set()
+    all_skills, selected_skills = set(), set()
+    for technology, raw in by_technology.items():
+        skills = {raw} if isinstance(raw,str) else set(raw)
+        all_skills.update(skills)
+        if technology in adopted:
+            selected_skills.update(skills)
+    profile_scripts = set()
+    selected_scripts = set()
+    conf = w.get('compilation') or {}
+    for field, row in profiles.items():
+        relative = Path(row['script'])
+        profile_scripts.add(relative.as_posix())
+        if conf.get(field) and adopted.intersection(row['technologies']):
+            selected_scripts.add(relative.as_posix())
     files = [*scripts.rglob('*.py'), *((ROOT / 'skills').rglob('*.py')),
              *scripts.rglob('*.mjs'), *((ROOT / 'skills').rglob('*.mjs')), *scripts.rglob('*.java'), routing]
     inventory = []
     for path in sorted(files, key=lambda x: x.relative_to(ROOT).as_posix()):
+        relative = path.relative_to(ROOT)
+        name = relative.as_posix()
+        # Existing shared scripts remain conservative dependencies. Only the
+        # catalogue's technology-specific profiles/Skills are selected here.
+        if name in profile_scripts and name not in selected_scripts:
+            continue
+        if (len(relative.parts)>2 and relative.parts[0]=='skills'
+                and relative.parts[1] in all_skills
+                and relative.parts[1] not in selected_skills):
+            continue
         require(path.is_file() and not path.is_symlink(),
                 'CAT Gate runtime file must be regular: ' + str(path))
-        inventory.append({'path': path.relative_to(ROOT).as_posix(),
-                          'sha256': sha(path.read_bytes())})
-    return sha(json_bytes({'schema': 'cat-gate-runtime-inventory/v1',
-                           'files': inventory}))
+        inventory.append({'path': name, 'sha256': sha(path.read_bytes())})
+    return sha(json_bytes({'schema': 'cat-gate-runtime-inventory/v2',
+                           'gate':kind,'files': inventory}))
 
 
-def record_conformance_evidence(wpath, w, kind, result):
+def conformance_evidence_identity(wpath, w, kind):
+    """Identity of the exact inputs to the selected Gate, not its outputs."""
+    identity = {
+        'context_sha256': conformance_context_sha(w,kind),
+        'input_sha256': conformance_input_hashes(wpath, w, kind),
+        'runtime_sha256': conformance_runtime_fingerprint(kind,w),
+    }
+    if kind == 'implementation-conformance':
+        identity['repo_state_sha256'] = _implementation_repository_fingerprint(wpath, w)
+    return identity
+
+
+def evaluated_obligation_identity(wpath, digest):
+    # Only the canonical Aggregator output, not an arbitrary submitted report.
+    path = wpath.parent.resolve()/'.cat-flow'/'cache'/'implementation-obligations-evaluated.json'
+    require(path.is_file() and path.resolve()==path and sha(path.read_bytes())==digest,
+            'evaluated implementation obligations missing or changed')
+    return {'path':str(path),'sha256':digest}
+
+
+def require_current_observed_inputs(wpath, w, results):
+    """Revalidate actual hashed profile inputs, including ignored dependencies.
+
+    Profiles supply existing observations only; the common Gate neither
+    discovers technology dependencies nor treats their hashes as coverage.
+    """
+    require(isinstance(results,list),'invalid implementation technology results')
+    for result in results:
+        require(isinstance(result,dict),'invalid implementation technology result')
+        if 'observed_input_sha256' not in result:
+            continue
+        name=result.get('observed_input_repository')
+        require(isinstance(name,str) and name,'observed input repository missing')
+        root=resolve_dir(wpath,w,'@repo:'+name)
+        inputs=result['observed_input_sha256']
+        require(isinstance(inputs,dict) and inputs,'invalid observed input inventory')
+        for relative,digest in inputs.items():
+            require(isinstance(relative,str) and relative and isinstance(digest,str)
+                    and len(digest)==64,'invalid observed input identity')
+            raw=Path(relative);path=root/raw
+            require(not raw.is_absolute() and '..' not in raw.parts and under(path,root)
+                    and path.is_file() and sha(path.read_bytes())==digest,
+                    'observed implementation input missing or changed: '+name+':'+relative)
+
+
+def record_conformance_evidence(wpath, w, kind, result, *, expected_identity=None):
+    # Re-read Work after execution, rather than hashing its original parsed
+    # object again. Compare only this Gate's existing dependency inventory.
+    if expected_identity is not None:
+        _, current_work = work_file(str(wpath))
+        identity = conformance_evidence_identity(wpath, current_work, kind)
+        if identity != expected_identity:
+            return {'gate':kind,'status':'blocked',
+                    'reason':'conformance inputs, context, runtime or repository changed during execution; no new receipt saved'}
+    else:
+        identity = conformance_evidence_identity(wpath, w, kind)
+    if kind == 'implementation-conformance':
+        require_current_observed_inputs(wpath,w,result.get('technology_results',[]))
+        if ('implementation_checks' in result and
+                result['implementation_checks']!=implementation_check_results(wpath,w)):
+            return {'gate':kind,'status':'blocked',
+                    'reason':'implementation Check evidence changed during evaluation; no new receipt saved'}
     runtime = wpath.parent / '.cat-flow' / 'conformance'
     runtime.mkdir(parents=True, exist_ok=True)
     supporting = result.get('evidence')
@@ -553,9 +815,7 @@ def record_conformance_evidence(wpath, w, kind, result):
         'schema': 'cat-conformance-evidence/v1',
         'work_id': w['id'],
         'gate': kind,
-        'context_sha256': conformance_context_sha(w),
-        'input_sha256': conformance_input_hashes(wpath, w, kind),
-        'runtime_sha256': conformance_runtime_fingerprint(),
+        **identity,
         'verdict': result['status'],
         'reason': result.get('reason', ''),
         'supporting_evidence': supporting,
@@ -565,10 +825,16 @@ def record_conformance_evidence(wpath, w, kind, result):
         'composition_evidence':result.get('composition_evidence'),
     }
     if kind == 'implementation-conformance':
-        payload['repo_state_sha256'] = _implementation_repository_fingerprint(wpath, w)
         payload['technology_results'] = result.get('technology_results', [])
+        if 'evaluated_obligations' in result:
+            evaluated=evaluated_obligation_identity(wpath,result.get('evaluated_obligations_sha256'))
+            require(evaluated['path']==str(Path(result['evaluated_obligations']).resolve()),
+                    'evaluated implementation obligations path mismatch')
+            payload['evaluated_obligations']=evaluated
         if 'tce_test_evidence' in result:
             payload['tce_test_evidence']=result['tce_test_evidence']
+        if 'implementation_checks' in result:
+            payload['implementation_checks']=result['implementation_checks']
     path = runtime / (kind + '.json')
     path.write_bytes(json_bytes(payload))
     output = dict(result)
@@ -585,9 +851,9 @@ def conformance_evidence_status(wpath, w, kind):
         e = read_json(path)
         if e.get('schema') != 'cat-conformance-evidence/v1' or e.get('work_id') != w['id'] or e.get('gate') != kind:
             return {'status': 'stale', 'evidence': str(path), 'reason': 'conformance evidence identity mismatch'}
-        if e.get('context_sha256') != conformance_context_sha(w):
+        if e.get('context_sha256') != conformance_context_sha(w,kind):
             return {'status': 'stale', 'evidence': str(path), 'reason': 'conformance context changed'}
-        if e.get('runtime_sha256') != conformance_runtime_fingerprint():
+        if e.get('runtime_sha256') != conformance_runtime_fingerprint(kind,w):
             return {'status': 'stale', 'evidence': str(path), 'reason': 'CAT Gate runtime code/routing changed'}
         # A recorded subset is not sufficient: deleting the TCE
         # or any other required inputs must not preserve an old 'passed' verdict.
@@ -610,10 +876,30 @@ def conformance_evidence_status(wpath, w, kind):
         if kind == 'implementation-conformance':
             if e.get('repo_state_sha256') != _implementation_repository_fingerprint(wpath, w):
                 return {'status': 'stale', 'evidence': str(path), 'reason': 'implementation repository state changed'}
+            try:
+                require_current_observed_inputs(wpath,w,e.get('technology_results',[]))
+            except (Blocked,OSError) as exc:
+                return {'status':'stale','evidence':str(path),'reason':str(exc)}
+            if 'evaluated_obligations' in e or 'tce_test_evidence' in e:
+                evaluated=e.get('evaluated_obligations')
+                if (not isinstance(evaluated,dict) or
+                        evaluated!=evaluated_obligation_identity(wpath,evaluated.get('sha256'))):
+                    return {'status':'stale','evidence':str(path),'reason':'evaluated implementation obligations identity changed'}
+            # A Check can run under @work, outside the declared product repo.
+            # Revalidate its own context, not just the Gate's file inventory.
+            if ('implementation_checks' in e or
+                    (e.get('verdict')=='passed' and any(c['stage']=='implementation-conformance'
+                                                        for c in w.get('checks',[])))):
+                if e.get('implementation_checks')!=implementation_check_results(wpath,w):
+                    return {'status':'stale','evidence':str(path),'reason':'implementation Check evidence changed'}
             if e.get('effect_correlation_evidence') is not None:
                 return {'status':'stale','evidence':str(path),'reason':'retired Effect diagnostic attachment requires regeneration'}
             if 'runtime_boundary_evidence' in e:
                 return {'status':'stale','evidence':str(path),'reason':'retired runtime boundary evidence requires regeneration'}
+            if e.get('verdict')=='passed' and any(
+                    conformance_evidence_status(wpath,w,gate)['status']!='passed'
+                    for gate in ('process-closure','model-conformance')):
+                return {'status':'stale','evidence':str(path),'reason':'predecessor Gate is not currently passed'}
         return {'status': e.get('verdict', 'inconclusive'), 'evidence': str(path), 'reason': e.get('reason', '')}
     except (OSError, KeyError, Blocked):
         return {'status': 'stale', 'evidence': str(path), 'reason': 'conformance evidence cannot be revalidated'}
@@ -726,9 +1012,10 @@ def conformance_work(wpath, w, kind):
         status='inconclusive' if any(x in msg for x in ('unsupported','currently supports','unproven','cannot compare')) else 'blocked'
         return {'gate':kind,'status':status,'reason':msg[-1800:]}
     tech = technology_conformance(wpath, w, conf)
-    if tech['status'] == 'blocked':
-        return {'gate': kind, 'status': 'blocked', 'reason': tech['reason'],
-                'technology_results': tech['results']}
+    # A technology-wide rejection is independently binding, even when no
+    # particular semantic obligation was refuted. Preserve the other
+    # obligation and TCE verdicts instead of returning before evaluating them.
+    technology_blocked=tech['status']=='blocked'
     require(conf.get('obligations'), 'implementation-conformance requires Compilation Obligations')
     obligation_check=obligations_work(wpath,w,check=True)
     if obligation_check['status'] != 'passed':
@@ -739,29 +1026,30 @@ def conformance_work(wpath, w, kind):
     require(skeleton.get('schema')=='cat-implementation-obligations/v1','wrong implementation obligation schema')
     queue=None
     verified_green={}
+    history_issue=None
     if conf.get('queue'):
         qpath=Path(compilation_path(wpath,w,conf,'queue',True))
         queue=read_json(qpath)
         if any(x.get('status')=='done' for x in queue.get('items',[])):
             if not (conf.get('model') and conf.get('vectors')):
-                return {'gate':kind,'status':'inconclusive',
-                        'reason':'completed Queue needs exact model/vectors and Green receipts'}
-            try:
-                verified_green=queue_evidence.verify(
-                    w['id'],qpath,
-                    compilation_path(wpath,w,conf,'model',True),
-                    compilation_path(wpath,w,conf,'vectors',True),
-                    wpath.parent/'.cat-flow'/'evidence')
-            except (Blocked,ValueError,KeyError,OSError,TypeError) as exc:
-                return {'gate':kind,'status':'blocked',
-                        'reason':'Queue Green evidence invalid: '+str(exc)}
-    if queue and any(x in w.get('technologies',[]) for x in ('Vitest','Playwright')) and conf.get('binding') and conf.get('tests_output') and len(w['repositories'])==1:
-        evidence=test_technology.inspect(wpath,w,resolve_dir(wpath,w,'@repo:'+w['repositories'][0]['name']),
-            read_json(compilation_path(wpath,w,conf,'model',True)),read_json(compilation_path(wpath,w,conf,'vectors',True)),queue,
-            Path(compilation_path(wpath,w,conf,'binding',True)).resolve(),Path(compilation_path(wpath,w,conf,'tests_output',True)).resolve())
-        for result in evidence:
-            tech['results']=[x for x in tech['results'] if x['technology']!=result['technology']]+[result]
-        tech['status']='passed' if all(x['status']=='passed' for x in tech['results']) else 'inconclusive'
+                history_issue={'status':'inconclusive',
+                               'reason':'completed Queue needs exact model/vectors and Green receipts'}
+            else:
+                try:
+                    require(conf.get('binding'), 'canonical Queue Green evidence requires selected test binding')
+                    verified_green=queue_evidence.verify(
+                        w['id'],qpath,
+                        compilation_path(wpath,w,conf,'model',True),
+                        compilation_path(wpath,w,conf,'vectors',True),
+                        wpath.parent/'.cat-flow'/'evidence',
+                        binding_path=compilation_path(wpath,w,conf,'binding',True),
+                        technologies=w.get('technologies',[]),
+                        model=work_test_model(wpath,w))
+                except (Blocked,ValueError,KeyError,OSError,TypeError) as exc:
+                    history_issue={'status':'blocked','reason':'Queue Green evidence invalid: '+str(exc)}
+            # Invalid execution history cannot erase independent structural
+            # or domain evidence. Keep it as its own non-passing result.
+    required_constraints = declared_constraint_technologies(wpath,w,conf)
     model_gate=conformance_evidence_status(wpath,w,'model-conformance')
     runtime=wpath.parent/'.cat-flow'/'cache'
     runtime.mkdir(parents=True,exist_ok=True)
@@ -777,26 +1065,43 @@ def conformance_work(wpath, w, kind):
         tce_test_evidence={'status':'inconclusive','selected':len(queue_items),
                            'verified':verified_count,'remaining':remaining,
                            'reason':'complete canonical selection with verified Green receipts required'}
-        if queue_items and not remaining and verified_count==len(queue_items):
+        if history_issue is not None:
+            tce_test_evidence.update(history_issue)
+        elif queue_items and not remaining and verified_count==len(queue_items):
             try:
                 selection_check=compile_work(wpath,w,'vectors',check=True)
                 if selection_check['status']=='passed' and selection_check.get('normative'):
-                    tce_test_evidence.update(status='passed',reason='all canonical selected vectors have verified Green receipts')
+                    regression=final_regression_evidence(wpath,w)
+                    tce_test_evidence.update(history_status='passed',regression=regression,
+                        status='passed' if regression['status']=='passed' else 'blocked' if regression['status']=='blocked' else 'inconclusive',
+                        reason=regression['reason'])
                 else:
                     tce_test_evidence.update(status='blocked',reason=selection_check.get('stderr') or 'canonical normative vector selection check failed')
             except (Blocked,ValueError,KeyError,OSError,TypeError,subprocess.TimeoutExpired) as exc:
                 tce_test_evidence.update(status='blocked',reason='canonical normative vector selection check failed: '+str(exc))
+    regression=tce_test_evidence.get('regression',{})
+    regression_check=next((c for c in w.get('checks',[]) if c['id']==regression.get('check_id')),None) if regression.get('status')=='passed' else None
+    for result in test_execution_conformance(wpath,w,conf,queue if history_issue is None else None,regression_check):
+        # A separate runner result must not erase a proved contradiction.
+        tech['results']=[x for x in tech['results'] if x['technology']!=result['technology']
+                         or x.get('status')=='blocked']+[result]
     data=obligation_runtime.aggregate(skeleton,queue,tech['results'],model_gate,verified_green=verified_green)
+    checks=implementation_check_results(wpath,w)
+    attach_domain_check_results(wpath,w,data,checks,model_gate)
     data['tce_test_evidence']=tce_test_evidence
     evaluated=runtime/'implementation-obligations-evaluated.json'
-    evaluated.write_bytes(json_bytes(data))
+    evaluated_bytes=json_bytes(data)
+    evaluated.write_bytes(evaluated_bytes)
     items=data.get('items')
     require(isinstance(items,list) and items,'implementation obligations required')
-    required={'interface','capability','domain','implementation-constraint'}
+    allowed_categories={'interface','capability','domain','implementation-constraint'}
+    required={'interface','capability','domain'}
+    if required_constraints:
+        required.add('implementation-constraint')
     categories=set()
     for item in items:
         require(isinstance(item,dict),'obligation must be object')
-        require(item.get('category') in required,'unknown obligation category')
+        require(item.get('category') in allowed_categories,'unknown obligation category')
         require(isinstance(item.get('source_ref'),str) and item['source_ref'],'obligation source_ref required')
         require(isinstance(item.get('method'),str) and item['method'],'obligation verification method required')
         require(isinstance(item.get('limitation'),str) and item['limitation'],'obligation limitation required')
@@ -807,16 +1112,24 @@ def conformance_work(wpath, w, kind):
             require(isinstance(item.get('reason'),str) and item['reason'],item['status']+' obligation needs reason')
         categories.add(item['category'])
     missing=sorted(required-categories)
+    # Declared stage Checks are independently required by this Work, just
+    # as status_work reports. A successful Check is not by itself a proof
+    # of a particular Interface/Capability/Domain obligation.
     base={'missing_categories':missing,'technology_results':tech['results'],
-          'evaluated_obligations':str(evaluated),'tce_test_evidence':tce_test_evidence}
+          'evaluated_obligations':str(evaluated),'evaluated_obligations_sha256':sha(evaluated_bytes),
+          'tce_test_evidence':tce_test_evidence,'implementation_checks':checks}
     if any(x['status']=='failed' for x in items):
         return {'gate':kind,'status':'blocked','reason':'one or more implementation obligations failed',**base}
+    if technology_blocked:
+        return {'gate':kind,'status':'blocked','reason':'technology conformance violation',**base}
     if tce_test_evidence['status']=='blocked':
         return {'gate':kind,'status':'blocked','reason':tce_test_evidence['reason'],**base}
+    if any(x['status'] in ('blocked','failed') for x in checks.values()):
+        return {'gate':kind,'status':'blocked','reason':'declared implementation-conformance Check failed',**base}
+    if any(x['status']!='passed' for x in checks.values()):
+        return {'gate':kind,'status':'inconclusive','reason':'current declared implementation-conformance Check evidence required',**base}
     if missing or any(x['status'] in ('inconclusive','not-run') for x in items):
         return {'gate':kind,'status':'inconclusive','reason':'obligations are incomplete or not machine-decidable',**base}
-    if tech['status'] != 'passed':
-        return {'gate':kind,'status':'inconclusive','reason':tech['reason'],**base}
     predecessor=conformance_evidence_status(wpath,w,'process-closure')
     if predecessor.get('status')!='passed' or model_gate.get('status')!='passed':
         return {'gate':kind,'status':'inconclusive',
@@ -824,25 +1137,7 @@ def conformance_work(wpath, w, kind):
     if tce_test_evidence['status']!='passed':
         return {'gate':kind,'status':'inconclusive','reason':tce_test_evidence['reason'],**base}
     return {'gate':kind,'status':'passed',
-            'reason':'all CAT implementation obligations, predecessor Gates and technology inspectors passed',**base}
-
-
-def _repo_state(wpath,w):
-    result={}
-    for repo in w['repositories']:
-        root=resolve_dir(wpath,w,'@repo:'+repo['name'])
-        if not (root/'.git').exists():
-            continue
-        p=subprocess.run(['git','-C',str(root),'ls-files','-co','--exclude-standard','-z'],
-                         stdout=subprocess.PIPE,stderr=subprocess.PIPE,check=False)
-        require(p.returncode==0,'cannot snapshot repository files')
-        state={}
-        for raw in p.stdout.split(b'\0'):
-            if not raw: continue
-            rel=raw.decode(errors='surrogateescape');path=root/rel
-            if path.is_file(): state[rel]=sha(path.read_bytes())
-        result[repo['name']]=state
-    return result
+            'reason':'all CAT implementation obligations, predecessor Gates and canonical TCE evidence passed',**base}
 
 
 def _guard_relative_name(path):
@@ -851,30 +1146,124 @@ def _guard_relative_name(path):
     return path.as_posix()
 
 
-def _workspace_state(wpath, w):
-    root = workspace_root(wpath)
-    repo_roots = []
-    for repo in w.get('repositories', []):
-        try:
-            repo_roots.append(resolve_dir(wpath, w, '@repo:' + repo['name']))
-        except Blocked:
-            pass
-    excluded = {'.git', '__pycache__', 'node_modules', '.gradle', '.venv', 'venv', 'dist', 'build', 'target'}
+def _declared_check_files(wpath, w, root):
+    """Exact Work-declared dependencies, including Git-ignored inputs/outputs."""
+    result = set()
+    for check in w.get('checks', []):
+        cwd = resolve_dir(wpath, w, check['cwd']).resolve()
+        for name in check.get('input_paths', []) + check.get('output_paths', []):
+            path = cwd / name
+            require(not Path(name).is_absolute() and '..' not in Path(name).parts and under(path, cwd),
+                    f'check dependency outside cwd: {name}')
+            if path.is_relative_to(root):
+                result.add(path.relative_to(root).as_posix())
+    if wpath.resolve().is_relative_to(root):
+        result.add(wpath.resolve().relative_to(root).as_posix())
+    return result
+
+
+def _snapshot_files(root, *, ignored_patterns=(), declared=(), excluded_roots=(), include_declared=False,
+                    installed_paths=()):
+    """Inventory actual files, not language-specific cache/build directory names.
+
+    Git supplies tracked and non-ignored candidates. Ignored files enter the
+    inventory when a declared Work scope or explicit dependency requires them.
+    Non-Git roots are conservatively bounded, not silently pruned by name.
+    This is change detection within the stated inventory, not an OS sandbox.
+    """
+    root = Path(root).resolve()
+    require(root.is_dir(), f'snapshot root unavailable: {root}')
+    excluded = tuple(Path(p).resolve() for p in excluded_roots)
+
+    def outside_inventory(path):
+        return any(path.is_relative_to(p) for p in excluded)
+
+    if (root / '.git').exists():
+        names = git_file_names(root, '-co', '--exclude-standard')
+        if ignored_patterns or installed_paths:
+            for name in git_file_names(root, '--others', '--ignored', '--exclude-standard'):
+                if any(fnmatch.fnmatchcase(name, pat) for pat in ignored_patterns):
+                    names.add(name)
+                elif any(fnmatch.fnmatchcase(name, pat) for pat in installed_paths):
+                    # Interpreter caches are not installed sources. Tracked
+                    # and explicitly declared inputs remain unconditional.
+                    if not (name.endswith('.pyc') and '/__pycache__/' in name):
+                        names.add(name)
+    else:
+        names = set()
+        def scan_error(exc):
+            raise exc
+        for directory, dirs, files in os.walk(root, onerror=scan_error, followlinks=False):
+            base = Path(directory)
+            if outside_inventory(base):
+                dirs[:] = []
+                continue
+            for name in list(dirs):
+                path = base / name
+                if path == root / '.git' or outside_inventory(path):
+                    dirs.remove(name)
+                    continue
+                require(not path.is_symlink() and path.resolve() == path,
+                        f'snapshot refuses linked directory: {path.relative_to(root)}')
+            names.update((base / name).relative_to(root).as_posix() for name in files)
+            require(len(names) <= 20000, 'non-Git snapshot too large; select a narrower Work root')
+    names.update(declared)
     state = {}
-    for path in sorted(root.rglob('*')):
-        if not path.is_file() or path.is_symlink():
+    total = 0
+    for name in sorted(names):
+        path = root / name
+        if (outside_inventory(path) and not (include_declared and name in declared)) or path == root / '.git':
             continue
-        rel = path.relative_to(root)
-        if any(part in excluded for part in rel.parts):
-            continue
-        parts=rel.parts
-        if any(parts[i]=='.cat-flow' and i+1 < len(parts) and parts[i+1]=='guards'
-               for i in range(len(parts))):
-            continue
-        if any(under(path, repo_root) for repo_root in repo_roots):
-            continue
-        state[_guard_relative_name(rel)] = sha(path.read_bytes())
+        require(path.is_relative_to(root) and not path.is_symlink() and path.resolve() == path,
+                f'snapshot refuses linked or escaped path: {name}')
+        if not path.exists():
+            continue  # deletion is a difference from an existing baseline
+        require(path.is_file(), f'snapshot requires regular file: {name}')
+        total += path.stat().st_size
+        require(len(state) < 20000 and total <= 256 * 1024 * 1024,
+                'snapshot too large; narrow the Work scope or separate the dependency root')
+        state[name] = sha(path.read_bytes())
     return state
+
+
+def _repo_state(wpath,w, *, for_gate=False, extra_paths=(), baseline=None):
+    result = {}
+    evidence_root = wpath.parent.resolve() / '.cat-flow'
+    # Guard owns only its own baseline; Gate receipts must not invalidate
+    # themselves when the Work happens to reside inside the bound repository.
+    exclusion = evidence_root if for_gate else evidence_root / 'guards'
+    for repo in w['repositories']:
+        root = resolve_dir(wpath, w, '@repo:' + repo['name']).resolve()
+        patterns = set(repo.get('allowed_paths', []) + repo.get('production_paths', []) +
+                       repo.get('test_paths', []))
+        if extra_paths and evidence_root.is_relative_to(root):
+            patterns.add(evidence_root.relative_to(root).as_posix()+'/**')
+        patterns = scope_patterns(root, patterns, (baseline or {}).get(repo['name'], {}))
+        result[repo['name']] = _snapshot_files(root, ignored_patterns=patterns,
+                                              declared=_declared_check_files(wpath,w,root) |
+                                                  {p.relative_to(root).as_posix() for p in extra_paths if p.is_relative_to(root)},
+                                              excluded_roots=(exclusion,), include_declared=for_gate)
+    return result
+
+
+def _workspace_state(wpath, w, extra_paths=()):
+    root = workspace_root(wpath).resolve()
+    repo_roots = [resolve_dir(wpath, w, '@repo:' + repo['name']) for repo in w.get('repositories', [])]
+    guard_root = wpath.parent.resolve() / '.cat-flow' / 'guards'
+    # Lifecycle/Docs/TestModels are existing CAT-owned data scopes, not
+    # technology conventions. They may intentionally be ignored by Git.
+    patterns=['Lifecycle/**','Docs/**','TestModels/**']
+    # Installer destinations can be ignored by Git. A normal Work stage
+    # may consume these files but cannot install or replace shared code.
+    installed=('.cat-system/**','.github/skills/**','.github/agents/**',
+               '.agents/skills/**','.claude/skills/**','.claude/agents/**',
+               'AGENTS.md','CLAUDE.md','.github/copilot-instructions.md')
+    if extra_paths and guard_root.parent.is_relative_to(root):
+        patterns.append(guard_root.parent.relative_to(root).as_posix()+'/**')
+    return _snapshot_files(root, ignored_patterns=patterns, installed_paths=installed,
+                           declared=_declared_check_files(wpath,w,root) |
+                               {p.relative_to(root).as_posix() for p in extra_paths if p.is_relative_to(root)},
+                           excluded_roots=(*repo_roots, guard_root))
 
 
 def _workspace_write_patterns(wpath, w, permissions):
@@ -954,26 +1343,32 @@ def _require_conditional_inconclusive(wpath,w,stage,conditional):
     if conditional is None:
         return
     require(conditional=='inconclusive','conditional Agent invocation is limited to inconclusive results')
-    if stage in CONFORMANCE_GATES:
-        state=conformance_evidence_status(wpath,w,stage)
+    gate='process-closure' if stage=='spec-closure' else stage
+    if gate in CONFORMANCE_GATES:
+        state=conformance_evidence_status(wpath,w,gate)
         require(state.get('status')=='inconclusive',
                 f'{stage} conditional reviewer requires current deterministic inconclusive evidence')
-        return
+        # Normalize the Work directory (including Windows short-name aliases)
+        # before checking the canonical receipt, but reject redirected evidence.
+        receipt=wpath.parent.resolve()/'.cat-flow'/'conformance'/(gate+'.json')
+        require(receipt.is_file() and receipt.resolve()==receipt
+                and Path(state['evidence']).resolve()==receipt,
+                'conformance receipt missing or redirected')
+        context={'receipt':{'path':str(receipt),'sha256':sha(receipt.read_bytes())}}
+        if stage=='implementation-conformance':
+            evidence=read_json(receipt)
+            evaluated=evidence.get('evaluated_obligations')
+            require(isinstance(evaluated,dict) and
+                    evaluated==evaluated_obligation_identity(wpath,evaluated.get('sha256')),
+                    'implementation reviewer requires current evaluated obligations')
+            report=read_json(evaluated['path'])
+            items=[item for item in report['items'] if item['status']=='inconclusive']
+            require(items,'no inconclusive implementation obligations for reviewer')
+            context.update(evaluated_obligations=evaluated,obligations=items,
+                           tce_test_evidence=evidence.get('tce_test_evidence'))
+        return context
     if stage=='red':
-        current_manifest=sha(wpath.read_bytes())
-        found=False
-        for check in w.get('checks',[]):
-            if check.get('stage')!='red':
-                continue
-            path=wpath.parent/'.cat-flow'/'evidence'/(check['id']+'.json')
-            if not path.is_file():
-                continue
-            evidence=read_json(path)
-            if (evidence.get('work_id')==w['id'] and evidence.get('check_id')==check['id']
-                    and evidence.get('manifest_sha256')==current_manifest
-                    and evidence.get('verdict')=='inconclusive'):
-                found=True;break
-        require(found,'red conditional reviewer requires current inconclusive Red evidence')
+        _verified_red_failure(wpath,w)
         return
     if stage=='git':
         require(any(x.get('status')=='inconclusive' for x in git_snapshot(wpath,w)),
@@ -982,6 +1377,92 @@ def _require_conditional_inconclusive(wpath,w,stage,conditional):
     # Non-normative legacy test-review remains an explicitly selected review path;
     # primary CAT-TDD flows do not include it.
     require(stage=='test-review','conditional reviewer lacks an inconclusive evidence contract for this stage')
+
+
+def _verified_red_failure(wpath,w):
+    """Verify the observed failure, not the semantic judgment of its cause."""
+    wpath=Path(wpath).resolve()
+    conf=w.get('compilation') or {}
+    canonical=None;target=None;context=None
+    if conf:
+        require(w.get('mode')=='implementation' and w['specification']['status']=='confirmed'
+                and w['specification'].get('decision_ref') and not conf.get('allow_draft'),
+                'canonical Red requires confirmed non-draft Work')
+        for key in ('queue','model','vectors','binding','tests_output'):
+            require(conf.get(key),'canonical Red requires compilation.'+key)
+        require_test_preparation_finished(wpath,w)
+        for kind in ('process-closure','model-conformance'):
+            require(conformance_evidence_status(wpath,w,kind)['status']=='passed',
+                    'Red requires current '+kind+' evidence')
+        target=current_tdd_target(wpath,w)
+        _,canonical=current_tdd_generated(wpath,w)
+        context=_queue_context(wpath,w)
+    evidence_root=wpath.parent/'.cat-flow'/'evidence'
+    for check in w.get('checks',[]):
+        if check.get('stage')!='red' or check.get('runner')!='junit':
+            continue
+        if target is not None and check.get('test_ids')!=[target]:
+            continue
+        if check_evidence_status(wpath,w,check)['status']!='inconclusive':
+            continue
+        path=evidence_root/(check['id']+'.json')
+        try:
+            receipt=read_json(path)
+            if type(receipt.get('exit_code')) is not int or receipt['exit_code']==0:
+                continue
+            report=queue_evidence.report_path(evidence_root,receipt)
+            if not report.is_file() or sha(report.read_bytes())!=receipt.get('junit_sha256'):
+                continue
+            all_cases,named=junit_report(report,check['test_ids'])
+            if (named!=receipt.get('observed_targets') or not named
+                    or any(v!='failed' for v in named.values())
+                    or any(v!='passed' for k,v in all_cases.items() if k not in named)):
+                continue
+            if canonical is not None:
+                if any((receipt.get('queue_context') or {}).get(k)!=v for k,v in context.items()):
+                    continue
+                queue_evidence.verify_generated(receipt,canonical)
+            return {'check_id':check['id'],'evidence':str(path),'sha256':sha(path.read_bytes())}
+        except (Blocked,OSError,ValueError,KeyError,TypeError,ET.ParseError):
+            continue
+    raise Blocked('current named Red failure evidence required; semantic cause remains a separate review')
+
+
+def _completed_tdd_queue(wpath,w):
+    conf=w.get('compilation') or {}
+    if not (conf.get('queue') and conf.get('binding')):
+        return False
+    _,queue=cat_queue.load(compilation_path(wpath,w,conf,'queue',True))
+    return bool(queue['items']) and all(x['status']=='done' for x in queue['items'])
+
+
+def _verified_regression_failure(wpath,w):
+    # A failed final test may authorize a scoped production correction, but
+    # neither a missing report nor an edited Queue can substitute for Red.
+    checks=[c for c in w['checks'] if c['stage']=='regression']
+    require(len(checks)==1,'one canonical regression Check is required')
+    check=checks[0]
+    require(check_evidence_status(wpath,w,check)['status']=='blocked',
+            'current observed regression failure required for correction')
+    context=canonical_regression(wpath,w,check)
+    inputs=context['inputs'];root=wpath.parent/'.cat-flow'/'evidence'
+    queue_evidence.verify(w['id'],inputs['queue']['path'],inputs['model']['path'],
+                          inputs['vectors']['path'],root,binding_path=inputs['binding']['path'],
+                          technologies=w['technologies'],model=work_test_model(wpath,w))
+    path=root/(check['id']+'.json');receipt=read_json(path)
+    require(receipt.get('regression_context')==context and type(receipt.get('exit_code')) is int
+            and receipt['exit_code']!=0,'current observed regression failure required for correction')
+    report=queue_evidence.report_path(root,receipt)
+    require(report.is_file() and sha(report.read_bytes())==receipt.get('junit_sha256'),
+            'regression failure report missing or changed')
+    all_cases,named=junit_report(report,check['test_ids'])
+    failed=sorted(k for k,v in named.items() if v=='failed')
+    require(failed and named==receipt.get('observed_targets')
+            and all(v in ('passed','failed') for v in named.values())
+            and all(v=='passed' for k,v in all_cases.items() if k not in named),
+            'regression correction requires an actual selected-vector failure, not runner error/skip')
+    return {'check_id':check['id'],'evidence':str(path),'sha256':sha(path.read_bytes()),
+            'failed_test_ids':failed}
 
 
 def _verified_refactor_baseline(wpath,w):
@@ -996,21 +1477,168 @@ def _verified_refactor_baseline(wpath,w):
                 'refactor baseline evidence identity mismatch')
         require(evidence.get('stage')=='refactor-baseline' and evidence.get('verdict')=='passed',
                 'refactor baseline must be passed')
-        cwd=resolve_dir(wpath,w,check['cwd'])
-        require(evidence.get('context_sha256')==context_fingerprint(cwd),
-                'refactor baseline is stale for current source state')
+        current=check_evidence_status(wpath,w,check)
+        require(current['status']=='passed',
+                'refactor baseline is stale or incomplete: '+current.get('reason',current['status']))
         refs.append({'check_id':check['id'],'evidence':str(path),'context_sha256':evidence['context_sha256']})
     return refs
 
 
+def _verified_refactor_guard(wpath,w):
+    """Consume the finished baseline without accepting a replaced test oracle."""
+    guard=read_json(wpath.parent/'.cat-flow/guards/refactor.json')
+    manifest=sha(wpath.read_bytes())
+    baseline_ids={c['id'] for c in w['checks'] if c['stage']=='refactor-baseline'}
+    require(guard.get('schema')=='cat-write-guard/v5'
+            and guard.get('work_id')==w['id'] and guard.get('stage')=='refactor'
+            and guard.get('conditional') is None and guard.get('verdict')=='passed'
+            and guard.get('manifest_sha256')==manifest
+            and guard.get('finished_manifest_sha256')==manifest
+            and bool(baseline_ids)
+            and {b['check_id'] for b in guard.get('refactor_baseline',[])}==baseline_ids,
+            'current passed baseline and finished refactor guard required')
+    inputs={(resolve_dir(wpath,w,c['cwd'])/raw).resolve()
+            for c in w['checks'] if c['stage'] in ('refactor-baseline','regression')
+            for raw in c.get('input_paths',[])}
+    current=_repo_state(wpath,w,for_gate=True)
+    for repo in w['repositories']:
+        name=repo['name']; root=resolve_dir(wpath,w,'@repo:'+name)
+        before=guard['repo_state'][name]; after=current[name]
+        known=set(before)|set(after)
+        production=scope_patterns(root, repo.get('production_paths') or repo.get('allowed_paths',[]), known)
+        tests=scope_patterns(root, repo.get('test_paths',[])+repo.get('test_support_paths',[]), known)
+        for path in sorted(known):
+            explicit=(root/path) in inputs
+            protected=(any(fnmatch.fnmatchcase(path,p) for p in tests)
+                       or (explicit and not any(fnmatch.fnmatchcase(path,p) for p in production)))
+            require(not protected or before.get(path)==after.get(path),
+                    'refactor oracle changed after baseline: '+name+'/'+path)
+        inputs={p for p in inputs if not under(p,root)}
+    workspace=workspace_root(wpath)
+    for path in sorted(inputs):
+        if under(path,workspace):
+            relative=path.relative_to(workspace).as_posix()
+            require(path.is_file() and guard['workspace_state'].get(relative)==sha(path.read_bytes()),
+                    'refactor oracle changed after baseline: '+relative)
+    return guard
+
+
+def prepared_connection_hashes(binding,support):
+    paths=support | {binding}
+    require(all(p.is_file() for p in paths), 'prepared binding/support file missing')
+    return {str(p):sha(p.read_bytes()) for p in sorted(paths)}
+
+
+def require_test_preparation_finished(wpath,w):
+    wpath=Path(wpath).resolve()
+    path=wpath.parent/'.cat-flow'/'guards'/'test-preparation.json'
+    if path.is_file():
+        state=read_json(path)
+        require(state.get('work_id')==w['id'] and state.get('verdict')=='passed',
+                'test preparation guard is pending/blocked')
+        binding,support=preparation_paths(wpath,w)
+        require(state.get('prepared_connection_sha256')==prepared_connection_hashes(binding,support),
+                'test preparation guard is stale: binding/support changed; repeat authorized preparation')
+
+
+def preparation_paths(wpath,w):
+    """Exact, non-normative support ownership; no test/production wildcard writes."""
+    conf=w.get('compilation') or {}
+    require(w.get('mode')=='implementation' and w['specification']['status']=='confirmed'
+            and w['specification'].get('decision_ref') and not conf.get('allow_draft'),
+            'test preparation requires confirmed non-draft Work')
+    require(conf.get('binding'),'test preparation requires a Work-declared binding destination')
+    roots={r['name']:resolve_dir(wpath,w,'@repo:'+r['name']) for r in w['repositories']}
+    protected={wpath.resolve()}
+    keys=('process','pi','tce','domain_rule','common_rule','domain_spec','model','vectors','queue',
+          'tests_output','obligations','composition_binding',
+          *read_json(CATALOG).get('implementation_profiles',{}))
+    for key in keys:
+        if conf.get(key):
+            protected.add(compilation_location(wpath,w,conf,key))
+    for plural,singular in (('pis','pi'),('tces','tce'),('common_rules','common_rule'),
+                            ('domain_specs','domain_spec'),('composition_models','model')):
+        for raw in conf.get(plural,[]):
+            protected.add(compilation_location(wpath,w,{singular:raw},singular))
+    def exact(root,raw):
+        require(isinstance(raw,str) and raw and not any(c in raw for c in '*?[]\\\\:')
+                and all(x not in ('','.','..','.git','.cat-flow') for x in raw.split('/')),
+                'test support requires an exact relative file path: '+str(raw))
+        path=root/Path(raw)
+        require(path.resolve()==path and (not path.exists() or path.is_file()),
+                'linked or non-file test support path: '+raw)
+        require(path not in protected,'test support overlaps protected Work input/output: '+raw)
+        return path
+    support=set()
+    for repo in w['repositories']:
+        root=roots[repo['name']]
+        for raw in repo.get('test_support_paths',[]):
+            path=exact(root,raw)
+            require(sum(path.is_relative_to(p) for p in roots.values())==1,
+                    'ambiguous test support repository')
+            require(any(fnmatch.fnmatchcase(raw,p) for p in scope_patterns(root,repo.get('allowed_paths',[]),[raw]))
+                    and any(fnmatch.fnmatchcase(raw,p) for p in scope_patterns(root,repo.get('test_paths',[]),[raw]))
+                    and not any(fnmatch.fnmatchcase(raw,p) for p in scope_patterns(root,repo.get('production_paths',[]),[raw])),
+                    'test support not in declared test-only write scope: '+raw)
+            support.add(path)
+    raw=conf['binding']
+    if raw.startswith('@repo:'):
+        name,sep,rel=raw[6:].partition('/')
+        require(sep and name in roots,'invalid binding repository')
+        binding=exact(roots[name],rel)
+    else:
+        require(not raw.startswith('@') or raw.startswith('@work/'),
+                'binding preparation requires Work or scoped repository destination')
+        binding=exact(wpath.parent.resolve(),raw[6:] if raw.startswith('@work/') else raw)
+    require(binding.suffix.lower()=='.json' and binding==compilation_location(wpath,w,conf,'binding'),
+            'binding must be the exact declared JSON destination')
+    if any(binding.is_relative_to(root) for root in roots.values()):
+        require(binding in support,'repository binding must be explicitly scoped as test support')
+    return binding,support
+
+
+def preparation_inputs(wpath,w):
+    for kind in ('process-closure','model-conformance'):
+        gate=conformance_evidence_status(wpath,w,kind)
+        require(gate['status']=='passed','test preparation prerequisite '+kind+': '+gate['status'])
+    result=compile_work(wpath,w,'vectors',True)
+    require(result['status']=='passed','test preparation requires canonical vectors: '+result.get('stderr',''))
+    conf=w['compilation']
+    if conf.get('queue'):
+        path=compilation_location(wpath,w,conf,'queue')
+        if path.is_file():
+            require(not any(x['status']=='done' for x in read_json(path)['items']),
+                    'test preparation cannot rebind accepted Queue history')
+
+
+def validate_prepared_binding(wpath,w,binding,support):
+    preparation_inputs(wpath,w)
+    require(all(p.is_file() for p in support | {binding}), 'declared binding/support file missing')
+    model=work_test_model(wpath,w)
+    vectors=compiler.decimal_integer.loads(Path(compilation_path(wpath,w,w['compilation'],'vectors',True)).read_bytes())
+    selected,renderer,_=compiler.resolve_test_renderer(binding,technologies=w['technologies'])
+    if w['compilation'].get('tests_output'):
+        direct_callable_source(wpath,w,selected,compilation_location(wpath,w,w['compilation'],'tests_output'))
+    require(vectors.get('cases'),'test preparation requires selected vectors')
+    for case in vectors['cases']:
+        compiler.render_selected_tests(model,{**vectors,'cases':[case]},selected,renderer)
+    # Renderability is not proof of a real driver connection or a passed Red/Green.
+
+
 def guard_work(wpath,w,stage,phase,conditional=None):
+    review_context=None
     if phase=='start':
-        _require_conditional_inconclusive(wpath,w,stage,conditional)
+        review_context=_require_conditional_inconclusive(wpath,w,stage,conditional)
     r=execution_route(w,stage,conditional)
     require(r['status']=='ready', 'cannot guard blocked route')
     require(r.get('guard_required'), 'write guard is only required for writing Agent stages')
     guard_id=stage + (('--'+conditional) if conditional else '')
-    path=wpath.parent/'.cat-flow'/'guards'/(guard_id+'.json')
+    guard_root=wpath.parent.resolve()/'.cat-flow'/'guards'
+    path=guard_root/(guard_id+'.json')
+    require(guard_root.resolve()==guard_root and not path.is_symlink(),
+            'guard evidence path must not use symlinks or redirected directories')
+    binding,support=(preparation_paths(wpath,w) if stage=='test-preparation' else (None,set()))
+    extra=support | ({binding} if binding is not None else set())
     if phase=='start':
         if path.is_file():
             previous=read_json(path)
@@ -1019,36 +1647,76 @@ def guard_work(wpath,w,stage,phase,conditional=None):
         pending=_pending_guard(wpath,w,except_stage=stage,except_conditional=conditional)
         require(pending is None, 'previous Agent write guard is not passed: '+str(pending))
         scope=_lifecycle_scope_ready(wpath,w)
+        if binding is not None:
+            preparation_inputs(wpath,w)
+            if binding.is_file():
+                # Only an existing recognized renderer binding can be replaced here.
+                test_renderers.select(ROOT,read_json(binding),technologies=w['technologies'])
         refactor_baseline=_verified_refactor_baseline(wpath,w) if stage=='refactor' else []
+        red_baseline=regression_baseline=None
+        if stage=='implementation' and infer_flow(w)=='spec-implementation' and w.get('compilation'):
+            if _completed_tdd_queue(wpath,w):
+                regression_baseline=_verified_regression_failure(wpath,w)
+            else:
+                red_baseline=_verified_red_failure(wpath,w)
         path.parent.mkdir(parents=True,exist_ok=True)
-        payload={'schema':'cat-write-guard/v3','work_id':w['id'],'stage':stage,
+        payload={'schema':'cat-write-guard/v5','work_id':w['id'],'stage':stage,
                  'conditional':conditional,
-                 'manifest_sha256':sha(wpath.read_bytes()),'repo_state':_repo_state(wpath,w),
-                 'workspace_state':_workspace_state(wpath,w),
+                 'manifest_sha256':sha(wpath.read_bytes()),'repo_state':_repo_state(wpath,w,extra_paths=extra),
+                 'workspace_state':_workspace_state(wpath,w,extra_paths=extra),
                  'permissions':r['permissions'],'scope_order':scope,
-                 'refactor_baseline':refactor_baseline,'verdict':'pending'}
+                 'refactor_baseline':refactor_baseline,'verdict':'pending',
+                 **({'review_context':review_context} if review_context is not None else {}),
+                 **({'red_baseline':red_baseline} if red_baseline is not None else {}),
+                 **({'regression_baseline':regression_baseline} if regression_baseline is not None else {})}
         path.write_bytes(json_bytes(payload))
         return {'status':'passed','guard':str(path),'stage':stage,'conditional':conditional,
-                'scope_order':scope}
+                'scope_order':scope,
+                **({'review_context':review_context} if review_context is not None else {}),
+                **({'regression_baseline':regression_baseline} if regression_baseline is not None else {})}
     require(path.is_file(),'guard baseline missing')
     base=read_json(path);require(base.get('manifest_sha256')==sha(wpath.read_bytes()),'Work changed after guard start')
-    require(base.get('schema')=='cat-write-guard/v3','guard baseline schema stale; restart guard')
-    after=_repo_state(wpath,w);violations=[]
+    require(base.get('schema')=='cat-write-guard/v5','guard baseline schema stale; restart guard')
+    after=_repo_state(wpath,w,extra_paths=extra,baseline=base['repo_state']);violations=[]
+    if conditional is not None and (stage in CONFORMANCE_GATES or stage=='spec-closure'):
+        try:
+            require(base.get('review_context')==_require_conditional_inconclusive(wpath,w,stage,conditional),
+                    'conformance review evidence changed')
+        except (Blocked,OSError,ValueError,KeyError,TypeError) as exc:
+            violations.append({'reason':'conformance review evidence changed: '+str(exc)})
     repo_write='repo:production' in r['permissions'].get('write',[])
     for repo in w['repositories']:
         before=base['repo_state'].get(repo['name'],{});now=after.get(repo['name'],{})
         changed=sorted(k for k in set(before)|set(now) if before.get(k)!=now.get(k))
         if repo_write:
-            allowed=repo.get('production_paths') or repo.get('allowed_paths',[])
+            root=resolve_dir(wpath,w,'@repo:'+repo['name'])
+            allowed=scope_patterns(root, repo.get('production_paths') or repo.get('allowed_paths',[]),
+                                   set(before)|set(now))
         else:
             allowed=[]
-        bad=[p for p in changed if not any(fnmatch.fnmatchcase(p,pat) for pat in allowed)]
+        if binding is not None:
+            root=resolve_dir(wpath,w,'@repo:'+repo['name'])
+            bad=[p for p in changed if (root/p)!=binding and
+                 ((root/p) not in support or p in before)]
+        else:
+            bad=[p for p in changed if not any(fnmatch.fnmatchcase(p,pat) for pat in allowed)]
         if bad: violations.append({'repository':repo['name'],'paths':bad})
-    before_ws=base.get('workspace_state',{});now_ws=_workspace_state(wpath,w)
+    before_ws=base.get('workspace_state',{});now_ws=_workspace_state(wpath,w,extra_paths=extra)
     changed_ws=sorted(k for k in set(before_ws)|set(now_ws) if before_ws.get(k)!=now_ws.get(k))
     allowed_ws=_workspace_write_patterns(wpath,w,r['permissions'])
-    bad_ws=[p for p in changed_ws if not any(fnmatch.fnmatchcase(p,pat) for pat in allowed_ws)]
+    if binding is not None:
+        bad_ws=[p for p in changed_ws if workspace_root(wpath)/p!=binding]
+    else:
+        bad_ws=[p for p in changed_ws if not any(fnmatch.fnmatchcase(p,pat) for pat in allowed_ws)]
     if bad_ws: violations.append({'workspace':str(workspace_root(wpath)),'paths':bad_ws})
+    if binding is not None:
+        base.pop('prepared_connection_sha256',None)
+    if binding is not None and not violations:
+        try:
+            validate_prepared_binding(wpath,w,binding,support)
+            base['prepared_connection_sha256']=prepared_connection_hashes(binding,support)
+        except (Blocked,ValueError,OSError,KeyError,TypeError) as exc:
+            violations.append({'reason':'test preparation incomplete: '+str(exc)})
     verdict='blocked' if violations else 'passed'
     # A re-check must not erase the previous finish decision or replace the
     # original baseline. Manual correction may change the current verdict,
@@ -1064,7 +1732,9 @@ def guard_work(wpath,w,stage,phase,conditional=None):
     base['verdict']=verdict;base['violations']=violations;base['finished_manifest_sha256']=sha(wpath.read_bytes())
     path.write_bytes(json_bytes(base))
     return {'status':verdict,'stage':stage,'conditional':conditional,'violations':violations,
-            'workspace_allowed':allowed_ws,'guard':str(path)}
+            'workspace_allowed':allowed_ws,'guard':str(path),
+            **({'next_stage':'regression' if base.get('regression_baseline') else 'green'}
+               if verdict=='passed' and stage=='implementation' and conditional is None else {})}
 
 
 def queue_state_work(wpath,w,evidence_path):
@@ -1072,16 +1742,25 @@ def queue_state_work(wpath,w,evidence_path):
     require(conf.get('queue'),'queue-state requires Compilation Queue')
     qpath=Path(compilation_path(wpath,w,conf,'queue',True))
     allowed=(wpath.parent/'.cat-flow'/'evidence').resolve()
+    if conf.get('binding'):
+        # Refuse an incorrectly named report before mutating a formal Queue.
+        receipt_path=Path(evidence_path).resolve()
+        require(receipt_path.is_relative_to(allowed),'Queue evidence is outside script-owned evidence root')
+        target=current_tdd_target(wpath,w)
+        receipt=read_json(receipt_path)
+        queue_evidence.verify_target(receipt,target,allowed)
+        _, expected=current_tdd_generated(wpath,w)
+        queue_evidence.verify_generated(receipt,expected)
     result=cat_queue.done_from_green(
         qpath,Path(evidence_path).resolve(),
         expected_work_id=w['id'],allowed_evidence_root=allowed)
     result.update(queue=str(qpath),
-                  next_stage='tests' if result['outcome']=='next-item' else 'implementation-conformance')
+                  next_stage='tests' if result['outcome']=='next-item' else ('regression' if conf.get('binding') else 'implementation-conformance'))
     return result
 
 
 def handoff_work(wpath,w,stage,conditional=None):
-    _require_conditional_inconclusive(wpath,w,stage,conditional)
+    review_context=_require_conditional_inconclusive(wpath,w,stage,conditional)
     pending=_pending_guard(wpath,w,except_stage=stage,except_conditional=conditional)
     require(pending is None,'cannot hand off while prior Agent guard is pending/blocked: '+str(pending))
     r=execution_route(w,stage,conditional)
@@ -1089,15 +1768,41 @@ def handoff_work(wpath,w,stage,conditional=None):
     guard=None
     if r.get('guard_required') and r.get('status')=='ready':
         guard=guard_work(wpath,w,stage,'start',conditional)
+        review_context=guard.get('review_context',review_context)
     conf=w.get('compilation') or {}
     source=[]
-    for key in ('process','pi','tce','domain_rule','model','queue','obligations'):
-        if not conf.get(key): continue
+    # Use the same plural-over-singular inventory as the compiler. A Work may
+    # contain multiple PIs, TCEs and Rules, including no singular alias at all.
+    # Preserve each declared reference even when its file cannot be resolved.
+    def describe(key,ref):
+        entry={**conf,key:ref}
+        row={'kind':key,'ref':ref}
         try:
-            p=Path(compilation_path(wpath,w,conf,key,True))
-            source.append({'kind':key,'path':str(p),'sha256':sha(p.read_bytes())})
+            p=compilation_location(wpath,w,entry,key)
+            row['path']=str(p)
+            row['sha256']=sha(p.read_bytes())
         except (Blocked,OSError):
-            source.append({'kind':key,'status':'missing-or-unresolved'})
+            row['status']='missing-or-unresolved'
+        source.append(row)
+    if conf.get('process'):
+        describe('process',conf['process'])
+    for plural,singular in (('pis','pi'),('tces','tce'),('common_rules','common_rule'),('domain_specs','domain_spec')):
+        refs=conf.get(plural) or ([conf[singular]] if conf.get(singular) else [])
+        require(isinstance(refs,list) and all(isinstance(x,str) and x for x in refs),
+                'compilation.'+plural+' must contain paths')
+        for ref in refs:
+            describe(singular,ref)
+    for key in ('domain_rule','model','vectors','queue','binding','tests_output','obligations','composition_binding'):
+        if conf.get(key):
+            describe(key,conf[key])
+    for ref in conf.get('composition_models',[]):
+        describe('model',ref)
+    # Only the declared profiles for adopted technologies may contribute
+    # Inspector inputs. Do not require their existence during test preparation.
+    adopted=set(w.get('technologies',[]))
+    for field,row in read_json(CATALOG).get('implementation_profiles',{}).items():
+        if conf.get(field) and adopted.intersection(row['technologies']):
+            describe(field,conf[field])
     current=None
     if conf.get('queue'):
         try:
@@ -1105,20 +1810,33 @@ def handoff_work(wpath,w,stage,conditional=None):
             hit=[x for x in q.get('items',[]) if x.get('status')=='current']
             if len(hit)==1: current=hit[0]
         except (Blocked,OSError): pass
-    stale=[{'check':k,**v} for k,v in st['checks'].items() if v['status']=='stale']
+    stale=[{'check':k,**v} for k,v in st['checks'].items()
+           if k in st['applicable_checks'] and v['status']=='stale']
     return {'schema':'cat-handoff/v1','work_id':w['id'],'flow':r['flow'],'stage':stage,
             'executor':r['executor'],'permissions':r['permissions'],'source_state':source,
             'current_queue_item':current,'specification':st['specification'],
             'unresolved_decision':w['specification']['status']!='confirmed',
             'evidence_refs':[x['uri'] for x in w['evidence']],
-            'stale_inputs':stale,'next_permitted_action':r['executor'],
-            'route_status':r['status'],'conditional_key':conditional,'guard':guard}
-def junit_report(path, expected_ids):
-    from catlib import junit_evidence
-    return junit_evidence.report(path, expected_ids)
+            'stale_inputs':stale,'next_permitted_action':r['executor'] if r['status']=='ready' else None,
+            'skills':r['skills'],'unknown_technologies':r['unknown_technologies'],
+            'missing_skills':r['missing_skills'],'missing_agents':r['missing_agents'],
+            'git':st['git'],
+            'work_path':str(wpath.resolve()),
+            'repositories':[{**entry,'path':str(resolve_dir(wpath,w,'@repo:'+entry['name'])),
+                             'test_paths':entry.get('test_paths',[]),
+                             'test_support_paths':entry.get('test_support_paths',[])}
+                            for entry in w['repositories']],
+            'checks':[{'id':c['id'],'stage':c['stage'],'cwd':str(resolve_dir(wpath,w,c['cwd'])),
+                       'argv':c['argv'],'runner':c['runner'],'test_ids':c.get('test_ids',[]),
+                       'input_paths':c.get('input_paths',[]),'output_paths':c.get('output_paths',[]),
+                       'timeout_seconds':c.get('timeout_seconds',120)} for c in w['checks']],
+            'route_status':r['status'],'conditional_key':conditional,'guard':guard,
+            **({'review_context':review_context} if review_context is not None else {})}
+# Compatibility name for the shared JUnit XML evidence reader.
+junit_report = junit_evidence.report
 
 
-def _git_context_fingerprint(cwd):
+def _git_context_fingerprint(cwd, evidence_root, ignored_patterns=()):
     probe = subprocess.run(['git', '-C', str(cwd), 'rev-parse', '--show-toplevel'],
                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=False)
     if probe.returncode != 0:
@@ -1130,42 +1848,109 @@ def _git_context_fingerprint(cwd):
     diff = subprocess.run(['git', '-C', str(root), 'diff', '--binary', 'HEAD'], stdout=subprocess.PIPE,
                           stderr=subprocess.PIPE, check=False)
     require(diff.returncode == 0, 'cannot fingerprint Git diff')
-    untracked = subprocess.run(['git', '-C', str(root), 'ls-files', '--others', '--exclude-standard', '-z'],
-                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
-    require(untracked.returncode == 0, 'cannot fingerprint untracked files')
-    h = hashlib.sha256(); h.update(head.stdout); h.update(diff.stdout)
-    for raw in sorted(x for x in untracked.stdout.split(b'\0') if x):
+    def names(*args):
+        result = subprocess.run(['git', '-C', str(root), 'ls-files', *args, '-z'],
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
+        require(result.returncode == 0, 'cannot fingerprint Git file inventory')
+        return {raw for raw in result.stdout.split(b'\0') if raw}
+
+    # Git diff represents a symlink's target name, not the target's content.
+    # A tracked submodule directory likewise cannot be proved by a diff hash.
+    for raw in names('--cached'):
+        rel = raw.decode(errors='surrogateescape')
+        path = root / rel
+        require(not path.is_symlink() and path.resolve() == path,
+                f'context fingerprint refuses linked tracked path: {rel}')
+        require(not path.exists() or path.is_file(),
+                f'context fingerprint requires regular tracked file: {rel}')
+
+    candidates = names('--others', '--exclude-standard')
+    if ignored_patterns:
+        for raw in names('--others', '--ignored', '--exclude-standard'):
+            path = root / raw.decode(errors='surrogateescape')
+            if path.is_relative_to(cwd) and any(
+                    fnmatch.fnmatchcase(path.relative_to(cwd).as_posix(), pattern)
+                    for pattern in ignored_patterns):
+                candidates.add(raw)
+    h = hashlib.sha256(); h.update(head.stdout); h.update(sha(diff.stdout).encode('ascii'))
+    for raw in sorted(candidates):
         rel = raw.decode(errors='surrogateescape'); path = root / rel
-        if '.cat-flow' in Path(rel).parts:
-            continue  # executor-owned evidence must not invalidate itself
-        h.update(raw); h.update(b'\0')
-        if path.is_file(): h.update(path.read_bytes())
-        else: h.update(b'<missing>')
+        if path.is_relative_to(evidence_root):
+            continue  # only this Work's executor-owned evidence
+        require(not path.is_symlink() and path.resolve() == path,
+                f'context fingerprint refuses linked path: {rel}')
+        require(path.is_file(), f'context fingerprint requires regular file: {rel}')
+        h.update(raw); h.update(b'\0'); h.update(sha(path.read_bytes()).encode('ascii'))
     return 'git:' + h.hexdigest()
 
 
-def context_fingerprint(cwd):
-    git = _git_context_fingerprint(cwd)
+def context_fingerprint(cwd, *, evidence_root=None, declared_paths=(), ignored_patterns=()):
+    cwd = Path(cwd).resolve()
+    evidence_root = Path(evidence_root).absolute() if evidence_root is not None else cwd / '.cat-flow'
+    require(not evidence_root.is_symlink(), 'context evidence root must not be a symlink')
+    # Match cwd/Git root normalization, including Windows short-path aliases.
+    evidence_root = evidence_root.resolve()
+    git = _git_context_fingerprint(cwd, evidence_root, ignored_patterns)
+    h = hashlib.sha256()
     if git is not None:
-        return git
-    # Non-Git checks are fingerprinted recursively. Generated CAT evidence/cache and
-    # common dependency/build caches are excluded; if the tree is too large, refuse
-    # to claim durable evidence instead of silently ignoring dependencies.
-    excluded = {'.cat-flow', '.git', 'node_modules', '.gradle', '.venv', 'venv', '__pycache__', 'dist', 'build', 'target'}
-    h = hashlib.sha256(); count = 0; total = 0
-    for path in sorted(cwd.rglob('*')):
-        rel = path.relative_to(cwd)
-        if any(part in excluded for part in rel.parts):
-            continue
-        if path.is_symlink():
-            raise Blocked(f'context fingerprint refuses symlink: {rel}')
-        if not path.is_file():
-            continue
-        count += 1; total += path.stat().st_size
-        require(count <= 20000 and total <= 256 * 1024 * 1024,
-                'non-Git command context too large to fingerprint; use a Git worktree or narrower cwd')
-        h.update(str(rel).encode('utf-8', errors='surrogateescape')); h.update(b'\0'); h.update(path.read_bytes())
-    return 'tree:' + h.hexdigest()
+        h.update(git.encode('ascii'))
+        prefix = 'git:v3:'
+    else:
+        # Work-selected cwd is the conservative non-Git input boundary. No
+        # language/build/cache directory name implies that a file is irrelevant.
+        # If the bounded scan cannot finish, do not claim current evidence.
+        count = total = 0
+        def scan_error(exc):
+            raise exc
+        for directory, dirs, files in os.walk(cwd, onerror=scan_error, followlinks=False):
+            base = Path(directory)
+            for name in sorted(dirs):
+                path = base / name
+                if path == evidence_root or name == '.git':
+                    dirs.remove(name)
+                    continue
+                require(not path.is_symlink() and path.resolve() == path,
+                        f'context fingerprint refuses linked directory: {path.relative_to(cwd)}')
+            dirs.sort()
+            for name in sorted(files):
+                path = base / name
+                if path == evidence_root or name == '.git':
+                    continue
+                rel = path.relative_to(cwd)
+                require(not path.is_symlink() and path.resolve() == path,
+                        f'context fingerprint refuses linked file: {rel}')
+                require(path.is_file(), f'context fingerprint requires regular file: {rel}')
+                count += 1; total += path.stat().st_size
+                require(count <= 20000 and total <= 256 * 1024 * 1024,
+                        'non-Git command context too large to fingerprint; use a Git worktree or narrower cwd')
+                h.update(rel.as_posix().encode('utf-8', errors='surrogateescape')); h.update(b'\0')
+                h.update(sha(path.read_bytes()).encode('ascii'))
+        prefix = 'tree:v2:'
+    # Explicit Work dependencies are relevant even if ignored by Git or located
+    # under the executor-owned directory. Missing dependencies cannot preserve
+    # a fingerprint from a run where they were present.
+    h.update(b'\0declared-paths\0')
+    for name in sorted(set(declared_paths)):
+        path = cwd / name
+        require(under(path, cwd) and not path.is_symlink() and path.resolve() == path,
+                f'check dependency outside cwd or linked path: {name}')
+        h.update(name.encode('utf-8', errors='surrogateescape')); h.update(b'\0')
+        h.update(sha(path.read_bytes()).encode('ascii') if path.is_file() else b'<missing>')
+    return prefix + h.hexdigest()
+
+
+def check_context_fingerprint(wpath, w, check):
+    # The declared production/test scope is relevant even when Git ignores
+    # those files. Write-only allowance is not itself a Check dependency.
+    patterns = ()
+    if check['cwd'].startswith('@repo:'):
+        repo = next(r for r in w['repositories'] if r['name'] == check['cwd'][6:])
+        patterns = scope_patterns(resolve_dir(wpath,w,check['cwd']),
+                                  repo.get('production_paths', []) + repo.get('test_paths', []))
+    return context_fingerprint(resolve_dir(wpath, w, check['cwd']),
+                               evidence_root=wpath.parent / '.cat-flow',
+                               declared_paths=check.get('input_paths', []) + check.get('output_paths', []),
+                               ignored_patterns=patterns)
 
 
 def _queue_context(wpath,w):
@@ -1180,7 +1965,160 @@ def _queue_context(wpath,w):
             'current_item_id':current[0]['id'] if current else None}
 
 
+def work_test_model(wpath,w):
+    conf=w['compilation']
+    path=Path(compilation_path(wpath,w,conf,'model',True))
+    if path.suffix.lower()!='.md':
+        return read_json(path)
+    # Markdown TestModel is a canonical rendering, not an alternate parser.
+    # Reconstruct it from exactly the same Source inventory as the Compiler.
+    model=compiler.load(compilation_path(wpath,w,conf,'process',True),
+                        compilation_pi_paths(wpath,w,conf,True),
+                        compilation_tce_paths(wpath,w,conf,True),
+                        compilation_path(wpath,w,conf,'domain_rule',True) if conf.get('domain_rule') else None,
+                        False, common_rules=compilation_paths(wpath,w,conf,'common_rules','common_rule',True),
+                        domain_specs=compilation_paths(wpath,w,conf,'domain_specs','domain_spec',True),
+                        allow_partial=conf.get('allow_partial',True))
+    require(path.read_bytes()==compiler.render_model_markdown(model).encode('utf-8'),
+            'stale TestModel Markdown')
+    return model
+
+
+def current_tdd_target(wpath,w):
+    conf=w['compilation']
+    _, queue=cat_queue.load(compilation_path(wpath,w,conf,'queue',True))
+    item=cat_queue.current(queue)
+    require(item is not None, 'named TDD check requires current Queue item')
+    model=work_test_model(wpath,w)
+    targets=queue_evidence.report_ids(model,[item],compilation_path(wpath,w,conf,'binding',True),w.get('technologies',[]))
+    return targets[item['id']]
+
+
+def current_tdd_generated(wpath,w):
+    conf=w['compilation']
+    for key in ('vectors','tests_output'):
+        require(conf.get(key), 'canonical TDD requires compilation.'+key)
+    queue_path=Path(compilation_path(wpath,w,conf,'queue',True))
+    model_path=Path(compilation_path(wpath,w,conf,'model',True))
+    vectors_path=Path(compilation_path(wpath,w,conf,'vectors',True))
+    model=work_test_model(wpath,w)
+    vectors=compiler.decimal_integer.loads(vectors_path.read_bytes())
+    _,queue=cat_queue.load(queue_path)
+    item=compiler.validate_queue(queue,model,vectors,model_path.read_bytes(),vectors_path.read_bytes())
+    require(item is not None,'canonical TDD requires current Queue item')
+    identity=queue_evidence.generated_identity(model,vectors,item,
+               compilation_path(wpath,w,conf,'binding',True),w.get('technologies',[]))
+    test=Path(compilation_path(wpath,w,conf,'tests_output',True))
+    require(sha(test.read_bytes())==identity['test_sha256'],
+            'current generated test differs from canonical Queue vector')
+    return test,identity
+
+
+def regression_inputs(wpath,w):
+    conf=w['compilation']
+    return {key: {'path':str(path),'sha256':sha(path.read_bytes())}
+            for key in ('model','vectors','queue','binding','tests_output')
+            for path in (Path(compilation_path(wpath,w,conf,key,True)),)}
+
+
+def regression_context(wpath,w):
+    return {'inputs':regression_inputs(wpath,w),
+            'runtime_sha256':conformance_runtime_fingerprint('implementation-conformance',w)}
+
+
+def regression_report_ids(model,vectors,binding,renderer):
+    identities=[x['id'] for x in vectors['cases']]
+    targets=getattr(renderer,'selected_report_ids',None)
+    require(callable(targets),'selected renderer does not expose full-selection report identities')
+    targets=targets(model,binding,identities)
+    require(len(targets)==len(identities) and all(isinstance(x,str) and x for x in targets)
+            and len(set(targets))==len(targets),'invalid full-selection report identities')
+    return targets
+
+
+def canonical_regression(wpath,w,check,*,selection_verified=False):
+    # Validate all-vector generation and the exact declared report targets.
+    require(infer_flow(w)=='spec-implementation' and w['specification']['status']=='confirmed'
+            and not w['compilation'].get('allow_draft'),'confirmed implementation regression required')
+    for gate in ('process-closure','model-conformance'):
+        require(conformance_evidence_status(wpath,w,gate)['status']=='passed',
+                'regression requires fresh passed '+gate)
+    context=regression_context(wpath,w)
+    inputs=context['inputs']
+    model=work_test_model(wpath,w)
+    vectors=compiler.decimal_integer.loads(Path(inputs['vectors']['path']).read_bytes())
+    if not selection_verified:
+        require(vectors==compiler.selection_vectors(model),'regression vectors differ from canonical selection')
+    _,queue=cat_queue.load(inputs['queue']['path'])
+    compiler.validate_queue(queue,model,vectors,Path(inputs['model']['path']).read_bytes(),
+                            Path(inputs['vectors']['path']).read_bytes())
+    require(queue['items'] and all(x['status']=='done' for x in queue['items']),
+            'regression requires all Queue items done')
+    binding,renderer,_=compiler.resolve_test_renderer(inputs['binding']['path'],technologies=w['technologies'])
+    targets=regression_report_ids(model,vectors,binding,renderer)
+    require(check['runner']=='junit' and sorted(check.get('test_ids',[]))==sorted(targets),
+            'regression Check must name every canonical selected vector exactly once')
+    expected=compiler.render_selected_tests(model,vectors,binding,renderer).encode('utf-8')
+    test=Path(inputs['tests_output']['path'])
+    direct_callable_source(wpath,w,binding,test,check)
+    require(inputs['tests_output']['sha256']==sha(expected),
+            'regression generated test differs from canonical full selection')
+    cwd=resolve_dir(wpath,w,check['cwd'])
+    require(check['cwd'].startswith('@repo:') and under(test,cwd)
+            and sum((cwd/raw).resolve()==test for raw in check.get('input_paths',[]))==1,
+            'canonical regression test must be a declared input in the target repository')
+    return context
+
+
+def final_regression_evidence(wpath,w):
+    checks=[c for c in w['checks'] if c['stage']=='regression']
+    if not checks:
+        return {'status':'not-run','reason':'declare a full-selection regression Check'}
+    if len(checks)!=1:
+        return {'status':'blocked','reason':'one full-selection regression Check is required'}
+    check=checks[0]
+    state=check_evidence_status(wpath,w,check)
+    if state['status']!='passed':
+        return {**state,'check_id':check['id'],'reason':state.get('reason','full-selection regression has not run')}
+    try:
+        require(_pending_guard(wpath,w) is None,'finish pending Agent guard before final acceptance')
+        context=canonical_regression(wpath,w,check,selection_verified=True)
+        path=wpath.parent/'.cat-flow'/'evidence'/(check['id']+'.json')
+        receipt=read_json(path)
+        require(receipt.get('regression_context')==context,'regression receipt does not identify canonical selection')
+        return {'status':'passed','check_id':check['id'],
+                'reason':'all canonical vectors passed on current implementation',
+                'evidence':str(path)}
+    except (Blocked,ValueError,KeyError,OSError,TypeError) as exc:
+        return {'status':'blocked','check_id':check['id'],'reason':str(exc)}
+
+
+def implementation_check_source_context(wpath,w):
+    # Work identity and cwd freshness alone cannot bind normative inputs
+    # stored outside the Check's cwd. Reuse the Model Gate input inventory,
+    # without requiring another Gate execution or importing its verdict.
+    if not w.get('compilation'):
+        return None
+    return {'context_sha256':conformance_context_sha(w,'model-conformance'),
+            'input_sha256':conformance_input_hashes(wpath,w,'model-conformance')}
+
+
+def _check_output_snapshot(cwd, name):
+    """Detect unchanged prior evidence without deleting user output files."""
+    dest=(cwd/name).resolve()
+    require(under(dest,cwd),f'check output outside cwd: {name}')
+    if not dest.exists():
+        return None
+    require(dest.is_file(),f'check output is not a file: {name}')
+    st=dest.stat()
+    return (str(dest),st.st_dev,st.st_ino,st.st_size,st.st_mtime_ns,st.st_ctime_ns,
+            sha(dest.read_bytes()))
+
+
 def command_work(wpath, w, key, execute=False):
+    # Use the same Work identity as work_file(), including Windows path aliases.
+    wpath = Path(wpath).resolve()
+    require_test_preparation_finished(wpath,w)
     require(execute, 'commands do not run without the explicit --execute switch')
     check = next((c for c in w['checks'] if c['id'] == key), None)
     require(check is not None, f'check id not declared in Work: {key}')
@@ -1188,9 +2126,24 @@ def command_work(wpath, w, key, execute=False):
     if check['stage'] in ('red', 'green'):
         require(w['specification']['status'] == 'confirmed',
                 'no TDD gate without declared confirmed specification')
-    if check['stage'] in ('refactor-baseline', 'regression'):
+    if check['stage'] in ('red','green') and (w.get('compilation') or {}).get('binding'):
+        target=current_tdd_target(wpath,w)
+        require(check['runner']=='junit' and check.get('test_ids')==[target],
+                'declared TDD check target differs from canonical Queue vector')
+    tdd_regression=check['stage']=='regression' and infer_flow(w)=='spec-implementation'
+    if check['stage'] in ('refactor-baseline', 'regression') and not tdd_regression:
         require(infer_flow(w) == 'refactor',
                 'independent refactor checks require the refactor flow')
+    refactor_regression=(check['stage']=='regression' and infer_flow(w)=='refactor'
+                         and w['specification']['status']=='confirmed')
+    if refactor_regression:
+        _verified_refactor_guard(wpath,w)
+    regression=None
+    if tdd_regression:
+        require(route(w,'regression')['status']=='ready','regression stage is not ready')
+        require(_pending_guard(wpath,w) is None,'finish pending Agent guard before regression')
+        regression=canonical_regression(wpath,w,check)
+        before_repo=_verification_execution_state(wpath,w,check,_implementation_repository_snapshot(wpath,w))
     cwd = resolve_dir(wpath, w, check['cwd'])
     require(cwd.is_dir(), f'command cwd unavailable: {cwd}')
     runtime = wpath.parent / '.cat-flow'
@@ -1199,7 +2152,7 @@ def command_work(wpath, w, key, execute=False):
     # receipt and XML are still owned by the completed Queue history.
     conf=w.get('compilation') or {}
     if conf.get('queue'):
-        qpath=Path(compilation_path(wpath,w,conf,'queue',False))
+        qpath=compilation_location(wpath,w,conf,'queue')
         if qpath.is_file():
             _,queue=cat_queue.load(qpath)
             cat_queue.require_unused_evidence(queue,evidence_path,key,runtime/'evidence')
@@ -1210,18 +2163,34 @@ def command_work(wpath, w, key, execute=False):
     argv = [a.replace('{report}', str(report)) for a in check['argv']]
     if check['runner'] == 'junit':
         require(any('{report}' in x for x in check['argv']), 'JUnit command must include {report}')
-        if report.exists():
-            report.unlink()  # ensure evidence was created by THIS invocation
-    # Hash explicitly declared local sources; never assume remote sources are current.
+    # Hash the Work and explicitly declared inputs before execution.
+    manifest_sha = sha(wpath.read_bytes())
+    implementation_context=(implementation_check_source_context(wpath,w)
+                            if check['stage']=='implementation-conformance' else None)
+    implementation_before=None
+    implementation_repo_sha=None
+    if check['stage']=='implementation-conformance':
+        implementation_before=_verification_execution_state(
+            wpath,w,check,_implementation_repository_snapshot(wpath,w))
+    output_before = ({name:_check_output_snapshot(cwd,name)
+                      for name in check.get('output_paths',[])}
+                     if check['stage']=='implementation-conformance' else {})
     inputs = {}
     for name in check.get('input_paths', []):
         source = (cwd / name).resolve()
         require(under(source, cwd) and source.is_file(), f'check input not found under cwd: {name}')
         inputs[name] = sha(source.read_bytes())
+    queue_context = _queue_context(wpath,w) if check['stage'] in ('red','green') else None
+    canonical = None
+    if check['stage'] in ('red','green') and (w.get('compilation') or {}).get('binding'):
+        test, canonical=current_tdd_generated(wpath,w)
+        direct_callable_source(wpath,w,read_json(compilation_path(wpath,w,conf,'binding',True)),test,check)
+        matches=[name for name in inputs if (cwd/name).resolve()==test]
+        require(len(matches)==1 and inputs[matches[0]]==canonical['test_sha256'],
+                'canonical generated test must be a declared Check input')
+        queue_context['generated_test']={'input':matches[0],'binding_sha256':canonical['binding_sha256']}
     runner_identity=test_technology.identity(cwd,argv,w.get('technologies',[]))
-    env=os.environ.copy()
-    if runner_identity and 'playwright' in runner_identity:
-        env['DEBUG']='pw:browser'
+    env=test_technology.execution_environment(os.environ,runner_identity)
     if check['stage'] in ('red','green','regression','suite-run'):
         # Same installed evaluator for every adopted renderer; never select a
         # product-supplied oracle or depend on the test repository's cwd.
@@ -1232,6 +2201,8 @@ def command_work(wpath, w, key, execute=False):
     outcome = 'inconclusive'
     reason = ''
     try:
+        if check['runner']=='junit' and report.exists():
+            report.unlink()  # remove stale report only after preflight succeeds
         p = subprocess.run(argv, cwd=cwd, text=True, errors='replace', capture_output=True,
                            timeout=check.get('timeout_seconds', 120), check=False, env=env)
         runner_observation=test_technology.observation(runner_identity,test_technology.identity(cwd,argv,w.get('technologies',[])),p.stdout,p.stderr,report)
@@ -1265,18 +2236,74 @@ def command_work(wpath, w, key, execute=False):
         code = None
         stdout_hash = stderr_hash = None
         named = None
+    # A receipt cannot claim success for an input or Work changed by the invocation.
+    # Outputs are separate and may legitimately be created/updated.
+    try:
+        require(sha(wpath.read_bytes())==manifest_sha,'Work changed during Check execution')
+        for name,digest in inputs.items():
+            path=(cwd/name).resolve()
+            require(under(path,cwd) and path.is_file() and sha(path.read_bytes())==digest,
+                    'Check input changed during execution: '+name)
+    except (Blocked,OSError) as exc:
+        outcome='blocked';reason=str(exc)
     outputs = {}
+    refreshed_outputs = []
     for name in check.get('output_paths', []):
         dest = (cwd / name).resolve()
         if under(dest, cwd) and dest.is_file():
-            outputs[name] = sha(dest.read_bytes())
+            if check['stage']=='implementation-conformance':
+                try:
+                    snapshot=_check_output_snapshot(cwd,name)
+                    require(snapshot is not None, f'declared output missing: {name}')
+                    outputs[name]=snapshot[-1]
+                    require(snapshot!=output_before[name],f'declared output not refreshed by current implementation Check: {name}')
+                    refreshed_outputs.append(name)
+                except (Blocked,OSError) as exc:
+                    outcome='blocked';reason+=f'; {exc}'
+            else:
+                outputs[name] = sha(dest.read_bytes())
         else:
             outcome = 'blocked'
             reason += f'; declared output missing: {name}'
-    context_sha = context_fingerprint(cwd)
-    queue_context = _queue_context(wpath,w) if check['stage'] in ('red','green') else None
+    if check['stage']=='implementation-conformance':
+        try:
+            after_repo=_implementation_repository_snapshot(wpath,w)
+            implementation_repo_sha=sha(json_bytes(after_repo))
+            require(implementation_before==_verification_execution_state(wpath,w,check,after_repo),
+                    'repository changed during implementation Check')
+            require(implementation_context==implementation_check_source_context(wpath,w),
+                    'implementation Check Source or Model changed during execution')
+        except (Blocked,OSError,ValueError,KeyError,TypeError) as exc:
+            outcome='blocked';reason=str(exc)
+    context_sha = check_context_fingerprint(wpath,w,check)
+    if canonical is not None:
+        try:
+            _, after=current_tdd_generated(wpath,w)
+            live=_queue_context(wpath,w)
+            require(after==canonical and all(queue_context[k]==live[k] for k in ('path','sha256','current_item_id')),
+                    'canonical TDD inputs changed during execution')
+        except (Blocked,ValueError,KeyError,OSError,TypeError) as exc:
+            outcome='blocked';reason=str(exc)
+    if refactor_regression:
+        try:
+            _verified_refactor_guard(wpath,w)
+        except (Blocked,ValueError,KeyError,OSError,TypeError) as exc:
+            outcome='blocked';reason=str(exc)
+    regression_repo_sha=None
+    if tdd_regression:
+        try:
+            after_repo=_implementation_repository_snapshot(wpath,w)
+            require(before_repo==_verification_execution_state(wpath,w,check,after_repo),
+                    'implementation repository changed during regression')
+            require(regression==regression_context(wpath,w),'canonical regression inputs changed during execution')
+            for gate in ('process-closure','model-conformance'):
+                require(conformance_evidence_status(wpath,w,gate)['status']=='passed',
+                        'predecessor Gate changed during regression: '+gate)
+            regression_repo_sha=sha(json_bytes(after_repo))
+        except (Blocked,ValueError,KeyError,OSError,TypeError) as exc:
+            outcome='blocked';reason=str(exc)
     evidence = {'schema': 'cat-flow-evidence/v1', 'work_id': w['id'],
-                'manifest_sha256': sha(wpath.read_bytes()), 'check_id': key,
+                'manifest_sha256': manifest_sha, 'check_id': key,
                 'stage': check['stage'], 'runner': check['runner'],
                 'cwd': str(cwd), 'argv': argv, 'timestamp_utc': started,
                 'exit_code': code, 'stdout_sha256': stdout_hash,
@@ -1286,50 +2313,131 @@ def command_work(wpath, w, key, execute=False):
                 'observed_targets': named, 'verdict': outcome, 'reason': reason,
                 'queue_context': queue_context, 'semantics_approved': False,
                 'test_technology':runner_observation}
+    if check['stage']=='implementation-conformance':
+        evidence['implementation_source_context']=implementation_context
+        evidence['implementation_repository_sha256']=implementation_repo_sha
+        evidence['implementation_refreshed_outputs']=sorted(refreshed_outputs)
+    if tdd_regression:
+        evidence.update(regression_context=regression,regression_repo_sha256=regression_repo_sha)
     evpath = runtime / 'evidence' / (key + '.json')
     evpath.parent.mkdir(parents=True, exist_ok=True)
     evpath.write_bytes(json_bytes(evidence))
     return {'evidence': str(evpath), **evidence}
 
 
-def status_work(wpath, w):
-    current_sha = sha(wpath.read_bytes())
-    evidence = {}
-    for c in w['checks']:
-        path = wpath.parent / '.cat-flow' / 'evidence' / (c['id'] + '.json')
-        if not path.is_file():
-            evidence[c['id']] = {'stage': c['stage'], 'status': 'not-run'}
-        else:
-            e = read_json(path)
-            stale_reason = None
-            if e.get('manifest_sha256') != current_sha or e.get('check_id') != c['id']:
-                stale_reason = 'manifest changed after run'
-            else:
-                try:
-                    cwd = resolve_dir(wpath, w, c['cwd'])
-                    if e.get('context_sha256') != context_fingerprint(cwd):
-                        stale_reason = 'command context changed after run'
-                    for path_kind in ('input', 'output'):
-                        if stale_reason:
-                            break
-                        for name, digest in e.get(path_kind + '_sha256', {}).items():
-                            source = (cwd / name).resolve()
-                            if not (under(source, cwd) and source.is_file() and sha(source.read_bytes()) == digest):
-                                stale_reason = f'{path_kind} changed after run: {name}'
-                                break
-                        if stale_reason:
-                            break
-                    if not stale_reason and e.get('junit_sha256'):
-                        report = wpath.parent / '.cat-flow' / 'reports' / (c['id'] + '.xml')
-                        if not report.is_file() or sha(report.read_bytes()) != e['junit_sha256']:
-                            stale_reason = 'JUnit evidence changed after run'
-                except (OSError, Blocked) as exc:
-                    stale_reason = f'input check failed: {exc}'
+def check_evidence_status(wpath,w,check):
+    """Freshness of a single declared Check, shared by status and consumers."""
+    wpath = Path(wpath).resolve()
+    key=check['id']
+    result={'stage':check['stage']}
+    path=wpath.parent/'.cat-flow'/'evidence'/(key+'.json')
+    if not path.is_file():
+        return {**result,'status':'not-run'}
+    stale_reason=None
+    try:
+        e=read_json(path)
+        cwd=resolve_dir(wpath,w,check['cwd'])
+        report=wpath.parent/'.cat-flow'/'reports'/(key+'.xml')
+        argv=[a.replace('{report}',str(report)) for a in check['argv']]
+        if (e.get('schema')!='cat-flow-evidence/v1' or e.get('work_id')!=w['id']
+                or e.get('check_id')!=key or e.get('stage')!=check['stage']
+                or e.get('runner')!=check['runner'] or e.get('cwd')!=str(cwd)
+                or e.get('argv')!=argv):
+            stale_reason='Check execution identity changed after run'
+        elif e.get('manifest_sha256')!=sha(wpath.read_bytes()):
+            stale_reason='manifest changed after run'
+        elif e.get('context_sha256')!=check_context_fingerprint(wpath,w,check):
+            stale_reason='command context changed after run'
+        for path_kind in ('input','output'):
             if stale_reason:
-                evidence[c['id']] = {'stage': c['stage'], 'status': 'stale', 'reason': stale_reason}
-            else:
-                evidence[c['id']] = {'stage': c['stage'], 'status': e['verdict'],
-                                     'reason': e['reason']}
+                break
+            inventory=e.get(path_kind+'_sha256')
+            if not isinstance(inventory,dict) or set(inventory)!=set(check.get(path_kind+'_paths',[])):
+                stale_reason=f'{path_kind} inventory changed after run'
+                break
+            for name,digest in inventory.items():
+                source=(cwd/name).resolve()
+                if not (under(source,cwd) and source.is_file() and sha(source.read_bytes())==digest):
+                    stale_reason=f'{path_kind} changed after run: {name}'
+                    break
+        if not stale_reason and check['stage']=='implementation-conformance':
+            if e.get('implementation_source_context')!=implementation_check_source_context(wpath,w):
+                stale_reason='implementation Check Source or Model changed after run'
+            elif e.get('implementation_repository_sha256')!=_implementation_repository_fingerprint(wpath,w):
+                stale_reason='implementation Check repository identity changed after run'
+            elif e.get('verdict')=='passed' and check.get('output_paths') and e.get('implementation_refreshed_outputs')!=sorted(check['output_paths']):
+                stale_reason='passing implementation Check lacks current output refresh evidence'
+        if not stale_reason and check['runner']=='junit':
+            digest=e.get('junit_sha256')
+            if digest is None and e.get('verdict')=='passed':
+                stale_reason='passing JUnit evidence lacks report identity'
+            elif digest is not None and (not report.is_file() or sha(report.read_bytes())!=digest):
+                stale_reason='JUnit evidence changed after run'
+            elif e.get('verdict')=='passed':
+                all_cases,named=junit_report(report,check['test_ids'])
+                if (e.get('exit_code')!=0 or named!=e.get('observed_targets')
+                        or any(value!='passed' for value in all_cases.values())):
+                    stale_reason='JUnit passing receipt does not match named report'
+        if not stale_reason and e.get('verdict')=='passed' and e.get('exit_code')!=0:
+            stale_reason='passing receipt has nonzero exit'
+        if not stale_reason and check['stage']=='regression' and infer_flow(w)=='spec-implementation':
+            if (e.get('regression_context')!=regression_context(wpath,w)
+                    or e.get('regression_repo_sha256')!=_implementation_repository_fingerprint(wpath,w)):
+                stale_reason='canonical regression input or implementation repository changed after run'
+    except (OSError,Blocked,ValueError,KeyError,TypeError,ET.ParseError) as exc:
+        stale_reason=f'input check failed: {exc}'
+    if stale_reason:
+        return {**result,'status':'stale','reason':stale_reason}
+    return {**result,'status':e['verdict'],'reason':e['reason']}
+
+
+def attach_domain_check_results(wpath,w,document,checks,model_gate):
+    """Link explicit Source selectors to fresh Check evidence without proving semantics."""
+    selected={c['id']:c for c in w.get('checks',[]) if c['stage']=='implementation-conformance'}
+    for item in document.get('items',[]):
+        key=item.get('verification_check_id')
+        if item.get('method')!='domain-conformance' or not key:
+            continue
+        artifact=item['source_ref'].split('#',1)[0]
+        result={'check_id':key,'source_ref':item['source_ref'],
+                'source_sha256':document['source_sha256'][artifact],
+                'status':'not-run'}
+        item['domain_check']=result
+        if model_gate.get('status')!='passed':
+            result['reason']='fresh independent Model conformance required to attribute a Check to this Rule'
+            continue
+        if key not in selected:
+            result['reason']='Source-selected implementation-conformance Check is not declared'
+            continue
+        check=selected[key]
+        result.update(checks[key],runner=check['runner'],test_ids=check.get('test_ids',[]))
+        if result['status'] in ('not-run','stale'):
+            continue
+        # The containing Gate independently binds these same files and
+        # validates the Check's Source/Model/Work/repository dependencies.
+        receipt=wpath.parent/'.cat-flow'/'evidence'/(key+'.json')
+        require(not receipt.is_symlink() and receipt.resolve().is_relative_to((wpath.parent/'.cat-flow').resolve()),
+                'implementation Check evidence must be regular and in the script-owned root')
+        raw=receipt.read_bytes()
+        result['receipt']={'path':str(receipt.resolve()),'sha256':sha(raw)}
+        # An exit-zero Check (or a failed invocation with no JUnit report)
+        # must not inherit a previously written XML merely by filename.
+        digest=read_json(receipt).get('junit_sha256')
+        if check['runner']=='junit' and digest:
+            report=wpath.parent/'.cat-flow'/'reports'/(key+'.xml')
+            require(not report.is_symlink() and report.resolve().is_relative_to((wpath.parent/'.cat-flow').resolve())
+                    and report.is_file() and sha(report.read_bytes())==digest,
+                    'implementation Check report changed during attribution')
+            result['report']={'path':str(report.resolve()),'sha256':digest}
+
+
+def implementation_check_results(wpath,w):
+    return {c['id']:check_evidence_status(wpath,w,c) for c in w.get('checks',[])
+            if c['stage']=='implementation-conformance'}
+
+
+def status_work(wpath, w):
+    evidence={c['id']:check_evidence_status(wpath,w,c) for c in w['checks']}
     spec = w['specification']
     declared_gates = {g['id']: {'status': g['status'], 'evidence': g.get('evidence', '')} for g in w.get('gates', [])}
     gate_map = dict(declared_gates)
@@ -1352,39 +2460,117 @@ def status_work(wpath, w):
                 'reason': 'Work-declared evidence is not a verified machine Gate result',
             }
     spec_gate = 'reported-confirmed/unverified' if spec['status'] == 'confirmed' else spec['status']
+    flow = infer_flow(w)
+    kind = w.get('work_kind')
+    stages = read_json(CATALOG)['flows'][flow]['stages']
+    # Only the semantic prerequisites of this independent flow are required.
+    # Other Gate receipts remain visible, but are not its completion conditions.
+    required_machine = (list(CONFORMANCE_GATES) if flow == 'spec-implementation'
+                        else ['process-closure','model-conformance'] if flow == 'spec-test-sync'
+                        else ['process-closure'] if flow == 'code-to-spec' or
+                        (flow == 'issue-work' and kind == 'specification') else [])
+    # Preserve the established implementation integration contract. Other
+    # flows use their own endpoint and scoped acceptance; a default table
+    # of not-run external gates is not a demand for deployment or Red.
+    required_external = list(EXTERNAL_GATES) if flow == 'spec-implementation' else []
+    required_gates = required_machine + required_external
+    requires_spec = bool(required_machine) or flow == 'refactor'
+    selected = [c for c in w['checks'] if c['stage'] in stages or c['stage']=='review']
+    conf=w.get('compilation') or {}
+    history_complete=False
+    if flow=='spec-implementation' and conf.get('queue') and conf.get('binding'):
+        try:
+            history_complete=_completed_tdd_queue(wpath,w)
+        except (Blocked,ValueError,KeyError,OSError,TypeError):
+            pass
+        if history_complete:
+            selected=[c for c in selected if c['stage'] not in ('red','green')]
+    pending = _pending_guard(wpath,w)
     next_actions = []
-    if spec['status'] != 'confirmed':
-        next_actions.append('Review observed/candidate behavior against normative sources; obtain semantic decision before using as oracle')
-    if gate_map['semantic-review']['status'] not in ('passed', 'not-applicable'):
-        next_actions.append('semantic-review: external/authority evidence not completed')
-    for c in w['checks']:
-        st = evidence[c['id']]['status']
-        red_reviewed = c['stage'] == 'red' and st == 'inconclusive' and gate_map['red-review']['status'] == 'passed'
-        if st != 'passed' and not red_reviewed:
-            next_actions.append(f"{c['stage']}/{c['id']}: {st}; {evidence[c['id']].get('reason', 'execute or review')}")
-    for gid in EXTERNAL_GATES:
+    if requires_spec and spec['status'] != 'confirmed':
+        next_actions.append('Obtain the applicable normative decision before using specification as oracle')
+    for gid in required_machine:
+        if gate_map[gid]['status'] != 'passed':
+            next_actions.append(f"{gid}: {gate_map[gid]['status']}; current deterministic evidence required")
+    for gid in required_external:
         if gate_map[gid]['status'] not in ('passed', 'not-applicable'):
             next_actions.append(f"{gid}: {gate_map[gid]['status']}; external evidence or explicit rationale required")
-    if not w['checks']:
-        next_actions.append('Define executable checks for the scoped Work; no Red/Green evidence exists')
+    if pending is not None:
+        next_actions.append('Finish or resolve the pending/blocked Agent guard: '+str(pending))
+
+    # A refactor baseline is a *pre-change* prerequisite consumed by the
+    # guard. Its expected staleness after a legitimate edit must not demand
+    # a new pre-change run on the changed source.
+    refactor_guard = False
+    if flow == 'refactor':
+        try:
+            _verified_refactor_guard(wpath,w)
+            refactor_guard=True
+        except (OSError,Blocked,ValueError,KeyError,TypeError) as exc:
+            refactor_reason=str(exc)
+        if refactor_guard:
+            selected=[c for c in selected if c['stage']!='refactor-baseline']
+        else:
+            next_actions.append('refactor: current passed baseline, finished write guard and unchanged oracle required; '+refactor_reason)
+
+    def check_ok(c):
+        st=evidence[c['id']]['status']
+        return st=='passed' or (flow=='spec-implementation' and c['stage']=='red'
+                                and st=='inconclusive' and gate_map['red-review']['status']=='passed')
+    for c in selected:
+        if not check_ok(c):
+            next_actions.append(f"{c['stage']}/{c['id']}: {evidence[c['id']]['status']}; {evidence[c['id']].get('reason', 'execute or review')}")
+    missing_check = ('suite-run' if flow=='spec-test-sync' and not any(c['stage']=='suite-run' for c in selected)
+                     else 'regression' if (flow=='refactor' or history_complete) and not any(c['stage']=='regression' for c in selected)
+                     else None)
+    if missing_check:
+        next_actions.append('Declare the required '+missing_check+' Check')
+    if flow=='spec-implementation' and not selected:
+        next_actions.append('Define executable checks for the scoped implementation Work')
     git = git_snapshot(wpath, w)
-    checks_ok = all(evidence[c['id']]['status'] == 'passed' or
-                    (c['stage'] == 'red' and evidence[c['id']]['status'] == 'inconclusive' and
-                     gate_map['red-review']['status'] == 'passed') for c in w['checks'])
-    required_gates = list(EXTERNAL_GATES)
-    if infer_flow(w) == 'spec-implementation':
-        required_gates += list(CONFORMANCE_GATES)
-    gates_ok = all(gate_map[g]['status'] in ('passed', 'not-applicable') for g in required_gates)
     git_ok = all(x['status'] == 'passed' for x in git)
-    reported_complete = (w['mode'] == 'implementation' and spec['status'] == 'confirmed' and
-                         checks_ok and gates_ok and git_ok and bool(w['checks']))
-    overall = 'reported-complete/unverified-external-evidence' if reported_complete else 'not-complete'
+    for item in git:
+        if item['status']!='passed':
+            next_actions.append('Git scope '+item['name']+': '+item['status']+'; '+str(item.get('reason') or item.get('disallowed_changes',[])))
+    gates_ok = (all(gate_map[g]['status']=='passed' for g in required_machine) and
+                all(gate_map[g]['status'] in ('passed','not-applicable') for g in required_external))
+    scoped_ready = (w['mode']=='implementation' and (not requires_spec or spec['status']=='confirmed')
+                    and gates_ok and all(check_ok(c) for c in selected) and git_ok
+                    and pending is None and missing_check is None
+                    and (flow!='refactor' or refactor_guard)
+                    and (flow!='spec-implementation' or bool(selected)))
+    # status is not the suite-result verifier or a normative/lifecycle
+    # authority. In particular a passing named Check does not establish the
+    # generated suite's ownership, Manifest, current bytes or selected IDs.
+    if flow=='spec-test-sync':
+        endpoint='suite-result'
+        next_actions.append('Verify synchronization and execution separately with cat_spec_test_sync.py report')
+    elif flow=='refactor':
+        endpoint='regression'
+    elif flow=='spec-implementation':
+        endpoint='integration'
+    elif flow=='issue-work' and kind in ('implementation','test-maintenance'):
+        endpoint=read_json(CATALOG)['flows'][flow]['handoff_by_work_kind'][kind]
+        next_actions.append('Complete intake/specification and explicitly hand off to '+endpoint)
+    elif flow=='code-to-spec' or kind=='specification':
+        endpoint='normative-decision'
+        next_actions.append('Verify normative decision and specification acceptance; no production execution required')
+    else:
+        endpoint='scoped-acceptance'
+        next_actions.append('Verify the Work-specific acceptance criteria; no TDD or deployment required')
+
+    overall = ('reported-complete/unverified-external-evidence'
+               if scoped_ready and flow=='spec-implementation' else
+               'endpoint-required' if scoped_ready else 'not-complete')
     return {'work_id': w['id'], 'entry': w['entry'], 'mode': w['mode'],
+            'flow':flow,'endpoint':endpoint,'applicable_gates':required_gates,
+            'applicable_checks':[c['id'] for c in selected],
             'specification': spec_gate, 'checks': evidence, 'gates': gate_map,
             'review_claims': review_claims,
             'git': git, 'next_actions': next_actions,
             'external_evidence_verification': 'required',
-            'independent_unverified_gates': [g for g in required_gates if gate_map[g]['status'] not in ('passed', 'not-applicable')],
+            'independent_unverified_gates': [g for g in required_machine if gate_map[g]['status']!='passed']+
+                [g for g in required_external if gate_map[g]['status'] not in ('passed','not-applicable')],
             'overall': overall}
 
 
@@ -1400,7 +2586,7 @@ def main(argv=None):
         if key == 'route':
             p.add_argument('--stage', choices=STAGES, required=True)
         if key == 'compile':
-            p.add_argument('--kind', choices=('model', 'vectors', 'queue', 'tests'), required=True)
+            p.add_argument('--kind', choices=('model', 'vectors', 'queue', 'tests','regression'), required=True)
             p.add_argument('--check', action='store_true')
         if key == 'obligations':
             p.add_argument('--check', action='store_true')
@@ -1459,7 +2645,9 @@ def main(argv=None):
             elif args.cmd == 'obligations':
                 result = obligations_work(p, w, args.check)
             elif args.cmd == 'conformance':
-                result = record_conformance_evidence(p, w, args.kind, conformance_work(p, w, args.kind))
+                before = conformance_evidence_identity(p, w, args.kind)
+                result = record_conformance_evidence(p, w, args.kind,
+                    conformance_work(p, w, args.kind), expected_identity=before)
             elif args.cmd == 'guard':
                 result = guard_work(p, w, args.stage, args.phase, args.conditional)
             elif args.cmd == 'queue-state':
@@ -1472,6 +2660,8 @@ def main(argv=None):
                 result = status_work(p, w)
         print(json_bytes(result).decode(), end='')
         if args.cmd == 'validate' and result['status'] != 'passed':
+            return 2
+        if args.cmd == 'handoff' and result['route_status'] != 'ready':
             return 2
         if args.cmd in ('route', 'compile', 'obligations', 'conformance', 'guard', 'run') and result['status' if args.cmd != 'run' else 'verdict'] not in ('passed', 'ready', 'inconclusive'):
             return 2

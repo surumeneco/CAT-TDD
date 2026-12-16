@@ -59,6 +59,128 @@ class CatFlowTest(unittest.TestCase):
         self.work['flow'] = 'refactor'
         self.assertEqual(flow.route(self.work, 'refactor-scope')['executor']['id'], 'ref-scoper')
 
+    def test_handoff_contains_current_route_skills_and_no_blocked_action(self):
+        self.work['flow']='spec-implementation'
+        self.work['technologies']=['JUnit','UnknownTool']
+        self.save()
+        expected=flow.route(self.work,'tests')
+        out=flow.handoff_work(self.workpath,self.work,'tests')
+        self.assertEqual(out['route_status'],'ready')
+        self.assertEqual(out['skills'],expected['skills'])
+        self.assertIn('tech-junit',out['skills'])
+        self.assertNotIn('tech-vitest',out['skills'])
+        self.assertEqual(out['unknown_technologies'],['UnknownTool'])
+        self.assertEqual(out['next_permitted_action'],expected['executor'])
+        self.assertIsNone(out['guard'])
+        self.work['flow']='issue-work'
+        self.save()
+        out=flow.handoff_work(self.workpath,self.work,'tests')
+        self.assertEqual(out['route_status'],'blocked')
+        self.assertIsNone(out['next_permitted_action'])
+        self.assertIsNone(out['guard'])
+        # Exercise the actual CLI rather than interpreting blocked JSON as success.
+        p=subprocess.run([sys.executable,str(flow.ROOT/'scripts/cat_flow.py'),
+                          'handoff','--work',str(self.workpath),'--stage','tests'],
+                         text=True,capture_output=True)
+        self.assertEqual(p.returncode,2,p.stderr)
+        self.assertIsNone(json.loads(p.stdout)['next_permitted_action'])
+
+    def test_handoff_preserves_all_compiler_inputs_and_exact_runner_scope(self):
+        root=self.workpath.parent.resolve()
+        repo=root/'app';repo.mkdir()
+        files=['p.md','pi1.md','pi2.md','tce1.md','common1.md','domain1.md','domain2.md','binding.json']
+        for name in files:
+            (root/name).write_text(name,encoding='utf-8')
+        (repo/'tce2.md').write_text('second TCE',encoding='utf-8')
+        self.work.update(flow='spec-implementation',technologies=['TypeScript','JUnit'],
+            repositories=[{'name':'app','path':str(repo),'allowed_paths':['**']}],
+            compilation={'schema':'cat-compile/v2','process':'p.md',
+                'pi':'obsolete.md','pis':['pi1.md','pi2.md'],'tces':['tce1.md','@repo:app/tce2.md','missing.md'],
+                'common_rules':['common1.md'],'domain_specs':['domain1.md','domain2.md'],
+                'binding':'binding.json','conformance_binding':'missing-inspector.json'},
+            checks=[{'id':'suite','stage':'green','cwd':'@repo:app','runner':'junit',
+                'argv':['runner','{report}'],'test_ids':['case.actual'],'input_paths':['input'],
+                'output_paths':['output'],'timeout_seconds':90}])
+        self.save()
+        out=flow.handoff_work(self.workpath,self.work,'tests')
+        inventory={(row['kind'],row['ref']):row for row in out['source_state']}
+        self.assertNotIn(('pi','obsolete.md'),inventory)
+        expected={'process':['p.md'],'pi':['pi1.md','pi2.md'],'tce':['tce1.md','@repo:app/tce2.md','missing.md'],
+                  'common_rule':['common1.md'],'domain_spec':['domain1.md','domain2.md'],
+                  'binding':['binding.json'],'conformance_binding':['missing-inspector.json']}
+        self.assertEqual(set(inventory),{(kind,ref) for kind,refs in expected.items() for ref in refs})
+        for (kind,ref),row in inventory.items():
+            if ref.startswith('missing'):
+                self.assertEqual(row['status'],'missing-or-unresolved')
+                self.assertNotIn('sha256',row)
+            else:
+                self.assertEqual(row['sha256'],flow.sha(Path(row['path']).read_bytes()))
+        self.assertEqual(inventory[('tce','@repo:app/tce2.md')]['path'],str((repo/'tce2.md').resolve()))
+        self.assertEqual(out['checks'][0]['runner'],'junit')
+        self.assertEqual(out['checks'][0]['test_ids'],['case.actual'])
+        self.assertEqual(out['checks'][0]['output_paths'],['output'])
+        self.assertEqual(out['checks'][0]['timeout_seconds'],90)
+        self.work['technologies']=['JUnit']
+        out=flow.handoff_work(self.workpath,self.work,'tests')
+        self.assertFalse(any(row['kind']=='conformance_binding' for row in out['source_state']))
+
+    def test_readonly_discovery_is_only_for_observation_and_connection_preparation(self):
+        self.work['technologies']=['TypeScript']
+        self.work['flow']='code-to-spec'
+        reverse=flow.route(self.work,'reverse')
+        self.assertIn('technology-inspector:discovery',reverse['permissions']['commands'])
+        self.assertIn('tech-typescript',reverse['skills'])
+        self.assertIn('production-source',reverse['permissions']['prohibited'])
+        self.work['flow']='spec-implementation'
+        prepare=flow.route(self.work,'test-preparation')
+        self.assertIn('technology-inspector:discovery',prepare['permissions']['commands'])
+        self.assertIn('tech-typescript',prepare['skills'])
+        self.assertIn('production-source',prepare['permissions']['prohibited'])
+        for stage in ('process-closure','model','model-conformance'):
+            route=flow.route(self.work,stage)
+            self.assertNotIn('technology-inspector:discovery',route['permissions']['commands'])
+            self.assertNotIn('tech-typescript',route['skills'])
+        self.work['technologies']=['Java']
+        self.assertNotIn('tech-typescript',flow.route(self.work,'test-preparation')['skills'])
+
+    def test_handoff_preserves_observed_git_worktree_identity(self):
+        root=self.workpath.parent.resolve()
+        def git(path,*args):
+            return subprocess.check_output(['git','-C',str(path),*args],text=True).strip()
+        repos=[]
+        expected={}
+        for name in ('one','two'):
+            origin=root/'Room0'/name
+            origin.mkdir(parents=True)
+            git(origin,'init','-q')
+            git(origin,'config','user.name','CAT test')
+            git(origin,'config','user.email','cat@example.invalid')
+            (origin/'source.txt').write_text(name,encoding='utf-8')
+            git(origin,'add','source.txt')
+            git(origin,'commit','-qm','base')
+            target=root/'Room3'/name
+            target.parent.mkdir(exist_ok=True)
+            branch='work-'+name
+            git(origin,'worktree','add','-qb',branch,str(target))
+            repos.append({'name':name,'path':str(target),'allowed_paths':['source.txt']})
+            expected[name]=(str(target.resolve()),branch,git(target,'rev-parse','HEAD'))
+        unavailable=root/'Room3'/'unavailable'
+        unavailable.mkdir()
+        repos.append({'name':'unavailable','path':str(unavailable),'allowed_paths':[]})
+        self.work.update(flow='spec-implementation',repositories=repos)
+        self.save()
+        out=flow.handoff_work(self.workpath,self.work,'tests')
+        by_name={item['name']:item for item in out['git']}
+        for name,(path,branch,head) in expected.items():
+            with self.subTest(name=name):
+                item=by_name[name]
+                self.assertEqual(item['status'],'passed')
+                self.assertEqual((item['path'],item['branch'],item['head']),(path,branch,head))
+                self.assertEqual(git(Path(item['path']),'rev-parse','HEAD'),head)
+        self.assertEqual(by_name['unavailable']['status'],'not-run')
+        self.assertNotIn('head',by_name['unavailable'])
+        self.assertNotIn('branch',by_name['unavailable'])
+
     def test_routing_flattens_multi_skill_technology(self):
         self.work['flow']='spec-implementation'
         self.work['technologies']=['Docker']
@@ -76,34 +198,29 @@ class CatFlowTest(unittest.TestCase):
         self.assertEqual(catalogue['stages']['model']['executor']['type'],'compiler')
         self.assertEqual(catalogue['stages']['green']['executor']['type'],'script')
 
-    def test_unknown_technology_blocks_instead_of_guessing(self):
+    def test_unknown_technology_does_not_block_common_routing(self):
         self.work['flow']='spec-implementation'
         self.work['technologies'] = ['Rust']
         r = flow.route(self.work, 'tests')
-        self.assertEqual(r['status'], 'blocked')
+        self.assertEqual(r['status'], 'ready')
         self.assertEqual(r['unknown_technologies'], ['Rust'])
+        self.assertNotIn('tech-typescript',r['skills'])
+        self.work['technologies'].append('Vitest')
+        r = flow.route(self.work, 'tests')
+        self.assertEqual(r['status'], 'ready')
+        self.assertEqual(r['unknown_technologies'], ['Rust'])
+        self.assertIn('tech-vitest',r['skills'])
+        self.assertNotIn('tech-typescript',r['skills'])
+        self.assertEqual(flow.route(self.work,'model')['status'],'ready')
 
-    def test_java_junit_without_inspector_is_inconclusive(self):
-        self.work['technologies'] = ['Java', 'JUnit']
-        result = flow.technology_conformance(self.workpath, self.work, {})
-        self.assertEqual(result['status'], 'inconclusive')
-        self.assertTrue(any(x['technology'] == 'Java' and x['status'] == 'inconclusive'
-                            for x in result['results']))
-
-    def test_java_mixed_with_existing_inspector_cannot_be_accepted(self):
-        self.work['technologies'] = ['Java', 'TypeScript']
-        # TypeScript's binding-less path is already inconclusive; Java must still
-        # be represented independently, never silently ignored.
-        result = flow.technology_conformance(self.workpath, self.work, {})
-        self.assertEqual(result['status'], 'inconclusive')
-        self.assertTrue(any(x['technology'] == 'Java' for x in result['results']))
-
-    def test_uninspected_declared_technology_does_not_vacuously_pass(self):
-        self.work['technologies'] = ['JUnit']
-        result = flow.technology_conformance(self.workpath, self.work, {})
-        self.assertEqual(result['status'], 'inconclusive')
-        self.assertEqual([x['technology'] for x in result['results']], ['JUnit'])
-        self.assertEqual(result['results'][0]['status'], 'inconclusive')
+    def test_technology_inventory_without_selected_profile_is_not_an_inspector_duty(self):
+        for adopted in (['Java','JUnit'], ['Java','TypeScript'], ['JUnit'], ['unknown']):
+            with self.subTest(adopted=adopted):
+                self.work['technologies'] = adopted
+                result = flow.technology_conformance(self.workpath, self.work, {})
+                self.assertEqual(result['status'], 'passed')
+                self.assertEqual(result['results'], [])
+                self.assertEqual(flow.declared_constraint_technologies(self.workpath,self.work,{}),set())
 
     def test_no_declared_technology_requires_no_inspector(self):
         self.work['technologies'] = []
@@ -216,6 +333,35 @@ class CatFlowTest(unittest.TestCase):
         self.work['checks'] = [c];self.save()
         self.assertEqual(flow.command_work(self.workpath, self.work, 'red', True)['verdict'], 'blocked')
 
+    def test_duplicate_foreign_name_cannot_hide_failure_or_skip(self):
+        self.confirmed()
+        for bad in ('<failure/>', '<skipped/>', '<error/>'):
+            with self.subTest(bad=bad):
+                c = self.junit_check('green', '', 0)
+                c['argv'][2] = c['argv'][2].replace('</testsuite>',
+                    '<testcase classname="A" name="same">'+bad+'</testcase>'
+                    '<testcase classname="B" name="same"/></testsuite>')
+                self.work['checks']=[c];self.save()
+                self.assertEqual(flow.command_work(self.workpath,self.work,'green',True)['verdict'],'blocked')
+
+    def test_qualified_target_matches_only_exact_class_and_name(self):
+        self.confirmed()
+        c = self.junit_check('green', '', 0)
+        c['argv'][2] = c['argv'][2].replace('</testsuite>',
+            '<testcase classname="other" name="target"/></testsuite>')
+        c['test_ids']=['suite#target','other#target']
+        self.work['checks']=[c];self.save()
+        result=flow.command_work(self.workpath,self.work,'green',True)
+        self.assertEqual(result['verdict'],'passed')
+        self.assertEqual(result['observed_targets'],{'suite#target':'passed','other#target':'passed'})
+        for wrong in (['target'],['unknown#target'],['suite#target','suite#target']):
+            c['test_ids']=wrong;self.save()
+            self.assertNotEqual(flow.command_work(self.workpath,self.work,'green',True)['verdict'],'passed')
+        c=self.junit_check('green','',0)
+        c['test_ids']=['target','suite#target']
+        self.work['checks']=[c];self.save()
+        self.assertNotEqual(flow.command_work(self.workpath,self.work,'green',True)['verdict'],'passed')
+
     def test_manifest_edit_invalidates_prior_evidence(self):
         self.implementation()
         self.work['checks'] = [{'id':'lint','stage':'review','runner':'exit-zero',
@@ -253,6 +399,39 @@ class CatFlowTest(unittest.TestCase):
         flow.command_work(self.workpath, self.work, 'lint', True)
         (self.workpath.parent/'source.txt').write_text('after')
         self.assertEqual(flow.status_work(self.workpath, self.work)['checks']['lint']['status'],'stale')
+
+    def test_check_cannot_pass_when_execution_changes_declared_input_or_work(self):
+        self.confirmed()
+        root=self.workpath.parent
+        for runner in ('exit-zero','junit'):
+            for mutation in ('none','input','remove','work'):
+                with self.subTest(runner=runner,mutation=mutation):
+                    (root/'input.txt').write_text('before',encoding='utf-8')
+                    code="from pathlib import Path;Path('output.txt').write_text('normal output');"
+                    if mutation=='input':
+                        code+="Path('input.txt').write_text('after');"
+                    elif mutation=='remove':
+                        code+="Path('input.txt').unlink();"
+                    elif mutation=='work':
+                        code+="p=Path('work.json');p.write_bytes(p.read_bytes()+b' ');"
+                    if runner=='junit':
+                        c=self.junit_check('green','',0)
+                        c['argv'][2]=code+c['argv'][2]
+                    else:
+                        c={'id':'lint','stage':'review','runner':'exit-zero','cwd':'@work',
+                           'argv':[sys.executable,'-c',code]}
+                    c.update(input_paths=['input.txt'],output_paths=['output.txt'])
+                    self.work['checks']=[c];self.save()
+                    manifest=flow.sha(self.workpath.read_bytes())
+                    outcome=flow.command_work(self.workpath,self.work,c['id'],True)
+                    self.assertEqual(outcome['manifest_sha256'],manifest)
+                    self.assertEqual(outcome['verdict'],'passed' if mutation=='none' else 'blocked',outcome)
+                    if mutation=='none':
+                        self.assertEqual(flow.check_evidence_status(self.workpath,self.work,c)['status'],'passed')
+                    else:
+                        self.assertIn('changed during',outcome['reason'])
+                        self.assertNotEqual(flow.check_evidence_status(self.workpath,self.work,c)['status'],'passed')
+                    self.assertEqual((root/'output.txt').read_text(),'normal output')
 
     def test_untrusted_absolute_source_path_rejected(self):
         self.work['checks'] = [{'id':'lint','stage':'review','runner':'exit-zero',
@@ -321,14 +500,48 @@ class CatFlowTest(unittest.TestCase):
         with self.assertRaisesRegex(flow.Blocked,'escapes allowed compilation boundary'):
             flow.compilation_path(wp,self.work,conf,'process',False)
 
-    def test_external_gates_can_close_reported_work_without_claiming_verification(self):
+    def test_external_claims_alone_do_not_close_issue_work(self):
         self.confirmed()
         self.work['checks']=[{'id':'lint','stage':'review','runner':'exit-zero','cwd':'@work','argv':[sys.executable,'-c','pass']}]
         self.work['gates']=[{'id':g,'status':'passed','evidence':'evidence:'+g} for g in flow.EXTERNAL_GATES]
         self.save(); flow.command_work(self.workpath,self.work,'lint',True)
         st=flow.status_work(self.workpath,self.work)
-        self.assertEqual(st['overall'],'reported-complete/unverified-external-evidence')
+        self.assertEqual(st['overall'],'endpoint-required')
+        self.assertEqual(st['endpoint'],'scoped-acceptance')
         self.assertEqual(st['external_evidence_verification'],'required')
+        self.assertEqual(st['independent_unverified_gates'],[])
+
+    def test_independent_flow_status_uses_only_applicable_gate_prerequisites(self):
+        self.confirmed()
+        self.work['checks']=[{'id':'lint','stage':'review','runner':'exit-zero','cwd':'@work',
+                             'argv':[sys.executable,'-c','pass']}]
+        for flow_name,kind,required,endpoint in (
+                ('spec-implementation','implementation',list(flow.CONFORMANCE_GATES)+list(flow.EXTERNAL_GATES),'integration'),
+                ('spec-test-sync','test-maintenance',['process-closure','model-conformance'],'suite-result'),
+                ('issue-work','specification',['process-closure'],'normative-decision'),
+                ('code-to-spec','specification',['process-closure'],'normative-decision'),
+                ('issue-work','analysis',[],'scoped-acceptance'),
+                ('issue-work','test-maintenance',[],'spec-test-sync'),
+                ('refactor','refactor',[],'regression')):
+            with self.subTest(flow=flow_name,kind=kind):
+                self.work.update(flow=flow_name,work_kind=kind)
+                self.save()
+                result=flow.status_work(self.workpath,self.work)
+                self.assertEqual(result['applicable_gates'],required)
+                self.assertEqual(result['endpoint'],endpoint)
+                self.assertEqual(set(result['independent_unverified_gates']),set(required))
+                self.assertEqual(set(result['gates']),set(flow.ALL_GATES))
+                if flow_name!='spec-implementation':
+                    self.assertFalse(any('real-use:' in a or 'red-review:' in a
+                                         for a in result['next_actions']))
+                self.assertEqual(result['overall'],'not-complete')
+        # Analysis does not need confirmed product semantics or a test.
+        self.work.update(flow='issue-work',work_kind='analysis',checks=[])
+        self.work['specification']['status']='candidate'
+        self.save()
+        result=flow.status_work(self.workpath,self.work)
+        self.assertEqual(result['overall'],'endpoint-required')
+        self.assertFalse(any('Red/Green' in a or 'oracle' in a for a in result['next_actions']))
 
     def test_explicit_lint_files_exclude_notes(self):
         script = flow.ROOT/'skills/cat-specification-gate/scripts/cat_artifact_lint.py'
@@ -341,7 +554,8 @@ class CatFlowTest(unittest.TestCase):
     def test_status_never_says_all_done_in_shadow(self):
         st = flow.status_work(self.workpath,self.work)
         self.assertEqual(st['overall'],'not-complete')
-        self.assertIn('real-use',st['independent_unverified_gates'])
+        self.assertEqual(st['independent_unverified_gates'],[])
+        self.assertEqual(st['endpoint'],'scoped-acceptance')
 
 
     def test_scaffold_init_round_trips_and_validate_reports_placeholders(self):

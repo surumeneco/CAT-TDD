@@ -58,9 +58,9 @@ class TypedSyncTests(unittest.TestCase):
             self.assertEqual(model['status'],'confirmed')
             self.assertEqual(model['rule_obligations'],[])
             with patch.object(sync,'source_paths',return_value=(paths,tces,None)):
-                desired,rendered,inputs=sync.render_suite(root/'Work.json',{},'tests/generated/')
-                again=sync.render_suite(root/'Work.json',{},'tests/generated/')
-            self.assertEqual((desired,rendered,inputs),again)
+                desired,rendered,inputs,report_ids=sync.render_suite(root/'Work.json',{'technologies':['Vitest']},'tests/generated/')
+                again=sync.render_suite(root/'Work.json',{'technologies':['Vitest']},'tests/generated/')
+            self.assertEqual((desired,rendered,inputs,report_ids),again)
             self.assertEqual(len(desired),2)
             self.assertEqual(len(rendered),2)
             self.assertTrue(all('isDeepStrictEqual' in data.decode() for data in rendered.values()))
@@ -71,7 +71,7 @@ class TypedSyncTests(unittest.TestCase):
             ds.write_text(ds.read_text(encoding='utf-8')+'\n',encoding='utf-8')
             with patch.object(sync,'source_paths',return_value=(paths,tces,None)):
                 with self.assertRaises((sync.Blocked,compiler.Blocked)):
-                    sync.render_suite(root/'Work.json',{},'tests/generated/')
+                    sync.render_suite(root/'Work.json',{'technologies':['Vitest']},'tests/generated/')
             self.assertEqual(len(original_hash),64)
 
     def test_rule_bearing_domain_spec_never_bypasses_verification(self):
@@ -82,7 +82,7 @@ class TypedSyncTests(unittest.TestCase):
             self.assertEqual(model['status'],'draft')
             with patch.object(sync,'source_paths',return_value=(paths,tces,None)):
                 with self.assertRaises((sync.Blocked,compiler.Blocked)):
-                    sync.render_suite(root/'Work.json',{},'tests/generated/')
+                    sync.render_suite(root/'Work.json',{'technologies':['Vitest']},'tests/generated/')
 
 
 if __name__=='__main__':unittest.main()

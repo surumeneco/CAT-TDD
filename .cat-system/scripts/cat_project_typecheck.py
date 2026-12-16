@@ -8,11 +8,14 @@ require every scoped source to appear in the compiler's actual file inventory.
 from __future__ import annotations
 
 import hashlib
+import fnmatch
+import os
+import re
 import json
 import subprocess
 from pathlib import Path
 
-from catlib.common import Blocked, require
+from catlib.common import Blocked, require, scope_file_sets, scope_patterns
 
 SCHEMA = 'cat-project-typecheck/v1'
 TS_SUFFIXES = {'.ts', '.tsx', '.mts', '.cts'}
@@ -51,25 +54,70 @@ def load_binding(repo, path):
     return doc, configs
 
 
-def production_sources(repo, production_paths):
-    """Derive scope from Work, not a conveniently smaller binding file list."""
-    found = set()
-    for raw in production_paths:
-        require(isinstance(raw, str) and raw, 'invalid production path')
-        path = Path(raw)
-        require(not path.is_absolute() and '..' not in path.parts, 'production path escapes repository')
-        # Vue/Nuxt routes contain literal brackets; check exact paths first.
-        exact = repo / path
-        matches = [exact] if exact.is_file() else list(repo.glob(raw))
-        files = [p for p in matches if p.is_file()]
-        if path.suffix in TS_SUFFIXES | {'.vue'} and not files:
-            raise Blocked('scoped production source missing: '+raw)
+def historical_removals(repo, production_paths, repository):
+    """Bind an absent literal source to a committed, authorized deletion.
+
+    A pinned Work base and actual HEAD distinguish a removed source from a
+    typo or an uncommitted missing file. The Work write scope stays intact.
+    """
+    base_ref=(repository or {}).get('base_ref')
+    candidates=[raw for raw in production_paths if Path(raw).suffix in TS_SUFFIXES | {'.vue'}
+                and not (repo/raw).is_file()]
+    if not candidates or not base_ref or not (repo/'.git').exists():
+        return set(), {}
+
+    def git(*args):
+        run=subprocess.run(['git','-C',str(repo),'--literal-pathspecs',*args],
+                           stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=15,check=False)
+        require(run.returncode==0,'cannot verify typecheck source history: '+args[0])
+        return run.stdout
+
+    base=git('rev-parse','--verify','--end-of-options',base_ref+'^{commit}').decode('ascii').strip()
+    entries={}
+    for row in git('ls-tree','-r','-z',base,'--',*candidates).split(b'\0'):
+        if not row:continue
+        meta,path=row.split(b'\t',1);name=os.fsdecode(path)
+        if name in candidates:entries[name]=meta.split(b' ')
+    known=set(entries)
+    # Even a mutable base identifies old literals, but only an immutable
+    # base identity can justify an omission in a fresh Gate receipt.
+    if not known or not re.fullmatch(r'[0-9a-f]{40}',base_ref) or base_ref!=base:
+        return known, {}
+    head=git('rev-parse','HEAD').decode('ascii').strip()
+    git('merge-base','--is-ancestor',base,head)
+    deleted={os.fsdecode(x) for x in git('diff','--no-renames','--diff-filter=D',
+                '--name-only','-z',base,head,'--',*sorted(known)).split(b'\0') if x}
+    allowed=scope_patterns(repo,repository.get('allowed_paths',[]),known)
+    paths={}
+    for raw in sorted(deleted & known):
+        path=repo/raw;mode,kind,oid=entries[raw]
+        if (mode not in (b'100644',b'100755') or kind!=b'blob' or path.exists()
+                or path.is_symlink() or path.resolve()!=path
+                or not any(fnmatch.fnmatchcase(raw,pattern) for pattern in allowed)):
+            continue
+        paths[raw]=oid.decode('ascii')
+    return known, ({'base_commit':base,'head_commit':head,'paths':paths} if paths else {})
+
+
+def production_source_inventory(repo, production_paths, *, repository=None):
+    """Derive current compiler inputs without narrowing historical scope."""
+    scope_patterns(repo,production_paths)  # validate before any Git lookup
+    known,removed=historical_removals(repo,production_paths,repository)
+    found=set()
+    for raw, files in scope_file_sets(repo, production_paths, known).items():
+        if Path(raw).suffix in TS_SUFFIXES | {'.vue'} and not files:
+            require(raw in removed.get('paths',{}),'scoped production source missing: '+raw)
         for p in files:
             if p.suffix in TS_SUFFIXES | {'.vue'}:
-                p = p.resolve()
-                require(p.is_relative_to(repo), 'production source outside repository')
+                p=p.resolve()
+                require(p.is_relative_to(repo),'production source outside repository')
                 found.add(p)
-    return found
+    return found,removed
+
+
+def production_sources(repo, production_paths):
+    """Derive scope from Work, not a conveniently smaller binding file list."""
+    return production_source_inventory(repo,production_paths)[0]
 
 
 def compiler_command(repo, name, lock):
@@ -131,10 +179,31 @@ def run_project(repo, config, name, required, lock):
     # Do not use the config's claimed `include` patterns as proof of inclusion.
     # Only exact real filenames printed by the successful compiler are admitted.
     observed = set()
+    inputs = {config.relative_to(repo).as_posix(): config_hash, **source_hashes}
+    if compiler:
+        inputs[compiler['entrypoint']] = compiler['entrypoint_sha256']
+        inputs['node_modules/'+compiler['package']+'/package.json'] = compiler['package_json_sha256']
     for line in run.stdout.splitlines():
         candidate = Path(line.strip())
         if candidate.is_absolute() and candidate.is_file():
-            observed.add(candidate.resolve())
+            actual = candidate.resolve()
+            # The compiler may report the same repository through an equivalent
+            # root spelling (e.g. a Windows short path). Preserve the relative
+            # entry, including any in-repository symlink, for freshness checks.
+            root = repo if candidate.is_relative_to(repo) else next(
+                (parent for parent in candidate.parents if parent.resolve() == repo), None)
+            require(root is not None and actual.is_relative_to(repo),
+                    'compiler-listed input outside bound repository')
+            observed.add(actual)
+            relative = candidate.relative_to(root).as_posix()
+            value = digest(candidate)
+            require(relative not in inputs or inputs[relative] == value,
+                    'typecheck input changed during compiler execution: '+relative)
+            inputs[relative] = value
+    # Reuse the common Gate's observed-input freshness contract. Listing a
+    # file is not evidence of runtime/semantic coverage, nor an inventory of
+    # every unreported compiler input (e.g. inherited configuration).
+    result['observed_input_sha256'] = inputs
     missing = required-observed
     require(config_hash == digest(config) and source_hashes == {p.relative_to(repo).as_posix(): digest(p) for p in sorted(required)},
             'typecheck inputs changed during compiler execution')
@@ -147,7 +216,14 @@ def run_project(repo, config, name, required, lock):
     return result, required & observed
 
 
-def inspect(repo, binding_path, production_paths, technologies):
+def inspect_work(wpath, work, repo, binding_path, *, repository, technologies, sources):
+    # The bounded compiler profile covers a single production repository.
+    require(not any(r.get('production_paths') for r in work['repositories'] if r is not repository),
+            'project typecheck v1 requires all production scope in the bound repository')
+    return inspect(repo,binding_path,repository.get('production_paths',[]),technologies,repository=repository)
+
+
+def inspect(repo, binding_path, production_paths, technologies, *, repository=None):
     repo = Path(repo).resolve()
     declared = set(technologies) & {'TypeScript', 'Vue'}
     if not declared:
@@ -157,8 +233,10 @@ def inspect(repo, binding_path, production_paths, technologies):
     try:
         _, configs = load_binding(repo, Path(binding_path))
         lock_path = relative_file(repo, 'package-lock.json')
-        lock = json.loads(lock_path.read_text(encoding='utf-8'))
-        scope = production_sources(repo, production_paths)
+        lock_bytes = lock_path.read_bytes()
+        lock = json.loads(lock_bytes)
+        inputs = {'package-lock.json': hashlib.sha256(lock_bytes).hexdigest()}
+        scope,removed = production_source_inventory(repo,production_paths,repository=repository)
         required = {'TypeScript': scope, 'Vue': {p for p in scope if p.suffix == '.vue'}}
         for config, name in configs:
             selected = {p for p in scope if p.is_relative_to(config.parent)
@@ -167,22 +245,30 @@ def inspect(repo, binding_path, production_paths, technologies):
                 continue
             report, observed = run_project(repo, config, name, selected, lock)
             reports.append(report)
+            for relative, value in report.get('observed_input_sha256', {}).items():
+                require(relative not in inputs or inputs[relative] == value,
+                        'typecheck input changed between project checks: '+relative)
+                inputs[relative] = value
             if report['status'] != 'blocked':
                 if 'TypeScript' in declared:
                     by_tech['TypeScript'].update(observed)
                 if 'Vue' in declared and name == 'vue-tsc':
                     by_tech['Vue'].update(p for p in observed if p.suffix == '.vue')
+        require((scope,removed)==production_source_inventory(repo,production_paths,repository=repository),
+                'typecheck source inventory changed during compiler execution')
         results = []
         for tech in sorted(declared):
             missing = required[tech]-by_tech[tech]
             bad = any(x['status']=='blocked' for x in reports)
             ok = bool(required[tech]) and not missing and not bad
             results.append({'technology': tech, 'status': 'blocked' if bad else ('passed' if ok else 'inconclusive'),
-                            'constraint_contract': SCHEMA, 'package_lock_sha256': digest(lock_path),
+                            'constraint_contract': SCHEMA, 'package_lock_sha256': inputs['package-lock.json'],
+                            'observed_input_sha256': inputs,
                             'reason': 'adopted strict compiler and scoped source coverage verified' if ok else
                                       'compiler rejected project' if bad else 'scoped sources not fully checked',
                             'missing_sources': sorted(p.relative_to(repo).as_posix() for p in missing),
                             'project_checks': reports,
+                            **({'removed_sources':removed} if removed else {}),
                             'covered_obligation_ids': ['implementation-constraint.'+tech.lower()] if ok else [],
                             'limitation': 'compiler diagnostics and scoped input coverage only; not PI, capability, runtime behavior or arbitrary style constraints'})
         return results

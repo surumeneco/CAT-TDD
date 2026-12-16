@@ -17,7 +17,7 @@ class TceResponsibilitySeparation(unittest.TestCase):
             text += '| demo.accept | submit | `input.enabled` | 2 | `output.accepted = false` |\n'
             tce.write_text(text,encoding='utf-8')
             doc=impl.generate(p,pi,[tce],domain_specs=[domain])
-            self.assertEqual({i['category'] for i in doc['items']}, {'interface','capability','domain','implementation-constraint'})
+            self.assertEqual({i['category'] for i in doc['items']}, {'interface','capability','domain'})
             self.assertIn('normative-rule.demo.view',{i['id'] for i in doc['items']})
             frames=[f for f in doc['model_outcome_frames'] if f['rule_id']=='demo.accept']
             self.assertEqual([f['outcome'] for f in frames],[1,2])
@@ -46,6 +46,7 @@ class TceResponsibilitySeparation(unittest.TestCase):
             doc['items']=[i for i in doc['items'] if i['category'] not in ('behavior','invariant')]
             path.write_bytes(json_bytes(doc))
             helper.queue(wp,m,v,len(v['cases']))
+            helper.regression(wp,w)
             result=helper.gate(wp,w)
             self.assertEqual(result['status'],'passed',result)
             self.assertEqual(result['tce_test_evidence']['status'],'passed')

@@ -535,7 +535,7 @@ DomainRuleは式関数であり、DOM、視覚、統計、複数実行間の関�
 | ownership.visible | xplay.asset.* | 所有者変更後は全参照境界で同じ所有者が観測される | integration model |
 ~~~
 
-`Verification`はその規則をどのTestModel・静的検査・領域別検証へ接続するかを示す。
+`Verification`はその規則をどのTestModel・静的検査・領域別検証へ接続するかを示す。 `domain-conformance` の `Verification` に `cat:check/<check-id>`（Work Check IDと同じ記法）を明示すると、同一Workの `implementation-conformance` Checkの実行証拠を対応する個別Rule義務へ紐付ける。これは実行手段の選択であり、Ruleの意味変更・合格認定ではない。
 
 ### nullable参照の等値Guard分割
 
@@ -744,7 +744,7 @@ depends_on: []
 | real-use | 成功 | manual-check:2026-10-05 |
 ~~~
 
-Gate statusの日本語aliasは `成功 / 対象外 / 未実行 / 停止 / 不確定`。内部では `passed / not-applicable / not-run / blocked / inconclusive`へ正規化する。CAT適合性3 Gateの最終状態はScript所有の `.cat-flow/conformance/` 証拠を基準とし、Work表の `passed` だけでは成立しない。機械判定が `inconclusive` の場合に限り、独立Review evidenceで閉じることができる。
+Gate statusの日本語aliasは `成功 / 対象外 / 未実行 / 停止 / 不確定`。内部では `passed / not-applicable / not-run / blocked / inconclusive`へ正規化する。CAT適合性3 Gateの最終状態はScript所有の `.cat-flow/conformance/` 証拠を基準とし、Work表の `passed` だけでは成立しない。機械判定が `inconclusive` の場合に限り独立Reviewを記録できるが、機械Gateを昇格させない。Reviewの扱いは [AI実行契約](AI実行契約.md) に従う。
 
 ### Compilation
 
