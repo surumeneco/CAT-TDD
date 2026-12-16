@@ -35,6 +35,41 @@ def work():
 
 
 class WriteGuardTest(unittest.TestCase):
+
+    def test_ignored_runtime_and_discovery_targets_cannot_be_changed_by_a_work(self):
+        # Shared code may be present for a previous Work. A technology
+        # inventory (known or unknown) does not confer installation authority.
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td)
+            subprocess.run(['git','init','-q',str(root)],check=True)
+            paths=['.cat-system/extensions/custom/adapter.py','.cat-system/skills/tech-custom/SKILL.md',
+                   '.cat-system/scripts/custom.py','.github/skills/tech-custom/SKILL.md',
+                   '.agents/skills/tech-custom/SKILL.md','.claude/skills/tech-custom/SKILL.md']
+            (root/'.gitignore').write_text('/.cat-system/\n/.github/skills/\n/.agents/\n/.claude/\n')
+            wp=root/'work.json'
+            w=work()
+            w['technologies']=['FixtureUnregisteredTool','Python']
+            wp.write_bytes(flow.json_bytes(w))
+            handoff=flow.handoff_work(wp,w,'spec')
+            self.assertEqual(handoff['guard']['status'],'passed')
+            cache=root/'.cat-system/scripts/__pycache__/normal.cpython-312.pyc'
+            cache.parent.mkdir(parents=True)
+            cache.write_bytes(b'cache')
+            for name in paths:
+                path=root/name
+                path.parent.mkdir(parents=True,exist_ok=True)
+                path.write_text('unauthorized fixture',encoding='utf-8')
+            result=flow.guard_work(wp,w,'spec','finish')
+            self.assertEqual(result['status'],'blocked',result)
+            self.assertEqual(set(result['violations'][0]['paths']),set(paths))
+            with self.assertRaises(flow.Blocked):
+                flow.handoff_work(wp,w,'spec')
+            for name in paths:
+                (root/name).unlink()
+            self.assertEqual(flow.guard_work(wp,w,'spec','finish')['status'],'passed')
+            self.assertEqual(flow.handoff_work(wp,w,'spec')['route_status'],'ready')
+            self.assertEqual(flow.guard_work(wp,w,'spec','finish')['status'],'passed')
+
     def test_native_windows_path_normalization_does_not_rewrite_posix_names(self):
         windows = PureWindowsPath(r'Lifecycle\\CAT\\Draft\\demo.md')
         posix_literal = PurePosixPath(r'Lifecycle\\CAT\\Draft\\demo.md')

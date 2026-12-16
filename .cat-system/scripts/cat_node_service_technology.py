@@ -150,7 +150,7 @@ def _database(binding):
     return database
 
 
-def _nest_package_versions(repo, paths, manifest_path, observed):
+def _nest_package_versions(repo, paths, manifest_path, observed, names=('@nestjs/core','@nestjs/common')):
     # Reuse known explicit version evidence, but never require npm or a
     # particular installation layout merely because NestJS was selected.
     manifest=read_json(manifest_path)
@@ -158,7 +158,7 @@ def _nest_package_versions(repo, paths, manifest_path, observed):
     lock_path=repo/'package-lock.json'
     lock=read_json(lock_path) if lock_path.is_file() and lock_path.resolve() in paths else None
     versions=[]
-    for name in ('@nestjs/core','@nestjs/common'):
+    for name in names:
         meta=observed.get(name,{})
         actual=meta.get('version')
         require(meta.get('name')==name and isinstance(actual,str) and actual,'Nest runtime package identity missing')
@@ -182,11 +182,167 @@ def _nest_package_versions(repo, paths, manifest_path, observed):
     return versions
 
 
+
+def _route_plan(nest, sources):
+    """Map every mandatory accept/provide pair to an explicit HTTP boundary."""
+    from cat_compile_v2 import read_artifact
+    from catlib import semantic_types, peer_binding
+    from catlib.interface_values import legal_tuples, pi_constraint_partition, direct_scalar_domain
+    _,process=read_artifact(sources['process'],'process',False)
+    pis=[read_artifact(p,'pi',False) for p in sources['pis']]
+    docs={meta['id']:pi for meta,pi in pis}
+    require(process['closed_world'] and not process['state_fields'] and
+            len(docs)==len(pis)==len(process['interfaces']) and set(docs)==set(process['interfaces']),
+            'HTTP inspection needs the complete stateless PI inventory')
+    triggers={t['id']:t['origin'] for t in process['triggers']}
+    routes=nest['routes']
+    require(isinstance(routes,list) and routes,'explicit HTTP routes required')
+    expected={(name,op['id']) for name,pi in docs.items() for op in pi['operations']}
+    required=set()
+    plan={}
+    for route in routes:
+        keys={'method','path','pi','peer','accept','provide','request','response'}
+        require(isinstance(route,dict) and keys<=set(route)<=keys|{'required'} and
+                type(route.get('required',True)) is bool,'invalid HTTP route binding')
+        key=route['method'],route['path']
+        require(key[0] in ('POST','PUT','PATCH','DELETE','GET') and
+                re.fullmatch(r'/(?:[a-z0-9_-]+(?:/[a-z0-9_-]+)*)?',key[1])
+                and key not in plan,'non-literal or duplicate HTTP route')
+        name=route['pi']
+        pi=docs[name]
+        peer=pi['boundary']['peer']
+        require(pi['process']==process['process'] and pi['boundary']['direction']=='bidirectional' and
+                peer_binding.match_operation([peer],peer,route['peer'])=='static',
+                'unresolved HTTP PI or peer')
+        operations={o['id']:o for o in pi['operations']}
+        accept=operations[route['accept']]
+        provide=operations[route['provide']]
+        require(accept['direction']=='accept' and provide['direction']=='provide'
+                and triggers.get(accept['trigger'])==name
+                and provide.get('trigger') in (None,'',accept['trigger']),
+                'unresolved request/response operation cut')
+        if route.get('required',True):
+            required.update((name,route[role]) for role in ('accept','provide'))
+        def fields(direction, role, carrier):
+            overrides={e['field']:e['presence'] for e in pi['operation_presence']
+                       if e['operation']==route[role]}
+            result={f['id']:{**f,'presence':overrides.get(f['id'],f['presence'])}
+                    for f in pi['fields'] if f['direction']==direction}
+            mapping=route[carrier]
+            require(isinstance(mapping,dict) and all(k for k in mapping) and
+                    len(mapping)==len(result) and set(mapping.values())==set(result)
+                    and all(f['presence']!='undefined' and direct_scalar_domain(f['domain'])
+                            for f in result.values()),'incomplete or unsupported JSON field mapping')
+            return result
+        inputs=fields('receive','accept','request')
+        outputs=fields('send','provide','response')
+        before,after,unresolved=pi_constraint_partition(pi)
+        require(not unresolved and (key[0]!='GET' or not inputs),'unsupported HTTP PI constraint or payload')
+        ids=list(inputs)
+        tuples=legal_tuples(ids,inputs,{},before)
+        require(tuples,'legal HTTP input space not proved finite')
+        requests=[]
+        for values in tuples:
+            env=dict(zip(ids,values))
+            requests.append({k:env[v] for k,v in route['request'].items()
+                             if env[v] is not semantic_types.MISSING})
+        plan[key]=(route,requests,outputs,after)
+    require(expected==required and all(pi['operations'] for pi in docs.values()),
+            'required HTTP operation inventory incomplete')
+    return plan
+
+
+def _response_violations(raw, route, fields, predicates):
+    from cat_compile_v2 import inspect_expr, eval_expr
+    from catlib import semantic_types
+    from catlib.interface_values import ordinary_exact_value
+    def unique(pairs):
+        require(len(dict(pairs))==len(pairs),'ambiguous JSON object keys')
+        return dict(pairs)
+    record=json.loads(raw,object_pairs_hook=unique)
+    if not isinstance(record,dict):
+        return ['not-record']
+    require(ordinary_exact_value(record),'inexact HTTP response value')
+    mapping=route['response']
+    errors=['extra-field'] if set(record)-set(mapping) else []
+    env={}
+    for key,field in mapping.items():
+        declaration=fields[field]
+        value=env[field]=record.get(key,semantic_types.MISSING)
+        state,valid=semantic_types.check_presence(declaration['domain'],declaration['presence'],value)
+        if not valid:
+            errors.append(field+':'+state)
+    if not errors:
+        for expr in predicates:
+            require(inspect_expr(expr,fields,{})=='boolean','invalid result predicate')
+            verdict=eval_expr(expr,env,{})
+            require(type(verdict) is bool,'unresolved result predicate')
+            if not verdict:
+                errors.append('pi-result-constraint')
+    return errors
+
+
+def _http(repo, paths, package, module, nest, sources, evidence, production):
+    plan=_route_plan(nest,sources)
+    bootstrap=_pinned(repo,paths,nest['bootstrap'])
+    require({module,bootstrap}<=production and bootstrap.suffix in ('.js','.cjs'),
+            'HTTP entrypoint must be scoped production code')
+    targets=[dict(method=m,path=p,inputs=row[1]) for (m,p),row in plan.items()]
+    spec=dict(package=str(package),module=str(module),export=nest['export'],
+              bootstrap=str(bootstrap),targets=targets)
+    script=Path(__file__).parent/'catlib/nest_http.cjs'
+    run=subprocess.run(['node',str(script)],cwd=repo,input=json.dumps(spec),
+                       capture_output=True,text=True,encoding='utf-8',timeout=60,check=False)
+    lines=[line[9:] for line in run.stdout.splitlines() if line.startswith('CAT_HTTP ')]
+    require(run.returncode==0 and len(lines)==1,'unobserved or ambiguous live Nest HTTP application')
+    data=json.loads(lines[0])
+    loaded={Path(p).resolve() for p in data['loaded']}
+    require({module,bootstrap}<=loaded<=paths and production<=loaded,
+            'HTTP runtime dependencies or production scope not fully inspected')
+    versions=_nest_package_versions(repo,paths,package,data['packages'],
+                                    ('@nestjs/core','@nestjs/common','@nestjs/platform-express','express'))
+    require(versions[-1]['version'].startswith('4.'),'unsupported Express router version')
+    actual={tuple(key) for key in data['actual']}
+    missing={key for key,row in plan.items() if row[0].get('required',True)}-actual
+    extra=actual-set(plan)
+    report=dict(actual=data['actual'],missing=sorted(missing),extra=sorted(extra),
+                authenticated_peer=False,exchanges=len(data['responses']),operations=[])
+    refuted=set()
+    observed=iter(data['responses'])
+    if missing or extra:
+        refuted.add('interface-set.closed')
+    covered={'interface-set.closed'}
+    for key,(route,requests,outputs,predicates) in plan.items():
+        accept,provide=('interface.'+route[k] for k in ('accept','provide'))
+        if key in missing:
+            refuted.add(accept)
+        if key not in actual:
+            continue
+        errors=[]
+        for _ in requests:
+            errors.extend(_response_violations(next(observed,None),route,outputs,predicates))
+        report['operations'].append({**{k:route[k] for k in ('method','path','pi','peer','accept','provide')},
+                                     'legal_inputs':len(requests),'mismatches':sorted(set(errors))})
+        if errors:
+            refuted.add(provide)
+        covered.update((accept,provide))
+    require(next(observed,None) is None,'unbound HTTP exchange')
+    result=_result('NestJS','live disposable HTTP boundary; static test peer, no authentication or behavior proof',
+                   http=report,packages=versions,observed_input_sha256={
+                       path.relative_to(repo).as_posix():sha(path.read_bytes()) for path in loaded},**evidence)
+    if refuted:
+        result.update(status='blocked',reason='HTTP boundary contradicts explicit PI correspondence',
+                      covered_obligation_ids=[],refuted_obligation_ids=sorted(refuted))
+    else:
+        result['covered_obligation_ids'].extend(sorted(covered))
+    return result
+
+
 def inspect_work(wpath, work, repo, binding_path, *, repository, technologies, sources):
-    return inspect(wpath,work,repo,binding_path)
+    return inspect(wpath,work,repo,binding_path,sources=sources)
 
 
-def inspect(wpath, work, repo, binding_path):
+def inspect(wpath, work, repo, binding_path, *, sources=None):
     selected=[x for x in TECHNOLOGIES if x in work.get('technologies',[])]
     if not selected:return []
     repo=Path(repo).resolve();binding_path=Path(binding_path)
@@ -221,7 +377,7 @@ def inspect(wpath, work, repo, binding_path):
                                        runtime={'postgres':actual},**evidence))
             else:
                 n=b.get('nest')
-                require(isinstance(n,dict) and {'module','export'}<=set(n)<= {'module','export','health_path','health_fields'},
+                require(isinstance(n,dict) and {'module','export'}<=set(n)<= {'module','export','health_path','health_fields','bootstrap','routes'},
                         'no compatible opt-in NestJS HTTP probe; other execution boundaries remain unverified')
                 require(isinstance(n['export'],str) and re.fullmatch(r'[A-Za-z_$][\w$]*',n['export']), 'invalid Nest module export')
                 package=_pinned(repo,paths,b.get('package'))
@@ -230,6 +386,21 @@ def inspect(wpath, work, repo, binding_path):
                 # PostgreSQL is not the subject of this Nest probe.
                 database=_database(b) if 'DATABASE_URL' in os.environ else None
                 disposable_env(database,require_http=False)
+                if 'routes' in n or 'bootstrap' in n:
+                    require(sources and 'routes' in n and 'bootstrap' in n,'missing HTTP sources or entrypoint')
+                    declared=next(r for r in work['repositories'] if r['name']==b['repository'])
+                    production=set().union(*scope_file_sets(repo,declared.get('production_paths',[])).values())
+                    from cat_flow import implementation_check_source_context
+                    receipt=wpath.parent/'.cat-flow'/'evidence'/(b['check']+'.json')
+                    identity=implementation_check_source_context(wpath,work)
+                    require(identity and read_json(receipt).get('implementation_source_context')==identity,
+                            'HTTP check bound to different specification or model')
+                    result=_http(repo,paths,package,module,n,sources,evidence,production)
+                    require(identity==implementation_check_source_context(wpath,work)
+                            and (paths,observed)==_bound_check(wpath,work,repo,binding_path,b),
+                            'HTTP inputs changed during observation')
+                    results.append(result)
+                    continue
                 value=_probe(repo,{'package':str(package),'nest':{'module':str(module),'export':n['export']}})
                 require(value.get('nest')=={'module':n['export'],'loopback':True},'live Nest module/listen not observed')
                 packages=_nest_package_versions(repo,paths,package,value.get('nest_packages',{}))

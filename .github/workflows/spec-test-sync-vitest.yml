@@ -8,6 +8,7 @@ on:
       - '.cat-system/scripts/cat_suite_manifest.py'
       - '.cat-system/scripts/cat_compile_v2.py'
       - '.cat-system/scripts/cat_flow.py'
+      - '.cat-system/scripts/catlib/interface_values.py'
       - 'tests/test_compile_cli_replay.py'
       - '.cat-system/scripts/cat_model_conformance.py'
       - '.cat-system/skills/tech-vitest/scripts/**'

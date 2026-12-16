@@ -7,6 +7,8 @@ on:
       - '.cat-system/scripts/cat_node_service_technology.py'
       - '.cat-system/scripts/cat_test_technology.py'
       - '.cat-system/scripts/cat_flow.py'
+      - '.cat-system/scripts/catlib/interface_values.py'
+      - '.cat-system/scripts/catlib/nest_http.cjs'
       - 'tests/test_service_technology_independent.py'
       - 'tests/test_test_technology.py'
       - 'tests/test_implementation_named_checks.py'
