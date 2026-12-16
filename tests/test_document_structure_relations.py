@@ -72,3 +72,31 @@ class DocumentStructureRelations(unittest.TestCase):
             row={'id':'r','source_artifact':'test','trigger':'t','when':c.parse_expr_text(guard),'allowed':[{'write':[write]}]}
             self.assertEqual(next(iter(c._effect_totality_checks([row],fields,{}).values()))['result'],'proved' if want else 'unproven')
             self.assertIs(ip._certifies(row,write,fields,{},{}),want)
+
+    def test_guarded_roundtrip_source_model_queue(self):
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td);p,pi,tce,rule=fixture.TypedSemanticRule().source(
+                root,'json-object','x: json-object','json_text_stable(x)','Predicate(input.value)')
+            # The input contract explicitly limits the relation to stable
+            # JSON text. No raw surrogate assumption, external resolver or
+            # product-side implementation is involved.
+            pi.write_text(pi.read_text(encoding='utf-8').replace(
+                'output.accepted | send | boolean','output.accepted | send | string')+
+                '| `json_text_stable(input.value)` |\n',encoding='utf-8')
+            parsed=f'hocon_document(local.r,"{H}")'
+            predicate=f'record_get({parsed},"kind") == "ok" and exact_equal("json-object",record_get({parsed},"value"),input.value)'
+            body=f'result_where("string","r",{predicate},json_encode(input.value))'
+            tce.write_text(tce.read_text(encoding='utf-8').split('| demo.accept |')[0]+
+                f'| demo.accept | submit | `json_text_stable(input.value)` | 1 | `output.accepted = {body}` |\n',encoding='utf-8')
+            model=c.load(p,pi,tce,rule);self.assertEqual(model['status'],'confirmed')
+            self.assertFalse(model['unverified_effect_ids'])
+            work={'id':'demo.doc','scope':{'process_ids':['demo.process']},'compilation':
+                  {'process':p.name,'pi':pi.name,'tce':tce.name,'domain_rule':rule.name,'allow_partial':False,'allow_draft':False}}
+            wp=root/'Work.json';wp.write_text(json.dumps(work),encoding='utf-8')
+            self.assertEqual(cat_flow.conformance_work(wp,work,'process-closure')['status'],'passed')
+            for name in ('Model.json','Model.md'):
+                out=root/name;c.write(out,c._model_content(model,out),False)
+                self.assertEqual(independent.validate(p,pi,tce,out,rule)['status'],'passed')
+            v=c.selection_vectors(model);self.assertTrue(c.expand_cases(model,v))
+            mb=json.dumps(model).encode();vb=json.dumps(v).encode()
+            c.validate_queue(c.make_queue(model,v,mb,vb),model,v,mb,vb)

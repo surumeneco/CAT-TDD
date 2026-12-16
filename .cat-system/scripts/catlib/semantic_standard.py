@@ -9,7 +9,7 @@ import json
 import os
 import shutil
 import subprocess
-from catlib import semantic_types as types, semantic_json_instant as jt, semantic_document as document
+from catlib import semantic_types as types, semantic_json_instant as jt, semantic_document as document, semantic_deflate as deflate
 
 PROFILE = 'node-22.16.0'
 VERSIONS = {'node':'22.16.0','ada':'2.9.2','icu':'77.1','unicode':'16.0','cldr':'47.0','v8':'12.4.254.21-node.26'}
@@ -18,11 +18,14 @@ JSON_PATH = 'sequence<union<string,integer[0..]>>'
 JSON_ENTRIES = 'sequence<record<path:'+JSON_PATH+',value:json>>'
 GRAPH_EDGES = 'sequence<record<from:string,to:string>>'
 URL = 'nullable<record<href:string,origin:string,protocol:string,username:string,password:string,host:string,hostname:string,port:string,pathname:string,search:string,hash:string,query:'+PAIRS+'>>'
-OPS = frozenset(('unicode-nfkc','unicode-lower','utf8-byte-length','whatwg-usv-string','whatwg-form-parse','whatwg-form-encode','whatwg-form-usv','whatwg-url-parse','json-object-merge','exact-equal','same-multiset','utf16-units','json-text-stable','json-tree-entries','directed-acyclic','json-encode','hocon-document','xml-document','css-document','raster-decode'))
+OPS = frozenset(('unicode-nfkc','unicode-lower','utf8-byte-length','whatwg-usv-string','whatwg-form-parse','whatwg-form-encode','whatwg-form-usv','whatwg-url-parse','json-object-merge','exact-equal','same-multiset','utf16-units','json-text-stable','json-tree-entries','directed-acyclic','json-encode','hocon-document','xml-document','css-document','raster-decode','zlib-stream'))
 
 
 def signature(op,args):
     """Return argument/result Domains only for the explicitly admitted operation."""
+    if op=='zlib-stream':
+        if len(args)!=3 or args[-1]!={'literal':deflate.PROFILE}:return None
+        return ([types.parse('bytes'),types.parse('integer[0..]'),types.parse('string')],types.parse(deflate.RESULT))
     if op in ('css-document','raster-decode'):
         operand,choice,profile,result=('string','enum{stylesheet,declarations,values}',document.CSS,document.CSS_RESULT) if op=='css-document' else ('bytes','enum{JPEG,PNG,WEBP}',document.RASTER,document.RASTER_RESULT)
         if len(args)!=3 or args[-1]!={'literal':profile}:return None
@@ -149,6 +152,7 @@ def evaluate(op,values):
     spec=signature(op,[{'literal':v} for v in values])
     if spec is None or not all(types.contains(d,v) for d,v in zip(spec[0],values)):
         raise ValueError('invalid standard operation operands or literal profile')
+    if op=='zlib-stream':return deflate.decode(bytes(types.octet_values(values[0])),values[1])
     if op=='css-document':return document.css_document(*values[:2])
     if op=='raster-decode':return document.raster_decode(*values[:2])
     if op=='hocon-document':return document.hocon_document(values[0])
