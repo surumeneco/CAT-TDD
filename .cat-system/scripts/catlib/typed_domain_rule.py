@@ -39,6 +39,28 @@ def has_call(expr, definitions):
             or any(has_call(arg, definitions) for arg in expr.get('args', [])))
 
 
+def check_invocations(process, rule, definitions):
+    """Resolve TCE signatures before totality checks or reference collection."""
+    def visit(expr, path):
+        op, args = expr.get('op'), expr.get('args', [])
+        if op == 'call':
+            name = expr.get('name')
+            require(isinstance(name, str) and name in definitions,
+                    f'{path}: unknown DomainRule {name}')
+            expected = len(definitions[name]['params'])
+            require(len(args) == expected,
+                    f'{path}: DomainRule arity mismatch {name}: expected {expected}, got {len(args)}')
+            op = name
+        for index, arg in enumerate(args, 1):
+            visit(arg, f'{path} / {op}[{index}]')
+
+    prefix = f"{process} / {rule['id']}"
+    visit(rule['when'], prefix + ' / when')
+    for index, outcome in enumerate(rule['allowed'], 1):
+        for effect in outcome['write']:
+            visit(effect['expr'], f"{prefix} / outcome[{index}] / {effect['target']}")
+
+
 def parameter_items(text):
     """Split signatures without splitting nested record/sequence Domains."""
     return [] if text in ('', '-', '—', 'none', 'なし') else types._parts(text)
@@ -255,6 +277,16 @@ def _json_member_atoms(node,truth,fields):
     return [{'op':'json-has-member' if kind=='value' else 'json-member-kind-is',
              'args':[{'ref':ref},{'literal':key},*([{'literal':kind}] if kind!='value' else [])]}
             for ref,key,kind in sorted(logical_guard.json_member_facts(node,truth,fields))]
+
+
+def _branch_facts(node, truth, fields, lexical_facts):
+    from catlib import logical_guard
+    facts = list(_evaluated_facts(node, truth, fields, lexical_facts))
+    facts.extend({'op':'is-present','args':[{'ref':ref}]}
+                 for ref in sorted(logical_guard.present_refs(node, truth, fields)))
+    facts.extend({'op':'is-present','args':[{'op':'record-get','args':[{'ref':ref},{'literal':key}]}]}
+                 for ref,key in sorted(logical_guard.present_members(node, truth)))
+    return facts
 
 
 def _evaluated_facts(node, truth, fields, lexical_facts):
@@ -652,7 +684,7 @@ def _normalize(expr, fields, refs, definitions, verify, symbolic, inspect, calls
         return normalize(_canonical_projection(expr, fields))
     require(op in OPS, 'typed DomainRule expression outside exact fragment: ' + str(op))
     if op=='if-value':
-        from catlib import semantic_conditional, logical_guard
+        from catlib import semantic_conditional
         domain=semantic_conditional.shape(expr)
         require(domain is not None,'invalid if_value Domain or arity')
         condition=normalize(args[1])
@@ -662,8 +694,7 @@ def _normalize(expr, fields, refs, definitions, verify, symbolic, inspect, calls
         branches=[]
         for truth,branch in zip((True,False),args[2:]):
             active=semantic_conditional.premises(premise,condition,truth)
-            facts=_evaluated_facts(condition,truth,scope,lexical_facts)
-            facts.extend({'op':'is-present','args':[{'ref':r}]} for r in sorted(logical_guard.present_refs(condition,truth,scope)))
+            facts=_branch_facts(condition,truth,scope,lexical_facts)
             if facts:active={'op':'and','args':[active,*facts]}
             result=normalize(branch,guard=active)
             require(_contains(result,domain,{**fields,**local_fields},symbolic,inspect,active),
@@ -682,9 +713,7 @@ def _normalize(expr, fields, refs, definitions, verify, symbolic, inspect, calls
             # the preceding operand. Do not infer facts from its own result
             # before evaluation, or from just one possible alternative.
             scoped_fields = {**fields, **local_fields}
-            from catlib import logical_guard
-            facts = _evaluated_facts(value, op == 'and', scoped_fields, lexical_facts)
-            facts.extend({'op':'is-present','args':[{'ref':r}]} for r in sorted(logical_guard.present_refs(value,op=='and',scoped_fields)))
+            facts = _branch_facts(value, op == 'and', scoped_fields, lexical_facts)
             if facts and _contains(value, {'type': 'boolean'}, scoped_fields, symbolic, inspect, active):
                 active = {'op': 'and', 'args': [active, *facts]}
         return {'op': op, 'args': normalized}

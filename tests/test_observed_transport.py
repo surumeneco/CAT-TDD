@@ -50,6 +50,7 @@ class TransportTests(unittest.TestCase):
                         d=Path(dest);d.mkdir(parents=True,exist_ok=True)
                         (d/('observation.test.ts' if renderer is emit_vitest else 'Generated.java')).write_text(code,encoding='utf8')
                         (d/('driver.ts' if renderer is emit_vitest else 'ProbeDriver.java')).write_text(JS_DRIVER if renderer is emit_vitest else JAVA_OBS_DRIVER,encoding='utf8')
+                        if renderer is emit_vitest:(d/'subject.ts').write_text(JS_OBS_SUBJECT,encoding='utf8')
 
     def test_combined_observation_and_owner_frames(self):
         # A state observation relation needs no single-provider assumption;
@@ -117,27 +118,69 @@ class TransportTests(unittest.TestCase):
                 (d/'ProbeDriver.java').write_text(JAVA_MULTI_DRIVER,encoding='utf8')
 
 
-JS_DRIVER='''export function createDriver() {
-  let state: Record<string,unknown> = {}, environment = false, called = false;
+JS_OBS_SUBJECT='''export class Subject {
+  private state: Record<string,unknown>;
+  constructor(pre: Record<string,unknown>, private endpoint: string) { this.state={...pre}; }
+  observeState() { return {...this.state}; }
+  async compare(_input: unknown) {
+    const mode=process.env.CAT_OBS_MODE||'direct';
+    if(mode==='missing')return false;
+    const response=await fetch(this.endpoint+'/received');
+    if(!response.ok)throw new Error('provider request failed');
+    const actual=await response.json();
+    if(typeof actual!=='boolean')throw new Error('provider returned non-boolean data');
+    if(mode==='extra')await fetch(this.endpoint+'/extra');
+    return mode==='wrong-output'?!actual:actual;
+  }
+}
+'''
+
+JS_DRIVER='''import {Subject} from './subject';
+import {createServer, type Server} from 'node:http';
+import {afterEach} from 'vitest';
+const active=new Set<Server>();
+afterEach(async()=>{
+  await Promise.all([...active].map(server=>new Promise<void>((resolve,reject)=>{
+    server.close(error=>error?reject(error):resolve()); server.closeAllConnections();
+  })));
+  active.clear();
+});
+export function createDriver() {
+  let initial:Record<string,unknown>, subject:Subject, called=false;
+  const reads:Record<string,unknown>={};
   return {
     observationTransport: 'js-driver-observed/v1',
     async prepare(pre: Record<string,unknown>, input: Record<string,unknown>) {
       if ('observation.received' in input) throw new Error('Observation leaked into caller input');
-      state = {...pre}; called = false;
+      initial={...pre};called=false;
     },
-    async observeState() { return {...state}; },
+    async observeState() { return subject.observeState(); },
     async prepareObservations(scope: Record<string,any>, values: Record<string,unknown>) {
       if (scope['observation.received'].source !== 'synthetic.received-result' || scope['observation.received'].cut !== 'trigger-entry') throw new Error('Wrong scope');
-      environment = values['observation.received'] === true;
+      // Establish the environment, not the observation receipt. The receipt
+      // only exists after the actual application requests the live provider.
+      const configured=values['observation.received'];
+      const served=process.env.CAT_OBS_MODE==='wrong-observation'?!configured:configured;
+      const server=createServer((req,res)=>{
+        if(req.method!=='GET'||!['/received','/extra'].includes(req.url??'')){res.writeHead(404).end();return;}
+        const id=req.url==='/received'?'observation.received':'extra';
+        const body=JSON.stringify(served);
+        res.writeHead(200,{'Content-Type':'application/json'});
+        res.end(body,()=>{reads[id]=JSON.parse(body);});
+      });
+      await new Promise<void>((resolve,reject)=>{
+        server.once('error',reject);server.listen(0,'127.0.0.1',resolve);
+      });
+      active.add(server);
+      const address=server.address();
+      if(!address||typeof address==='string')throw new Error('CAT test connection: observation provider unavailable');
+      subject=new Subject(initial,'http://127.0.0.1:'+address.port);
     },
     async triggerObserved(operations: string[], trigger: string, input: Record<string,unknown>) {
       if (called || operations.length !== 0 || trigger !== 'compare' || 'observation.received' in input) throw new Error('Wrong execution scope');
-      called = true;
-      const mode = process.env.CAT_OBS_MODE || 'direct';
-      // Independent controlled source read, not the expected oracle.
-      const actual = mode === 'wrong-observation' ? !environment : environment;
-      const observations = mode === 'missing' ? {} : mode === 'extra' ? {'observation.received': actual, extra: true} : {'observation.received': actual};
-      return {observations, output: {'output.answer': mode === 'wrong-output' ? !actual : actual}};
+      called=true;
+      const actual=await subject.compare(input['input.request']);
+      return {observations:{...reads},output:{'output.answer':actual}};
     }
   };
 }
@@ -250,5 +293,103 @@ JAVA_COMBINED_DRIVER = JAVA_MULTI_DRIVER.replace(
         return Map.of("observations",Map.of("observation.received",actual),"output",output);
     }
     public Map<String,Map<String,Object>> triggerProvidedOperations''')
+
+def enum_source(root, names='empty,a,b', *, actions=False, echo=False):
+    p,pi,t,r=source(root,OBS,'branch')
+    p.write_text(p.read_text(encoding='utf8').replace(' | boolean | compare |',f' | enum{{{names}}} | compare |'),encoding='utf8')
+    condition='observation.received != "empty"'
+    t.write_text(t.read_text(encoding='utf8').replace('observation.received','('+condition+')'),encoding='utf8')
+    r.write_text(r.read_text(encoding='utf8').replace('== observation.received','== ('+json.dumps(condition)[1:-1]+')'),encoding='utf8')
+    if echo:
+        pi.write_text(pi.read_text(encoding='utf8').replace('output.answer | send | boolean',f'output.answer | send | enum{{{names}}}'),encoding='utf8')
+        t.write_text(t.read_text(encoding='utf8').replace('output.answer = true','output.answer = observation.received')
+                     .replace('output.answer = false','output.answer = observation.received'),encoding='utf8')
+        r.write_text(r.read_text(encoding='utf8').replace('('+json.dumps(condition)[1:-1]+')','observation.received'),encoding='utf8')
+    if actions:
+        p.write_text(p.read_text(encoding='utf8').replace('## Triggers','| action.effect | demo.target | boolean |\n## Triggers'),encoding='utf8')
+        t.write_text(t.read_text(encoding='utf8').replace('output.answer = true','output.answer = true; action.effect = true'),encoding='utf8')
+    return p,pi,t,r
+
+
+class ObservationComparison(unittest.TestCase):
+    def test_rule_witness_preserves_joint_outcomes(self):
+        import cat_compile_v2 as c
+        for names in ('empty,a','empty,a,b','empty,a,b,c'):
+            with self.subTest(names=names),tempfile.TemporaryDirectory() as td:
+                root=Path(td);p,pi,t,r=enum_source(root,names)
+                run=gate(root);self.assertEqual(run.returncode,0,run.stderr)
+                self.assertEqual(json.loads(run.stdout)['status'],'passed')
+                m=load(p,pi,t,domain_specs=[r])
+                for name in ('Model.json','Model.md'):
+                    out=root/name;c.write(out,c._model_content(m,out),False)
+                    self.assertEqual(validate(p,pi,t,out,domain_specs=[r])['status'],'passed')
+                v=selection_vectors(m);mb,vb=json.dumps(m).encode(),json.dumps(v).encode()
+                q=c.make_queue(m,v,mb,vb)
+                self.assertEqual((len(v['cases']),len(q['items'])),(2,2))
+                current=c.current_vectors(m,v,q,mb,vb)
+                nonempty,empty=expand_cases(m,v)
+                self.assertEqual(expand_cases(m,current),[nonempty])
+                self.assertEqual(nonempty['observations'],{'observation.received':'a'})
+                self.assertEqual(nonempty.get('observation_choices',[nonempty['observations']]),
+                                 [{'observation.received':x} for x in names.split(',')[1:]])
+                self.assertNotIn('observation_choices',empty)
+                fixed=deepcopy(v);fixed.pop('selection_rule')
+                self.assertNotIn('observation_choices',expand_cases(m,fixed)[0])
+                forged=deepcopy(v);forged['cases'][0]['observations']['observation.received']='b'
+                with self.assertRaises(Blocked):c.validate_queue(q,m,forged,mb,json.dumps(forged).encode())
+                forged=deepcopy(v);forged['cases'][0]['observation_choices']=[{}]
+                with self.assertRaises(Blocked):expand_cases(m,forged)
+
+    def test_unused_bound_observation_does_not_add_a_requirement(self):
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td);p,pi,t,r=enum_source(root)
+            original=p.read_text(encoding='utf8')
+            line=next(x for x in original.splitlines() if x.startswith('| observation.received |'))
+            p.write_text(original.replace(line,line+'\n'+line.replace('observation.received','observation.detail')
+                         .replace('received-result','detail-result')),encoding='utf8')
+            m=load(p,pi,t,domain_specs=[r]);v=selection_vectors(m)
+            self.assertEqual(len(v['cases']),2)
+            for case in v['cases']:self.assertEqual(set(case['observations']),{'observation.received'})
+            for driver,renderer,prefix in zip(bindings(m),(emit_vitest,emit_junit),('js','java')):
+                driver['observation_transport']=prefix+'-driver-observed/v1'
+                self.assertNotIn('detail-result',render(root,m,v,driver,renderer))
+
+    def test_only_the_complete_joint_relation_can_license_a_change(self):
+        for use in ('state','action','constraint','scope','correlation','echo'):
+            with self.subTest(use=use),tempfile.TemporaryDirectory() as td:
+                root=Path(td);p,pi,t,r=enum_source(root,actions=use=='action',echo=use=='echo')
+                def change(path,before,after):
+                    s=path.read_text(encoding='utf8');self.assertIn(before,s)
+                    path.write_text(s.replace(before,after),encoding='utf8')
+                if use=='state':
+                    change(p,'state.version | integer','state.version | enum{empty,a,b}')
+                    change(t,'output.answer = true','output.answer = true; state.version = observation.received')
+                if use=='action':
+                    change(p,'demo.target | boolean','demo.target | enum{empty,a,b}')
+                    change(t,'action.effect = true','action.effect = observation.received')
+                if use=='scope':
+                    change(r,'"when":"true"','"when":'+json.dumps('observation.received != "b"'))
+                if use=='constraint':
+                    with r.open('a',encoding='utf8') as f:
+                        f.write('| constraint | observation-relation compare observation.received != "b" | @cat:trigger-observation-relation/v1 | cat:intrinsic-model/v1 |\n')
+                if use=='correlation':
+                    line=next(x for x in p.read_text(encoding='utf8').splitlines() if x.startswith('| observation.received |'))
+                    change(p,line,line+'\n'+line.replace('observation.received','observation.second').replace('received-result','second-result'))
+                    with r.open('a',encoding='utf8') as f:
+                        f.write('| constraint | observation-relation compare observation.received == observation.second | @cat:trigger-observation-relation/v1 | cat:intrinsic-model/v1 |\n')
+                    change(r,'["observation.received"]','["observation.received","observation.second"]')
+                m=load(p,pi,t,domain_specs=[r]);v=selection_vectors(m)
+                case=expand_cases(m,v)[0]
+                if use=='correlation':
+                    self.assertEqual(case['observation_choices'],[{'observation.received':x,'observation.second':x} for x in ('a','b')])
+                else:self.assertNotIn('observation_choices',case)
+                if use=='action':
+                    from cat_compile_v2 import render_model_markdown
+                    for name,body in [('Model.json',json.dumps(m)),('Model.md',render_model_markdown(m))]:
+                        dest=root/name;dest.write_text(body,encoding='utf8')
+                        self.assertEqual(validate(p,pi,t,dest,domain_specs=[r])['status'],'passed')
+                        dest.write_text(body.replace('demo.target','another.target'),encoding='utf8')
+                        self.assertEqual(validate(p,pi,t,dest,domain_specs=[r])['status'],'blocked')
+
 
 if __name__=='__main__':unittest.main()
