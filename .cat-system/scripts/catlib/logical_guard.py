@@ -429,6 +429,18 @@ def present_refs(expr, truth, fields):
     return evaluated_facts(expr,truth,atom)
 
 
+def present_members(expr, truth):
+    """Only direct member tests common to every path of this polarity."""
+    def atom(node, polarity):
+        args=node.get('args', [])
+        if polarity and node.get('op')=='is-present' and len(args)==1 and args[0].get('op')=='record-get':
+            parts=args[0].get('args', [])
+            if len(parts)==2 and set(parts[0])=={'ref'} and set(parts[1])=={'literal'} and type(parts[1]['literal']) is str:
+                return {(parts[0]['ref'],parts[1]['literal'])}
+        return set()
+    return evaluated_facts(expr,truth,atom)
+
+
 def json_member_facts(expr, truth, fields):
     """Kind evidence for the exact raw JSON coordinate/member, not a closed record."""
     def atom(node,polarity):

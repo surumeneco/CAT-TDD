@@ -57,6 +57,63 @@ class TypedSemanticRule(unittest.TestCase):
                          .replace("decision_ref: ''","decision_ref: 'https://example.org/decision'"),encoding='utf-8')
         return p,pi,tce,rule
 
+    def test_call_diagnostics_precede_guard_proof(self):
+        valid='Predicate(input.value)'
+        prefix=r'demo\.process / demo\.accept / when'
+        for call,reason in [
+            (valid,None),
+            ('Missing(input.value)',prefix+r': unknown DomainRule Missing'),
+            (valid+' and Missing(input.value)',prefix+r' / and\[2\]: unknown DomainRule Missing'),
+            (valid+' and Predicate(input.value,input.value)',prefix+r' / and\[2\]: DomainRule arity mismatch Predicate: expected 1, got 2'),
+            ('Predicate(Missing(input.value))',prefix+r' / Predicate\[1\]: unknown DomainRule Missing'),
+            (valid+' and input.value','Guard totality or Boolean Domain unproved')]:
+            with self.subTest(call=call),tempfile.TemporaryDirectory() as td:
+                paths=self.source(Path(td),'integer','x: integer','x >= 0',call)
+                for check in (c.load,independent.source_semantics):
+                    with self.subTest(check=check.__name__):
+                        if reason is None:check(*paths)
+                        else:
+                            with self.assertRaisesRegex(c.Blocked,reason):check(*paths)
+
+    def test_short_circuit_record_member_argument(self):
+        member='record_get(input.value,"value")'
+        present=f'is_present({member})'
+        call=f'Predicate({member},input.mime)'
+        domain='record<value[optional]:json,other[optional]:json>'
+        other='is_present(record_get(input.value,"other"))'
+        for guard,missing in [
+            (f'{present} and {call}',False),
+            (f'if_value("boolean",{present},{call},false)',False),
+            (f'not {present} or {call}',True),
+            (f'({present} or ({other} and {present})) and {call}',False),
+            (f'{call} and {present}',None),
+            (f'{present} or {call}',None),
+            (f'{other} and {call}',None),
+            (f'({present} or {other}) and {call}',None),
+            (f'if_value("boolean",not {present},{call},false)',None),
+            (call,None)]:
+            with self.subTest(guard=guard),tempfile.TemporaryDirectory() as td:
+                root=Path(td)
+                p,pi,tce,rule=self.source(root,domain,'x: json, k: string','exact_equal("json",x,k)',guard)
+                pi.write_text(pi.read_text(encoding='utf-8').replace('| output.accepted | send',
+                              '| input.mime | receive | string | required |\n| output.accepted | send'),encoding='utf-8')
+                if missing is None:
+                    for check in (c.load,independent.source_semantics):
+                        with self.assertRaisesRegex(c.Blocked,'Guard totality'):check(p,pi,tce,rule)
+                    continue
+                model=c.load(p,pi,tce,rule)
+                expr=model['rules'][0]['when']
+                defs={d['id']:d for d in model['definitions']}
+                for value,want in [({},missing),({'value':None},False),({'value':False},False),
+                                   ({'value':0},False),({'value':'m'},True),({'value':'n'},False)]:
+                    env={'input.value':value,'input.mime':'m'}
+                    self.assertIs(c.eval_expr(c.parse_expr_text(present),env,defs),'value' in value)
+                    self.assertIs(c.eval_expr(expr,env,defs),want)
+                for name in ('Model.json','Model.md'):
+                    dest=root/name
+                    c.write(dest,c._model_content(model,dest),False)
+                    self.assertEqual(independent.validate(p,pi,tce,dest,rule)['status'],'passed')
+
     def test_source_model_vector_semantics(self):
         for domain,expression in [('string','x == "inherit"'),('json','json_member_equals(x,"mode","inherit")'),
                                   ('record<value[optional]:json>','json_member_equals(x,"value","inherit")')]:
