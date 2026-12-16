@@ -30,6 +30,7 @@ from catlib import semantic_subtyping
 from catlib import semantic_collection_relation as collection_relation
 from catlib import semantic_interval_partition
 from catlib import semantic_string_partition
+from catlib import semantic_standard
 from catlib import decimal_integer
 from catlib import peer_binding
 from catlib import typed_domain_rule
@@ -51,7 +52,7 @@ OPS = {'eq','ne','lt','le','gt','ge','and','or','not','add','sub','mul',
        'radix-match','radix-decode','radix-encode',
        'bytes-equal','bytes-octets','octets-bytes','sequence-slice','sequence-concat','partition-offsets','sequence-flatten',
        'div','mod','rational','floor','abs','length','utf16-length','utf16-all-in','utf16-prefix','utf16-trim','ecma-regex-test','ascii-lower','concat','to-int','set-add','set-remove','sequence-at','sequence-append','sequence-swap','sequence-replace-member','record-value','call',
-       'json-kind-is','json-has-member','json-member-kind-is','json-member-equals','json-keys-equal','is-missing','is-undefined','is-present','member','record-get','filter-by','stable-sort-by','ordered-permutation','sum-indices','all-indices','any-indices','min-indices','max-indices','filter-map-indices'}
+       'json-kind-is','json-has-member','json-member-kind-is','json-member-equals','json-keys-equal','is-missing','is-undefined','is-present','member','record-get','filter-by','stable-sort-by','ordered-permutation','sum-indices','all-indices','any-indices','min-indices','max-indices','filter-map-indices','fold-sequence','if-value','equal-for-all'} | semantic_standard.OPS
 
 _PRESENT_GUARD_VALUE=object()
 
@@ -285,7 +286,8 @@ def parse_expr_text(text, params=()):
              'concat':'concat','set_add':'set-add','set_remove':'set-remove','sequence_at':'sequence-at','record_get':'record-get','sequence_append':'sequence-append','sequence_swap':'sequence-swap','sequence_replace_member':'sequence-replace-member','not_fn':'not',
              'is_missing':'is-missing','is_undefined':'is-undefined','is_present':'is-present',
              'json_kind_is':'json-kind-is','json_has_member':'json-has-member','json_member_kind_is':'json-member-kind-is','json_member_equals':'json-member-equals','json_keys_equal':'json-keys-equal',
-             'filter_by':'filter-by','stable_sort_by':'stable-sort-by','ordered_permutation':'ordered-permutation','sum_indices':'sum-indices','filter_map_indices':'filter-map-indices','min_indices':'min-indices','max_indices':'max-indices','all_indices':'all-indices','any_indices':'any-indices','result_where':'result-where'}
+             'filter_by':'filter-by','stable_sort_by':'stable-sort-by','ordered_permutation':'ordered-permutation','sum_indices':'sum-indices','filter_map_indices':'filter-map-indices','fold_sequence':'fold-sequence','if_value':'if-value','equal_for_all':'equal-for-all','min_indices':'min-indices','max_indices':'max-indices','all_indices':'all-indices','any_indices':'any-indices','result_where':'result-where'}
+    builtin.update({op.replace('-','_'):op for op in semantic_standard.OPS})
     compare={ast.Eq:'eq',ast.NotEq:'ne',ast.Lt:'lt',ast.LtE:'le',ast.Gt:'gt',ast.GtE:'ge'}
     binary={ast.Add:'add',ast.Sub:'sub',ast.Mult:'mul',ast.Div:'div',ast.Mod:'mod'}
     def cv(n):
@@ -738,6 +740,14 @@ def _bind_member_refs(expr,fields):
 
 
 def _member_parents(expr):
+    if expr.get('op')=='equal-for-all' and len(expr.get('args',[]))==5:
+        _,name,_,a,b=expr['args']
+        if set(name)=={'literal'} and type(name['literal']) is str:
+            return (_member_parents(a)|_member_parents(b))-{'local.'+name['literal']}
+    if expr.get('op')=='fold-sequence' and len(expr.get('args',[]))==7:
+        source,_,seed,_,a,b,body=expr['args']
+        if all(set(n)=={'literal'} and type(n['literal']) is str for n in (a,b)):
+            return (_member_parents(body)-{'local.'+a['literal'],'local.'+b['literal']}) | _member_parents(source) | _member_parents(seed)
     split=collection_relation.projection_split(expr)
     if split is not None:
         args=expr['args'];name=args[split]
@@ -1139,7 +1149,7 @@ def result_membership_runtime_sha256():
     the serialized predicate changes. No runner or product path is embedded.
     """
     scripts=Path(__file__).resolve().parent
-    paths=[scripts/'cat_compile_v2.py', *sorted((scripts/'catlib').rglob('*.py'))]
+    paths=[scripts/'cat_compile_v2.py', *sorted(p for p in (scripts/'catlib').rglob('*') if p.suffix in ('.py','.java') and p.is_file())]
     inventory=[(p.relative_to(scripts).as_posix(),hashlib.sha256(p.read_bytes()).hexdigest()) for p in paths]
     return hashlib.sha256(json.dumps(inventory,separators=(',',':')).encode('utf-8')).hexdigest()
 
@@ -1347,6 +1357,27 @@ def inspect_expr(expr, fields, definitions, params=(), stack=()):
     check_keys(expr,['op','args'],['name'],where='operator expression')
     op=expr['op']; require(op in OPS,'unsupported operator '+str(op))
     args=expr['args']; require(isinstance(args,list),'operator args must be array')
+    if op=='equal-for-all':
+        from catlib import semantic_universal
+        try:local,_,_=semantic_universal.plan(expr,fields,definitions)
+        except (ValueError,KeyError,TypeError,IndexError) as exc:raise Blocked(str(exc)) from exc
+        for body in args[3:]:inspect_expr(body,{**fields,**local},definitions,params,stack)
+        return 'boolean'
+    if op=='if-value':
+        from catlib import semantic_conditional
+        domain=semantic_conditional.shape(expr)
+        require(domain is not None,'invalid if_value Domain or arity')
+        require(inspect_expr(args[1],fields,definitions,params,stack)=='boolean','if_value requires boolean condition')
+        for branch in args[2:]:inspect_expr(branch,fields,definitions,params,stack)
+        return domain['type']
+    if op=='fold-sequence':
+        shape=collection_relation.fold_shape(expr,fields)
+        require(shape is not None,'invalid fold_sequence Domain or binders')
+        seq,acc,locals_=shape
+        require(inspect_expr(args[0],fields,definitions,params,stack)=='sequence','fold_sequence requires a sequence')
+        inspect_expr(args[2],fields,definitions,params,stack)
+        inspect_expr(args[-1],{**fields,**locals_},definitions,params,stack)
+        return acc['type']
     if op in ('sum-indices','all-indices','any-indices','min-indices','max-indices'):
         kind,body,scoped,_=_index_scope(expr,fields)
         require(inspect_expr(body,scoped,definitions,params,stack)==kind,'index binder body must have the declared exact numeric or boolean type')
@@ -1354,6 +1385,11 @@ def inspect_expr(expr, fields, definitions, params=(), stack=()):
     if op=='filter-map-indices':
         _filter_map_scope(expr,fields)
         return 'sequence'
+    if op in semantic_standard.OPS:
+        spec=semantic_standard.signature(op,args)
+        require(spec is not None,'invalid standard operation signature or literal profile')
+        for arg in args:inspect_expr(arg,fields,definitions,params,stack)
+        return spec[1]['type']
     if op=='ecma-regex-test':
         require(typed.direct_ecma_regex(expr,fields,lambda term:_record_get_domain(term,fields)),'ecma_regex_test requires a required direct string and admitted literal ECMAScript pattern/flags')
         return 'boolean'
@@ -1372,7 +1408,7 @@ def inspect_expr(expr, fields, definitions, params=(), stack=()):
         require(typed.direct_utf16_all_in(expr,fields,lambda term:_record_get_domain(term,fields)),'utf16_all_in requires a required direct string and literal UTF-16 unit list')
         return 'boolean'
     if op in json_time.JSON_SHAPE_OPERATORS:
-        require(typed.direct_json_shape(expr,fields,lambda term:_sequence_at_element_domain(term,fields)),'JSON shape predicate requires a declared JSON carrier or compatible record and literal key/kind')
+        require(typed.direct_json_shape(expr,fields,lambda term:_record_get_domain(term,fields) if term.get('op')=='record-get' else _sequence_at_element_domain(term,fields)),'JSON shape predicate requires a declared JSON carrier or compatible record and literal key/kind')
         return 'boolean'
     if op=='member':return _member_domain(expr,fields)['type']
     if op=='record-get':
@@ -1450,7 +1486,8 @@ def inspect_expr(expr, fields, definitions, params=(), stack=()):
                     require(len(kinds)==1,'heterogeneous enum member comparison unsupported')
                     return next(iter(kinds))
                 return t
-            require(comparable(args[0],types[0])==comparable(args[1],types[1]) or set(types)=={'integer','rational'},'member comparison type mismatch')
+            nullable_test=set(types)=={'nullable','null'} and any(a=={'literal':None} for a in args)
+            require(nullable_test or comparable(args[0],types[0])==comparable(args[1],types[1]) or set(types)=={'integer','rational'},'member comparison type mismatch')
         # The compared values, not every ancestor of their provenance,
         # determine whether legacy scalar equality is well-defined. Child
         # inspection has already checked operand types; totality and scope
@@ -1459,6 +1496,7 @@ def inspect_expr(expr, fields, definitions, params=(), stack=()):
         from catlib import logical_guard
         scalar_results={'integer','real','rational','boolean','string','enum','null'}
         require(logical_guard.direct_nullable_comparison(expr,fields) or
+                (set(types)=={'nullable','null'} and any(a=={'literal':None} for a in args)) or
                 not any(ref in fields and typed.has_semantic_domain(fields[ref]['domain'])
                         for arg, result_type in zip(args,types) if result_type not in scalar_results
                         for ref in _comparison_value_refs(arg,definitions,fields)),
@@ -1623,6 +1661,34 @@ def eval_expr(expr, env, definitions, params=None):
                 'ordinary expression reads missing/undefined field '+v)
         return _copy_semantic_value(env[v])
     op=expr['op']
+    if op=='equal-for-all':
+        from catlib import semantic_universal
+        try:
+            return semantic_universal.evaluate(expr,env,definitions,
+                    lambda body,scoped:eval_expr(body,scoped,definitions,params))
+        except (ValueError,KeyError,TypeError,IndexError) as exc:raise Blocked(str(exc)) from exc
+    if op=='if-value':
+        from catlib import semantic_conditional
+        domain=semantic_conditional.shape(expr)
+        require(domain is not None,'invalid if_value Domain or arity')
+        _,condition,yes,no=expr['args']
+        selected=eval_expr(condition,env,definitions,params)
+        require(type(selected) is bool,'if_value requires boolean condition')
+        result=eval_expr(yes if selected else no,env,definitions,params)
+        require(typed.contains(domain,result),'if_value selected value outside Domain')
+        return result
+    if op=='fold-sequence':
+        shape=collection_relation.fold_shape(expr,env)
+        require(shape is not None,'invalid fold_sequence Domain or binders')
+        seq,acc,locals_=shape;source,_,seed,_,_,_,body=expr['args']
+        items=eval_expr(source,env,definitions,params)
+        value=eval_expr(seed,env,definitions,params)
+        require(typed.contains(seq,items) and typed.contains(acc,value),'fold_sequence input outside Domain')
+        a,b=locals_
+        for item in items:
+            value=eval_expr(body,{**env,a:value,b:item},definitions,params)
+            require(typed.contains(acc,value),'fold_sequence step outside accumulator Domain')
+        return value
     split=collection_relation.projection_split(expr)
     if split is not None:
         args=expr['args'];name,carrier,body=args[split:]
@@ -1728,6 +1794,10 @@ def eval_expr(expr, env, definitions, params=None):
         return {'lt':lambda:left<right,'le':lambda:left<=right,
                 'gt':lambda:left>right,'ge':lambda:left>=right}[op]()
     xs=[eval_expr(x,env,definitions,params) for x in expr['args']]
+    if op in semantic_standard.OPS:
+        require(semantic_standard.signature(op,expr['args']) is not None,'standard operation profile must be literal')
+        try:return semantic_standard.evaluate(op,xs)
+        except ValueError as exc:raise Blocked(str(exc)) from exc
     if op in ('ecma-regex-test','ascii-lower'):
         from catlib import semantic_lexical as lexical
         if op=='ascii-lower':
@@ -1891,6 +1961,18 @@ def used_refs(expr, definitions, result=None, stack=()):
     if 'ref' in expr:
         if not expr['ref'].startswith('param.'):result.add(expr['ref'])
     elif 'op' in expr:
+        if expr['op']=='equal-for-all' and len(expr['args'])==5:
+            _,name,_,a,b=expr['args']
+            inner=used_refs(a,definitions,set(),stack)|used_refs(b,definitions,set(),stack)
+            if set(name)=={'literal'} and type(name['literal']) is str:inner.discard('local.'+name['literal'])
+            result.update(inner);return result
+        if expr['op']=='fold-sequence' and len(expr['args'])==7:
+            source,_,seed,_,a,b,body=expr['args']
+            used_refs(source,definitions,result,stack);used_refs(seed,definitions,result,stack)
+            body_refs=used_refs(body,definitions,set(),stack)
+            for name in (a,b):
+                if set(name)=={'literal'} and type(name['literal']) is str:body_refs.discard('local.'+name['literal'])
+            result.update(body_refs);return result
         split=collection_relation.projection_split(expr)
         if split is not None:
             for arg in expr['args'][:split]:used_refs(arg,definitions,result,stack)
@@ -1946,14 +2028,18 @@ def _guard_reads_value_before_presence(node, field):
         _guard_reads_value_before_presence(arg,field) for arg in node.get('args',[]))
 
 
-def _guard_guarantees_nonnull(expr, field):
-    """Sufficient truth implication for a direct, same-cut nullable read."""
+def _guard_nonnull_term(expr, term):
+    """Sufficient truth implication at the exact same evaluated value."""
     op=expr.get('op'); args=expr.get('args',[])
-    if op=='and': return any(_guard_guarantees_nonnull(x,field) for x in args)
-    if op=='or': return bool(args) and all(_guard_guarantees_nonnull(x,field) for x in args)
+    if op=='and': return any(_guard_nonnull_term(x,term) for x in args)
+    if op=='or': return bool(args) and all(_guard_nonnull_term(x,term) for x in args)
     if op=='not' and len(args)==1 and args[0].get('op')=='eq':
         args=args[0].get('args',[]); op='ne'
-    return op=='ne' and (args==[{'ref':field},{'literal':None}] or args==[{'literal':None},{'ref':field}])
+    return op=='ne' and (args==[term,{'literal':None}] or args==[{'literal':None},term])
+
+
+def _guard_guarantees_nonnull(expr, field):
+    return _guard_nonnull_term(expr, {'ref':field})
 
 
 def _guarded_source_domain(domain, guard, field):
@@ -2327,6 +2413,9 @@ def _integer_term_total(term,fields,guard):
     if op=='sequence-at':
         d=_sequence_at_proved_domain(term,fields,guard)
         return d is not None and d.get('type')=='integer'
+    if op in semantic_standard.OPS:
+        spec=semantic_standard.signature(op,args)
+        return spec is not None and spec[1].get('type')=='integer' and _symbolic_effect_containment(term,spec[1],fields,guard) is True
     if op=='radix-decode':return _radix_domain(term,fields,guard,prove=True) is not None
     if op=='floor':
         d=_bounded_numeric_domain(term,fields,guard)
@@ -2540,9 +2629,18 @@ def _record_get_domain(expr,fields,guard=None,*,prove=False):
     elif base.get('op')=='record-get':domain=_record_get_domain(base,fields,guard,prove=prove)
     elif base.get('op')=='sequence-at':
         domain=(_sequence_at_proved_domain(base,fields,guard) if prove else _sequence_at_element_domain(base,fields))
+    elif base.get('op') in semantic_standard.OPS:
+        spec=semantic_standard.signature(base['op'],base.get('args',[]))
+        if spec is None:return None
+        domain=spec[1]
+        if prove and _symbolic_effect_containment(base,domain,fields,guard) is not True:return None
+        if not prove:inspect_expr(base,fields,{})
     else:return None
     while domain is not None and domain.get('type')=='reference' and domain.get('resolved'):domain=domain['of']
     if domain is None:return None
+    if domain.get('type')=='nullable':
+        if prove and not _guard_nonnull_term(guard or {},base):return None
+        domain=typed.resolved_domain(domain['of'])
     if domain.get('type')=='union':
         # The type of a projection is the union of its declared member
         # types, not a requirement that all arms have identical types.
@@ -2580,7 +2678,10 @@ def _record_get_domain(expr,fields,guard=None,*,prove=False):
         if prove and not _guard_member_present(expr,guard or {}):return None
     domain=member['domain']
     while domain.get('type')=='reference' and domain.get('resolved'):domain=domain['of']
-    if domain.get('type') not in ('integer','real','rational','boolean','string','enum','record','sequence','bytes','union','instant','nullable') or _unresolved_domain(domain):return None
+    if domain.get('type') not in ('integer','real','rational','boolean','string','enum','record','sequence','bytes','union','instant','nullable','json') or _unresolved_domain(domain):return None
+    if domain.get('type')=='nullable':
+        from catlib import logical_guard
+        if logical_guard.projection_known_nonnull(expr,fields):domain=typed.resolved_domain(domain['of'])
     return domain
 
 
@@ -2601,12 +2702,13 @@ def _total_index_predicate(expr,fields,guard):
     if not logical_guard.guarded_presence_reads(expr,fields):return False
     if logical_guard.direct_presence_predicate(expr,fields) or logical_guard.direct_nullable_comparison(expr,fields):return True
     resolve=lambda term:_record_get_domain(term,fields,guard,prove=True)
-    if typed.direct_ecma_regex(expr,fields,resolve) or typed.direct_json_shape(expr,fields,lambda term:_sequence_at_proved_domain(term,fields,guard)) or typed.direct_utf16_all_in(expr,fields,resolve) or typed.direct_utf16_length_order(expr,fields,resolve) or typed.direct_record_tag_comparison(expr,fields):return True
+    if typed.direct_ecma_regex(expr,fields,resolve) or typed.direct_json_shape(expr,fields,lambda term:resolve(term) if term.get('op')=='record-get' else _sequence_at_proved_domain(term,fields,guard)) or typed.direct_utf16_all_in(expr,fields,resolve) or typed.direct_utf16_length_order(expr,fields,resolve) or typed.direct_record_tag_comparison(expr,fields):return True
     if set(expr)=={'literal'}:return type(expr['literal']) is bool
     if set(expr)=={'ref'}:
         f=fields.get(expr['ref'],{})
         return f.get('role') in ('input','state','observation') and f.get('presence','required')=='required' and f['domain'].get('type')=='boolean'
     op,args=expr.get('op'),expr.get('args',[])
+    if op in semantic_standard.OPS or op in ('if-value','equal-for-all'):return _symbolic_effect_containment(expr,{'type':'boolean'},fields,guard) is True
     if op in ('is-missing','is-undefined','is-present') and len(args)==1 and args[0].get('op')=='record-get':
         return _direct_presence_member(args[0],fields) is not None
     if op=='ordered-permutation':return collection_relation.operator_domain(expr,fields,_order_projection_proved)=={'type':'boolean'}
@@ -2632,6 +2734,14 @@ def _total_index_predicate(expr,fields,guard):
     if op in ('eq','ne','lt','le','gt','ge') and len(args)==2:
         if typed.direct_instant_order(expr,fields):return True
         if op in ('eq','ne'):
+            for term,constant in (args,args[::-1]):
+                if constant=={'literal':None} and term.get('op')=='record-get':
+                    d=_record_get_domain(term,fields,guard,prove=True)
+                    if d is not None:return True
+                if constant=={'literal':None} and term.get('op') in semantic_standard.OPS:
+                    spec=semantic_standard.signature(term['op'],term.get('args',[]))
+                    if spec is not None and spec[1].get('type')=='nullable':
+                        return _symbolic_effect_containment(term,spec[1],fields,guard) is True
             for added,original in (args,args[::-1]):
                 parts=added.get('args',[])
                 if (added.get('op')=='set-add' and len(parts)==2 and parts[0]==original
@@ -2697,6 +2807,30 @@ def _symbolic_effect_containment(expr, target_domain, fields, guard=None):
     """
     from catlib import logical_guard
     if not logical_guard.guarded_presence_reads(expr,logical_guard.present_scope(fields,guard)):return False
+    op,args=expr.get('op'),expr.get('args',[])
+    scope=logical_guard.present_scope(fields,guard)
+    if op=='equal-for-all':
+        from catlib import semantic_universal
+        return semantic_universal.proved(expr,target_domain,scope,guard,
+                lambda term,d,fs,g:typed_domain_rule._contains(term,d,fs,_typed_rule_symbolic,inspect_expr,g))
+    if op=='if-value':
+        from catlib import semantic_conditional
+        return semantic_conditional.proved(expr,target_domain,scope,guard,
+                lambda term,d,fs,g:typed_domain_rule._contains(term,d,fs,_typed_rule_symbolic,inspect_expr,g))
+    if op=='fold-sequence':
+        return collection_relation.fold_proved(expr,target_domain,scope,guard,
+                lambda term,d,fs,g:typed_domain_rule._contains(term,d,fs,_typed_rule_symbolic,inspect_expr,g))
+    if op in semantic_standard.OPS:
+        spec=semantic_standard.signature(op,args)
+        if spec is None or semantic_subtyping.subset(spec[1],target_domain) is not True:return False
+        def fits_standard(term,domain):
+            if set(term)=={'literal'}:return typed.contains(domain,term['literal'])
+            if set(term)=={'ref'}:
+                f=scope.get(term['ref'],{})
+                return (f.get('role') in ('input','state','observation') and f.get('presence','required')=='required'
+                        and semantic_subtyping.subset(_guarded_source_domain(f['domain'],guard or {},term['ref']),domain) is True)
+            return _symbolic_effect_containment(term,domain,fields,guard) is True
+        return all(fits_standard(arg,d) for arg,d in zip(args,spec[0]))
     if target_domain.get('type')=='boolean' and _total_index_predicate(expr,fields,guard):return True
     scope=logical_guard.present_scope(fields,guard)
     resolve=lambda term:_record_get_domain(term,fields,guard,prove=True)
@@ -2732,13 +2866,12 @@ def _symbolic_effect_containment(expr, target_domain, fields, guard=None):
         def total_string(node):
             if set(node)=={'literal'}:return type(node['literal']) is str
             if set(node)=={'ref'}:
-                field=fields.get(node['ref'],{})
+                field=scope.get(node['ref'],{})
                 return (field.get('role') in ('input','state','observation')
                         and field.get('presence','required')=='required'
-                        and field.get('domain',{}).get('type')=='string')
-            return (set(node)=={'op','args'} and node['op']=='concat'
-                    and len(node['args'])>=2 and all(total_string(x) for x in node['args']))
-        return total_string(expr) and semantic_subtyping.subset({'type':'string'},target_domain) is True
+                        and semantic_subtyping.subset(field['domain'],{'type':'string'}) is True)
+            return _symbolic_effect_containment(node,{'type':'string'},fields,guard) is True
+        return len(args)>=2 and all(total_string(arg) for arg in args) and semantic_subtyping.subset({'type':'string'},target_domain) is True
     if op=='filter-map-indices':return _filter_map_contains(expr,target_domain,fields,guard)
     if op in ('all-indices','any-indices'):
         d=_quantifier_domain(expr,fields,guard)
@@ -5589,10 +5722,10 @@ def format_expr(expr, params=(), language='en'):
     if op=='not':return ('否定('+args[0]+')') if language=='ja' else '(not '+args[0]+')'
     if op in ('is-missing','is-undefined','is-present'):
         return op.replace('-','_')+'('+args[0]+')'
-    funcs_en={'partition-offsets':'partition_offsets','sequence-flatten':'sequence_flatten','radix-match':'radix_match','radix-decode':'radix_decode','radix-encode':'radix_encode','sequence-slice':'sequence_slice','sequence-concat':'sequence_concat','bytes-equal':'bytes_equal','bytes-octets':'bytes_octets','octets-bytes':'octets_bytes','result-where':'result_where','all-indices':'all_indices','any-indices':'any_indices','sum-indices':'sum_indices','filter-map-indices':'filter_map_indices','min-indices':'min_indices','max-indices':'max_indices','rational':'rational','floor':'floor','abs':'abs','length':'length','utf16-length':'utf16_length','concat':'concat','to-int':'to_int','set-add':'set_add','set-remove':'set_remove','sequence-at':'sequence_at','record-get':'record_get','sequence-append':'sequence_append','sequence-swap':'sequence_swap','sequence-replace-member':'sequence_replace_member'}
-    funcs_ja={'partition-offsets':'区画境界','sequence-flatten':'列平坦化','radix-match':'基数一致','radix-decode':'基数復号','radix-encode':'基数符号化','sequence-slice':'列区間','sequence-concat':'列連結','bytes-equal':'バイト列等値','bytes-octets':'オクテット列','octets-bytes':'バイト列化','result-where':'結果関係','all-indices':'添字全称','any-indices':'添字存在','sum-indices':'添字総和','filter-map-indices':'添字内包','min-indices':'添字最小','max-indices':'添字最大','rational':'有理数','floor':'floor','abs':'abs','length':'長さ','utf16-length':'UTF16長','concat':'連結','to-int':'整数化','set-add':'集合追加','set-remove':'集合削除','sequence-at':'列参照','record-get':'項目参照','sequence-append':'列追加','sequence-swap':'列交換','sequence-replace-member':'列項目更新'}
+    funcs_en={'partition-offsets':'partition_offsets','sequence-flatten':'sequence_flatten','radix-match':'radix_match','radix-decode':'radix_decode','radix-encode':'radix_encode','sequence-slice':'sequence_slice','sequence-concat':'sequence_concat','bytes-equal':'bytes_equal','bytes-octets':'bytes_octets','octets-bytes':'octets_bytes','result-where':'result_where','all-indices':'all_indices','any-indices':'any_indices','sum-indices':'sum_indices','fold-sequence':'fold_sequence','if-value':'if_value','equal-for-all':'equal_for_all','filter-map-indices':'filter_map_indices','min-indices':'min_indices','max-indices':'max_indices','rational':'rational','floor':'floor','abs':'abs','length':'length','utf16-length':'utf16_length','concat':'concat','to-int':'to_int','set-add':'set_add','set-remove':'set_remove','sequence-at':'sequence_at','record-get':'record_get','sequence-append':'sequence_append','sequence-swap':'sequence_swap','sequence-replace-member':'sequence_replace_member'}
+    funcs_ja={'partition-offsets':'区画境界','sequence-flatten':'列平坦化','radix-match':'基数一致','radix-decode':'基数復号','radix-encode':'基数符号化','sequence-slice':'列区間','sequence-concat':'列連結','bytes-equal':'バイト列等値','bytes-octets':'オクテット列','octets-bytes':'バイト列化','result-where':'結果関係','all-indices':'添字全称','any-indices':'添字存在','sum-indices':'添字総和','fold-sequence':'fold_sequence','if-value':'if_value','equal-for-all':'equal_for_all','filter-map-indices':'添字内包','min-indices':'添字最小','max-indices':'添字最大','rational':'有理数','floor':'floor','abs':'abs','length':'長さ','utf16-length':'UTF16長','concat':'連結','to-int':'整数化','set-add':'集合追加','set-remove':'集合削除','sequence-at':'列参照','record-get':'項目参照','sequence-append':'列追加','sequence-swap':'列交換','sequence-replace-member':'列項目更新'}
     if op=='call':return expr['name']+'('+', '.join(args)+')'
-    if op in collection_relation.PURE_OPERATORS or op in json_time.JSON_SHAPE_OPERATORS or op in ('utf16-all-in','utf16-prefix','utf16-trim','ecma-regex-test','ascii-lower'):return op.replace('-','_')+'('+', '.join(args)+')'
+    if op in semantic_standard.OPS or op in collection_relation.PURE_OPERATORS or op in json_time.JSON_SHAPE_OPERATORS or op in ('utf16-all-in','utf16-prefix','utf16-trim','ecma-regex-test','ascii-lower'):return op.replace('-','_')+'('+', '.join(args)+')'
     funcs=funcs_ja if language=='ja' else funcs_en
     if op in funcs:return funcs[op]+'('+', '.join(args)+')'
     raise Blocked('unknown expression for rendering '+op)

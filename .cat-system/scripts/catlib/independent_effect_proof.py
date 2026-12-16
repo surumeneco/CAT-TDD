@@ -411,6 +411,10 @@ def _integer_term(term,fields,guard):
     if op=='sequence-at':
         d=_indexed_element(term,fields,guard)
         return d is not None and d.get('type')=='integer'
+    from catlib import semantic_standard
+    if op in semantic_standard.OPS:
+        spec=semantic_standard.signature(op,args)
+        return spec is not None and spec[1].get('type')=='integer' and _symbolic(term,spec[1],fields,guard) is True
     if op=='radix-decode':return _independent_radix_domain(term,fields,guard) is not None
     if op=='floor':
         d=_independent_numeric_domain(term,fields,guard)
@@ -613,9 +617,17 @@ def _record_projection(expr,fields,guard):
         shape=field['domain']
     elif base.get('op')=='sequence-at':shape=_indexed_element(base,fields,guard)
     elif base.get('op')=='record-get':shape=_record_projection(base,fields,guard)
-    else:return None
+    else:
+        from catlib import semantic_standard
+        if base.get('op') not in semantic_standard.OPS:return None
+        spec=semantic_standard.signature(base['op'],base.get('args',[]))
+        if spec is None or _symbolic(base,spec[1],fields,guard) is not True:return None
+        shape=spec[1]
     if shape is None:return None
     while shape.get('type')=='reference' and shape.get('resolved'):shape=shape['of']
+    if shape.get('type')=='nullable':
+        if not _nonnull_term_on_true(guard or {},base):return None
+        shape=types.resolved_domain(shape['of'])
     if shape.get('type')=='union':
         # Derive the viable alternatives from Source and the independently
         # proved base. A declared possible type is not proof of a read.
@@ -652,7 +664,8 @@ def _record_projection(expr,fields,guard):
     result=selected[0]['domain']
     while result.get('type')=='reference' and result.get('resolved'):result=result['of']
     from catlib.semantic_named_types import _resolved
-    if result.get('type') not in ('integer','real','rational','boolean','string','enum','record','sequence','bytes','union','instant','nullable') or not _resolved(result):return None
+    if result.get('type') not in ('integer','real','rational','boolean','string','enum','record','sequence','bytes','union','instant','nullable','json') or not _resolved(result):return None
+    if result.get('type')=='nullable' and logical_guard.projection_known_nonnull(expr,fields):result=types.resolved_domain(result['of'])
     return result
 
 
@@ -755,13 +768,15 @@ def _index_predicate(expr,fields,guard):
     if not logical_guard.guarded_presence_reads(expr,fields):return False
     if logical_guard.direct_presence_predicate(expr,fields) or logical_guard.direct_nullable_comparison(expr,fields):return True
     resolve=lambda term:_record_projection(term,fields,guard)
-    if types.direct_ecma_regex(expr,fields,resolve) or types.direct_json_shape(expr,fields,lambda term:_indexed_element(term,fields,guard)) or types.direct_utf16_all_in(expr,fields,resolve) or types.direct_utf16_length_order(expr,fields,resolve) or types.direct_record_tag_comparison(expr,fields):return True
+    if types.direct_ecma_regex(expr,fields,resolve) or types.direct_json_shape(expr,fields,lambda term:resolve(term) if term.get('op')=='record-get' else _indexed_element(term,fields,guard)) or types.direct_utf16_all_in(expr,fields,resolve) or types.direct_utf16_length_order(expr,fields,resolve) or types.direct_record_tag_comparison(expr,fields):return True
     if set(expr)=={'literal'}:return type(expr['literal']) is bool
     if set(expr)=={'ref'}:
         f=fields.get(expr['ref'],{})
         return f.get('role') in ('input','state','observation') and f.get('presence','required')=='required' and f['domain'].get('type')=='boolean'
     if set(expr)!={'op','args'}:return False
     op,args=expr['op'],expr['args']
+    from catlib import semantic_standard
+    if op in semantic_standard.OPS or op in ('if-value','equal-for-all'):return _symbolic(expr,{'type':'boolean'},fields,guard) is True
     if op in ('is-missing','is-undefined','is-present') and len(args)==1 and args[0].get('op')=='record-get':
         return _independent_presence_member(args[0],fields) is not None
     if op=='ordered-permutation':
@@ -797,6 +812,14 @@ def _index_predicate(expr,fields,guard):
     if op in ('eq','ne','lt','le','gt','ge') and len(args)==2:
         if types.direct_instant_order(expr,fields):return True
         if op in ('eq','ne'):
+            for term,constant in (args,args[::-1]):
+                if constant=={'literal':None} and term.get('op')=='record-get':
+                    d=_record_projection(term,fields,guard)
+                    if d is not None:return True
+                if constant=={'literal':None} and term.get('op') in semantic_standard.OPS:
+                    spec=semantic_standard.signature(term['op'],term.get('args',[]))
+                    if spec is not None and spec[1].get('type')=='nullable':
+                        return _symbolic(term,spec[1],fields,guard) is True
             for original,added in (args,args[::-1]):
                 if set(original)!={'ref'} or added.get('op')!='set-add':continue
                 parts=added.get('args',[])
@@ -911,6 +934,32 @@ def _symbolic(expr, target, fields, guard=None):
     """An independent sufficient condition for exact integer/Set closure."""
     from catlib import logical_guard
     if not logical_guard.guarded_presence_reads(expr,logical_guard.present_scope(fields,guard)):return False
+    op,args=expr.get('op'),expr.get('args',[])
+    scope=logical_guard.present_scope(fields,guard)
+    from catlib import semantic_standard
+    if op=='equal-for-all':
+        from catlib import semantic_universal, typed_domain_rule
+        return semantic_universal.proved(expr,target,scope,guard,
+                lambda term,d,fs,g:typed_domain_rule._contains(term,d,fs,_typed_rule_symbolic,inspect_expr,g))
+    if op=='if-value':
+        from catlib import semantic_conditional, typed_domain_rule
+        return semantic_conditional.proved(expr,target,scope,guard,
+                lambda term,d,fs,g:typed_domain_rule._contains(term,d,fs,_typed_rule_symbolic,inspect_expr,g))
+    if op=='fold-sequence':
+        from catlib import semantic_collection_relation as collection, typed_domain_rule
+        return collection.fold_proved(expr,target,scope,guard,
+                lambda term,d,fs,g:typed_domain_rule._contains(term,d,fs,_typed_rule_symbolic,inspect_expr,g))
+    if op in semantic_standard.OPS:
+        spec=semantic_standard.signature(op,args)
+        if spec is None or subtyping.subset(spec[1],target) is not True:return False
+        def contained_standard(term,domain):
+            if set(term)=={'literal'}:return types.contains(domain,term['literal'])
+            if set(term)=={'ref'}:
+                source=scope.get(term['ref'],{})
+                if source.get('role') not in ('input','state','observation') or source.get('presence','required')!='required':return False
+                return subtyping.subset(_guard_domain(source['domain'],guard or {},term['ref']),domain) is True
+            return _symbolic(term,domain,fields,guard) is True
+        return all(contained_standard(arg,d) for arg,d in zip(args,spec[0]))
     if target.get('type')=='boolean' and _index_predicate(expr,fields,guard):return True
     scope=logical_guard.present_scope(fields,guard)
     resolve=lambda term:_record_projection(term,fields,guard)
@@ -944,20 +993,16 @@ def _symbolic(expr, target, fields, guard=None):
         d=_octet_expression(expr,fields,guard)
         return d is not None and subtyping.subset(d,target) is True
     if op=='concat':
-        if subtyping.subset({'type':'string'},target) is not True:return False
-        pending=[expr]
-        while pending:
-            node=pending.pop()
+        if len(args)<2 or subtyping.subset({'type':'string'},target) is not True:return False
+        for node in args:
             if set(node)=={'literal'}:
                 if type(node['literal']) is not str:return False
             elif set(node)=={'ref'}:
-                field=fields.get(node['ref'],{})
+                field=scope.get(node['ref'],{})
                 if (field.get('role') not in ('input','state','observation')
                         or field.get('presence','required')!='required'
-                        or field.get('domain',{}).get('type')!='string'):return False
-            elif set(node)=={'op','args'} and node['op']=='concat' and len(node['args'])>=2:
-                pending.extend(node['args'])
-            else:return False
+                        or subtyping.subset(field['domain'],{'type':'string'}) is not True):return False
+            elif _symbolic(node,{'type':'string'},fields,guard) is not True:return False
         return True
     if op in ('filter-by','stable-sort-by','ordered-permutation'):
         from catlib.semantic_collection_relation import operator_domain
@@ -1075,17 +1120,21 @@ def _symbolic(expr, target, fields, guard=None):
     return False
 
 
-def _nonnull_on_true(node, ref):
+def _nonnull_term_on_true(node, term):
     # Independently derive the sufficient implication from original Source.
     op=node.get('op'); children=node.get('args',[])
     if op in ('and','or'):
-        evidence=[_nonnull_on_true(child,ref) for child in children]
+        evidence=[_nonnull_term_on_true(child,term) for child in children]
         return any(evidence) if op=='and' else bool(evidence) and all(evidence)
     negated=op=='not' and len(children)==1 and children[0].get('op')=='eq'
     if negated: children=children[0].get('args',[])
     if op!='ne' and not negated: return False
     return len(children)==2 and any(
-        a=={'ref':ref} and b=={'literal':None} for a,b in (children,children[::-1]))
+        a==term and b=={'literal':None} for a,b in (children,children[::-1]))
+
+
+def _nonnull_on_true(node, ref):
+    return _nonnull_term_on_true(node, {'ref':ref})
 
 
 def _integer_guard_domain(domain,guard,ref):

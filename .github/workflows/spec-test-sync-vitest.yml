@@ -26,6 +26,7 @@ on:
       - 'tests/test_result_membership_transport.py'
       - 'tests/test_result_membership_junit.py'
       - 'tests/test_fixed_exact_value.py'
+      - 'tests/test_standard_value.py'
   workflow_dispatch:
 
 permissions:
@@ -41,7 +42,7 @@ jobs:
           python-version: '3.13'
       - uses: actions/setup-node@v4
         with:
-          node-version: '22'
+          node-version: '22.16.0'
       - name: Produce tests from actual Confirmed CAT artifacts and Gate evidence
         env:
           CAT_SYNC_VITEST_SMOKE_DIR: ${{ github.workspace }}/.cat-vitest-smoke/tests/generated
@@ -54,6 +55,7 @@ jobs:
           npm install --no-audit --no-fund
       - name: Verify M1 result membership and exact value transport using real Vitest
         env:
+          CAT_TEST_STANDARD_RUNTIME: required
           CAT_SYNC_VITEST_ENTRY: ${{ github.workspace }}/.cat-vitest-smoke/node_modules/vitest/vitest.mjs
         run: |
           python -m unittest discover -s tests -p test_vitest_oracle_isolation.py -v
@@ -65,6 +67,7 @@ jobs:
           python -m unittest discover -s tests -p test_result_membership_transport.py -k test_actual_vitest -v
           python -m unittest discover -s tests -p test_result_membership_junit.py -k test_actual_vitest_structural -v
           python -m unittest discover -s tests -p test_fixed_exact_value.py -k test_actual_vitest_fixed -v
+          python -m unittest discover -s tests -p test_standard_value.py -k test_real_vitest -v
       - name: Verify generated tests accept conforming implementation
         working-directory: .cat-vitest-smoke
         run: |

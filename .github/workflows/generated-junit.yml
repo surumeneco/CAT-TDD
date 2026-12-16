@@ -17,6 +17,7 @@ on:
       - 'tests/test_explicit_output_frames.py'
       - 'tests/test_result_membership_junit.py'
       - 'tests/test_fixed_exact_value.py'
+      - 'tests/test_standard_value.py'
   workflow_dispatch:
 
 permissions:
@@ -30,6 +31,9 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.13'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.16.0'
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -47,10 +51,12 @@ jobs:
             --output "$RUNNER_TEMP/cat-junit-smoke/junit.jar"
       - name: Verify M1 result membership and exact value transport using real JUnit
         env:
+          CAT_TEST_STANDARD_RUNTIME: required
           CAT_SYNC_JUNIT_JAR: ${{ runner.temp }}/cat-junit-smoke/junit.jar
         run: |
           python -m unittest discover -s tests -p test_result_membership_junit.py -k test_generated_java -v
           python -m unittest discover -s tests -p test_fixed_exact_value.py -k test_generated_java_fixed -v
+          python -m unittest discover -s tests -p test_standard_value.py -k test_real_junit -v
       - name: Execute actual generated JUnit positive and negative cases
         run: |
           python - <<'PY'

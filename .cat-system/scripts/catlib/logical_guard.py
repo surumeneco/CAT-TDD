@@ -430,14 +430,47 @@ def json_member_facts(expr, truth, fields):
     return evaluated_facts(expr,truth,atom)
 
 
+def _literal_projection_path(term,fields):
+    path=[];cursor=term
+    while cursor.get('op')=='record-get':
+        parts=cursor.get('args',[])
+        if len(parts)!=2 or set(parts[1])!={'literal'} or type(parts[1]['literal']) is not str:return None
+        path.append(parts[1]['literal']);cursor=parts[0]
+    if path and set(cursor)=={'ref'} and cursor['ref'] in fields:
+        return cursor['ref'],tuple(reversed(path))
+    return None
+
+
+def nonnull_projection_facts(expr, truth, fields):
+    """Exact literal member paths established nonnull by an evaluated predicate."""
+    def atom(node,polarity):
+        op,args=node.get('op'),node.get('args',[])
+        if not ((op=='ne' and polarity) or (op=='eq' and not polarity)) or len(args)!=2:return set()
+        for term,constant in (args,args[::-1]):
+            if constant=={'literal':None}:
+                path=_literal_projection_path(term,fields)
+                if path is not None:return {path}
+        return set()
+    return evaluated_facts(expr,truth,atom)
+
+
+def projection_known_nonnull(term,fields):
+    path=_literal_projection_path(term,fields)
+    return path is not None and path[1] in fields[path[0]].get('_proof_nonnull_projections',())
+
+
 def present_scope(fields, premise, truth=True):
     present=present_refs(premise or {},truth,fields)
     members=json_member_facts(premise or {},truth,fields)
-    if not present and not members:return fields
+    nonnull=nonnull_projection_facts(premise or {},truth,fields)
+    if not present and not members and not nonnull:return fields
     scope={**fields,**{ref:{**fields[ref],'presence':'required'} for ref in present}}
     for ref,key,kind in sorted(members):
         f=scope[ref];facts=set(f.get('_proof_json_members',()))
         facts.add((key,kind));scope[ref]={**f,'_proof_json_members':tuple(sorted(facts))}
+    for ref,path in sorted(nonnull):
+        f=scope[ref];facts=set(f.get('_proof_nonnull_projections',()))
+        facts.add(path);scope[ref]={**f,'_proof_nonnull_projections':tuple(sorted(facts))}
     return scope
 
 
@@ -452,6 +485,10 @@ def guarded_presence_reads(expr,fields):
     op,args=expr.get('op'),expr.get('args',[])
     if op in ('is-present','is-missing','is-undefined') and len(args)==1 and set(args[0])=={'ref'}:
         return fields.get(args[0]['ref'],{}).get('role')=='input'
+    if op=='if-value' and len(args)==4:
+        return (guarded_presence_reads(args[1],fields)
+                and guarded_presence_reads(args[2],present_scope(fields,args[1],True))
+                and guarded_presence_reads(args[3],present_scope(fields,args[1],False)))
     if op in ('and','or'):
         scope=fields
         for arg in args:
@@ -780,6 +817,13 @@ def _definition_partition(clauses, constraint_count, definitions, *, fields=None
                 if graph[candidate]==('projected-order','stable-sort-by',depth,(source,keys),carrier_key,projected):
                     return intern(('literal','true'))
             return intern(('projected-order',op,depth,outer,carrier_key,projected))
+        if op=='fold-sequence':
+            source,carrier,seed,state,a,b,body=args
+            names=['local.'+a['literal'],'local.'+b['literal']]
+            if names[0]==names[1] or any(n in locals_ for n in names):raise ValueError('fold binder collision')
+            outer=tuple(key(n,parameters,locals_,depth,active) for n in (source,carrier,seed,state))
+            scoped={**locals_,**{n:intern(('bound',depth,i)) for i,n in enumerate(names)}}
+            return intern(('fold-sequence',depth,outer,key(body,parameters,scoped,depth+1,active)))
         if op in rules.BINDERS:
             source,name=args[:2];local='local.'+name['literal']
             if local in locals_:raise ValueError('binder collision')

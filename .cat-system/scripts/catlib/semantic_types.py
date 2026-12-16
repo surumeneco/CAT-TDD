@@ -554,7 +554,7 @@ def direct_json_shape(expr, fields, resolve=None):
     if set(args[0]) == {'ref'}:
         f = fields.get(args[0]['ref'], {})
         domain = f.get('domain', {})
-    elif resolve is not None and args[0].get('op') == 'sequence-at':
+    elif resolve is not None and args[0].get('op') in ('sequence-at','record-get'):
         domain = resolve(args[0]) or {}
         if domain.get('type') != 'json':return False
         f = {'role':'state','presence':'required'}

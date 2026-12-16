@@ -534,7 +534,7 @@ def conformance_runtime_fingerprint():
     require((scripts / 'cat_flow.py').is_file() and routing.is_file(),
             'CAT Gate runtime scripts/routing missing')
     files = [*scripts.rglob('*.py'), *((ROOT / 'skills').rglob('*.py')),
-             *scripts.rglob('*.mjs'), *((ROOT / 'skills').rglob('*.mjs')), routing]
+             *scripts.rglob('*.mjs'), *((ROOT / 'skills').rglob('*.mjs')), *scripts.rglob('*.java'), routing]
     inventory = []
     for path in sorted(files, key=lambda x: x.relative_to(ROOT).as_posix()):
         require(path.is_file() and not path.is_symlink(),
