@@ -1,5 +1,6 @@
 """Exact short-circuit conditional values: closed finite recurrence states."""
 import json
+import itertools
 import tempfile
 import unittest
 from pathlib import Path
@@ -36,6 +37,30 @@ class TypedConditionalValue(unittest.TestCase):
                 with self.assertRaises((ValueError,c.Blocked,dr.RuleError)):
                     dr.verify_definitions({'Bad':definition('Bad',[],[],body,'integer')},sym,c.inspect_expr)
         self.assertEqual(c.eval_expr(c.parse_expr_text('if_value("integer",true,7,sequence_at([],0))'),{},{}),7)
+
+    def test_closed_finite_grammar_and_structural_state(self):
+        seq='sequence<enum{head,body,end,extra}>'
+        acc='enum{start,open,done,reject}'
+        def iff(q,a,b):return f'if_value("{acc}",{q},{a},{b})'
+        step=iff('local.a=="start"',iff('local.b=="head"','"open"','"reject"'),
+                 iff('local.a=="open"',iff('local.b=="body"','"open"',
+                    iff('local.b=="end"','"done"','"reject"')),'"reject"'))
+        body=f'exact_equal("{acc}",fold_sequence(x,"{seq}","start","{acc}","a","b",{step}),"done")'
+        defs={'Grammar':definition('Grammar',['x'],[seq],body,'boolean')}
+        for sym in (c._typed_rule_symbolic,ip._typed_rule_symbolic):
+            self.assertEqual(dr.verify_definitions(defs,sym,c.inspect_expr),{'Grammar'})
+        for n in range(7):
+            for word in itertools.product(('head','body','end','extra'),repeat=n):
+                expected=len(word)>=2 and word[0]=='head' and word[-1]=='end' and all(x=='body' for x in word[1:-1])
+                self.assertEqual(dr.evaluate('Grammar',[list(word)],defs,c.eval_expr),expected)
+        state='record<open:boolean,count:integer[0..255]>'
+        body=('fold_sequence(x,"'+SEQ+'",{"open":false,"count":0},"'+state+'","a","b",'
+              'if_value("'+state+'",local.b==0,{"open":true,"count":0},'
+              '{"open":record_get(local.a,"open"),"count":(record_get(local.a,"count")+local.b)%256}))')
+        defs={'State':definition('State',['x'],[SEQ],body,state)}
+        for sym in (c._typed_rule_symbolic,ip._typed_rule_symbolic):
+            self.assertEqual(dr.verify_definitions(defs,sym,c.inspect_expr),{'State'})
+        self.assertEqual(dr.evaluate('State',[[1,2,0,255,3]],defs,c.eval_expr),{'open':True,'count':2})
 
     def test_state_transition_and_formal_source_model_queue(self):
         body=f'fold_sequence(x,"{SEQ}",0,"{ACC}","a","b",if_value("{ACC}",local.b==0,0,(local.a+local.b)%256))'
