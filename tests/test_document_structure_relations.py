@@ -26,6 +26,7 @@ class DocumentStructureRelations(unittest.TestCase):
         self.assertEqual(result['kind'],'ok')
         self.assertTrue(jt.json_equal(result['value'],value))
         self.assertEqual([x['path'] for x in result['syntax']['children']],[['a.b'],['s'],['z'],['😀']])
+        self.assertEqual(result['syntax']['children'][0]['separator'],"':'")
         self.assertEqual(result['syntax']['children'][0]['value']['kind'],'scalar')
         self.assertEqual(Decimal(result['syntax']['children'][0]['value']['text']),Decimal(10**100))
         # HOCON duplicates and non-JSON syntax are not consumed by the

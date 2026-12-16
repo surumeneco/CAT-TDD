@@ -36,9 +36,17 @@ class StandardDocument(unittest.TestCase):
         self.assertEqual(self.hocon('include url("https://example.invalid/private")')['kind'],'context-required')
         self.assertEqual(self.hocon('x=${missing}')['kind'],'context-required')
         self.assertEqual(self.hocon('x=${?missing}')['value'],{})
-        # Never turn the parser's out-of-range integer-as-string behavior into
-        # the semantic value of an exact HOCON number.
-        self.assertEqual(self.hocon('x=123456789012345678901234567890')['kind'],'unproved')
+        # Numeric tokens keep mathematical values even outside the host
+        # parser's signed-64-bit and binary64 representations. Strings
+        # produced by concatenation retain the original numeric lexeme.
+        big='123456789012345678901234567890'
+        exact=self.hocon('x='+big+'\ncopy=${x}\nquoted="'+big+'"\ntext=${x}"!"\narr=[${x}, 1e400]\nobj { n = '+big+' }\nobj.y=2')
+        self.assertEqual(exact['kind'],'ok')
+        self.assertEqual(exact['value'],{'x':Decimal(big),'copy':Decimal(big),'quoted':big,
+                         'text':big+'!','arr':[Decimal(big),Decimal('1e400')],'obj':{'n':Decimal(big),'y':2}})
+        override=self.hocon('x='+big+'\nx='+str(int(big)+1)+'\ncopy=${x}')
+        self.assertEqual(override['value'],{'x':Decimal(str(int(big)+1)),'copy':Decimal(str(int(big)+1))})
+        self.assertEqual([f['path'] for f in override['syntax']['children']],[['x'],['x'],['copy']])
         with patch.dict(os.environ,{'CAT_STANDARD_HOCON_JAR':'/absent/config.jar'}):
             with self.assertRaises(c.Blocked):self.hocon('x=1')
 

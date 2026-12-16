@@ -158,7 +158,7 @@ def json_loads_exact(text, *, unique_syntax=False):
                 if unique_syntax:
                     if frame['key'] in frame['value']:raise BindingError('duplicate JSON object key')
                     frame['syntax']['children'].append({'kind':'field','path':[frame['key']],
-                                                        'separator':':','value':syntax})
+                                                        'separator':"':'",'value':syntax})
                 frame['value'][frame['key']] = value
             frame['state'] = 'comma'
 
