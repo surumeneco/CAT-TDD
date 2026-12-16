@@ -776,7 +776,7 @@ def _index_predicate(expr,fields,guard):
     if set(expr)!={'op','args'}:return False
     op,args=expr['op'],expr['args']
     from catlib import semantic_standard
-    if op in semantic_standard.OPS or op=='if-value':return _symbolic(expr,{'type':'boolean'},fields,guard) is True
+    if op in semantic_standard.OPS or op in ('if-value','equal-for-all'):return _symbolic(expr,{'type':'boolean'},fields,guard) is True
     if op in ('is-missing','is-undefined','is-present') and len(args)==1 and args[0].get('op')=='record-get':
         return _independent_presence_member(args[0],fields) is not None
     if op=='ordered-permutation':
@@ -937,6 +937,10 @@ def _symbolic(expr, target, fields, guard=None):
     op,args=expr.get('op'),expr.get('args',[])
     scope=logical_guard.present_scope(fields,guard)
     from catlib import semantic_standard
+    if op=='equal-for-all':
+        from catlib import semantic_universal, typed_domain_rule
+        return semantic_universal.proved(expr,target,scope,guard,
+                lambda term,d,fs,g:typed_domain_rule._contains(term,d,fs,_typed_rule_symbolic,inspect_expr,g))
     if op=='if-value':
         from catlib import semantic_conditional, typed_domain_rule
         return semantic_conditional.proved(expr,target,scope,guard,

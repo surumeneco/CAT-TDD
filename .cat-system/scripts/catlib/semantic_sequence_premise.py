@@ -62,7 +62,7 @@ def _terms(definitions, serial):
             symbol = ('symbol',next(serial))
             scope = {**env, name:symbol}
             return (op,source,*(_replace(visit(a,scope),symbol,None) for a in args[2:]))
-        if op in ('fold-sequence','sum-indices','set-add'):
+        if op in ('fold-sequence','sum-indices','set-add','equal-for-all'):
             raise _Limit
         return (op,*(visit(a,env) for a in args))
 

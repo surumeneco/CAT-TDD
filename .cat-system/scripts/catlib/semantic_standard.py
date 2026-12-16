@@ -20,11 +20,32 @@ GRAPH_EDGES = 'sequence<record<from:string,to:string>>'
 JSON_ARRAY_VIEW = 'union<record<kind:enum{array},items:sequence<json>>,record<kind:enum{other}>>'
 JSON_OBJECT_VIEW = 'union<record<kind:enum{object},members:sequence<record<key:string,value:json>>>,record<kind:enum{other}>>'
 URL = 'nullable<record<href:string,origin:string,protocol:string,username:string,password:string,host:string,hostname:string,port:string,pathname:string,search:string,hash:string,query:'+PAIRS+'>>'
-OPS = frozenset(('unicode-nfkc','unicode-lower','utf8-byte-length','whatwg-usv-string','whatwg-form-parse','whatwg-form-encode','whatwg-form-usv','whatwg-url-parse','json-object-merge','exact-equal','same-multiset','utf16-units','json-text-stable','json-tree-entries','directed-acyclic','json-encode','hocon-document','xml-document','css-document','raster-decode','zlib-stream','png-scanlines-valid','json-array-items','json-object-members'))
+OPS = frozenset(('unicode-nfkc','unicode-lower','utf8-byte-length','whatwg-usv-string','whatwg-form-parse','whatwg-form-encode','whatwg-form-usv','whatwg-url-parse','json-object-merge','exact-equal','same-multiset','utf16-units','json-text-stable','json-tree-entries','directed-acyclic','json-encode','hocon-document','xml-document','css-document','raster-decode','zlib-stream','png-scanlines-valid','json-array-items','json-object-members','json-view'))
+
+
+def _json_shape(d):
+    """A structural JSON view cannot distinguish equal number spellings,
+    reinterpret arrays as bytes or sets, or resolve an external name."""
+    kind=d.get('type')
+    if kind in ('json','boolean','string','null'):return True
+    if kind=='enum':return all(type(x) is str for x in d['values'])
+    if kind=='nullable':return _json_shape(d['of'])
+    if kind=='sequence':return _json_shape(d['element'])
+    if kind=='record':
+        return (d.get('resolved') is True and all(f['presence'] in ('required','optional')
+                and _json_shape(f['domain']) for f in d['fields']))
+    return False
 
 
 def signature(op,args):
     """Return argument/result Domains only for the explicitly admitted operation."""
+    if op=='json-view':
+        if len(args)!=2 or set(args[0])!={'literal'} or type(args[0]['literal']) is not str:return None
+        domain=types.parse(args[0]['literal'])
+        if not _json_shape(domain):return None
+        result=types.parse('union<record<kind:enum{match},value:'+args[0]['literal']+'>,record<kind:enum{other}>>')
+        types.validate(result)
+        return ([types.parse('string'),types.parse('json')],result)
     if op=='png-scanlines-valid':
         if len(args)!=3 or args[-1]!={'literal':png.PROFILE}:return None
         return ([types.parse('bytes'),types.parse(png.HEADER),types.parse('string')],types.parse('boolean'))
@@ -158,6 +179,10 @@ def evaluate(op,values):
     spec=signature(op,[{'literal':v} for v in values])
     if spec is None or not all(types.contains(d,v) for d,v in zip(spec[0],values)):
         raise ValueError('invalid standard operation operands or literal profile')
+    if op=='json-view':
+        domain=types.parse(values[0])
+        if types.contains(domain,values[1]):return {'kind':'match','value':values[1]}
+        return {'kind':'other'}
     if op=='png-scanlines-valid':return png.valid_scanlines(bytes(types.octet_values(values[0])),values[1])
     if op=='zlib-stream':return deflate.decode(bytes(types.octet_values(values[0])),values[1])
     if op=='css-document':return document.css_document(*values[:2])

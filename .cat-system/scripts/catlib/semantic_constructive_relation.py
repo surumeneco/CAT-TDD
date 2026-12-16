@@ -171,6 +171,10 @@ def prove(carrier, key, predicate, witness, fields, definitions, guard,
             if op in ('eq', 'ne', 'lt', 'le', 'gt', 'ge', 'bytes-equal') and len(args) == 2 and types._signature(args[0]) == types._signature(args[1]):
                 # Reflexivity of a total exact comparison at one coordinate.
                 return {'literal': op in ('eq', 'le', 'ge', 'bytes-equal')}
+            if op=='equal-for-all' and len(args)==5:
+                # Both observations have already been checked on the full
+                # context Domain, before and after witness substitution.
+                if types._signature(args[3])==types._signature(args[4]):return {'literal':True}
             if op in ('exact-equal','same-multiset') and len(args)==3:
                 # Reflexivity after a documented standard round-trip law.
                 if types._signature(args[1])==types._signature(args[2]):return {'literal':True}
