@@ -304,6 +304,8 @@ def source_semantics(process_path, pi_path, tce_path, domain_path=None, common_r
                     if op['direction']=='accept':require_active(parents,op['trigger'])
         for _,_,tce in tces:
             for rule in tce['rules']:
+                try:typed_domain_rule.check_invocations(p['process'],rule,defs)
+                except typed_domain_rule.RuleError as exc:raise Blocked(str(exc)) from exc
                 parents=bound(rule['when'],guard=True,trigger=rule['trigger'])
                 for outcome in rule['allowed']:
                     require(sum(e['expr'].get('op')=='result-where' for e in outcome['write'])<=1,'only one result relation per Outcome is supported')

@@ -2001,7 +2001,8 @@ def used_refs(expr, definitions, result=None, stack=()):
             return result
         for a in expr['args']:used_refs(a,definitions,result,stack)
         if expr['op']=='call':
-            n=expr['name'];require(n not in stack,'recursive definition')
+            n=expr['name'];require(n in definitions,'unknown DomainRule '+str(n))
+            require(n not in stack,'recursive definition')
             # Typed definitions are closed over their explicitly bound arguments.
             # Admission checks this before any Source-based proof or evaluation.
             if not typed_domain_rule.is_typed(definitions[n]):
@@ -4117,7 +4118,10 @@ def load(process_path,pi_path,tce_path,domain_path=None,allow_draft=False,common
             (semantic_ident(r['id'],'TCE behavior id') if contract=='markdown-v2' else ident(r['id'],'TCE rule id'))
             require(r['trigger'] in {t['id'] for t in p['triggers']},'undeclared trigger '+str(r['trigger']))
             scoped=_proof_input_environment(fields,r['trigger'],pi_operations,operation_presence)
-            if contract=='markdown-v2':_bind_member_refs(r['when'],scoped)
+            if contract=='markdown-v2':
+                try:typed_domain_rule.check_invocations(p['process'],r,definitions)
+                except typed_domain_rule.RuleError as exc:raise Blocked(str(exc)) from exc
+                _bind_member_refs(r['when'],scoped)
             else:require(not _member_parents(r['when']),'record projection requires markdown-v2 Source')
             if typed_domain_rule.has_call(r['when'],definitions):
                 try:proved=typed_domain_rule.prove_predicate(r['when'],scoped,definitions,_typed_rule_symbolic,inspect_expr)
