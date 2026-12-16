@@ -157,3 +157,43 @@ class StructuralObservation(unittest.TestCase):
             data=stream.getvalue()
             for raw,want in ((data,True),(data[:12],False),(data+b'extra',False),(data[:-1],False)):
                 self.assertIs(dr.evaluate('Check'+fmt,[list(raw)],defs,c.eval_expr),want)
+
+    def test_structural_view_guard_reaches_both_outcomes(self):
+        import json
+        from pathlib import Path
+        import tempfile
+        import cat_flow
+        import cat_model_conformance as independent
+        from test_typed_semantic_rule import TypedSemanticRule
+        from catlib.logical_guard import candidates
+
+        view='json_view("record<name:string>",x)'
+        body=f'record_get({view},"kind")=="match" and record_get(record_get({view},"value"),"name")=="expected"'
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td)
+            p,pi,tce,d=TypedSemanticRule().source(root,'json','x: json',body,'Predicate(input.value)')
+            work={'id':'demo.view','scope':{'process_ids':['demo.process']},'compilation':
+                  {'process':p.name,'pi':pi.name,'tce':tce.name,'domain_rule':d.name,'allow_partial':False,'allow_draft':False}}
+            path=root/'Work.json'
+            path.write_text(json.dumps(work),encoding='utf-8')
+            self.assertEqual(cat_flow.conformance_work(path,work,'process-closure')['status'],'passed')
+            model=c.load(p,pi,tce,d)
+            for name in ('Model.json','Model.md'):
+                out=root/name
+                c.write(out,c._model_content(model,out),False)
+                self.assertEqual(independent.validate(p,pi,tce,out,d)['status'],'passed')
+            vectors=c.selection_vectors(model)
+            cases=c.expand_cases(model,vectors)
+            self.assertEqual(len(cases),2)
+            for case in cases:
+                value=c._decode_vector_value(c.typed.parse('json'),case['input']['input.value'])
+                self.assertIs(case['allowed'][0]['output']['output.accepted'],value=={'name':'expected'})
+            mb,vb=json.dumps(model).encode(),json.dumps(vectors).encode()
+            c.validate_queue(c.make_queue(model,vectors,mb,vb),model,vectors,mb,vb)
+            d.write_text(d.read_text(encoding='utf-8').replace('=="expected"',
+                         '=="expected" and record_get(record_get('+view+',"value"),"name")=="other"'),encoding='utf-8')
+            self.assertNotEqual(cat_flow.conformance_work(path,work,'process-closure')['status'],'passed')
+        nested=c.parse_expr_text('json_view("record<data:json>",input.raw)')
+        palette=candidates(c.typed.parse('json-object'),[nested])
+        self.assertTrue(any('data' in x for x in palette))
+        self.assertTrue(all(type(x) is dict for x in palette))

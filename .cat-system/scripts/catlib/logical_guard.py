@@ -161,8 +161,16 @@ def candidates(domain, clauses, definitions=None):
     from catlib import semantic_lexical
     lexical=[]
     unit_sets=[]
+    view_shapes={}
+    view_examples=[]
     for clause in clauses:
         for n in nodes(clause):
+            if n.get('op')=='json-view' and len(view_shapes)<32:
+                from catlib import semantic_standard
+                args=n.get('args',[])
+                if semantic_standard.signature('json-view',args) is not None:
+                    text=args[0]['literal']
+                    view_shapes.setdefault(text,types.parse(text))
             if n.get('op') in ('eq','ne') and len(n.get('args',[]))==2:
                 lexical.extend(a['literal'] for a in n['args'] if type(a.get('literal')) is str)
             if n.get('op')=='utf16-all-in' and len(n.get('args',[]))==2 and types.utf16_alphabet(n['args'][1].get('literal')):
@@ -256,7 +264,7 @@ def candidates(domain, clauses, definitions=None):
                         and json_time.literal_key_set(n['args'][1].get('literal'))]
             keys=sorted({n['args'][1]['literal'] for n in predicates}|{k for group in exact_sets for k in group})
             examples=_json_member_examples(predicates)
-            raw=[*_json_kind_examples(),*nested_json]
+            raw=[*_json_kind_examples(),*view_examples,*nested_json]
             raw.extend({k:v} for k in keys for v in examples)
             strings=palette({'type':'string'},depth+1)
             raw.extend({k:v} for k in keys for v in strings)
@@ -386,6 +394,15 @@ def candidates(domain, clauses, definitions=None):
                 seen.add(signature);out.append(value)
         return out
     try:
+        # Construct hints once, before enabling them in the JSON palette.
+        # A view may itself contain JSON leaves. They must not recursively
+        # request further views. No hit is assumed until the original Guard
+        # has evaluated successfully on a legal concrete input.
+        if view_shapes and types._has_domain(domain,{'json'}):
+            examples=[palette(shape)[:32] for shape in view_shapes.values()]
+            view_examples.extend(itertools.islice(
+                (x for row in itertools.zip_longest(*examples,fillvalue=types.MISSING)
+                 for x in row if x is not types.MISSING),256))
         return palette(domain)
     except (ValueError, TypeError, KeyError, RecursionError):
         return []
