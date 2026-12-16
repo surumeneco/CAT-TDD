@@ -160,18 +160,22 @@ def evidence_blocker(wp, work, entry, path):
     repo = '@repo:' + entry['name'] if entry else None
     relative = os.path.normcase(str(path.relative_to(path.parent.parent))).replace('\\', '/')
 
-    def depends(value):
+    def depends(value, bind_alias=True):
         if isinstance(value, str):
             normal = os.path.normcase(value).replace('\\', '/')
-            return ((repo and (value == repo or value.startswith(repo + '/'))) or
+            return ((bind_alias and repo and (value == repo or value.startswith(repo + '/'))) or
                     ('/' + relative + '/') in ('/' + normal + '/'))
         if isinstance(value, dict):
-            return ((entry and 'manifest_sha256' in value) or any(depends(v) for v in value.values()))
+            return ((entry and 'manifest_sha256' in value) or
+                    any(depends(v, bind_alias) for v in value.values()))
         if isinstance(value, list):
-            return any(map(depends, value))
+            return any(depends(v, bind_alias) for v in value)
         return False
+
+    # Check cwd and compiler destinations follow the Work by design.
+    # Recorded observations and explicit evidence must keep their identity.
     for key, value in work.items():
-        if key not in ('repositories', 'checks') and depends(value):
+        if key != 'repositories' and depends(value, key not in ('checks', 'compilation')):
             return f'{key} depends on {path} in {wp}'
     runtime = plain(wp.parent / '.cat-flow')
     if runtime.exists():

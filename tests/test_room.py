@@ -175,6 +175,23 @@ class Rooms(unittest.TestCase):
         self.room('release', work, blocked=True)
         self.assertTrue((target / 'source').exists())
 
+    def test_logical_compilation_destination_follows_the_work_but_receipts_pin_it(self):
+        data = json.loads(self.work.read_bytes())
+        data['compilation'] = dict(schema='cat-compile/v2', process='process.md', pi='pi.md',
+                                   tce='tce.md', model='model.json', allow_draft=False,
+                                   tests_output='@repo:app/test.ts')
+        self.work.write_text(json.dumps(data))
+        target = Path(self.room()['path'])
+        self.assertEqual(work_file(self.work)[1]['compilation'], data['compilation'])
+        work = self.finish(self.work)
+        receipt = work.parent / '.cat-flow/evidence/check.json'
+        receipt.parent.mkdir(parents=True)
+        receipt.write_text(json.dumps({'output': '@repo:app/test.ts'}))
+        self.room('release', work, blocked=True)
+        self.assertTrue((target / 'source').exists())
+        receipt.unlink()
+        self.assertTrue(self.room('release', work)['released'])
+
     def test_occupied_unregistered_or_manually_created_is_never_removed(self):
         (self.root / 'Room1/app').mkdir(parents=True)
         vacant = self.root / 'Room4'
