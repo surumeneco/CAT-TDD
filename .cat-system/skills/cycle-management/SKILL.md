@@ -13,6 +13,7 @@ AIが発見した懸念の採否は`cycle-scope-divider`の課題候補の判断
 
 - Lifecycle state移動: `scripts/cat_lifecycle.py`
 - parent / depends-on cycle検出、depth、readyな最深scope: `scripts/cat_scope_order.py`
+- 並列作業時のRoom確保・確認・解放は共通の`.cat-system/scripts/cat_room.py`を使う。Work・repo・ブランチ・起点を選び、書込み前に`acquire`、Work終了後に`status`で根拠を確認してから`release`する。停止理由を強制削除で回避しない。
 - branch/base/diff/allowed paths: `scripts/cat_flow.py git`
 - structured handoff: `scripts/cat_flow.py handoff --stage ...`
 
