@@ -40,6 +40,7 @@ CATの仕様記述・開発フロー・TDDをVS Code / GitHub Copilot・Codex・
 | `scripts/cat_spec_test_sync.py` | Confirmed仕様と正式Gate証拠から全vectorのテストを生成・同期し、Manifestと独立した実行結果を記録 | TDD Queue / production source / 手書きテストの変更・規範oracleの推測 |
 | `scripts/cat_suite_manifest.py` | generated test所有権・hashの検証と差分同期 | 削除や未所有ファイルの上書き |
 | `scripts/cat_queue.py` | Queueの`pending/current/done/blocked`遷移。currentは最大1件。normative doneはGreen evidenceへ結び付ける | Scenario / Oracle等の意味記述 |
+| `scripts/cat_room.py` | Workの対象repoに番号付きworktreeを確保し、状態を確認して安全に解放する | ブランチ方針・Work完了の判断、push・merge |
 | `scripts/cat_scope_order.py` | Work parent/depends-onのcycle、depth、ready最深scope算出 | 依存関係そのものの意味決定 |
 | `scripts/cat_promote.py` | 明示されたnormative decisionに基づくDraft/Candidate→confirmed配置の専用authority operation | 仕様意味の決定・Reviewerによる自己承認 |
 | `scripts/cat_install.py` | 採用済みSkillのディレクトリ一式と共通Agent/ツールを非破壊導入 | 技術採用の決定・無断上書き |
