@@ -28,7 +28,11 @@ def fixture(root,carrier,predicate,witness):
     return m,v
 
 
+UNIVERSAL='equal_for_all("integer[1..]","w","integer",local.w*(local.r-1)*(local.r-2),0)'
+
+
 PROFILES=[
+    ('integer',UNIVERSAL,'1',['1L','2L'],['0L','3L'],['0.5']),
     ('integer','local.r >= 0','0', ['0L','5L','new java.math.BigInteger("10000000000000000000000000000000000000000")'], ['-1L','Boolean.TRUE'], ['0.5']),
     ('record<n:integer>','record_get(local.r,"n") >= 0','{"n":0}', ['Map.of("n",0L)','Map.of("n",new java.math.BigInteger("10000000000000000000000000000000000000000"))'], ['Map.of("n",-1L)','Map.of("n",0L,"extra",1L)','Map.of()'], ['Map.of("n",0.5)']),
     ('sequence<integer>','all_indices(local.r,"i",sequence_at(local.r,local.i)>=0)','[]', ['List.of()','List.of(0L,5L)'], ['List.of(-1L)','List.of(true)'], ['List.of(0.5)']),
@@ -138,6 +142,7 @@ class ResultMembershipVitestStructural(unittest.TestCase):
         entry=os.environ.get('CAT_SYNC_VITEST_ENTRY')
         if not entry:self.skipTest('installed real Vitest runner not supplied')
         for carrier,predicate,witness,positive,negative,transport in [
+            ('integer',UNIVERSAL,'1',['1','2'],['0','3'],['Number.MAX_SAFE_INTEGER+1']),
             ('record<n:integer>','record_get(local.r,"n") >= 0','{"n":0}',
              ['{n:0}','{n:10n**40n}'],['{n:-1}','{n:0,extra:1}','{}'],['{n:Number.MAX_SAFE_INTEGER+1}']),
             ('sequence<integer>','all_indices(local.r,"i",sequence_at(local.r,local.i)>=0)','[]',

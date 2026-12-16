@@ -18,7 +18,7 @@ OPS = frozenset(('add', 'sub', 'mul', 'rational', 'div', 'abs', 'floor', 'mod',
                  'ecma-regex-test','ascii-lower','sequence-append','set-add','set-remove',
                  'filter-by','stable-sort-by','ordered-permutation','if-value')) | semantic_standard.OPS
 BINDERS = frozenset(('sum-indices', 'all-indices', 'any-indices', 'min-indices',
-                     'max-indices', 'filter-map-indices','fold-sequence'))
+                     'max-indices', 'filter-map-indices','fold-sequence','equal-for-all'))
 
 
 class RuleError(ValueError):
@@ -563,6 +563,20 @@ def _normalize(expr, fields, refs, definitions, verify, symbolic, inspect, calls
         return {'ref': calls[key]}
     require(set(expr) == {'op', 'args'}, 'invalid typed DomainRule expression')
     from catlib import semantic_collection_relation as order
+    if op=='equal-for-all':
+        from catlib import semantic_universal
+        # Check the original dependency graph before abstracting any typed
+        # call. A pointwise result must not become a constant coefficient.
+        newlocals,domain,_=semantic_universal.plan(expr,{**fields,**local_fields},definitions)
+        require(not newlocals.keys() & refs.keys(),'typed context binder collision')
+        locals_={**local_fields,**newlocals}
+        scoped={**refs,**{n:n for n in newlocals}}
+        invariant=invariant_premise if local_fields else premise
+        bodies=[normalize(x,scoped,locals_,premise,invariant=invariant) for x in args[3:]]
+        for body in bodies:
+            require(_contains(body,domain,{**fields,**locals_},symbolic,inspect,premise),
+                    'observation not total on the declared context Domain')
+        return {'op':op,'args':[*args[:3],*bodies]}
     if op=='fold-sequence':
         shape=order.fold_shape(expr,{**fields,**local_fields})
         require(shape is not None,'invalid fold_sequence Domain or binders')
