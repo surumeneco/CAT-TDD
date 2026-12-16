@@ -54,13 +54,14 @@ Room1/  repo-A/  repo-B/         # 並列作業1、それぞれ独立したworkt
 Room2/  repo-A/  repo-B/         # 並列作業2、それぞれ独立したworktree
 ```
 
-例えば `repo-A` を Room1 に配置するには以下を実行します。Room2や他のrepoも同様です。ブランチ名は各プロジェクトの運用規則に従ってください。
+標準のWorkに `Room0/repo-A` を登録している場合、次のコマンドで空いているRoomにworktreeを確保できます。Workのパスは実際の状態とIDに合わせます。
 
 ```bash
-mkdir -p Room1
-git -C Room0/repo-A worktree add ../../Room1/repo-A -b <new-branch-name>
+python .cat-system/scripts/cat_room.py acquire --work Lifecycle/Works/InProgress/W1/Work.md --repo repo-A --branch feature/w1 --base develop
 git -C Room0/repo-A worktree list
 ```
+
+確定パスはWorkと次の引継ぎに反映されます。Work終了後の確認・解放方法は[番号付きRoomの管理](.cat-system/docs/ディレクトリ構造.md#番号付きroomの構造と作成)を参照してください。
 
 ## Git 境界
 

@@ -98,6 +98,8 @@ Gate ContractとGate Executorを分離する。Gateは必須でもReviewer Agent
 
 ## Git / CI / integration
 
+並列作業には[番号付きRoomの管理](ディレクトリ構造.md#番号付きroomの構造と作成)を使える。確保は書込みguardの開始前に済ませ、引継ぎには更新後のWorkを使う。
+
 branch/base/diff/allowed path等のread-only Git inspectionは`cat_flow.py git`が担当する。`cycle-git-manager`を毎回起動しない。
 
 CI / merge / deployの状態はproviderから再取得する。AIが「成功したはず」と認定しない。外部証拠をローカルevidenceへ偽装しない。
