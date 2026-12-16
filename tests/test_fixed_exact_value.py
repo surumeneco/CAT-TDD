@@ -561,4 +561,246 @@ export function createDriver(){const provider=new Provider(),sink=new Sink(),mod
                     self.assertEqual(run.returncode==0,mode in ('good','alternate'),run.stdout+run.stderr)
                     self.check_receipt(report,mode)
 
+
+
+# Source-equivalent boundary shapes. All values and rule names are synthetic;
+# no product-specific implementation or approval is introduced by this test.
+class Utf16TransformAcceptance(unittest.TestCase):
+    UNITS = [9,10,11,12,13,32,160,5760,*range(8192,8203),8232,8233,8239,8287,12288,65279]
+    RAW = ' '+('a'*98)+'😀'+' '
+    CUT = ' '+('a'*98)+'\ud83d'
+
+    def source_case(self, root, value, expression, carrier, expected):
+        from test_typed_semantic_rule import TypedSemanticRule
+        from catlib import decimal_integer
+        import cat_flow
+        import cat_model_conformance as independent
+        literal=json.dumps(value,ensure_ascii=False).encode('utf-8','backslashreplace').decode('utf-8')
+        p,pi,tce,rule=TypedSemanticRule().source(root,'string','x: string','x == '+literal,'Predicate(input.value)')
+        pi.write_text(pi.read_text(encoding='utf-8').replace('output.accepted | send | boolean','output.accepted | send | '+carrier),encoding='utf-8')
+        fallback='""' if carrier=='string' else '0'
+        tce.write_text(tce.read_text(encoding='utf-8').replace('output.accepted = true','output.accepted = Value(input.value)').replace('output.accepted = false','output.accepted = '+fallback),encoding='utf-8')
+        rule.write_text(rule.read_text(encoding='utf-8')+'| Value | x: string | '+chr(96)+expression+chr(96)+' | '+carrier+' |\n',encoding='utf-8')
+        model=c.load(p,pi,tce,rule,allow_partial=False)
+        self.assertEqual(model['status'],'confirmed')
+        self.assertEqual(model['coverage_claim'],'closed')
+        self.assertFalse(model['unverified_effect_ids'])
+        work={'id':'demo.utf16','scope':{'process_ids':['demo.process']},'compilation':{'process':p.name,'pi':pi.name,'tce':tce.name,'domain_rule':rule.name,'allow_partial':False,'allow_draft':False}}
+        wp=root/'Work.json';wp.write_text(json.dumps(work),encoding='utf-8')
+        self.assertEqual(cat_flow.conformance_work(wp,work,'process-closure')['status'],'passed')
+        for name in ('Model.json','Model.md'):
+            dest=root/name;c.write(dest,c._model_content(model,dest),False)
+            self.assertEqual(independent.validate(p,pi,tce,dest,rule)['status'],'passed')
+        vectors=c.selection_vectors(model)
+        mb=(root/'Model.json').read_bytes()
+        vb=decimal_integer.dumps(vectors,ensure_ascii=False).encode('utf-8')
+        self.assertEqual(decimal_integer.loads(vb.decode('utf-8')),vectors)
+        c.validate_queue(c.make_queue(model,vectors,mb,vb),model,vectors,mb,vb)
+        cases=c.expand_cases(model,vectors)
+        matching=[case for case in cases if case['input']['input.value']==value]
+        self.assertEqual(len(matching),1)
+        self.assertEqual(matching[0]['allowed'][0]['output']['output.accepted'],expected)
+        return model,vectors
+
+    def test_source_model_vector_queue_preserve_value_and_unit(self):
+        units=json.dumps(self.UNITS)
+        trim=f'utf16_trim(x,{units},{units})'
+        cases=[
+            (self.RAW,'utf16_prefix(x,100)','string',self.CUT),
+            ('\ufeff  ... a b \u3000',f'utf16_trim(utf16_trim({trim},[46],[]),{units},{units})','string','a b'),
+            ('\u00a0'+'😀'*100+'\u3000',f'length({trim})','integer[0..]',100),
+            ('\u00a0'+'😀'*100+'\u3000',f'utf16_length({trim})','integer[0..]',200),
+            (' \ttext/plain\u00a0\t ','utf16_trim(x,[32,9],[32,9])','string','text/plain\u00a0'),
+            ('😀'*999+'a ','utf16_length(x)','integer[0..]',2000),
+            ('😀'*999+'a  ','utf16_length(x)','integer[0..]',2001),
+        ]
+        for value,expression,carrier,expected in cases:
+            with self.subTest(expression=expression,expected=repr(expected)),tempfile.TemporaryDirectory() as td:
+                self.source_case(Path(td),value,expression,carrier,expected)
+
+    def test_actual_vitest_fixed_utf16_transform(self):
+        entry=os.environ.get('CAT_SYNC_VITEST_ENTRY')
+        if not entry:self.skipTest('installed real Vitest runner not supplied')
+        from catlib import junit_evidence
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td)
+            model,vectors=self.source_case(root,self.RAW,'utf16_prefix(x,100)','string',self.CUT)
+            binding=root/'Binding.json'
+            binding.write_text(json.dumps({'schema':c.D,'process':model['process'],'driver':'./driver','semantic_value_transport':'cat-exact-values/v2'}),encoding='utf-8')
+            test=root/'utf16.test.ts';test.write_text(c.emit_vitest(model,vectors,binding),encoding='utf-8')
+            (root/'node_modules').symlink_to(Path(entry).resolve().parent.parent,target_is_directory=True)
+            (root/'driver.ts').write_text("""const sample=' '+'a'.repeat(98)+'😀'+' ';
+export function createDriver(){let state:Record<string,unknown>={};return {
+semanticValueTransport:'cat-exact-values/v2',
+async prepare(s:Record<string,unknown>){state=structuredClone(s);},
+async observeState(){return structuredClone(state);},
+async trigger(_t:string,i:Record<string,any>){
+  const x=String.fromCodePoint(...i['input.value'][1]);
+  const out=x!==sample?'':process.env.CAT_UTF16_MODE==='wrong'?Array.from(x).slice(0,100).join(''):x.slice(0,100);
+  return {'output.accepted':['string',Array.from(out,ch=>ch.codePointAt(0))]};
+}};}
+""",encoding='utf-8')
+            for mode in ('good','wrong'):
+                report=root/'report.xml';report.unlink(missing_ok=True)
+                run=subprocess.run(['node',entry,'run',test.name,'--reporter=junit','--outputFile='+str(report)],cwd=root,env={**runtime_env(),'CAT_UTF16_MODE':mode},capture_output=True,text=True,timeout=60)
+                self.assertEqual(run.returncode==0,mode=='good',run.stdout+run.stderr)
+                actual,_=junit_evidence.report(report,[])
+                self.assertEqual(len(actual),2)
+                self.assertEqual(sorted(actual.values()),['passed','passed'] if mode=='good' else ['failed','passed'])
+
+    @unittest.skipUnless(shutil.which('javac') and shutil.which('java'),'JDK unavailable')
+    def test_generated_java_fixed_utf16_transform(self):
+        jar=os.environ.get('CAT_SYNC_JUNIT_JAR')
+        if not jar:self.skipTest('installed real JUnit Platform runner not supplied')
+        from catlib import junit_evidence
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td)
+            model,vectors=self.source_case(root,self.RAW,'utf16_prefix(x,100)','string',self.CUT)
+            binding=root/'Binding.json'
+            binding.write_text(json.dumps({'schema':'cat-junit-driver-binding/v1','process':model['process'],'test_package':'probe','test_class':'ExactTest','driver_class':'probe.Driver','semantic_value_transport':'cat-exact-values/v2'}),encoding='utf-8')
+            package=root/'probe';package.mkdir()
+            (package/'Generated.java').write_text(c.emit_junit(model,vectors,binding),encoding='utf-8')
+            (package/'Driver.java').write_text("""package probe;
+import java.util.*;
+public final class Driver {
+  Map<String,Object> state;
+  public void prepare(Map<String,Object> s,Map<String,Object> i){state=new HashMap<>(s);}
+  public Map<String,Object> observeState(){return new HashMap<>(state);}
+  public Map<String,Object> trigger(String t,Map<String,Object> i){
+    List<?> encoded=(List<?>)i.get("input.value");
+    int[] points=((List<?>)encoded.get(1)).stream().mapToInt(v->((Number)v).intValue()).toArray();
+    String x=new String(points,0,points.length),sample=" "+"a".repeat(98)+"😀"+" ";
+    String out="";
+    if(x.equals(sample)){
+      int end="wrong".equals(System.getenv("CAT_UTF16_MODE"))?x.offsetByCodePoints(0,100):100;
+      out=x.substring(0,end);
+    }
+    return Map.of("output.accepted",List.of("string",out.codePoints().boxed().toList()));
+  }
+}
+""",encoding='utf-8')
+            classes=root/'classes';classes.mkdir()
+            build=subprocess.run(['javac','-encoding','UTF-8','-cp',jar,'-d',str(classes),*map(str,root.rglob('*.java'))],capture_output=True,text=True)
+            self.assertEqual(build.returncode,0,build.stderr)
+            for mode in ('good','wrong'):
+                report=root/('report-'+mode)
+                run=subprocess.run(['java','-jar',jar,'execute','--class-path',str(classes),'--scan-class-path','--reports-dir',str(report),'--fail-if-no-tests'],env={**runtime_env(),'CAT_UTF16_MODE':mode},capture_output=True,text=True,timeout=60)
+                self.assertEqual(run.returncode==0,mode=='good',run.stdout+run.stderr)
+                actual,_=junit_evidence.report(report/'TEST-junit-jupiter.xml',[])
+                self.assertEqual(len(actual),2)
+                self.assertEqual(sorted(actual.values()),['passed','passed'] if mode=='good' else ['failed','passed'])
+
+
+class ProjectedOrderRunnerAcceptance(unittest.TestCase):
+    """The original typed order relation must survive actual runner transport."""
+    def generate(self,root,framework):
+        from test_projected_order_relation import source, KEYS
+        p,pi,t,d=source(root)
+        # Use only the first key here; the full multi-key nullable-instant
+        # relation has its own source/membership acceptance fixture.
+        keys='["rank","asc","required"]'
+        for f in (t,d):
+            f.write_text(f.read_text(encoding='utf-8').replace(KEYS,keys),encoding='utf-8')
+        model=c.load(p,pi,t,d,allow_partial=False)
+        self.assertEqual(model['status'],'confirmed')
+        vectors=c.selection_vectors(model)
+        cases=c.expand_cases(model,vectors)
+        nonempty=sum(bool(case['input']['input.x']) for case in cases)
+        self.assertGreater(nonempty,0,'negative mutation requires a nonempty source vector')
+        binding={'schema':c.D,'process':model['process'],'driver':'./driver'} if framework=='vitest' else {
+            'schema':'cat-junit-driver-binding/v1','process':model['process'],'test_package':'probe',
+            'test_class':'ExactTest','driver_class':'probe.Driver'}
+        binding['semantic_value_transport']='cat-exact-values/v2'
+        bp=root/'Binding.json';bp.write_text(json.dumps(binding),encoding='utf-8')
+        emit=c.emit_vitest if framework=='vitest' else c.emit_junit
+        generated=emit(model,vectors,bp)
+        self.assertIn(c.result_membership_runtime_sha256(),generated)
+        return generated,len(cases),nonempty
+
+    def test_projected_order_generation_both_renderers(self):
+        for framework in ('vitest','junit'):
+            with self.subTest(framework=framework),tempfile.TemporaryDirectory() as td:
+                self.generate(Path(td),framework)
+
+    def test_actual_vitest_fixed_projected_order(self):
+        entry=os.environ.get('CAT_SYNC_VITEST_ENTRY')
+        if not entry:self.skipTest('installed real Vitest runner not supplied')
+        from catlib import junit_evidence
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td);generated,total,nonempty=self.generate(root,'vitest')
+            test=root/'projected.test.ts';test.write_text(generated,encoding='utf-8')
+            (root/'node_modules').symlink_to(Path(entry).resolve().parent.parent,target_is_directory=True)
+            (root/'driver.ts').write_text("""function rank(row:any):number{
+  const name=row[1].find((pair:any)=>String.fromCodePoint(...pair[0])==='name')[1];
+  return String.fromCodePoint(...name[1]).length;
+}
+export function createDriver(){let state:Record<string,unknown>={};return {
+  semanticValueTransport:'cat-exact-values/v2',
+  async prepare(s:Record<string,unknown>){state=structuredClone(s);},
+  async observeState(){return structuredClone(state);},
+  async trigger(_t:string,i:Record<string,any>){
+    const rows=[...i['input.x'][1]].reverse().sort((a,b)=>rank(a)-rank(b));
+    return {'output.y':['array',process.env.CAT_ORDER_MODE==='wrong'?[]:rows]};
+  }
+};}
+""",encoding='utf-8')
+            for mode in ('good','wrong'):
+                report=root/'report.xml';report.unlink(missing_ok=True)
+                run=subprocess.run(['node',entry,'run',test.name,'--reporter=junit','--outputFile='+str(report)],
+                                   cwd=root,env={**runtime_env(),'CAT_ORDER_MODE':mode},capture_output=True,text=True,timeout=60)
+                self.assertEqual(run.returncode==0,mode=='good',run.stdout+run.stderr)
+                actual,_=junit_evidence.report(report,[])
+                failures=nonempty if mode=='wrong' else 0
+                self.assertEqual(sorted(actual.values()),['failed']*failures+['passed']*(total-failures))
+
+    @unittest.skipUnless(shutil.which('javac') and shutil.which('java'),'JDK unavailable')
+    def test_generated_java_fixed_projected_order(self):
+        jar=os.environ.get('CAT_SYNC_JUNIT_JAR')
+        if not jar:self.skipTest('installed real JUnit Platform runner not supplied')
+        from catlib import junit_evidence
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td);generated,total,nonempty=self.generate(root,'junit')
+            package=root/'probe';package.mkdir()
+            (package/'Generated.java').write_text(generated,encoding='utf-8')
+            (package/'Driver.java').write_text("""package probe;
+import java.util.*;
+public final class Driver {
+  Map<String,Object> state;
+  public void prepare(Map<String,Object> s,Map<String,Object> i){state=new HashMap<>(s);}
+  public Map<String,Object> observeState(){return new HashMap<>(state);}
+  private static String text(List<?> points){
+    return new String(points.stream().mapToInt(v->((Number)v).intValue()).toArray(),0,points.size());
+  }
+  private static int rank(Object row){
+    for(Object raw:(List<?>)((List<?>)row).get(1)){
+      List<?> pair=(List<?>)raw;
+      if(text((List<?>)pair.get(0)).equals("name"))
+        return text((List<?>)((List<?>)pair.get(1)).get(1)).length();
+    }
+    throw new IllegalArgumentException("name missing");
+  }
+  public Map<String,Object> trigger(String t,Map<String,Object> i){
+    List<?> input=(List<?>)i.get("input.x");
+    List<Object> rows=new ArrayList<>((List<?>)input.get(1));
+    Collections.reverse(rows);rows.sort(Comparator.comparingInt(Driver::rank));
+    if("wrong".equals(System.getenv("CAT_ORDER_MODE")))rows.clear();
+    return Map.of("output.y",List.of("array",rows));
+  }
+}
+""",encoding='utf-8')
+            classes=root/'classes';classes.mkdir()
+            build=subprocess.run(['javac','-encoding','UTF-8','-cp',jar,'-d',str(classes),*map(str,root.rglob('*.java'))],
+                                 capture_output=True,text=True)
+            self.assertEqual(build.returncode,0,build.stderr)
+            for mode in ('good','wrong'):
+                report=root/('report-'+mode)
+                run=subprocess.run(['java','-jar',jar,'execute','--class-path',str(classes),'--scan-class-path',
+                                    '--reports-dir',str(report),'--fail-if-no-tests'],
+                                   env={**runtime_env(),'CAT_ORDER_MODE':mode},capture_output=True,text=True,timeout=60)
+                self.assertEqual(run.returncode==0,mode=='good',run.stdout+run.stderr)
+                actual,_=junit_evidence.report(report/'TEST-junit-jupiter.xml',[])
+                failures=nonempty if mode=='wrong' else 0
+                self.assertEqual(sorted(actual.values()),['failed']*failures+['passed']*(total-failures))
+
+
 if __name__=='__main__':unittest.main()

@@ -5,19 +5,20 @@ This module shares lexical scope, signature and invocation semantics, not a
 positive proof receipt. Definitions are not expanded into other proof bodies.
 """
 from contextvars import ContextVar
-from catlib import semantic_types as types, semantic_subtyping as subtyping
+from catlib import semantic_types as types, semantic_subtyping as subtyping, semantic_standard
 
 SCALARS = frozenset(('integer', 'rational', 'boolean', 'bytes', 'string', 'json', 'instant', 'enum', 'null'))
 OPS = frozenset(('add', 'sub', 'mul', 'rational', 'div', 'abs', 'floor', 'mod',
                  'eq', 'ne', 'lt', 'le', 'gt', 'ge', 'and', 'or', 'not',
-                 'record-get', 'record-value', 'sequence-at', 'length',
+                 'is-present', 'is-missing', 'is-undefined',
+                 'record-get', 'record-value', 'sequence-at', 'length', 'concat',
                  'sequence-slice', 'sequence-concat', 'partition-offsets','sequence-flatten',
-                 'bytes-octets','octets-bytes','bytes-equal', 'utf16-all-in', 'utf16-length',
-                 'json-kind-is','json-has-member','json-member-kind-is','json-member-equals',
+                 'bytes-octets','octets-bytes','bytes-equal', 'utf16-all-in', 'utf16-length', 'utf16-prefix', 'utf16-trim',
+                 'json-kind-is','json-has-member','json-member-kind-is','json-member-equals','json-keys-equal',
                  'ecma-regex-test','ascii-lower','sequence-append','set-add','set-remove',
-                 'filter-by','stable-sort-by','ordered-permutation'))
+                 'filter-by','stable-sort-by','ordered-permutation','if-value')) | semantic_standard.OPS
 BINDERS = frozenset(('sum-indices', 'all-indices', 'any-indices', 'min-indices',
-                     'max-indices', 'filter-map-indices'))
+                     'max-indices', 'filter-map-indices','fold-sequence','equal-for-all'))
 
 
 class RuleError(ValueError):
@@ -207,21 +208,31 @@ def _conjuncts(node):
         yield node
 
 
-def _effect_premise(guard, readable, definitions, verified, symbolic, inspect):
+def _effect_premise(guard, readable, definitions, verified, symbolic, inspect, proof_fields, calls, total):
     # Validate a typed Guard without assuming its own truth. Only then
     # project facts of its evaluated true branch onto Source coordinates.
     domains = {ref: field['domain'] for ref, field in readable.items()}
+    from catlib import logical_guard
     facts=[atom for atom in _conjuncts(guard or {'literal': True})
            if _condition_shape(atom, domains)]
-    if guard is not None and has_call(guard, definitions):
+    facts.extend({'op':'is-present','args':[{'ref':r}]} for r in sorted(logical_guard.present_refs(guard or {},True,readable)))
+    facts.extend(_json_member_atoms(guard or {},True,readable))
+    if guard is not None:
         def project(node):
-            scope=dict(readable)
+            scope, trial, lexical = dict(proof_fields), dict(calls), {}
             try:
                 body=_normalize(node, scope, {r:r for r in readable}, definitions,
                                 lambda name: require(name in verified, 'unproved typed DomainRule'),
-                                symbolic, inspect, {})
+                                symbolic, inspect, trial, lexical_facts=lexical)
                 if _contains(body, {'type':'boolean'}, scope, symbolic, inspect):
-                    facts.extend(truth_facts(node, True, readable, definitions))
+                    # Commit only a total operand. Invocation preconditions
+                    # are still proved at every use in the guarded body.
+                    projected = _evaluated_facts(body, True, scope, lexical)
+                    projected.extend(truth_facts(node, True, readable, definitions))
+                    proof_fields.update(scope)
+                    calls.update(trial)
+                    total.append(node)
+                    facts.extend(projected)
                     return True
             except (ValueError, TypeError, KeyError, IndexError, ArithmeticError, RecursionError):
                 pass
@@ -237,6 +248,13 @@ def _effect_premise(guard, readable, definitions, verified, symbolic, inspect):
 
 # Complement of a total exact comparison, on the same ordered operands.
 _COMPLEMENT = {'lt':'ge', 'le':'gt', 'eq':'ne', 'ne':'eq', 'gt':'le', 'ge':'lt'}
+
+
+def _json_member_atoms(node,truth,fields):
+    from catlib import logical_guard
+    return [{'op':'json-has-member' if kind=='value' else 'json-member-kind-is',
+             'args':[{'ref':ref},{'literal':key},*([{'literal':kind}] if kind!='value' else [])]}
+            for ref,key,kind in sorted(logical_guard.json_member_facts(node,truth,fields))]
 
 
 def _evaluated_facts(node, truth, fields, lexical_facts):
@@ -257,9 +275,18 @@ def _evaluated_facts(node, truth, fields, lexical_facts):
     domains = {ref: field['domain'] for ref, field in fields.items()}
     if op in _ORDERS and _condition_shape(node, domains):
         return [node if truth else {'op': _COMPLEMENT[op], 'args': args}]
+    # Preserve exact tag/non-null premises established by a total
+    # short-circuit comparison of the same projected standard result. This
+    # is not an inferred truth of another parser invocation or another
+    # possible variant. The caller independently proves totality first.
+    if op in ('eq','ne') and len(args)==2:
+        for term,constant in (args,args[::-1]):
+            if (set(constant)=={'literal'} and (constant['literal'] is None or type(constant['literal']) is str)
+                    and term.get('op')=='record-get'):
+                return [node if truth else {'op':_COMPLEMENT[op],'args':args}]
     if truth and _lexical_precondition(node, fields):
         return [node]
-    return []
+    return _json_member_atoms(node,truth,fields)
 
 
 def truth_facts(expr, truth, fields, definitions):
@@ -277,7 +304,7 @@ def truth_facts(expr, truth, fields, definitions):
             return node
         if set(node)=={'ref'}:
             return env.get(node['ref']) if node['ref'].startswith('param.') else node
-        if node.get('op') in ('length','record-get','member','ecma-regex-test', *_ORDERS):
+        if node.get('op') in ('length','record-get','member','ecma-regex-test','json-has-member','json-member-kind-is','json-keys-equal', *_ORDERS):
             args=[bind(a,env) for a in node.get('args',[])]
             if all(a is not None for a in args):
                 return _canonical_projection({'op':node['op'],'args':args},fields)
@@ -395,11 +422,15 @@ def _contains(expr, target, fields, symbolic, inspect, guard=None):
     # Check the expression grammar before attempting containment. Its coarse
     # type tag is not the inclusion relation (e.g. enum ⊆ string, or a record
     # arm ⊆ union). Every positive path still proves the full target Domain.
+    from catlib import logical_guard
+    fields=logical_guard.present_scope(fields,guard)
+    if not logical_guard.guarded_presence_reads(expr,fields):return False
     inspect(expr, fields, {})
     if set(expr) == {'literal'}:
         return types.contains(target, expr['literal'])
     if set(expr) == {'ref'}:
-        return subtyping.subset(fields[expr['ref']]['domain'], target) is True
+        return (fields[expr['ref']].get('presence','required')=='required' and
+                subtyping.subset(fields[expr['ref']]['domain'], target) is True)
     def proves(domain):
         if symbolic(expr, domain, fields, guard or {'literal': True}) is True:
             return True
@@ -441,6 +472,16 @@ def _local_read(expr, fields, bound=frozenset()):
             dependencies.add(ref)
         return bool(dependencies - bound)
     op, args = expr.get('op'), expr.get('args', [])
+    from catlib.semantic_collection_relation import projection_split
+    if op=='fold-sequence' and len(args)==7:
+        names={'local.'+args[i]['literal'] for i in (4,5)}
+        return (_local_read(args[0],fields,bound) or _local_read(args[2],fields,bound)
+                or _local_read(args[-1],fields,bound|names))
+    split = projection_split(expr)
+    if split is not None:
+        local = 'local.' + args[split]['literal']
+        return (any(_local_read(arg, fields, bound) for arg in args[:split])
+                or _local_read(args[-1], fields, bound | {local}))
     if op in BINDERS:
         # The source and the sum identity are outside the new local scope.
         local = 'local.' + args[1]['literal']
@@ -513,12 +554,57 @@ def _normalize(expr, fields, refs, definitions, verify, symbolic, inspect, calls
         key = (name, types._signature(values))
         if key not in calls:
             calls[key] = _fresh(fields, definition['result_domain'])
+        if not local_fields and definition['result_domain'].get('type')=='sequence':
+            lexical_facts[calls[key],'sequence'] = expr
         if definition['result_domain']=={'type':'boolean'}:
             call={'op':'call','name':name,'args':values}
             for truth in (True,False):
                 lexical_facts[calls[key],truth]=truth_facts(call,truth,fields,definitions)
         return {'ref': calls[key]}
     require(set(expr) == {'op', 'args'}, 'invalid typed DomainRule expression')
+    from catlib import semantic_collection_relation as order
+    if op=='equal-for-all':
+        from catlib import semantic_universal
+        # Check the original dependency graph before abstracting any typed
+        # call. A pointwise result must not become a constant coefficient.
+        newlocals,domain,_=semantic_universal.plan(expr,{**fields,**local_fields},definitions)
+        require(not newlocals.keys() & refs.keys(),'typed context binder collision')
+        locals_={**local_fields,**newlocals}
+        scoped={**refs,**{n:n for n in newlocals}}
+        invariant=invariant_premise if local_fields else premise
+        bodies=[normalize(x,scoped,locals_,premise,invariant=invariant) for x in args[3:]]
+        for body in bodies:
+            require(_contains(body,domain,{**fields,**locals_},symbolic,inspect,premise),
+                    'observation not total on the declared context Domain')
+        return {'op':op,'args':[*args[:3],*bodies]}
+    if op=='fold-sequence':
+        shape=order.fold_shape(expr,{**fields,**local_fields})
+        require(shape is not None,'invalid fold_sequence Domain or binders')
+        seq,acc,newlocals=shape
+        require(not newlocals.keys() & refs.keys(),'typed fold binder collision')
+        source,carrier,seed,state,a,b,step=args
+        prefix=[normalize(source),carrier,normalize(seed),state,a,b]
+        locals_={**local_fields,**newlocals};scoped={**refs,**{n:n for n in newlocals}}
+        invariant=invariant_premise if local_fields else premise
+        body=normalize(step,scoped,locals_,premise,invariant=invariant)
+        require(_contains(body,acc,{**fields,**locals_},symbolic,inspect,premise),'typed fold step not total and closed')
+        return {'op':op,'args':[*prefix,body]}
+    split = order.projection_split(expr)
+    if split is not None:
+        prefix = [normalize(arg) for arg in args[:split]]
+        shape = {'op': op, 'args': [*prefix, *args[split:]]}
+        binding = order.projection_scope(shape, {**fields, **local_fields},
+                         lambda term, domain, scope: _contains(term, domain, scope, symbolic, inspect))
+        require(binding is not None, 'unresolved projected ordering Domain')
+        _, local, row, key_domain = binding
+        require(local not in refs, 'typed ordering projection binder collision')
+        scoped = {**refs, local: local}
+        locals_ = {**local_fields, local: {'id': local, 'role': 'input', 'presence': 'required', 'domain': row}}
+        invariant = invariant_premise if local_fields else premise
+        body = normalize(args[-1], scoped, locals_, premise, invariant=invariant)
+        require(_contains(body, key_domain, {**fields, **locals_}, symbolic, inspect, premise),
+                'typed order key projection totality or Domain inclusion unproved')
+        return {'op': op, 'args': [*prefix, *args[split:split+2], body]}
     if op in BINDERS:
         arities = (4, 5) if op == 'sum-indices' else (4,) if op == 'filter-map-indices' else (3,)
         require(len(args) in arities, 'invalid typed DomainRule binder arity')
@@ -565,6 +651,25 @@ def _normalize(expr, fields, refs, definitions, verify, symbolic, inspect, calls
                 'typed DomainRule member requires a declared required PI input member')
         return normalize(_canonical_projection(expr, fields))
     require(op in OPS, 'typed DomainRule expression outside exact fragment: ' + str(op))
+    if op=='if-value':
+        from catlib import semantic_conditional, logical_guard
+        domain=semantic_conditional.shape(expr)
+        require(domain is not None,'invalid if_value Domain or arity')
+        condition=normalize(args[1])
+        scope={**fields,**local_fields}
+        require(_contains(condition,{'type':'boolean'},scope,symbolic,inspect,premise),
+                'if_value condition is not total and boolean')
+        branches=[]
+        for truth,branch in zip((True,False),args[2:]):
+            active=semantic_conditional.premises(premise,condition,truth)
+            facts=_evaluated_facts(condition,truth,scope,lexical_facts)
+            facts.extend({'op':'is-present','args':[{'ref':r}]} for r in sorted(logical_guard.present_refs(condition,truth,scope)))
+            if facts:active={'op':'and','args':[active,*facts]}
+            result=normalize(branch,guard=active)
+            require(_contains(result,domain,{**fields,**local_fields},symbolic,inspect,active),
+                    'if_value branch not total and inside declared Domain')
+            branches.append(result)
+        return {'op':op,'args':[args[0],condition,*branches]}
     if op in ('and', 'or'):
         active = premise
         normalized = []
@@ -577,14 +682,37 @@ def _normalize(expr, fields, refs, definitions, verify, symbolic, inspect, calls
             # the preceding operand. Do not infer facts from its own result
             # before evaluation, or from just one possible alternative.
             scoped_fields = {**fields, **local_fields}
+            from catlib import logical_guard
             facts = _evaluated_facts(value, op == 'and', scoped_fields, lexical_facts)
+            facts.extend({'op':'is-present','args':[{'ref':r}]} for r in sorted(logical_guard.present_refs(value,op=='and',scoped_fields)))
             if facts and _contains(value, {'type': 'boolean'}, scoped_fields, symbolic, inspect, active):
                 active = {'op': 'and', 'args': [active, *facts]}
         return {'op': op, 'args': normalized}
     if op == 'record-get':
         require(len(args) == 2 and set(args[1]) == {'literal'} and type(args[1]['literal']) is str,
                 'typed DomainRule record_get requires a literal member name')
-        return {'op': op, 'args': [normalize(args[0]), args[1]]}
+        projection={'op': op, 'args': [normalize(args[0]), args[1]]}
+        from catlib import logical_guard
+        scope={**fields,**local_fields}
+        domain=types.guarded_json_member_domain(projection,logical_guard.present_scope(scope,premise))
+        if domain is not None:
+            # The proof-only coordinate is licensed only at this evaluated
+            # read. An overapproximation of its value is safe, including
+            # when the fact came from a previously proved typed predicate.
+            require(_contains(projection,domain,scope,symbolic,inspect,premise),
+                    'typed JSON member projection not proved at the read')
+            # Preserve the same iteration-invariant member coordinate in
+            # the binder source and its body, but only if value dependencies
+            # AND the read/shape premise are independently invariant. A
+            # per-element read or a narrowing licensed only inside the
+            # current iteration still has a fresh scoped coordinate.
+            if local_fields and (_local_read(projection,fields)
+                    or not _contains(projection,domain,fields,symbolic,inspect,invariant_premise)):
+                return {'ref':_fresh(fields,domain,local_fields)}
+            key=('json-member-projection',types._signature(projection),types._signature(domain))
+            if key not in calls:calls[key]=_fresh(fields,domain)
+            return {'ref':calls[key]}
+        return projection
     if op == 'record-value':
         require(len(args) % 2 == 0 and all(set(key) == {'literal'} and type(key['literal']) is str
                                           for key in args[::2]), 'typed DomainRule record keys must be literal names')
@@ -628,6 +756,26 @@ def verify_definitions(definitions, symbolic, inspect):
     return verified
 
 
+def _guarded_containment(expr, target, definitions, verified, symbolic, inspect,
+                         proof_fields, refs, calls, total, premise):
+    lexical = {}
+    body = _normalize(expr, proof_fields, refs, definitions,
+                      lambda name: require(name in verified, 'unproved typed DomainRule'),
+                      symbolic, inspect, calls, premise=premise, lexical_facts=lexical)
+    if _contains(body, target, proof_fields, symbolic, inspect, premise):
+        return True
+    if not total:
+        return False
+    from catlib.semantic_sequence_premise import nonempty_on_true
+    active = total[0] if len(total)==1 else {'op':'and','args':total}
+    extra = []
+    for (ref,kind),source in lexical.items():
+        if kind=='sequence' and nonempty_on_true(active,source,definitions):
+            extra.append({'op':'gt','args':[{'op':'length','args':[{'ref':ref}]},{'literal':0}]})
+    return bool(extra) and _contains(body, target, proof_fields, symbolic, inspect,
+                                     {'op':'and','args':[premise,*extra]})
+
+
 def prove_predicate(expr, fields, definitions, symbolic, inspect, *, guard=None, result_binding=None):
     """Total Boolean expression over required typed Source arguments.
 
@@ -638,21 +786,21 @@ def prove_predicate(expr, fields, definitions, symbolic, inspect, *, guard=None,
     verified = verify_definitions(definitions, symbolic, inspect)
     readable = {ref: field for ref, field in fields.items()
                 if field.get('role') in ('input', 'state', 'observation')
-                and field.get('presence', 'required') == 'required'
+                and (field.get('presence', 'required') == 'required' or field.get('role')=='input')
                 and _resolved_carrier(field.get('domain'))}
     proof_fields = dict(readable)
     refs = {ref: ref for ref in readable}
-    premise = _effect_premise(guard, readable, definitions, verified, symbolic, inspect)
+    calls, total = {}, []
+    premise = _effect_premise(guard, readable, definitions, verified, symbolic, inspect,
+                              proof_fields, calls, total)
     if result_binding is not None:
         key, domain = result_binding
         require(key not in fields and _resolved_carrier(domain), 'invalid typed result binder')
         # Map the lexical variable, not its textual occurrences. Nested
         # binders obey the same collision rules as other typed expressions.
         refs[key] = _fresh(proof_fields, domain)
-    body = _normalize(expr, proof_fields, refs, definitions,
-                      lambda name: require(name in verified, 'unproved typed DomainRule'),
-                      symbolic, inspect, {}, premise=premise)
-    return _contains(body, {'type': 'boolean'}, proof_fields, symbolic, inspect, premise)
+    return _guarded_containment(expr, {'type': 'boolean'}, definitions, verified, symbolic, inspect,
+                                 proof_fields, refs, calls, total, premise)
 
 
 def prove_value(expr, target, fields, definitions, symbolic, inspect, guard=None):
@@ -664,15 +812,15 @@ def prove_value(expr, target, fields, definitions, symbolic, inspect, guard=None
     verified = verify_definitions(definitions, symbolic, inspect)
     readable = {ref: field for ref, field in fields.items()
                 if field.get('role') in ('input', 'state', 'observation')
-                and field.get('presence', 'required') == 'required'
+                and (field.get('presence', 'required') == 'required' or field.get('role')=='input')
                 and _resolved_carrier(field.get('domain'))}
     refs = {ref: ref for ref in readable}
     proof_fields = dict(readable)
-    premise = _effect_premise(guard, readable, definitions, verified, symbolic, inspect)
-    body = _normalize(expr, proof_fields, refs, definitions,
-                      lambda name: require(name in verified, 'unproved typed DomainRule'),
-                      symbolic, inspect, {}, premise=premise)
-    return _contains(body, admitted_domain(target), proof_fields, symbolic, inspect, premise)
+    calls, total = {}, []
+    premise = _effect_premise(guard, readable, definitions, verified, symbolic, inspect,
+                              proof_fields, calls, total)
+    return _guarded_containment(expr, admitted_domain(target), definitions, verified, symbolic, inspect,
+                                 proof_fields, refs, calls, total, premise)
 
 
 def prove_effect(expr, target, fields, definitions, symbolic, inspect, guard=None):
