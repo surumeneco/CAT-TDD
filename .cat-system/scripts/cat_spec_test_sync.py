@@ -100,6 +100,7 @@ def render_suite(work_path, work, prefix):
                compiler.ROOT / "scripts/catlib/semantic_types.py",
                compiler.ROOT / "scripts/catlib/semantic_named_types.py",
                compiler.ROOT / "scripts/catlib/semantic_rules.py",
+               compiler.ROOT / "scripts/catlib/semantic_observation_relation.py",
                compiler.ROOT / "scripts/catlib/semantic_intrinsic_rules.py",
                compiler.ROOT / "scripts/catlib/test_renderers.py",
                compiler.ROOT / "config/routing.json",

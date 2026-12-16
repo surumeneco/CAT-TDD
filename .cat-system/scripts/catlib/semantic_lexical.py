@@ -84,3 +84,36 @@ def witnesses(grammar):
 def ascii_lower(value):
     if type(value) is not str:raise ValueError('ASCII mapping requires a string')
     return value.translate(LOWER)
+
+
+def _unit_slice(value,start,end):
+    """Retain original code points except at a split supplementary character."""
+    result=[];offset=0
+    for ch in value:
+        width=1 if ord(ch)<=0xffff else 2
+        lo=max(start-offset,0);hi=min(end-offset,width)
+        if lo<hi:
+            if lo==0 and hi==width:result.append(ch)
+            else:
+                raw=ch.encode('utf-16-le',errors='surrogatepass')
+                result.extend(chr(raw[i]+256*raw[i+1]) for i in range(2*lo,2*hi,2))
+        offset+=width
+        if offset>=end:break
+    return ''.join(result)
+
+
+def utf16_value(op,values):
+    from catlib.semantic_types import utf16_alphabet
+    if op=='utf16-prefix':
+        if len(values)!=2 or type(values[0]) is not str or type(values[1]) is not int or values[1]<0:
+            raise ValueError('utf16_prefix requires string and nonnegative integer')
+        return _unit_slice(values[0],0,values[1])
+    if op!='utf16-trim' or len(values)!=3 or type(values[0]) is not str or not all(utf16_alphabet(v) for v in values[1:]):
+        raise ValueError('utf16_trim requires string and two explicit UTF-16 unit lists')
+    value,left,right=values;left=set(left);right=set(right)
+    raw=value.encode('utf-16-le',errors='surrogatepass')
+    units=[raw[i]+256*raw[i+1] for i in range(0,len(raw),2)]
+    start,end=0,len(units)
+    while start<end and units[start] in left:start+=1
+    while end>start and units[end-1] in right:end-=1
+    return _unit_slice(value,start,end)

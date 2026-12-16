@@ -51,7 +51,7 @@ def json_contains(value, object_root=False):
 # JSON kind is distinct from Python equality (bool is not number) and from
 # missing/undefined, which are not JSON values. Predicate inputs are complete
 # in-domain trees; no partial read or fallback value is introduced.
-JSON_SHAPE_OPERATORS = frozenset(('json-kind-is', 'json-has-member', 'json-member-kind-is', 'json-member-equals'))
+JSON_SHAPE_OPERATORS = frozenset(('json-kind-is', 'json-has-member', 'json-member-kind-is', 'json-member-equals', 'json-keys-equal'))
 JSON_KINDS = ('null', 'boolean', 'number', 'string', 'array', 'object')
 
 
@@ -61,7 +61,16 @@ def _json_kind(value):
             str:'string', list:'array', dict:'object'}[type(value)]
 
 
+def literal_key_set(value):
+    return (type(value) is list and all(type(k) is str for k in value)
+            and len(set(value)) == len(value))
+
+
 def json_shape_predicate(op, values):
+    if op == 'json-keys-equal':
+        if len(values) != 2 or not json_contains(values[0]) or not literal_key_set(values[1]):
+            raise BindingError('JSON key-set equality requires a JSON value and distinct literal string keys')
+        return type(values[0]) is dict and set(values[0]) == set(values[1])
     arity = 3 if op in ('json-member-kind-is','json-member-equals') else 2
     if (op not in JSON_SHAPE_OPERATORS or len(values) != arity
             or not json_contains(values[0]) or type(values[1]) is not str
@@ -109,7 +118,7 @@ def json_equal(left, right):
     return True
 
 
-def json_loads_exact(text):
+def json_loads_exact(text, *, unique_syntax=False):
     """JSON text decoder with exact numeric tokens and an iterative grammar.
 
     Duplicate object keys follow the last-member behavior of JSONB. This is a
@@ -126,6 +135,7 @@ def json_loads_exact(text):
     stack = []
     result = None
     root_set = False
+    root_syntax = None
     index = 0
 
     def whitespace(position):
@@ -133,17 +143,22 @@ def json_loads_exact(text):
             position += 1
         return position
 
-    def attach(value):
-        nonlocal result, root_set
+    def attach(value, syntax=None):
+        nonlocal result, root_set, root_syntax
         if not stack:
             if root_set:
                 raise BindingError('multiple JSON roots')
-            result, root_set = value, True
+            result, root_set, root_syntax = value, True, syntax
         else:
             frame = stack[-1]
             if frame['kind'] == 'array':
                 frame['value'].append(value)
+                if unique_syntax:frame['syntax']['children'].append(syntax)
             else:
+                if unique_syntax:
+                    if frame['key'] in frame['value']:raise BindingError('duplicate JSON object key')
+                    frame['syntax']['children'].append({'kind':'field','path':[frame['key']],
+                                                        'separator':"':'",'value':syntax})
                 frame['value'][frame['key']] = value
             frame['state'] = 'comma'
 
@@ -153,7 +168,7 @@ def json_loads_exact(text):
             if not stack and root_set:
                 if index != len(text):
                     raise BindingError('trailing JSON content')
-                return result
+                return (result,root_syntax) if unique_syntax else result
             if index >= len(text):
                 raise BindingError('incomplete JSON text')
             char = text[index]
@@ -184,15 +199,17 @@ def json_loads_exact(text):
                     stack.pop(); index += 1; continue
             if char in '[{':
                 value = [] if char == '[' else {}
-                attach(value)
+                syntax={'kind':'array' if char=='[' else 'object','children':[]} if unique_syntax else None
+                attach(value,syntax)
                 stack.append({'kind': 'array' if char == '[' else 'object', 'value': value,
-                              'state': 'first-value' if char == '[' else 'first-key'})
+                              'state': 'first-value' if char == '[' else 'first-key','syntax':syntax})
                 index += 1
             else:
+                start=index
                 value, index = decoder.raw_decode(text, index)
                 if not json_contains(value) or type(value) in (list, dict):
                     raise BindingError('invalid JSON scalar')
-                attach(value)
+                attach(value,{'kind':'scalar','text':text[start:index]} if unique_syntax else None)
     except (json.JSONDecodeError, InvalidOperation, OverflowError) as exc:
         raise BindingError('invalid JSON text: ' + str(exc)) from exc
 

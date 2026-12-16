@@ -73,11 +73,14 @@ class _ExactIntegerEncoder(json.JSONEncoder):
 
 def dumps(obj, **kwargs):
     try:
-        return json.dumps(obj, **kwargs)
+        result = json.dumps(obj, **kwargs)
     except ValueError as exc:
         if _LIMIT_ERROR not in str(exc):
             raise
-        return json.dumps(obj, cls=_ExactIntegerEncoder, **kwargs)
+        result = json.dumps(obj, cls=_ExactIntegerEncoder, **kwargs)
+    # JSON strings can contain individual UTF-16 surrogate code units.
+    # Escape these units without changing ordinary Unicode or numeric bytes.
+    return result.encode('utf-8', errors='backslashreplace').decode('utf-8')
 
 
 def loads(text, **kwargs):

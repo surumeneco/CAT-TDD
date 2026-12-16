@@ -106,18 +106,78 @@ def prove(carrier, key, predicate, witness, fields, definitions, guard,
             if node == {'ref': key}:
                 return witness
             return {**node, 'args': [substitute(a) for a in node['args']]} if 'args' in node else node
-        substituted = substitute(predicate)
+        from catlib.semantic_collection_relation import projection_split
+        def contains_binder(node):
+            return (node.get('op') in rules.BINDERS or projection_split(node) is not None
+                    or any(contains_binder(a) for a in node.get('args',[])))
+        def reduce_projections(node):
+            # Do not cross lexical binders. The witness and original
+            # predicate were proved total in their respective scopes.
+            # Outside a binder, record construction followed by a named
+            # read is exact; the selected expression is re-proved below.
+            if node.get('op') in rules.BINDERS or projection_split(node) is not None:
+                return node
+            if 'args' not in node:return node
+            node={**node,'args':[reduce_projections(a) for a in node['args']]}
+            if node.get('op')!='record-get' or len(node['args'])!=2:return node
+            base,key=node['args']
+            if (base.get('op')!='record-value' or contains_binder(base)
+                    or set(key)!={'literal'} or type(key['literal']) is not str):return node
+            pairs=base.get('args',[])
+            if len(pairs)%2 or any(set(k)!={'literal'} or type(k['literal']) is not str for k in pairs[::2]):return node
+            names=[k['literal'] for k in pairs[::2]]
+            if len(names)!=len(set(names)) or key['literal'] not in names:return node
+            return pairs[2*names.index(key['literal'])+1]
+        substituted = reduce_projections(substitute(predicate))
         # The typed lexical proof rejects binder collisions after substitution
         # and rechecks all calls and totality at the actual Guard premise.
         if not rules.prove_predicate(substituted, readable, definitions, symbolic, inspect, guard=guard):
             return False
+        # Expand only binder-free typed calls for this equality/existence
+        # proof, after invocation preconditions and totality have been checked.
+        # Calls containing local binders retain their ordinary opaque proof
+        # coordinates; never substitute through another lexical binder.
+        budget=1024
+        def instantiate(node,bindings):
+            nonlocal budget
+            budget-=1
+            if budget<0:return None
+            if set(node)=={'literal'}:return node
+            if set(node)=={'ref'}:return bindings.get(node['ref'])
+            from catlib.semantic_collection_relation import projection_split
+            if node.get('op') in rules.BINDERS or projection_split(node) is not None:return None
+            values=[instantiate(a,bindings) for a in node.get('args',[])]
+            if any(a is None for a in values):return None
+            return {**node,'args':values}
+
         def simplify(node):
+            nonlocal budget
+            if node.get('op')=='call' and budget>0:
+                definition=definitions[node['name']]
+                body=instantiate(definition['body'],dict(zip(
+                    ('param.'+p for p in definition['params']),node['args'])))
+                if body is not None and extensional(body):return simplify(body)
+            from catlib import semantic_standard
+            def normalize(term):
+                return semantic_standard.normalize_total_expression(reduce_projections(term),guard,lambda obj:
+                    rules.prove_value(obj,types.parse('json-object'),readable,definitions,symbolic,inspect,guard))
+            node=normalize(node)
             op, args = node.get('op'), node.get('args', [])
             if op in ('and', 'or', 'not'):
                 return {**node, 'args': [simplify(a) for a in args]}
+            if op in ('eq','ne','lt','le','gt','ge','bytes-equal','exact-equal','same-multiset'):
+                args=[normalize(a) for a in args]
+                node={**node,'args':args}
             if op in ('eq', 'ne', 'lt', 'le', 'gt', 'ge', 'bytes-equal') and len(args) == 2 and types._signature(args[0]) == types._signature(args[1]):
                 # Reflexivity of a total exact comparison at one coordinate.
                 return {'literal': op in ('eq', 'le', 'ge', 'bytes-equal')}
+            if op=='equal-for-all' and len(args)==5:
+                # Both observations have already been checked on the full
+                # context Domain, before and after witness substitution.
+                if types._signature(args[3])==types._signature(args[4]):return {'literal':True}
+            if op in ('exact-equal','same-multiset') and len(args)==3:
+                # Reflexivity after a documented standard round-trip law.
+                if types._signature(args[1])==types._signature(args[2]):return {'literal':True}
             if not refs(node, definitions):
                 try:
                     value = evaluate(node, {}, definitions)

@@ -275,22 +275,32 @@ def render_junit(model, cases, binding, runtime_sha256=None, exact_fields=None):
             "        return fields;",
             "    }",
         ])
-    if uses_observations:
+    if uses_observations or uses_actions:
+        comparison="fixedMapEqual(observed,expected)" if exact_fields else "expected.equals(observed)"
         lines.extend([
-            "    private static Object observedResult(Object value, Map<String,Object> expected) {",
-            "        Map<String,Object> result = fieldRecord(value);",
-            "        assertEquals(java.util.Set.of(\"observations\",\"output\"),result.keySet(),\"CAT observed result shape mismatch\");",
-            ("        assertTrue(fixedMapEqual(fieldRecord(result.get(\"observations\")),expected),\"CAT observed coordinates differ\");" if exact_fields else "        assertEquals(expected,fieldRecord(result.get(\"observations\")),\"CAT observed coordinates differ\");"),
-            "        return result.get(\"output\");",
-            "    }",
+            '    private static void checkObservations(Object raw, List<Map<String,Object>> choices) {',
+            '        String message = "CAT test connection: CAT observed coordinates differ";',
+            '        assertTrue(raw instanceof Map<?,?> values && values.keySet().stream().allMatch(String.class::isInstance), message);',
+            '        Map<String,Object> observed = fieldRecord(raw);',
+            '        assertTrue(choices.stream().anyMatch(expected -> '+comparison+'), message);',
+            '    }',
+        ])
+    if uses_observations and not uses_actions:
+        lines.extend([
+            '    private static Object observedResult(Object value, List<Map<String,Object>> choices) {',
+            '        assertTrue(value instanceof Map<?,?> m && m.keySet().equals(java.util.Set.of("observations","output")), "CAT test connection: CAT observed result shape mismatch");',
+            '        Map<String,Object> result = fieldRecord(value);',
+            '        checkObservations(result.get("observations"),choices);',
+            '        return result.get("output");',
+            '    }',
         ])
     if uses_actions:
         lines.extend([
             '    private static final Map<String,Object> actionTargets = '+_map(action_targets)+';',
-            r"""    private static Map<String,Object> executionResult(Object raw,Map<String,Object> expected) {
+            r"""    private static Map<String,Object> executionResult(Object raw,List<Map<String,Object>> choices) {
         if(!(raw instanceof Map<?,?> value)||!value.keySet().equals(java.util.Set.of("output","observations","actions"))||!(value.get("observations") instanceof Map<?,?>))throw transport("invalid action execution receipt");
         Map<String,Object> result=fieldRecord(raw);
-        assertTrue(fixedMapEqual(fieldRecord(result.get("observations")),expected),"CAT observed coordinates differ");
+        checkObservations(result.get("observations"),choices);
         return result;
     }
     private static Map<String,Object> mergeActions(Map<String,Object> output,Object raw) {
@@ -330,12 +340,23 @@ def render_junit(model, cases, binding, runtime_sha256=None, exact_fields=None):
         if 'observations' in c:
             scope={f['id']:json.loads(f['source'].removeprefix('same-execution-observation '))
                    for f in model['fields'] if f['id'] in c['observations']}
-            observation_lines=[
-                "        Map<String,Object> expectedObservations = " + data_map(c['observations']) + ";",
-                "        driver.prepareObservations(" + _nested_map(scope,_map) + ", " + (data_map(c['observations']) if exact_fields else "expectedObservations") + ");",
-            ]
+            choices=c.get('observation_choices',[c['observations']])
+            # Keep a large equivalence class out of a single varargs call
+            # and below the JVM method code limit. These are data builders,
+            # not additional tests or additional driver executions.
+            observation_lines=["        List<Map<String,Object>> observationChoices = new java.util.ArrayList<>();"]
+            additions=["        observationChoices.add("+data_map(row)+");" for row in choices]
+            if len(additions)==1:
+                observation_lines.extend(additions)
+            else:
+                for offset in range(0,len(additions),32):
+                    helper=f"observations{i}_{offset}"
+                    lines.extend(["", "    private static void "+helper+"(List<Map<String,Object>> observationChoices) {",
+                                  *additions[offset:offset+32], "    }"])
+                    observation_lines.append("        "+helper+"(observationChoices);")
+            observation_lines.append("        driver.prepareObservations(" + _nested_map(scope,_map) + ", " + data_map(c['observations']) + ");")
             output_lines=[
-                "        Object actualOutput = observedResult(driver.triggerObserved(" + _list(operations) + ", " + _quote(c['trigger']) + ", input),expectedObservations);",
+                "        Object actualOutput = observedResult(driver.triggerObserved(" + _list(operations) + ", " + _quote(c['trigger']) + ", input),observationChoices);",
                 *(["        Map<String,List<String>> actualFields = selectedFields(actualOutput, " + frame_fields + ");",
                    "        Map<String,Object> output = flattenProvidedOperations(actualOutput, actualFields);"] if explicit else
                   [("        Map<String,Object> output = flattenProvidedOperations(actualOutput, " + frame_fields + ");" if framed_case else
@@ -350,9 +371,9 @@ def render_junit(model, cases, binding, runtime_sha256=None, exact_fields=None):
         else:
             output_lines=["        Map<String,Object> output = driver.trigger(" + _quote(c['trigger']) + ", input);"]
         if uses_actions:
-            if 'observations' not in c:observation_lines=['        Map<String,Object> expectedObservations = Map.of();']
+            if 'observations' not in c:observation_lines=['        List<Map<String,Object>> observationChoices = List.of(Map.of());']
             output_lines=[
-                '        Map<String,Object> execution = executionResult(driver.triggerExecuted('+_list(operations)+', '+_quote(c['trigger'])+', input),expectedObservations);',
+                '        Map<String,Object> execution = executionResult(driver.triggerExecuted('+_list(operations)+', '+_quote(c['trigger'])+', input),observationChoices);',
                 *(['        Object actualOutput = execution.get("output");',
                    '        Map<String,List<String>> actualFields = selectedFields(actualOutput, '+frame_fields+');',
                    '        Map<String,Object> piOutput = flattenProvidedOperations(actualOutput, actualFields);'] if explicit else
@@ -461,7 +482,7 @@ def emit(model, vectors, binding, compiler):
         carrier=r['carrier']
         require(exact_runner or not typed._has_domain(carrier,{'real'}),
                 'JUnit general result relation requires supported exact carrier')
-        require(not typed.has_semantic_domain(carrier) or compiler._exact_value_kind(carrier),
+        require(not typed.has_semantic_domain(carrier) or compiler._exact_value_kind(carrier,exact_runner=exact_runner),
                 'JUnit general result relation requires supported recursive exact carrier')
         require(not (typed.has_rational_domain(carrier) or typed.has_semantic_domain(carrier)) or
                 binding.get('semantic_value_transport') in ('cat-exact-values/v1',runner_value.VERSION),
@@ -469,7 +490,7 @@ def emit(model, vectors, binding, compiler):
     exact_fields={f['id']:f['domain'] for f in model['fields']
                   if f in tested_fields or (observed and f['role']=='observation')} if binding.get('semantic_value_transport') in ('cat-exact-values/v1',runner_value.VERSION) else {}
     require(not exact_fields or (all((exact_runner or not typed._has_domain(d,{'real'})) and
-                 (not typed.has_semantic_domain(d) or compiler._exact_value_kind(d)) for d in exact_fields.values())
+                 (not typed.has_semantic_domain(d) or compiler._exact_value_kind(d,exact_runner=exact_runner)) for d in exact_fields.values())
                 and (not any(typed.has_rational_domain(d) or typed.has_semantic_domain(d) for d in exact_fields.values())
                      or vectors.get('semantic_value_transport')=='cat-exact-values/v1')),
             'JUnit exact values require supported cat-exact-values/v1 transport')

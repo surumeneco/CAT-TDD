@@ -324,20 +324,23 @@ def _check_static_pi_group(group,models,links,limit=65536):
                      for expr in exprs for f in used_refs(expr,defs)}
             presence_states={'required':{'value'},'optional':{'missing','value'},
                              'absent':{'missing'},'undefined':{'undefined'}}
-            comparisons=0
-            for a in providers:
-                source_by_coordinate={c:endpoint_fields[a][f] for f,c in coordinates[a].items()}
-                for b in receivers:
-                    for f,target_row in endpoint_fields[b].items():
-                        coord=coordinates[b][f]
-                        if coord in related:continue
-                        source_row=source_by_coordinate.get(coord)
-                        ps=presence_states[_effective_presence(models[a[0]],a[2],source_row)] if source_row is not None else {'missing'}
-                        pt=presence_states[_effective_presence(models[b[0]],b[2],target_row)]
-                        if not ps<=pt:return pending(reason)
-                        if 'value' in ps and subset(source_row['domain'],target_row['domain']) is not True:
-                            return pending(reason)
-                    comparisons+=1
+            def marginal_comparisons(excluded):
+                comparisons=0
+                for a in providers:
+                    source_by_coordinate={c:endpoint_fields[a][f] for f,c in coordinates[a].items()}
+                    for b in receivers:
+                        for f,target_row in endpoint_fields[b].items():
+                            coord=coordinates[b][f]
+                            if coord in excluded:continue
+                            source_row=source_by_coordinate.get(coord)
+                            ps=presence_states[_effective_presence(models[a[0]],a[2],source_row)] if source_row is not None else {'missing'}
+                            pt=presence_states[_effective_presence(models[b[0]],b[2],target_row)]
+                            if not ps<=pt:return None
+                            if 'value' in ps and subset(source_row['domain'],target_row['domain']) is not True:return None
+                        comparisons+=1
+                return comparisons
+            comparisons=marginal_comparisons(related)
+            if comparisons is None:return pending(reason)
             if not constrained:
                 return {'model_inclusion_status':'proved','receiver_comparisons':comparisons,
                         'scope':'declared-structural-state-space-union-to-intersection'}
@@ -359,7 +362,69 @@ def _check_static_pi_group(group,models,links,limit=65536):
                     if not typed.check_presence(row['domain'],presence,value)[1]:
                         return pending('independent provider factor has no verified witness')
                     witnesses[a][f]=value
-            return finite_check(witnesses)
+            result=finite_check(witnesses)
+            if result['model_inclusion_status']!='inconclusive':return result
+            # A full marginal inclusion theorem remains valid under a
+            # provider restriction. If a receiver has constraints, require
+            # each of its conjuncts to be an identical provider conjunct
+            # after explicit field correspondence. No TCE/witness narrows
+            # a declared Domain, and unsupported implication stays open.
+            full=marginal_comparisons(set())
+            if full is None:return result
+            from cat_compile_v2 import inspect_expr
+            from catlib import logical_guard, typed_domain_rule as rules
+            from catlib.independent_effect_proof import _index_predicate, _typed_rule_symbolic
+            def canonical(expr,n):
+                if set(expr)=={'ref'}:
+                    ref=expr['ref']
+                    return ('coordinate',coordinates[n][ref]) if ref in coordinates[n] else ('local',ref)
+                if set(expr)=={'literal'}:return ('literal',json.dumps(expr['literal'],sort_keys=True,ensure_ascii=False))
+                if set(expr)!={'op','args'}:raise ValueError('unsupported structural constraint identity')
+                return (expr['op'],tuple(canonical(a,n) for a in expr['args']))
+            def conjuncts(expr):
+                if expr.get('op')=='and':
+                    for child in expr['args']:yield from conjuncts(child)
+                else:yield expr
+            scopes={};keys={}
+            try:
+                for n in providers+receivers:
+                    exprs,defs=constraints[n]
+                    # Direction-local proof coordinates only; the actual
+                    # output/accept cut and stored Source are not rewritten.
+                    scope={f:{**row,'role':'input','presence':_effective_presence(models[n[0]],n[2],row)}
+                           for f,row in endpoint_fields[n].items()}
+                    scopes[n]=scope
+                    for expr in exprs:
+                        if any(scope[f]['presence']!='required' for f in used_refs(expr,defs)):return result
+                        if rules.has_call(expr,defs):
+                            if not rules.prove_predicate(expr,scope,defs,_typed_rule_symbolic,inspect_expr):return result
+                        elif inspect_expr(expr,scope,defs)!='boolean' or not _index_predicate(expr,scope,{'literal':True}):return result
+                    keys[n]=set()
+                    for expr in exprs:
+                        for atom in conjuncts(expr):
+                            # Calls may have different definitions at the two
+                            # endpoints; only direct AST identity is admitted.
+                            if any(x.get('op')=='call' for x in logical_guard.nodes(atom)):
+                                if n in receivers:return result
+                                continue
+                            keys[n].add(canonical(atom,n))
+                if any(not keys[b]<=keys[a] for a in providers for b in receivers):return result
+                # Nonemptiness only: independently find a legal provider
+                # state satisfying the original constraints. No finite
+                # sample supplies the universal inclusion argument.
+                for a in providers:
+                    names=sorted(scopes[a]);exprs,defs=constraints[a]
+                    dims=[[witnesses[a][f]] if f in witnesses[a] else logical_guard.field_candidates(scopes[a][f],exprs,defs)
+                          for f in names]
+                    if not all(dims):return result
+                    from itertools import islice
+                    if not any(all(eval_expr(e,env,defs) is True for e in exprs)
+                               for values in islice(logical_guard.witness_rows(dims),limit)
+                               for env in [dict(zip(names,values))]):return result
+            except (Blocked,typed.DomainError,ValueError,KeyError,TypeError,ArithmeticError,RecursionError):return result
+            return {'model_inclusion_status':'proved','receiver_comparisons':full,
+                    'provider_nonempty_witnesses':len(providers),
+                    'scope':'declared-structural-constraint-implication-union-to-intersection'}
 
         def finite_check(witnesses=None):
             factorized=witnesses is not None
