@@ -10,8 +10,6 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
-import itertools
-from copy import deepcopy
 import re
 import sys
 import subprocess
@@ -22,7 +20,9 @@ PACKAGE = Path(__file__).resolve().parents[3]
 if PACKAGE.name in ('.github', '.agents', '.claude'):
     PACKAGE = PACKAGE.parent / '.cat-system'
 sys.path.insert(0, str(PACKAGE / 'scripts'))
-from cat_compile_v2 import Blocked, read_artifact, inspect_expr, eval_expr, used_refs, _bind_member_refs, _presence_cases
+from cat_compile_v2 import Blocked, read_artifact, inspect_expr, eval_expr
+from catlib.interface_values import (direct_scalar_domain, legal_tuples,
+                                     ordinary_exact_value, pi_constraint_partition)
 from catlib import semantic_types, runner_value
 
 
@@ -347,55 +347,6 @@ def typed_data_capability_analysis(repo, binding, sources, entrypoints, process)
     return report
 
 
-def direct_scalar_domain(domain):
-    kind = domain.get('type')
-    if kind == 'nullable':
-        return direct_scalar_domain(domain['of'])
-    if kind == 'union':
-        return all(direct_scalar_domain(d) for d in domain['variants'])
-    if kind == 'reference':
-        return domain.get('resolved') is True and direct_scalar_domain(domain['of'])
-    if kind == 'sequence':
-        return direct_scalar_domain(domain['element'])
-    if kind == 'record':
-        return domain.get('resolved') is True and all(direct_scalar_domain(f['domain']) for f in domain['fields'])
-    return kind in ('boolean', 'string', 'integer', 'real', 'enum', 'null')
-
-
-def ordinary_exact_value(value):
-    # No implicit conversion of JS carrier-specific objects, Unicode strings,
-    # or rounded numbers. Exact constructed records/arrays compose recursively.
-    if type(value) is str:
-        return value.isascii()
-    if type(value) is list:
-        return all(ordinary_exact_value(v) for v in value)
-    if type(value) is dict:
-        return all(k.isascii() and ordinary_exact_value(v) for k,v in value.items())
-    return value is None or type(value) is bool or type(value) is int and abs(value)<=9007199254740991
-
-
-def pi_constraint_partition(pi):
-    """Respect the existing PI ownership and input/result cut separation."""
-    fields={f['id']:f for f in pi.get('fields',[])}
-    receive={k for k,f in fields.items() if f['direction']=='receive'}
-    send={k for k,f in fields.items() if f['direction']=='send'}
-    inputs,results=[],[]
-    unresolved=False
-    for expr in deepcopy(pi.get('constraints',[])):
-        try:
-            _bind_member_refs(expr,fields)
-            refs=used_refs(expr,{})
-            if refs<=receive:
-                inputs.append(expr)
-            elif refs<=send:
-                results.append(expr)
-            else:
-                unresolved=True
-        except (ValueError,KeyError,TypeError,ArithmeticError):
-            unresolved=True
-    return inputs,results,unresolved
-
-
 def finite_callable_inputs(binding, process, pi_docs, interface_symbols):
     """Exact legal tuples for explicitly mapped ordinary input boundaries.
 
@@ -441,67 +392,30 @@ def finite_callable_inputs(binding, process, pi_docs, interface_symbols):
             continue
         if constraints and (len(pi_docs)!=1 or set(process.get('interfaces',[]))!={pif['id']}):
             continue
-        dimensions=[]
-        capacity=1
-        for field in field_ids:
-            declaration=fields[field]
-            presence=overrides.get(field,declaration['presence'])
-            # Reuse the canonical operation-aware finite Presence space.
-            # Only record leaves may be omitted; explicit undefined retains
-            # its key or positional argument.
-            if presence in ('optional','absent') and field in entry['fields']:
-                break
-            try:
-                values=_presence_cases(declaration['domain'],presence,128)
-            except semantic_types.DomainError:
-                break
-            if not values or not all(v is semantic_types.MISSING or v is semantic_types.UNDEFINED
-                                     or ordinary_exact_value(v) for v in values):
-                break
-            capacity*=len(values)
-            if capacity>128:
-                break
-            dimensions.append(values)
-        else:
-            tuples=[list(values) for values in itertools.product(*dimensions)]
-            if constraints:
-                try:
-                    # Use the same typed CAT predicate evaluator as model
-                    # closure. Do not reinterpret constraints as JS tests.
-                    scoped={k:{**f,'presence':overrides.get(k,f['presence'])} for k,f in fields.items()}
-                    for expr in constraints:
-                        _bind_member_refs(expr,scoped)
-                        require(used_refs(expr,{})<=set(scoped) and inspect_expr(expr,scoped,{})=='boolean',
-                                'input-only PI constraint required')
-                    legal=[]
-                    for values in tuples:
-                        env=dict(zip(field_ids,values))
-                        verdicts=[eval_expr(expr,env,{}) for expr in constraints]
-                        require(all(type(v) is bool for v in verdicts),'PI constraint must evaluate to boolean')
-                        if all(verdicts):legal.append(values)
-                    tuples=legal
-                except (ValueError, KeyError, TypeError, ArithmeticError):
-                    continue
-            # An empty legal set does not prove a callable boundary.
-            if tuples:
-                # Interpret the existing CAT wire marker only at the Source
-                # argument leaves with undefined Presence, never by spelling
-                # alone inside an ordinary record value.
-                undefined_paths=[]
-                def collect_paths(node,path):
-                    if isinstance(node,str):
-                        if overrides.get(node,fields[node]['presence'])=='undefined':
-                            undefined_paths.append(path)
-                    else:
-                        for key,child in node.items():
-                            collect_paths(child,[*path,key])
-                for index,node in enumerate(entry['fields']):
-                    collect_paths(node,[index])
-                result[symbol]={'undefined_paths':undefined_paths,
-                    'cases':[runner_value.pack_arguments(entry['fields'],
-                    {k:({'$cat_presence':'undefined'} if v is semantic_types.UNDEFINED else v)
-                     for k,v in zip(field_ids,values) if v is not semantic_types.MISSING})
-                    for values in tuples]}
+        # A positional argument cannot be omitted like a record leaf.
+        if any(overrides.get(k,fields[k]['presence']) in ('optional','absent')
+               for k in field_ids if k in entry['fields']):
+            continue
+        tuples=legal_tuples(field_ids,fields,overrides,constraints)
+        if tuples:
+            # Interpret the existing CAT wire marker only at the Source
+            # argument leaves with undefined Presence, never by spelling
+            # alone inside an ordinary record value.
+            undefined_paths=[]
+            def collect_paths(node,path):
+                if isinstance(node,str):
+                    if overrides.get(node,fields[node]['presence'])=='undefined':
+                        undefined_paths.append(path)
+                else:
+                    for key,child in node.items():
+                        collect_paths(child,[*path,key])
+            for index,node in enumerate(entry['fields']):
+                collect_paths(node,[index])
+            result[symbol]={'undefined_paths':undefined_paths,
+                'cases':[runner_value.pack_arguments(entry['fields'],
+                {k:({'$cat_presence':'undefined'} if v is semantic_types.UNDEFINED else v)
+                 for k,v in zip(field_ids,values) if v is not semantic_types.MISSING})
+                for values in tuples]}
     return result
 
 

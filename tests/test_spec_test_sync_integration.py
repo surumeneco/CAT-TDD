@@ -158,6 +158,9 @@ class ConfirmedSyncIntegration(unittest.TestCase):
     def test_confirmed_process_discovered_direct_connection_real_vitest(self):
         self.assert_prepared_connection('vitest',direct=True,reuse_discovery=True)
 
+    def test_confirmed_process_discovered_module_connection_real_vitest(self):
+        self.assert_prepared_connection('vitest',direct=True,reuse_discovery=True,modular=True)
+
     def test_confirmed_process_discovered_response_connection_real_vitest(self):
         self.assert_prepared_connection('vitest',direct=True,reuse_discovery=True,response_carrier=True)
 
@@ -251,7 +254,7 @@ class ConfirmedSyncIntegration(unittest.TestCase):
                 self.assertEqual(sorted(x.get('name').split(' > ')[-1] for x in cases if x.find('failure') is not None),expected)
                 self.assertTrue(all(x.find('error') is None and x.find('skipped') is None for x in cases))
 
-    def assert_prepared_connection(self,framework,direct=False,stateful=False,external_action=False,reuse_discovery=False,response_carrier=False,record_arguments=False,undefined_arguments=False):
+    def assert_prepared_connection(self,framework,direct=False,stateful=False,external_action=False,reuse_discovery=False,response_carrier=False,record_arguments=False,undefined_arguments=False,modular=False):
         # A thin driver delegates to the actual application dispatch boundary.
         # Before new TDD, that application has an existing ping operation but
         # no submit implementation. Missing submit output is a real semantic
@@ -514,16 +517,28 @@ public class SyncDriver {
                     (root/'package-lock.json').write_text(json.dumps({'packages':{'node_modules/typescript':{'version':version}}}),encoding='utf-8')
                     pi.write_text(pi.read_text(encoding='utf-8').replace('| submit_op | accept | submit |',
                         '| submit_op | accept | submit |\n| reply | provide | — |'),encoding='utf-8')
+                    inventory=['src/subject.ts']
+                    entry='src/subject.ts'
+                    if modular:
+                        entry='src/index.ts'
+                        inventory.append(entry)
+                        (root/entry).write_text("export {submit} from './subject.ts';\n",encoding='utf-8')
+                        (root/'tsconfig.json').write_bytes(cat_flow.json_bytes({
+                            'compilerOptions':{'target':'ES2022','module':'NodeNext','moduleResolution':'NodeNext',
+                                               'allowImportingTsExtensions':True,'noEmit':True,'strict':True,'types':[]},
+                            'files':inventory}))
+                        binding['driver']='../../'+entry
+                        runner_inputs.extend([entry,'tsconfig.json'])
                     (root/'Conformance.json').write_bytes(cat_flow.json_bytes({
                         'schema':'cat-typescript-conformance-binding/v1','repository':'app',
-                        'source_globs':['src/subject.ts'],'public_entrypoints':['src/subject.ts'],
+                        'source_globs':inventory,'public_entrypoints':[entry],
                         'interface_symbols':{'submit':'reply'},'capabilities':{},
                         'capability_analysis':'typed-data-functions/v1',
                         'input_parameter_fields':{'submit':{'operation':'submit_op','fields':binding['direct_callable']['parameters']}},
                         'return_record_fields':{'submit':{'accepted':'output.accepted'}},
                         **({'return_record_carriers':{'submit':'standard-response-json'}} if response_carrier else {})}))
                     work['technologies'].append('TypeScript')
-                    work['repositories'][0]['production_paths']=['src/subject.ts']
+                    work['repositories'][0]['production_paths']=inventory
                     work['compilation']['conformance_binding']='Conformance.json'
                 wp.write_bytes(cat_flow.json_bytes(work))
                 for phase in ('process-closure','model','model-conformance','vectors'):
@@ -585,6 +600,9 @@ public class SyncDriver {
                     self.assertEqual(candidate['status'],'candidate',candidate)
                     self.assertEqual(candidate['binding'],binding,candidate)
                     self.assertEqual(candidate['source_sha256']['src/subject.ts'],sha(production.read_bytes()))
+                    if modular:
+                        self.assertEqual(candidate['correspondence']['module'],entry)
+                        self.assertEqual(candidate['source_sha256'][entry],sha((root/entry).read_bytes()))
                     self.assertFalse(bp.exists())
                     self.assertEqual(production.read_text(encoding='utf-8'),original)
                     binding=candidate['binding']

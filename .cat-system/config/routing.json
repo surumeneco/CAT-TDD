@@ -37,7 +37,7 @@
   "implementation_profiles": {
     "technology_constraints": {"technologies": ["TypeScript", "Vue"], "script": "scripts/cat_project_typecheck.py", "constraint": true},
     "conformance_binding": {"technologies": ["TypeScript"], "script": "skills/tech-typescript/scripts/cat_typescript_conformance.py", "constraint": false, "source_inputs": true},
-    "runtime_constraints": {"technologies": ["Node", "NestJS", "PostgreSQL"], "script": "scripts/cat_node_service_technology.py", "constraint": true, "receipt_prefix": "runtime-check"}
+    "runtime_constraints": {"technologies": ["Node", "NestJS", "PostgreSQL"], "script": "scripts/cat_node_service_technology.py", "constraint": true, "receipt_prefix": "runtime-check", "source_inputs": "NestJS"}
   },
   "flows": {
     "spec-implementation": {

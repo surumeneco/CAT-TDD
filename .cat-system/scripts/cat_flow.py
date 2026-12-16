@@ -489,7 +489,8 @@ def technology_conformance(wpath, w, conf):
                             'covered_obligation_ids':[]} for t in sorted(technologies))
             continue
         sources={}
-        if row.get('source_inputs'):
+        selection=row.get('source_inputs')
+        if selection is True or (selection in technologies and conf.get('process')):
             sources={'process':compilation_path(wpath,w,conf,'process',True),
                      'pis':compilation_pi_paths(wpath,w,conf,True)}
         observed=module.inspect_work(wpath,w,repo_root,binding_path,
@@ -1161,7 +1162,8 @@ def _declared_check_files(wpath, w, root):
     return result
 
 
-def _snapshot_files(root, *, ignored_patterns=(), declared=(), excluded_roots=(), include_declared=False):
+def _snapshot_files(root, *, ignored_patterns=(), declared=(), excluded_roots=(), include_declared=False,
+                    installed_paths=()):
     """Inventory actual files, not language-specific cache/build directory names.
 
     Git supplies tracked and non-ignored candidates. Ignored files enter the
@@ -1178,9 +1180,15 @@ def _snapshot_files(root, *, ignored_patterns=(), declared=(), excluded_roots=()
 
     if (root / '.git').exists():
         names = git_file_names(root, '-co', '--exclude-standard')
-        if ignored_patterns:
-            names.update(name for name in git_file_names(root, '--others', '--ignored', '--exclude-standard')
-                         if any(fnmatch.fnmatchcase(name, pat) for pat in ignored_patterns))
+        if ignored_patterns or installed_paths:
+            for name in git_file_names(root, '--others', '--ignored', '--exclude-standard'):
+                if any(fnmatch.fnmatchcase(name, pat) for pat in ignored_patterns):
+                    names.add(name)
+                elif any(fnmatch.fnmatchcase(name, pat) for pat in installed_paths):
+                    # Interpreter caches are not installed sources. Tracked
+                    # and explicitly declared inputs remain unconditional.
+                    if not (name.endswith('.pyc') and '/__pycache__/' in name):
+                        names.add(name)
     else:
         names = set()
         def scan_error(exc):
@@ -1245,9 +1253,14 @@ def _workspace_state(wpath, w, extra_paths=()):
     # Lifecycle/Docs/TestModels are existing CAT-owned data scopes, not
     # technology conventions. They may intentionally be ignored by Git.
     patterns=['Lifecycle/**','Docs/**','TestModels/**']
+    # Installer destinations can be ignored by Git. A normal Work stage
+    # may consume these files but cannot install or replace shared code.
+    installed=('.cat-system/**','.github/skills/**','.github/agents/**',
+               '.agents/skills/**','.claude/skills/**','.claude/agents/**',
+               'AGENTS.md','CLAUDE.md','.github/copilot-instructions.md')
     if extra_paths and guard_root.parent.is_relative_to(root):
         patterns.append(guard_root.parent.relative_to(root).as_posix()+'/**')
-    return _snapshot_files(root, ignored_patterns=patterns,
+    return _snapshot_files(root, ignored_patterns=patterns, installed_paths=installed,
                            declared=_declared_check_files(wpath,w,root) |
                                {p.relative_to(root).as_posix() for p in extra_paths if p.is_relative_to(root)},
                            excluded_roots=(*repo_roots, guard_root))
