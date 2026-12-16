@@ -119,6 +119,19 @@ class PrimitiveCapabilityClosureTest(unittest.TestCase):
                 self.assertIn('api.ts', result['capability_analysis']['source_sha256'])
                 self.assertNotIn('implementation-constraint.typescript', result['covered_obligation_ids'])
 
+    def test_pure_capability_proof_does_not_require_export_pi_bijection(self):
+        code='export function check(a:boolean){return a;}\nexport function helper(a:boolean){return !a;}'
+        for mapping in ({},{'check':'check'},{'missing':'check'}):
+            with self.subTest(mapping=mapping):
+                r=self.observe(code,binding_updates={'interface_symbols':mapping})
+                self.assertEqual(r['covered_obligation_ids'],['capability.closed-set'],r)
+                self.assertEqual(r['capability_analysis']['export_candidates'],
+                                 [{'symbol':'check','path':'api.ts'},{'symbol':'helper','path':'api.ts'}])
+                self.assertEqual(r['capability_analysis']['analyzed_source_files'],['api.ts'])
+        r=self.observe(code,binding_updates={'interface_symbols':{'check':'unknown'}})
+        self.assertEqual(r['status'],'blocked')
+        self.assertEqual(r['covered_obligation_ids'],[])
+
     def test_unknown_capability_or_syntax_is_not_proved(self):
         for code in [
             'export function check(a:boolean) { return globalThis.someExternal; }',
@@ -151,7 +164,8 @@ class PrimitiveCapabilityClosureTest(unittest.TestCase):
         open_world = self.observe(code, process=PROCESS.replace('閉世界: 真', '閉世界: 偽'))
         self.assertNotIn('capability.closed-set', open_world['covered_obligation_ids'], open_world)
         legacy = self.observe(code, proof=False)
-        self.assertEqual(set(legacy['covered_obligation_ids']), {'interface.check'})
+        self.assertEqual(legacy['status'],'inconclusive',legacy)
+        self.assertEqual(legacy['covered_obligation_ids'],[])
 
     def test_mapping_to_absent_export_never_passes_interface(self):
         result = self.observe('function check(a:boolean) { return a; }', proof=False)
@@ -165,10 +179,70 @@ class PrimitiveCapabilityClosureTest(unittest.TestCase):
                          proof=False, binding_updates={'source_globs': ['other.ts']},
                          extra_files={'other.ts': 'const x = 1;'})
 
-    def test_known_external_capability_still_blocks(self):
+    def test_work_does_not_promote_partial_bounded_capability_proof(self):
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td).resolve();repo=root/'app';repo.mkdir()
+            process=root/'Process.md';pi=root/'PI.md'
+            process.write_text(PROCESS,encoding='utf-8');pi.write_text(PI,encoding='utf-8')
+            (repo/'build').mkdir()
+            (repo/'build/api.ts').write_text('export function check(a:boolean) { return a; }',encoding='utf-8')
+            (repo/'other.ts').write_text('export function outside(){return Date.now();}',encoding='utf-8')
+            binding=root/'binding.json'
+            binding.write_text(json.dumps({'schema':'cat-typescript-conformance-binding/v1',
+                'repository':'app','source_globs':['build/api.ts'],'public_entrypoints':['build/api.ts'],
+                'interface_symbols':{'check':'check'},'capabilities':{},
+                'capability_analysis':'primitive-pure-functions/v1'}),encoding='utf-8')
+            # Directory names do not override explicitly selected source.
+            local=inspector.inspect(repo,binding,process,pi)
+            self.assertEqual(local['covered_obligation_ids'],['capability.closed-set'],local)
+            self.assertIn('build/api.ts',local['capability_analysis']['source_sha256'])
+            repository={'name':'app','path':str(repo),'production_paths':['build/api.ts']}
+            work={'repositories':[repository]}
+            def gate():
+                return inspector.inspect_work(root/'Work.json',work,repo,binding,
+                    repository=repository,technologies={'TypeScript'},
+                    sources={'process':str(process),'pis':[str(pi)]})[0]
+            self.assertEqual(gate()['covered_obligation_ids'],['capability.closed-set'])
+            # Guard fnmatch semantics: **/*.ts matches nested paths only;
+            # *.ts matches both root and nested paths. Do not replace these
+            # existing semantics with pathlib glob semantics in the Inspector.
+            for scope in (['build/**'],['**/*.ts']):
+                repository['production_paths']=scope
+                self.assertEqual(gate()['covered_obligation_ids'],['capability.closed-set'])
+            for scope in (['build/api.ts','other.ts'],['*.ts'],['build/**','missing.ts'],[]):
+                with self.subTest(scope=scope):
+                    repository['production_paths']=scope
+                    result=gate()
+                    self.assertEqual(result['status'],'inconclusive',result)
+                    self.assertEqual(result['covered_obligation_ids'],[])
+                    self.assertEqual(result['capability_analysis']['status'],'passed')
+            repository['production_paths']=['build/api.ts']
+            work['repositories'].append({'name':'other','path':'elsewhere','production_paths':['service.py']})
+            self.assertEqual(gate()['covered_obligation_ids'],[])
+
+    def test_actual_external_reference_is_not_covered_by_bounded_pure_proof(self):
         result = self.observe('export function check(a:boolean) { return fetch("https://example.invalid"); }')
-        self.assertEqual(result['status'], 'blocked', result)
-        self.assertNotIn('capability.closed-set', result['covered_obligation_ids'])
+        self.assertEqual(result['status'], 'inconclusive', result)
+        self.assertEqual(result['covered_obligation_ids'],[])
+        self.assertEqual(result['capability_analysis']['status'],'inconclusive')
+
+    def test_api_spelling_comment_is_not_normative_and_pure_proof_remains(self):
+        result=self.observe('// fetch("example")\nexport function check(a:boolean) { return a; }')
+        self.assertEqual(result['status'],'passed',result)
+        self.assertEqual(result['covered_obligation_ids'],['capability.closed-set'])
+        self.assertTrue(any(x['item']=='network' and x['status']=='candidate' for x in result['checks']))
+
+    def test_type_export_local_helper_and_same_named_function_are_only_candidates(self):
+        for code in [
+            'export type Helper = boolean;\nexport function check(a:boolean) { return a; }',
+            'function fetch(a:boolean){return a;}\nexport function check(a:boolean){return fetch(a);}',
+            'export function check(a:boolean) { return a; }\nexport function helper(a:boolean){return a;}',
+        ]:
+            with self.subTest(code=code):
+                result=self.observe(code,proof=False)
+                self.assertEqual(result['status'],'inconclusive',result)
+                self.assertEqual(result['violations'],[])
+                self.assertEqual(result['covered_obligation_ids'],[])
 
 if __name__ == '__main__':
     unittest.main()

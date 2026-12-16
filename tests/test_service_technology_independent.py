@@ -6,6 +6,7 @@ ROOT=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT/'.cat-system/scripts'))
 import cat_node_service_technology as tech
 import cat_flow as flow
+from test_typescript_capability_subset import PI, PROCESS
 import cat_implementation_obligations as impl
 from catlib.common import Blocked,json_bytes
 
@@ -52,6 +53,20 @@ class IndependentRuntimeEvidence(unittest.TestCase):
             self.assertEqual(inspect(repo,wp,w)['Node']['status'],'inconclusive') # stale input
             run(repo,wp,w)
             self.assertEqual(inspect(repo,wp,w)['Node']['status'],'inconclusive') # actual wrong version
+
+    def test_same_work_alias_preserves_real_node_receipt_identity(self):
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td).resolve()
+            repo,wp,w,b=setup(root,['Node'],{'engine_package':'package.json'})
+            (root/'alias').mkdir()
+            alias=root/'alias'/'..'/wp.name
+            receipt=run(repo,wp,w)
+            self.assertEqual(inspect(repo,alias,w)['Node']['status'],'passed')
+            path=Path(receipt['evidence'])
+            payload=json.loads(path.read_bytes())
+            payload['argv'][3]='--test-reporter-destination=wrong.xml'
+            path.write_bytes(json_bytes(payload))
+            self.assertEqual(inspect(repo,alias,w)['Node']['status'],'inconclusive')
 
     def test_adopted_node_pass_does_not_cover_unobserved_pg_nest(self):
         with tempfile.TemporaryDirectory() as td:
@@ -154,5 +169,150 @@ class LiveRuntimeEvidence(unittest.TestCase):
                     result=inspect(repo,wp,w)
                 self.assertEqual(list(result),['NestJS'])
                 self.assertEqual(result['NestJS']['status'],'passed' if http else 'inconclusive',result)
+
+
+    def http(self, *, body="return {result:!data.value}", prefix="api", verb="Post",
+             extra="", controller="Calls", declarations="", routes=None, pi=PI, bootstrap=None,
+             reconfigure=None, mutate=None):
+        route=dict(method='POST',path='/api/calls',pi='demo.pure.pi',peer='demo.caller',
+                   accept='check',provide='reply',request={'value':'入力.値'},response={'result':'出力.結果'})
+        if reconfigure:reconfigure(route)
+        nest={'module':'impl.cjs','export':'AppModule','bootstrap':'start.cjs',
+              'routes':[route] if routes is None else routes}
+        repo,wp,w,b=self.fixture(['NestJS'],{'package':'package.json','nest':nest})
+        (wp.parent/'Process.md').write_text(PROCESS,encoding='utf-8')
+        (wp.parent/'PI.md').write_text(pi.replace('| check | 受付 | 判定 |',
+            '| check | 受付 | 判定 |\n| reply | 提供 | — |'),encoding='utf-8')
+        w['checks'][0]['input_paths'].append('start.cjs')
+        w['repositories'][1]['production_paths'].append('start.cjs')
+        (wp.parent/'TCE.md').write_text("""---
+cat_version: '0.3'
+kind: tce
+id: demo.pure.tce
+status: confirmed
+process: demo.pure
+source_refs:
+  - https://example.org/spec
+refs:
+  - demo.pure.pi
+decision_ref: https://example.org/decision
+semantic_contract: markdown-v2
+language: ja
+---
+# TCE: pure
+網羅要求: closed
+## 振る舞い
+| ID | 起点 | 条件 | 結果 | 効果 |
+| --- | --- | --- | ---: | --- |
+| demo.verify | 判定 | `真` | 1 | `出力.結果 = 否定(入力.値)` |
+""",encoding='utf-8')
+        w.update(specification={'status':'confirmed'},scope={'process_ids':['demo.pure']})
+        w['compilation']={'runtime_constraints':'@repo:app/Binding.json','process':'Process.md','pi':'PI.md','tce':'TCE.md'}
+        wp.write_bytes(json_bytes(w))
+        (repo/'start.cjs').write_text(bootstrap or f"""
+const {{NestFactory}}=require('@nestjs/core');
+const {{AppModule}}=require('./impl.cjs');
+async function start(){{
+ const app=await NestFactory.create(AppModule,{{logger:false,abortOnError:false}});
+ app.setGlobalPrefix('{prefix}');
+ {extra}
+ await app.listen(0,'127.0.0.1');
+}}
+start();
+""",encoding='utf-8')
+        self.update(repo,{'dependencies':{'@nestjs/core':'10.4.15','@nestjs/common':'10.4.15'}},f"""
+require('reflect-metadata');
+const {{Controller,Module,Body,Post,Put,Get}}=require('@nestjs/common');
+class {controller} {{ handle(data) {{ {body} }} other(){{return {{}}}} }}
+const proto={controller}.prototype;
+Controller('calls')({controller});
+Body()(proto,'handle',0);
+{verb}()(proto,'handle',Object.getOwnPropertyDescriptor(proto,'handle'));
+{declarations}
+class AppModule {{}}
+Module({{controllers:[{controller}]}})(AppModule);
+exports.AppModule=AppModule;
+""","const test=require('node:test');test('selected test',()=>require('node:assert').ok(require('./impl.cjs').AppModule));")
+        with patch.dict(os.environ):
+            for key in ('DATABASE_URL','HTTP_API_URL','HTTP_BASE_URL'):os.environ.pop(key,None)
+            run(repo,wp,w)
+            if mutate:mutate(repo)
+            gate=flow.technology_conformance(wp,w,w['compilation'])
+        result,=gate['results']
+        if pi==PI and result['status']!='inconclusive':
+            skeleton=impl.generate(wp.parent/'Process.md',wp.parent/'PI.md',[wp.parent/'TCE.md'],
+                                   technologies=['NestJS'])
+            verdict={o['id']:o['status'] for o in impl.aggregate(skeleton,technology_results=[result])['items']}
+            for oid in result.get('covered_obligation_ids',[]):
+                self.assertEqual(verdict[oid],'passed')
+            for oid in result.get('refuted_obligation_ids',[]):
+                self.assertEqual(verdict[oid],'failed')
+            self.assertEqual(verdict['capability.closed-set'],'inconclusive')
+        return result
+
+    def test_http_bootstrap_actual_route_and_alternate_implementation(self):
+        for changes in ({},dict(controller='Alternate',body='const result=data.value===false;return {result}')):
+            result=self.http(**changes)
+            self.assertEqual(result['status'],'passed',result)
+            self.assertEqual(set(result['covered_obligation_ids']),{'implementation-constraint.nestjs',
+                'interface.check','interface.reply','interface-set.closed'},result)
+            observed=result['http']
+            self.assertEqual(observed['actual'],[['POST','/api/calls']])
+            self.assertEqual(observed['exchanges'],2)
+            self.assertFalse(observed['authenticated_peer'])
+
+    def test_http_absent_unexpected_verb_and_real_prefix(self):
+        for changes,missing in [(dict(verb='Put'),True),(dict(prefix='v2'),True),
+                (dict(declarations="Get('extra')(proto,'other',Object.getOwnPropertyDescriptor(proto,'other'));"),False)]:
+            with self.subTest(changes=changes):
+                result=self.http(**changes)
+                self.assertEqual(result['status'],'blocked',result)
+                self.assertIn('interface-set.closed',result['refuted_obligation_ids'])
+                self.assertEqual('interface.check' in result['refuted_obligation_ids'],missing)
+
+    def test_http_exact_presence_domain_and_unprojected_record(self):
+        for body in ['return {}','return {result:null}','return {result:1}',
+                     'return data.value ? {result:true,debug:false} : {result:false}']:
+            with self.subTest(body=body):
+                result=self.http(body=body)
+                self.assertEqual(result['status'],'blocked',result)
+                self.assertIn('interface.reply',result['refuted_obligation_ids'])
+                self.assertNotIn('interface.check',result['refuted_obligation_ids'])
+        result=self.http(pi=PI.replace('受信 | 真偽 | 必須','受信 | 真偽 | 任意'),
+                         body="return Object.hasOwn(data,'value') ? {result:true} : {}")
+        self.assertEqual(result['http']['exchanges'],3,result)
+        self.assertIn('interface.reply',result['refuted_obligation_ids'])
+
+    def test_http_operation_presence_constraints_and_alternate_paths(self):
+        source=PI+'\n## 操作別存在\n| 操作 | 項目 | 存在 |\n| --- | --- | --- |\n| reply | 出力.結果 | 不在 |\n'
+        result=self.http(pi=source)
+        self.assertIn('interface.reply',result['refuted_obligation_ids'],result)
+        self.assertEqual(self.http(pi=source,body='return {}')['status'],'passed')
+        source=PI+'| 入力.値 |\n| 出力.結果 |\n'
+        result=self.http(pi=source)
+        self.assertEqual(result['http']['exchanges'],1,result)
+        self.assertIn('pi-result-constraint',result['http']['operations'][0]['mismatches'])
+        alias=dict(method='POST',path='/api/calls',pi='demo.pure.pi',peer='demo.caller',
+                   accept='check',provide='reply',request={'value':'入力.値'},response={'result':'出力.結果'})
+        allowed=[alias,dict(alias,path='/api/alias',required=False)]
+        self.assertEqual(self.http(routes=allowed)['status'],'passed')
+        self.assertEqual(self.http(routes=allowed,prefix='v2')['status'],'blocked')
+        self.assertEqual(self.http(routes=allowed[1:])['status'],'inconclusive')
+
+    def test_http_uninspected_or_ambiguous_is_not_evidence(self):
+        for changes in [dict(routes=[]),dict(declarations="Post()(proto,'other',Object.getOwnPropertyDescriptor(proto,'other'));"),
+             dict(bootstrap='module.exports={}'),
+             dict(declarations="Post(':other')(proto,'other',Object.getOwnPropertyDescriptor(proto,'other'));"),
+             dict(reconfigure=lambda r:r.update(peer='other.peer')),
+             dict(reconfigure=lambda r:r.update(accept='reply')),
+             dict(reconfigure=lambda r:r.update(request={})),
+             dict(extra="app.use('/side',(req,res)=>res.end('hidden'));"),
+             dict(mutate=lambda repo:(repo.parent/'PI.md').write_text(PI+'\\n',encoding='utf-8')),
+             dict(mutate=lambda repo:(repo/'start.cjs').write_text('// stale',encoding='utf-8'))]:
+            with self.subTest(changes=changes):
+                result=self.http(**changes)
+                self.assertEqual(result['status'],'inconclusive',result)
+                self.assertNotIn('interface-set.closed',result['covered_obligation_ids'])
+
 
 if __name__=='__main__': unittest.main()

@@ -9,6 +9,10 @@ description: "Run deterministic CAT-TDD execution from confirmed TestModel throu
 
 This TDD Queue/current-test/Red procedure applies to `spec-implementation`. Existing-code test generation or regeneration uses independent `spec-test-sync`: confirmed Work and current conformance Gates, full deterministic vectors, generated-test/Manifest-only sync, then separate test execution. Do not manufacture Red or write TDD Queue from test maintenance. See `scripts/cat_spec_test_sync.py` and `docs/機械的変換.md`.
 
+## Test preparation（必要時のみ）
+
+有効な既存Binding/Driver/直接生成手段があれば再利用し、AIを起動しない。不足時はConfirmed・fresh Closure/Model Gate・canonical vectorsを確認後、`cat_flow.py handoff --stage test-preparation` で既存 `tdd-test-generator` を起動し、`guard --stage test-preparation --phase finish` を完了してからQueue/生成・Suite同期へ進む。WorkのBinding宛先と明示test-only `test_support_paths` はAIがintakeで定める。生成テストや業務ロジックを接続コードで代替しない。詳細はAgentと `.cat-system/docs/開発フロー.md`。
+
 ## Queue
 
 `cat_compile_v2.py vectors`はconfirmed TestModelから`rule-witness/v1`でdeterministic vectorsを生成し、`cat_compile_v2.py queue`がそれを`cat-tdd-queue/v1`へ変換する。normative Queue/test生成ではvector再生成一致を必須とし、手入力追加やTestModel ruleの欠落を拒否する。boolean/enum以外の非有限領域は代表値を推測せずselector改善Workへ分離する。Queue itemが保持できるのは`id / model_ref / vector_ref / order / status / evidence_ref`だけで、Scenario、Expected Result、Oracle、Condition、Effectを記述しない。
@@ -29,4 +33,4 @@ Red対象が失敗した事実は機械判定し、失敗理由の意味だけ�
 
 標準cycleで通常起動するLLM Agentは`tdd-implementer`だけとする。current itemと固定oracleを満たす最小production変更だけを許可し、spec / TestModel / Queue / test / evidenceを変更させない。
 
-Green後は`cat_flow.py queue-state --evidence <green-evidence>`がcurrentをdoneにし、次のpendingをcurrentにする。Green時点からQueueが変わっていればstaleとして拒否する。Refactorはこのcycleの必須後段ではない。
+Green後は`cat_flow.py queue-state --evidence <green-evidence>`がcurrentをdoneにし、次のpendingをcurrentにする。Green時点からQueueが変わっていればstaleとして拒否する。全Queue完了時は`cat_flow.py compile --work <Work.md> --kind regression`で全正規Vectorのテストとreport IDsを取得し、宣言済みregression Checkを実行する。現在の全Vector合格が最終実装適合の前提。正規の回帰failureなら実装guardで失敗対象だけを修正し、finish後に回帰を再実行する。Queue・履歴は変更しない。詳細は`docs/機械的変換.md`。Refactorはこのcycleの必須後段ではない。

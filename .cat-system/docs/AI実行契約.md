@@ -45,6 +45,10 @@ Agentはroutingで与えられた権限を拡張しない。書込みを持つAg
 
 confirmed promotion、merge、deploy等の高権限操作は通常の設計・実装Agentから分離する。confirmed promotionは明示されたnormative decisionを入力に専用authority executor `cat_promote.py`が行い、Reviewer自身は昇格しない。
 
+採用済み技術に必要な既存Skill・ツール・交換形式を優先する。未登録技術の存在だけで共通工程を止めない。既存手段では不可避な新規技術別Skill/adapter/同梱処理が必要と判明した場合は、対象・不足理由・案・影響を人間に確認し、その応答で他作業も停止する。承認前の作成・導入・後続実行は禁止。承認後は対象と範囲を照合し、現在のWorkでrouteを再取得して再開する。通常の製品固有Driver/Binding生成だけを停止理由としない。
+
+共有処理の変更権限と製品Workの書込み権限を分ける。GuardはGitが無視する共有Runtime・拡張・各配布先の変更も検査する。人間の承認があっても製品Workの権限外変更は通さない。違反を解消して元のGuardで再検査し、共有側の変更は権限を持つ対象で扱う。
+
 ## Evidence
 
 execution evidenceはRunner / Validator / Providerが生成する。AI Agentはevidence本文を書き換えない。意味解釈が必要ならReview / Interpretation Artifactからevidenceを参照する。
@@ -59,7 +63,9 @@ confirmed assembled specificationを入口とする。process-closure、model-co
 
 TestModelはCompiler所有、具体vectorはdeterministic test-selector所有、TDD Execution QueueはQueue Compiler / State Manager所有、generated testはRenderer所有であり、AIが直接補正しない。normative pathでは`rule-witness/v1`の再生成結果とvectorが一致しなければQueue/test生成を拒否する。機械変換不能な意味をAIでproduction oracleへ補完せずblockedとする。CommonRule / DomainSpecのモデル規範義務は対応するdeterministic mapping / proofが無ければ同様に停止する。明示された `domain-conformance` の規則は元の出典・未検証状態を保持した領域別実装適合義務とし、仕様閉包・テスト同期に実装観測を強制しない（`Artifact記法.md` / `機械的変換.md`参照）。
 
-current Queue item 1件ごとの標準TDD cycleで、原則必須のLLM invocationは`tdd-implementer`だけとする。Green evidenceはcurrent item IDとQueue hashへ結び付け、`cat_flow.py queue-state`だけがdone化と次current選択を行う。Red理由が機械判定不能な時だけ`tdd-checker`を起動する。
+接続準備が必要な場合のみ、両テスト生成flow共通の `test-preparation` に既存 `tdd-test-generator` を割り当てる。Workの正確なbinding/新規support pathだけをguardで許可し、既存接続の再利用を優先する。詳細は開発フローとAgent定義。準備完了は実テスト合格ではない。
+
+current Queue item 1件ごとの標準TDD cycleで、原則必須のLLM invocationは`tdd-implementer`だけとする。Green evidenceはcurrent item IDとQueue hashへ結び付け、`cat_flow.py queue-state`だけがdone化と次current選択を行う。Red理由が機械判定不能な時だけ`tdd-checker`を起動する。`red` conditional AgentはRunnerのwrite権限を継承せずReviewのみを書ける。正規TDDでのcurrent item実装guard開始とRed conditional handoffには、現current itemの正規生成テスト・Binding・Queue・前段Gate・入力と一致する実際のnamed JUnit failureが必要である。未実行・報告欠落・error/skip・対象外失敗・失効Redでは起動しない。実装guardは開始時のRed receiptの所在とSHAを保存する。この機械検査は失敗事実の確認に限り、失敗理由の意味的判断を代替せず、`semantics_approved`を自動的にtrueにしない。全Queue完了後の回帰修正では、鮮度・正規生成・全履歴を照合したnamed regression failureを実装guard開始根拠とし、失敗した対象IDを引き渡す。同じproduction書込み範囲だけで修正し、finish後はregressionへ戻る。Queue・過去Greenを巻き戻さない。未実行・error/skip・失効報告は修正開始根拠にならない。
 
 
 ### spec-test-sync
@@ -74,11 +80,11 @@ Issueの意味的Task/Work分解は`cycle-scope-divider`が行う。graphのcycl
 
 ### code-to-spec
 
-`cat-reverser`はCandidateと証拠だけを書く。confirmed昇格・production変更を行わない。
+`cat-reverser`はCandidateとReviewだけを書く。confirmed昇格・production変更を行わない。`reverse` / `test-preparation` では採用技術Skillに既に存在する読取り専用抽出（`technology-inspector:discovery`）を、候補・出典の取得に限って再利用できる。規範決定・正式Gate evidenceの生成/編集・未採用技術の起動は許可しない。
 
 ### refactor
 
-`ref-scoper`が保存意味と変更範囲を決め、production変更前に`refactor-baseline`を実測する。`ref-refactor`のwrite guard開始時にbaseline evidenceと現在source contextを再照合し、staleなら起動を拒否する。`ref-refactor`はproduction sourceだけを書ける。testsと仕様は固定し、behavior change要求は別flowへ返す。
+`ref-scoper`が保存意味と変更範囲を決め、production変更前に`refactor-baseline`を実測する。`ref-refactor`のwrite guard開始時にbaseline evidenceと現在source contextを再照合し、staleなら起動を拒否する。共通Check鮮度検査を再利用し、Work/実行Check・入力/出力・named JUnit reportの同一性を確認する。`ref-refactor`はproduction sourceだけを書ける。testsと仕様は固定し、behavior change要求は別flowへ返す。
 
 ## GateとReviewer
 
@@ -88,7 +94,7 @@ Gate ContractとGate Executorを分離する。Gateは必須でもReviewer Agent
 - model-conformance: Validator → inconclusive時だけ`cat-model-reviewer`
 - generated test: Renderer/validator。legacy/handwritten等のinconclusive時だけ`tdd-reviewer`
 - Red reason: signature等で確定できればScript。不能時だけ`tdd-checker`
-- implementation-conformance: deterministic obligation skeletonの再生成一致を確認後、Queue/technology/model-conformance evidenceをAggregatorが評価 → inconclusive項目だけ`cat-implementation-reviewer`。各obligationは`method / evidenceまたはreason / limitation`を保持する
+- implementation-conformance: deterministic obligation skeletonの再生成一致を確認後、Queue/technology/model-conformance evidenceをAggregatorが評価 → inconclusive項目だけ`cat-implementation-reviewer`。各obligationは`method / evidenceまたはreason / limitation`を保持する。評価済み義務一覧を既存Gate receiptに所在・SHAで拘束する。Workで`implementation-conformance`工程に明示したnamed Checkも独立した必要検査として既存Check receipt・JUnit report・Source/Model入力・実行文脈の鮮度を照合し、失敗はblocked、未実行・失効・未証明はinconclusiveとする。Check実行前後で全Work対象リポジトリのHEAD・ファイル状態を比較し、宣言済みの非production出力以外の変化はblockedとする。実行後のリポジトリ同一性もreceiptに拘束し、別リポジトリ・同一treeの別HEAD・未列挙のproduction入力の変更でも失効させる。従来のリポジトリ同一性を持たないreceiptは再実行が必要。仕様Gateの入力や判定は変更しない。Check結果は個別義務・TCEテスト証拠とは別に記録し、一般のCheck成功を特定RuleやInterfaceの証明へ転用しない。他工程のCheckを追加要求しない。conditional handoffでは現行のreceiptと未証明（inconclusive）義務のみをreview_contextで渡し、TCE実行証拠は別状態として保持する。評価結果の変更・欠落、対象義務なしでは実装Reviewerを起動しない。conformance Reviewer（spec-closureの別入口を含む）はValidatorの証拠生成コマンドを継承せずReviewのみを書き、guard完了時にも同じレビュー証拠の同一性を確認する。Reviewは機械Gateを昇格させない
 
 ## Git / CI / integration
 
@@ -98,7 +104,9 @@ CI / merge / deployの状態はproviderから再取得する。AIが「成功し
 
 ## Handoff / context
 
-Agent切替時は全資料を毎回再読させない。`handoff`が少なくともWork/scope ID、flow/stage、normative ref + revision/hash、current Queue item、permissions、unresolved decision、必要なevidence ref、stale/changed input、next permitted actionを返す。
+Agent切替時は全資料を毎回再読させない。`handoff`が少なくともWork/scope ID、flow/stage、normative ref + revision/hash、current Queue item、permissions、unresolved decision、必要なevidence ref、stale/changed input、next permitted actionを返す。選択Skill・未登録技術・不足Skill/Agentは現在stageのroute結果をそのまま渡し、他Workで配布済みのSkillを選択根拠にしない。route blocked時はnext permitted actionを返さずCLIも非成功とする。全PI/TCE/CommonRule/DomainSpecはCompilerと同じplural優先の入力集合をpath/hash付きで渡し、欠落参照は消さず未確認とする。採用技術に対応した宣言済みprofile binding、実行Checkのrunner/対象ID/入力/出力/timeoutも渡す。repository/worktreeの確定パスと実Git branch/HEADは既存Git検査結果を再利用し、取得不能なら未確認として保持する。受領側は対象が変わっていないことを実Gitで確認する。
+
+仕様Gateの鮮度は当該Workの決定・Process scope・規範Source/Modelの実pathとhash・関連policy・runtime版に拘束する。採用テスト技術、Binding/Queue/生成テスト宛先、実装write scopeや実行Checkだけの変更では再閉包を要求しない。最終implementation-conformanceは前段の独立Gate receiptも入力とし、その変更・失効で総合証拠を失効させる。正規conformance CLIは実行前と結果保存直前の同じGateの依存inventoryを比較する。保存直前にWorkを再取得し、対象Source/Model・実行文脈・runtime・実装Gateのrepo状態が変化した場合はblockedとし、新規receiptを保存しない。既存receiptは現入力との鮮度照合で判定する。選択済み実装Inspectorが既に取得した依存ファイルのhashは、宣言repoの相対pathとともに保存・再照合する（Git ignore対象も含む）。保存直前とreceipt利用時に変更・欠落を拒否し、未観測の依存や意味適合をhashから証明したとは扱わない。無関係なキャッシュや対象外の変更による一律再閉包は要求しない。
 
 hash/revisionが不変なら同一実行内の全文再取得を必須にしない。外部正本の最新性が境界条件ならprovider metadataを再取得し、変更時だけ本文を更新する。
 

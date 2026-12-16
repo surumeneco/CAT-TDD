@@ -13,6 +13,7 @@ from pathlib import Path
 
 import cat_compile_v2 as compiler
 from catlib.common import Blocked, read_json, require, sha
+from catlib import junit_evidence
 
 VITEST = ['node', 'node_modules/vitest/vitest.mjs', 'run']
 NODE_TEST = ['node', '--test', '--test-reporter=junit']
@@ -70,9 +71,22 @@ def identity(cwd, argv, technologies):
         if kind == 'vitest':
             info['vitest'] = package(cwd,'vitest','vitest.mjs')
         if 'Playwright' in technologies:
-            info['playwright'] = package(cwd,'playwright','index.mjs')
-            info['playwright_core'] = package(cwd,'playwright-core','lib/server/browserType.js',
-                (cwd/'node_modules'/'playwright').resolve().parent/'playwright-core')
+            # Adoption elsewhere in the Work does not imply installation in
+            # this command's cwd. Missing/invalid browser identity must not
+            # erase an independently observed Vitest or Node runtime.
+            try:
+                browser=package(cwd,'playwright','index.mjs')
+                core=package(cwd,'playwright-core','lib/server/browserType.js',
+                    (cwd/'node_modules'/'playwright').resolve().parent/'playwright-core')
+            except (Blocked,OSError,ValueError,KeyError,TypeError):
+                pass
+            else:
+                info.update(playwright=browser,playwright_core=core)
+        if kind=='vitest' and 'Vitest' not in technologies:
+            return None
+        if kind=='node-test' and not ('playwright' in info or
+                any(t in technologies for t in ('Node','NestJS','PostgreSQL'))):
+            return None
         return info
     except (Blocked,OSError,subprocess.SubprocessError,ValueError,KeyError):
         return None
@@ -91,6 +105,13 @@ def browser_events(stdout, stderr, report):
     return {'launched': sorted(set(launched)), 'clean_exit': sorted(set(exited))}
 
 
+def execution_environment(environment, identity):
+    env=dict(environment)
+    if identity and 'playwright' in identity:
+        env['DEBUG']='pw:browser'
+    return env
+
+
 def observation(before, after, stdout, stderr, report):
     if before is None or before != after:
         return None
@@ -102,14 +123,15 @@ def observation(before, after, stdout, stderr, report):
 
 def verify_report(path, expected, receipt):
     require(file_hash(path)==receipt.get('junit_sha256'), 'test technology report changed')
-    nodes=ET.parse(path).getroot().findall('.//testcase')
-    require(nodes and len({n.get('name') for n in nodes})==len(nodes), 'test technology report missing or ambiguous')
-    require({n.get('name') for n in nodes}==set(expected), 'test technology report has unexpected test inventory')
-    require(all(not any(n.find(t) is not None for t in ('error','failure','skipped')) for n in nodes), 'test technology report contains failed or skipped cases')
-    require(receipt.get('observed_targets')=={x:'passed' for x in expected}, 'test technology target receipt mismatch')
+    all_outcomes, target = junit_evidence.report(path, expected)
+    require(len(all_outcomes)==len(expected), 'test technology report has unexpected test inventory')
+    require(all(v=='passed' for v in target.values()), 'test technology report contains failed or skipped cases')
+    require(receipt.get('observed_targets')==target, 'test technology target receipt mismatch')
 
 
 def checked_receipt(wpath, work, cwd, check, receipt_path, generated=None):
+    # Match command_work's canonical Work path when expanding the report argument.
+    wpath = Path(wpath).resolve()
     receipt = read_json(receipt_path)
     require(receipt.get('schema')=='cat-flow-evidence/v1' and receipt.get('work_id')==work['id'] and
             receipt.get('manifest_sha256')==file_hash(wpath) and receipt.get('check_id')==check['id'] and
@@ -132,34 +154,80 @@ def checked_receipt(wpath, work, cwd, check, receipt_path, generated=None):
         require(digest==actual,'test technology input changed: '+raw)
     verify_report(report,check['test_ids'],receipt)
     browser=observed.get('browser') or {}
-    return {'kind':live['kind'],'browser':bool(browser.get('launched')) and browser.get('launched')==browser.get('clean_exit'),
+    return {'kind':live['kind'],'browser':'playwright' in live and bool(browser.get('launched')) and browser.get('launched')==browser.get('clean_exit'),
             'check_id':check['id'],'receipt_sha256':file_hash(receipt_path),
             'node':live['node'],'head':live['head']}
 
 
-def inspect(wpath, work, cwd, model, vectors, queue, binding, test_path):
+def independent_checks(work):
+    """Existing opt-in browser Check convention; no Queue dependency."""
+    if 'Playwright' not in work.get('technologies',[]):
+        return []
+    return [c for c in work.get('checks',[]) if c.get('stage')=='implementation-conformance'
+            and c.get('id','').startswith('browser-')]
+
+
+def queue_constraints(work, renderer_technology):
+    return (set(work.get('technologies',[])) & {'Vitest','Playwright'}
+            if renderer_technology=='Vitest' else set())
+
+
+def required_constraints(work, renderer_technology):
+    return queue_constraints(work,renderer_technology) | ({'Playwright'} if independent_checks(work) else set())
+
+
+def independent_browser_observation(wpath,work,check):
+    # The independently declared Check owns its repository, not the
+    # repository containing the generated TCE test.
+    repo=next((r for r in work.get('repositories',[]) if check.get('cwd')=='@repo:'+r['name']),None)
+    require(repo is not None,'independent browser Check requires a declared repository')
+    cwd=(wpath.parent/Path(repo['path'])).resolve()
+    kind,raw=command_kind(check['argv'])
+    require(kind=='node-test' and raw in repo.get('test_paths',[]),'independent browser test not scoped to Work')
+    receipt=wpath.parent/'.cat-flow'/'evidence'/(check['id']+'.json')
+    actual=checked_receipt(wpath,work,cwd,check,receipt)
+    require(actual['browser'],'real browser launch/clean exit not observed')
+    return actual
+
+
+def inspect(wpath, work, cwd, model, vectors, queue, binding, test_path, *, required=None, regression_check=None):
     """Caller must first verify current Queue receipts with cat_queue_evidence."""
     results=[]
     observations=[]
     error=None
     checks={c['id']:c for c in work['checks']}
+    selected=set(required if required is not None else work.get('technologies',[]))
     try:
+        require(cwd is not None and binding is not None and test_path is not None,
+                'no applicable generated-test execution profile')
         require(queue and queue.get('items') and all(x['status']=='done' for x in queue['items']), 'test technology requires all Queue items complete')
         require(len({x['evidence_ref'] for x in queue['items']})==len(queue['items']), 'test technology receipt reused')
-        for item in queue['items']:
-            path=Path(item['evidence_ref'])
-            check=checks.get(read_json(path).get('check_id'))
-            require(check and check['stage']=='green','missing Green check declaration')
-            chosen=[x for x in vectors['cases'] if x['id']==item['vector_ref']]
-            require(len(chosen)==1,'test technology vector missing')
-            subset={**vectors,'cases':chosen}
-            text=compiler.emit_vitest(model,subset,binding)
-            expected=model['process']+' CAT symbolic contract > '+item['vector_ref']
-            require(check['test_ids']==[expected],'generated test technology target differs')
+        selected_binding, renderer, _ = compiler.resolve_test_renderer(binding, framework='vitest', technologies=work['technologies'])
+        if regression_check is not None:
+            require(regression_check['stage']=='regression','invalid regression technology check')
+            path=wpath.parent/'.cat-flow'/'evidence'/(regression_check['id']+'.json')
+            targets=renderer.selected_report_ids(model,selected_binding,[v['id'] for v in vectors['cases']])
+            executions=[(path,regression_check,vectors,targets)]
+        else:
+            executions=[]
+            for item in queue['items']:
+                path=Path(item['evidence_ref'])
+                check=checks.get(read_json(path).get('check_id'))
+                require(check and check['stage']=='green','missing Green check declaration')
+                chosen=[x for x in vectors['cases'] if x['id']==item['vector_ref']]
+                require(len(chosen)==1,'test technology vector missing')
+                targets=[renderer.suite_report_id(model,selected_binding,item['vector_ref'])]
+                executions.append((path,check,{**vectors,'cases':chosen},targets))
+        for path,check,subset,targets in executions:
+            declared=next((r for r in work['repositories'] if check.get('cwd')=='@repo:'+r['name']),None)
+            require(declared is not None and (wpath.parent/Path(declared['path'])).resolve()==cwd,
+                    'test check repository differs from generated test repository')
+            text=compiler.render_selected_tests(model,subset,selected_binding,renderer)
+            require(sorted(check['test_ids'])==sorted(targets),'generated test technology target differs')
             kind,raw=command_kind(check['argv'])
             require(kind=='vitest' and (cwd/raw).resolve()==test_path,'Green command does not execute current generated test')
             inputs={(cwd/p).resolve() for p in check.get('input_paths',[])}
-            driver=read_json(binding)['driver']
+            driver=selected_binding['driver']
             driver_base=(test_path.parent/driver).resolve()
             matches=[p for p in inputs if p==driver_base or p.with_suffix('')==driver_base]
             require(binding in inputs and len(matches)==1,'generated test driver/binding not pinned')
@@ -167,7 +235,7 @@ def inspect(wpath, work, cwd, model, vectors, queue, binding, test_path):
     except (Blocked,OSError,ValueError,KeyError,TypeError,ET.ParseError) as exc:
         error=str(exc)
     for tech in ('Vitest','Playwright'):
-        if tech not in work['technologies']: continue
+        if tech not in selected: continue
         observed=[] if error else observations
         passed=bool(observed) and (tech=='Vitest' or all(x['browser'] for x in observed))
         reason=error or 'browser execution not observed for every current vector'
@@ -175,14 +243,9 @@ def inspect(wpath, work, cwd, model, vectors, queue, binding, test_path):
         # execution when the generated vectors use a pure policy driver.
         # It is deliberately NOT promoted to a CAT vector/behavior receipt.
         if tech=='Playwright' and not passed:
-            for check in work['checks']:
-                if check['stage']!='implementation-conformance' or not check['id'].startswith('browser-'):continue
+            for check in independent_checks(work):
                 try:
-                    kind,raw=command_kind(check['argv'])
-                    require(kind=='node-test' and raw in work['repositories'][0].get('test_paths',[]), 'independent browser test not scoped to Work')
-                    receipt=wpath.parent/'.cat-flow'/'evidence'/(check['id']+'.json')
-                    actual=checked_receipt(wpath,work,cwd,check,receipt)
-                    require(actual['browser'],'real browser launch/clean exit not observed')
+                    actual=independent_browser_observation(wpath,work,check)
                     observed=[actual];passed=True;break
                 except (Blocked,OSError,ValueError,KeyError,TypeError,ET.ParseError) as exc:
                     reason=str(exc)
