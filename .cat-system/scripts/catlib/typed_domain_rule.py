@@ -16,7 +16,7 @@ OPS = frozenset(('add', 'sub', 'mul', 'rational', 'div', 'abs', 'floor', 'mod',
                  'bytes-octets','octets-bytes','bytes-equal', 'utf16-all-in', 'utf16-length', 'utf16-prefix', 'utf16-trim',
                  'json-kind-is','json-has-member','json-member-kind-is','json-member-equals','json-keys-equal',
                  'ecma-regex-test','ascii-lower','sequence-append','set-add','set-remove',
-                 'filter-by','stable-sort-by','ordered-permutation')) | semantic_standard.OPS
+                 'filter-by','stable-sort-by','ordered-permutation','if-value')) | semantic_standard.OPS
 BINDERS = frozenset(('sum-indices', 'all-indices', 'any-indices', 'min-indices',
                      'max-indices', 'filter-map-indices','fold-sequence'))
 
@@ -268,6 +268,15 @@ def _evaluated_facts(node, truth, fields, lexical_facts):
     domains = {ref: field['domain'] for ref, field in fields.items()}
     if op in _ORDERS and _condition_shape(node, domains):
         return [node if truth else {'op': _COMPLEMENT[op], 'args': args}]
+    # Preserve exact tag/non-null premises established by a total
+    # short-circuit comparison of the same projected standard result. This
+    # is not an inferred truth of another parser invocation or another
+    # possible variant. The caller independently proves totality first.
+    if op in ('eq','ne') and len(args)==2:
+        for term,constant in (args,args[::-1]):
+            if (set(constant)=={'literal'} and (constant['literal'] is None or type(constant['literal']) is str)
+                    and term.get('op')=='record-get'):
+                return [node if truth else {'op':_COMPLEMENT[op],'args':args}]
     if truth and _lexical_precondition(node, fields):
         return [node]
     return _json_member_atoms(node,truth,fields)
@@ -619,6 +628,25 @@ def _normalize(expr, fields, refs, definitions, verify, symbolic, inspect, calls
                 'typed DomainRule member requires a declared required PI input member')
         return normalize(_canonical_projection(expr, fields))
     require(op in OPS, 'typed DomainRule expression outside exact fragment: ' + str(op))
+    if op=='if-value':
+        from catlib import semantic_conditional, logical_guard
+        domain=semantic_conditional.shape(expr)
+        require(domain is not None,'invalid if_value Domain or arity')
+        condition=normalize(args[1])
+        scope={**fields,**local_fields}
+        require(_contains(condition,{'type':'boolean'},scope,symbolic,inspect,premise),
+                'if_value condition is not total and boolean')
+        branches=[]
+        for truth,branch in zip((True,False),args[2:]):
+            active=semantic_conditional.premises(premise,condition,truth)
+            facts=_evaluated_facts(condition,truth,scope,lexical_facts)
+            facts.extend({'op':'is-present','args':[{'ref':r}]} for r in sorted(logical_guard.present_refs(condition,truth,scope)))
+            if facts:active={'op':'and','args':[active,*facts]}
+            result=normalize(branch,guard=active)
+            require(_contains(result,domain,{**fields,**local_fields},symbolic,inspect,active),
+                    'if_value branch not total and inside declared Domain')
+            branches.append(result)
+        return {'op':op,'args':[args[0],condition,*branches]}
     if op in ('and', 'or'):
         active = premise
         normalized = []
@@ -650,7 +678,14 @@ def _normalize(expr, fields, refs, definitions, verify, symbolic, inspect, calls
             # when the fact came from a previously proved typed predicate.
             require(_contains(projection,domain,scope,symbolic,inspect,premise),
                     'typed JSON member projection not proved at the read')
-            if local_fields:return {'ref':_fresh(fields,domain,local_fields)}
+            # Preserve the same iteration-invariant member coordinate in
+            # the binder source and its body, but only if value dependencies
+            # AND the read/shape premise are independently invariant. A
+            # per-element read or a narrowing licensed only inside the
+            # current iteration still has a fresh scoped coordinate.
+            if local_fields and (_local_read(projection,fields)
+                    or not _contains(projection,domain,fields,symbolic,inspect,invariant_premise)):
+                return {'ref':_fresh(fields,domain,local_fields)}
             key=('json-member-projection',types._signature(projection),types._signature(domain))
             if key not in calls:calls[key]=_fresh(fields,domain)
             return {'ref':calls[key]}

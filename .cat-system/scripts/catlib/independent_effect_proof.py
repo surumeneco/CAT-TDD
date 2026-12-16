@@ -768,7 +768,7 @@ def _index_predicate(expr,fields,guard):
     if not logical_guard.guarded_presence_reads(expr,fields):return False
     if logical_guard.direct_presence_predicate(expr,fields) or logical_guard.direct_nullable_comparison(expr,fields):return True
     resolve=lambda term:_record_projection(term,fields,guard)
-    if types.direct_ecma_regex(expr,fields,resolve) or types.direct_json_shape(expr,fields,lambda term:_indexed_element(term,fields,guard)) or types.direct_utf16_all_in(expr,fields,resolve) or types.direct_utf16_length_order(expr,fields,resolve) or types.direct_record_tag_comparison(expr,fields):return True
+    if types.direct_ecma_regex(expr,fields,resolve) or types.direct_json_shape(expr,fields,lambda term:resolve(term) if term.get('op')=='record-get' else _indexed_element(term,fields,guard)) or types.direct_utf16_all_in(expr,fields,resolve) or types.direct_utf16_length_order(expr,fields,resolve) or types.direct_record_tag_comparison(expr,fields):return True
     if set(expr)=={'literal'}:return type(expr['literal']) is bool
     if set(expr)=={'ref'}:
         f=fields.get(expr['ref'],{})
@@ -776,7 +776,7 @@ def _index_predicate(expr,fields,guard):
     if set(expr)!={'op','args'}:return False
     op,args=expr['op'],expr['args']
     from catlib import semantic_standard
-    if op in semantic_standard.OPS:return _symbolic(expr,{'type':'boolean'},fields,guard) is True
+    if op in semantic_standard.OPS or op=='if-value':return _symbolic(expr,{'type':'boolean'},fields,guard) is True
     if op in ('is-missing','is-undefined','is-present') and len(args)==1 and args[0].get('op')=='record-get':
         return _independent_presence_member(args[0],fields) is not None
     if op=='ordered-permutation':
@@ -937,6 +937,10 @@ def _symbolic(expr, target, fields, guard=None):
     op,args=expr.get('op'),expr.get('args',[])
     scope=logical_guard.present_scope(fields,guard)
     from catlib import semantic_standard
+    if op=='if-value':
+        from catlib import semantic_conditional, typed_domain_rule
+        return semantic_conditional.proved(expr,target,scope,guard,
+                lambda term,d,fs,g:typed_domain_rule._contains(term,d,fs,_typed_rule_symbolic,inspect_expr,g))
     if op=='fold-sequence':
         from catlib import semantic_collection_relation as collection, typed_domain_rule
         return collection.fold_proved(expr,target,scope,guard,

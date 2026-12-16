@@ -385,6 +385,7 @@ Effectの `target = expression` は命令ではない。左辺が最終的に成
 | 列要素参照 | `sequence_at(s, i)` | `列参照(s, i)` |
 | record項目参照 | `record_get(r, "key")` | `項目参照(r, "key")` |
 | 有限添字総和 | `sum_indices(s, "i", zero, expression)` | `添字総和(s, "i", zero, expression)` |
+| 条件付き値 | `if_value("D", condition, yes, no)` | `if_value("D", condition, yes, no)` |
 | 有限列の左畳み込み | `fold_sequence(s, "sequence<E>", seed, "A", "a", "e", step)` | `fold_sequence(s, "sequence<E>", seed, "A", "a", "e", step)` |
 | 条件付き添字総和 | `sum_indices(s, "i", zero, predicate, expression)` | `添字総和(s, "i", zero, predicate, expression)` |
 | 有限添字最小・最大 | `min_indices(s, "i", expression)` / `max_indices(s, "i", expression)` | `添字最小(s, "i", expression)` / `添字最大(s, "i", expression)` |
@@ -401,6 +402,8 @@ Effectの `target = expression` は命令ではない。左辺が最終的に成
 
 `length` の文字列長は従来どおりcode point数であり、bytes/sequence/setでは要素数を表す。`utf16_length` は文字列専用で、U+FFFF以下（受理されている孤立surrogateを含む）は1、U+10000以上は2として合計した非負整数を返す。原文の正規化、trim、書記素数、UTF-8 byte数とは別である。文字列の受理・搬送・正規化の契約自体は変更しない。 `utf16_prefix(s,n)` は非負整数nに対して先頭min(n, UTF-16単位長)単位を返す。`utf16_trim(s,left_units,right_units)` はそれぞれ明示されたliteral整数単位集合（0..65535、空集合可）に属する最大の左右端部を除去し、内部単位と順序を保持する。両演算は入力のstring包含、countの非負整数包含又は明示集合の妥当性を証明し、結果をstringとして扱う。保持部分の元のコードポイント表現を保存し、補助文字が切断される場合だけ孤立surrogateを返す。文字列等値、暗黙の空白、Unicode正規化、実装方式を変更しない。入れ子の演算及び結果の `length` / `utf16_length` を合成できる。未証明の部分読取・負count・型外単位を拒否する。
 
+`if_value("D", condition, yes, no)` は解決済みの値Domainを明示し、boolean条件が真ならyes、偽ならnoだけを評価する。両検査器は条件式の全域性、真の前提下のyes、偽の前提下のnoの全域性とDへの包含を独立に証明する。未選択側の部分演算は評価せず、選択側の型変換や値域外結果は認めない。条件により状態更新式を分岐する有限畳み込みにも利用でき、実装の制御構造を指定しない。
+
 `fold_sequence` は有限順序列の先頭から末尾まで、状態 `local.a` と現在要素 `local.e` を束縛した純粋式stepを反復する。空列ではseedを返す。明示された列Domainと状態Domainは解決済みであり、seedの状態Domain包含、状態×要素の全域でstepが状態Domainへ閉じることを両検査器で確認する。有限長と帰納的閉包によって途中状態を含む停止・包含を証明し、任意の初期値や反復回数に対する未証明の性質を仮定しない。束縛の衝突・未知の局所参照・状態Domain外への遷移は拒否する。実装のループやデータ構造を指定しない。
 
 ### 固定標準意味の値演算
@@ -415,6 +418,8 @@ Effectの `target = expression` は命令ではない。左辺が最終的に成
 - `json_object_merge(left,right)`: json-object × json-object → json-object。両側がobjectの同一キーのみ再帰結合し、それ以外は右値で置換する。有限木の厳密な部分木だけを辿り、数値精度・配列・未更新項目を保持する。
 - `json_encode(value)`: json → string。既存の厳密JSON符号化。HOCONの全解析・全候補所属を証明するものではない。
 - `json_text_stable(value)`: json → boolean。厳密JSON符号化と復号の結果が同じJSON値である場合に限り真。surrogate対の正規化による異なる文字列又はobject keyの衝突は真としない。同一のjson-objectについてこの条件を真Guardで証明済みなら、固定閉HOCON演算で `hocon_document(json_encode(value), profile)` のkindがok、かつvalueが元と厳密等値となることを構成的存在証明に使用できる。別の値・否定条件・一部の選言・任意HOCON文書の全候補所属へ一般化しない。
+- `json_array_items(value)`: json → `union<record<kind:enum{array},items:sequence<json>>,record<kind:enum{other}>>`。配列なら正確な要素列を返し、空配列・null・非配列を区別する。
+- `json_object_members(value)`: json → `union<record<kind:enum{object},members:sequence<record<key:string,value:json>>>,record<kind:enum{other}>>`。objectなら全キーと厳密値をコードポイント順の列として返す。空object・null・非objectを区別する。いずれも同じviewの真のkind条件からvariant項目を射影し、添字量化・内包に合成できる。反復前に読取りと値Domainが証明され、局所変数に依存しない同一JSON項目は量化のsource/bodyで同じ座標として扱う。反復内の事実のみに依存する別座標を共有しない。既存JSON種別/形状述語は読取全域性を証明した `record_get` のJSON値にも適用できる。先行する全域な同一標準結果のtag/非null比較は短絡評価で成立する極性にのみ、その中の型付きRule呼出・束縛の前提として保持する。
 - `json_tree_entries(value)`: json → `sequence<record<path:sequence<union<string,integer[0..]>>,value:json>>`。root（空path）を含む全有限部分木をpreorderで返す。object keyはコードポイント順、array indexは昇順。stringのkeyと整数indexを区別し、各部分木の厳密値を保持する。
 - `directed_acyclic(edges)`: `sequence<record<from:string,to:string>>` → boolean。指定された有向有限グラフの循環不存在を判定する。自己辺は循環、同じ辺の重複は新たな循環を作らない。参照の存在・対象型・辺抽出の網羅性は別の仕様式で定義する。
 - `utf16_units(s)`: string → sequence<integer[0..65535]>。UTF-16単位列へ順に射影し、補助文字のsurrogate対・孤立surrogateを保存する。文字列に暗黙の照合順は付けない。
