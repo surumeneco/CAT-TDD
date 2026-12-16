@@ -208,7 +208,7 @@ def _conjuncts(node):
         yield node
 
 
-def _effect_premise(guard, readable, definitions, verified, symbolic, inspect):
+def _effect_premise(guard, readable, definitions, verified, symbolic, inspect, proof_fields, calls, total):
     # Validate a typed Guard without assuming its own truth. Only then
     # project facts of its evaluated true branch onto Source coordinates.
     domains = {ref: field['domain'] for ref, field in readable.items()}
@@ -217,15 +217,22 @@ def _effect_premise(guard, readable, definitions, verified, symbolic, inspect):
            if _condition_shape(atom, domains)]
     facts.extend({'op':'is-present','args':[{'ref':r}]} for r in sorted(logical_guard.present_refs(guard or {},True,readable)))
     facts.extend(_json_member_atoms(guard or {},True,readable))
-    if guard is not None and has_call(guard, definitions):
+    if guard is not None:
         def project(node):
-            scope=dict(readable)
+            scope, trial, lexical = dict(proof_fields), dict(calls), {}
             try:
                 body=_normalize(node, scope, {r:r for r in readable}, definitions,
                                 lambda name: require(name in verified, 'unproved typed DomainRule'),
-                                symbolic, inspect, {})
+                                symbolic, inspect, trial, lexical_facts=lexical)
                 if _contains(body, {'type':'boolean'}, scope, symbolic, inspect):
-                    facts.extend(truth_facts(node, True, readable, definitions))
+                    # Commit only a total operand. Invocation preconditions
+                    # are still proved at every use in the guarded body.
+                    projected = _evaluated_facts(body, True, scope, lexical)
+                    projected.extend(truth_facts(node, True, readable, definitions))
+                    proof_fields.update(scope)
+                    calls.update(trial)
+                    total.append(node)
+                    facts.extend(projected)
                     return True
             except (ValueError, TypeError, KeyError, IndexError, ArithmeticError, RecursionError):
                 pass
@@ -547,6 +554,8 @@ def _normalize(expr, fields, refs, definitions, verify, symbolic, inspect, calls
         key = (name, types._signature(values))
         if key not in calls:
             calls[key] = _fresh(fields, definition['result_domain'])
+        if not local_fields and definition['result_domain'].get('type')=='sequence':
+            lexical_facts[calls[key],'sequence'] = expr
         if definition['result_domain']=={'type':'boolean'}:
             call={'op':'call','name':name,'args':values}
             for truth in (True,False):
@@ -733,6 +742,26 @@ def verify_definitions(definitions, symbolic, inspect):
     return verified
 
 
+def _guarded_containment(expr, target, definitions, verified, symbolic, inspect,
+                         proof_fields, refs, calls, total, premise):
+    lexical = {}
+    body = _normalize(expr, proof_fields, refs, definitions,
+                      lambda name: require(name in verified, 'unproved typed DomainRule'),
+                      symbolic, inspect, calls, premise=premise, lexical_facts=lexical)
+    if _contains(body, target, proof_fields, symbolic, inspect, premise):
+        return True
+    if not total:
+        return False
+    from catlib.semantic_sequence_premise import nonempty_on_true
+    active = total[0] if len(total)==1 else {'op':'and','args':total}
+    extra = []
+    for (ref,kind),source in lexical.items():
+        if kind=='sequence' and nonempty_on_true(active,source,definitions):
+            extra.append({'op':'gt','args':[{'op':'length','args':[{'ref':ref}]},{'literal':0}]})
+    return bool(extra) and _contains(body, target, proof_fields, symbolic, inspect,
+                                     {'op':'and','args':[premise,*extra]})
+
+
 def prove_predicate(expr, fields, definitions, symbolic, inspect, *, guard=None, result_binding=None):
     """Total Boolean expression over required typed Source arguments.
 
@@ -747,17 +776,17 @@ def prove_predicate(expr, fields, definitions, symbolic, inspect, *, guard=None,
                 and _resolved_carrier(field.get('domain'))}
     proof_fields = dict(readable)
     refs = {ref: ref for ref in readable}
-    premise = _effect_premise(guard, readable, definitions, verified, symbolic, inspect)
+    calls, total = {}, []
+    premise = _effect_premise(guard, readable, definitions, verified, symbolic, inspect,
+                              proof_fields, calls, total)
     if result_binding is not None:
         key, domain = result_binding
         require(key not in fields and _resolved_carrier(domain), 'invalid typed result binder')
         # Map the lexical variable, not its textual occurrences. Nested
         # binders obey the same collision rules as other typed expressions.
         refs[key] = _fresh(proof_fields, domain)
-    body = _normalize(expr, proof_fields, refs, definitions,
-                      lambda name: require(name in verified, 'unproved typed DomainRule'),
-                      symbolic, inspect, {}, premise=premise)
-    return _contains(body, {'type': 'boolean'}, proof_fields, symbolic, inspect, premise)
+    return _guarded_containment(expr, {'type': 'boolean'}, definitions, verified, symbolic, inspect,
+                                 proof_fields, refs, calls, total, premise)
 
 
 def prove_value(expr, target, fields, definitions, symbolic, inspect, guard=None):
@@ -773,11 +802,11 @@ def prove_value(expr, target, fields, definitions, symbolic, inspect, guard=None
                 and _resolved_carrier(field.get('domain'))}
     refs = {ref: ref for ref in readable}
     proof_fields = dict(readable)
-    premise = _effect_premise(guard, readable, definitions, verified, symbolic, inspect)
-    body = _normalize(expr, proof_fields, refs, definitions,
-                      lambda name: require(name in verified, 'unproved typed DomainRule'),
-                      symbolic, inspect, {}, premise=premise)
-    return _contains(body, admitted_domain(target), proof_fields, symbolic, inspect, premise)
+    calls, total = {}, []
+    premise = _effect_premise(guard, readable, definitions, verified, symbolic, inspect,
+                              proof_fields, calls, total)
+    return _guarded_containment(expr, admitted_domain(target), definitions, verified, symbolic, inspect,
+                                 proof_fields, refs, calls, total, premise)
 
 
 def prove_effect(expr, target, fields, definitions, symbolic, inspect, guard=None):
