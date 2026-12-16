@@ -385,6 +385,7 @@ Effectの `target = expression` は命令ではない。左辺が最終的に成
 | 列要素参照 | `sequence_at(s, i)` | `列参照(s, i)` |
 | record項目参照 | `record_get(r, "key")` | `項目参照(r, "key")` |
 | 有限添字総和 | `sum_indices(s, "i", zero, expression)` | `添字総和(s, "i", zero, expression)` |
+| 条件付き値 | `if_value("D", condition, yes, no)` | `if_value("D", condition, yes, no)` |
 | 有限列の左畳み込み | `fold_sequence(s, "sequence<E>", seed, "A", "a", "e", step)` | `fold_sequence(s, "sequence<E>", seed, "A", "a", "e", step)` |
 | 条件付き添字総和 | `sum_indices(s, "i", zero, predicate, expression)` | `添字総和(s, "i", zero, predicate, expression)` |
 | 有限添字最小・最大 | `min_indices(s, "i", expression)` / `max_indices(s, "i", expression)` | `添字最小(s, "i", expression)` / `添字最大(s, "i", expression)` |
@@ -400,6 +401,8 @@ Effectの `target = expression` は命令ではない。左辺が最終的に成
 `rational` は厳密な有理数値のDomainであり、`rational(n,d)` は整数の分子nと非零整数の分母dから値を構築する。値は既約分数・正の分母で一意に表され、整数/realの値をそのままDomainに入れることはない。有理数を含む整数との `+ - * /`、比較、`abs`、`floor` は厳密に評価する（floorは整数を返す）。整数同士の従来の `/` とrealの意味は変更しない。有理数とrealの暗黙変換を認めない。分母の非零性はDomainまたはGuardから証明する必要があり、証明できない式は未証明とする。必須有理数参照と整数literalまたは定数 `rational(n,d)` との直接の等値・不等値・大小比較及びBoolean結合は、厳密な点・開区間のGuard分割とVector生成に対応する。任意の有理数範囲・参照間比較・算術を含むGuardの一般証明・丸め変換・製品言語への搬送は未対応。
 
 `length` の文字列長は従来どおりcode point数であり、bytes/sequence/setでは要素数を表す。`utf16_length` は文字列専用で、U+FFFF以下（受理されている孤立surrogateを含む）は1、U+10000以上は2として合計した非負整数を返す。原文の正規化、trim、書記素数、UTF-8 byte数とは別である。文字列の受理・搬送・正規化の契約自体は変更しない。 `utf16_prefix(s,n)` は非負整数nに対して先頭min(n, UTF-16単位長)単位を返す。`utf16_trim(s,left_units,right_units)` はそれぞれ明示されたliteral整数単位集合（0..65535、空集合可）に属する最大の左右端部を除去し、内部単位と順序を保持する。両演算は入力のstring包含、countの非負整数包含又は明示集合の妥当性を証明し、結果をstringとして扱う。保持部分の元のコードポイント表現を保存し、補助文字が切断される場合だけ孤立surrogateを返す。文字列等値、暗黙の空白、Unicode正規化、実装方式を変更しない。入れ子の演算及び結果の `length` / `utf16_length` を合成できる。未証明の部分読取・負count・型外単位を拒否する。
+
+`if_value("D", condition, yes, no)` は解決済みの値Domainを明示し、boolean条件が真ならyes、偽ならnoだけを評価する。両検査器は条件式の全域性、真の前提下のyes、偽の前提下のnoの全域性とDへの包含を独立に証明する。未選択側の部分演算は評価せず、選択側の型変換や値域外結果は認めない。条件により状態更新式を分岐する有限畳み込みにも利用でき、実装の制御構造を指定しない。
 
 `fold_sequence` は有限順序列の先頭から末尾まで、状態 `local.a` と現在要素 `local.e` を束縛した純粋式stepを反復する。空列ではseedを返す。明示された列Domainと状態Domainは解決済みであり、seedの状態Domain包含、状態×要素の全域でstepが状態Domainへ閉じることを両検査器で確認する。有限長と帰納的閉包によって途中状態を含む停止・包含を証明し、任意の初期値や反復回数に対する未証明の性質を仮定しない。束縛の衝突・未知の局所参照・状態Domain外への遷移は拒否する。実装のループやデータ構造を指定しない。
 

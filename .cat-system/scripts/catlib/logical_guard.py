@@ -485,6 +485,10 @@ def guarded_presence_reads(expr,fields):
     op,args=expr.get('op'),expr.get('args',[])
     if op in ('is-present','is-missing','is-undefined') and len(args)==1 and set(args[0])=={'ref'}:
         return fields.get(args[0]['ref'],{}).get('role')=='input'
+    if op=='if-value' and len(args)==4:
+        return (guarded_presence_reads(args[1],fields)
+                and guarded_presence_reads(args[2],present_scope(fields,args[1],True))
+                and guarded_presence_reads(args[3],present_scope(fields,args[1],False)))
     if op in ('and','or'):
         scope=fields
         for arg in args:

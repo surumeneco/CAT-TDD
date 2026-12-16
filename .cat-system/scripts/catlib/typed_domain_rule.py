@@ -16,7 +16,7 @@ OPS = frozenset(('add', 'sub', 'mul', 'rational', 'div', 'abs', 'floor', 'mod',
                  'bytes-octets','octets-bytes','bytes-equal', 'utf16-all-in', 'utf16-length', 'utf16-prefix', 'utf16-trim',
                  'json-kind-is','json-has-member','json-member-kind-is','json-member-equals','json-keys-equal',
                  'ecma-regex-test','ascii-lower','sequence-append','set-add','set-remove',
-                 'filter-by','stable-sort-by','ordered-permutation')) | semantic_standard.OPS
+                 'filter-by','stable-sort-by','ordered-permutation','if-value')) | semantic_standard.OPS
 BINDERS = frozenset(('sum-indices', 'all-indices', 'any-indices', 'min-indices',
                      'max-indices', 'filter-map-indices','fold-sequence'))
 
@@ -628,6 +628,25 @@ def _normalize(expr, fields, refs, definitions, verify, symbolic, inspect, calls
                 'typed DomainRule member requires a declared required PI input member')
         return normalize(_canonical_projection(expr, fields))
     require(op in OPS, 'typed DomainRule expression outside exact fragment: ' + str(op))
+    if op=='if-value':
+        from catlib import semantic_conditional, logical_guard
+        domain=semantic_conditional.shape(expr)
+        require(domain is not None,'invalid if_value Domain or arity')
+        condition=normalize(args[1])
+        scope={**fields,**local_fields}
+        require(_contains(condition,{'type':'boolean'},scope,symbolic,inspect,premise),
+                'if_value condition is not total and boolean')
+        branches=[]
+        for truth,branch in zip((True,False),args[2:]):
+            active=semantic_conditional.premises(premise,condition,truth)
+            facts=_evaluated_facts(condition,truth,scope,lexical_facts)
+            facts.extend({'op':'is-present','args':[{'ref':r}]} for r in sorted(logical_guard.present_refs(condition,truth,scope)))
+            if facts:active={'op':'and','args':[active,*facts]}
+            result=normalize(branch,guard=active)
+            require(_contains(result,domain,{**fields,**local_fields},symbolic,inspect,active),
+                    'if_value branch not total and inside declared Domain')
+            branches.append(result)
+        return {'op':op,'args':[args[0],condition,*branches]}
     if op in ('and', 'or'):
         active = premise
         normalized = []
