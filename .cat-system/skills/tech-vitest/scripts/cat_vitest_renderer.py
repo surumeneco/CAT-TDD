@@ -409,14 +409,23 @@ function commonValueAccept(value:unknown,kind:string,descriptor:string):boolean 
             "}",
             "",
         ]
-    if uses_observations:
+    if uses_observations or uses_actions:
+        lines[-1:-1]=[r"""function checkObservations(value: unknown, choices: Record<string,unknown>[]) {
+  const observed = value as Record<string,unknown>;
+  if (!observed || typeof observed !== 'object' || Array.isArray(observed) ||
+      !choices.some(expected => Object.keys(observed).length === Object.keys(expected).length &&
+        Object.keys(expected).every(id => Object.prototype.hasOwnProperty.call(observed,id) &&
+          equalCATValue(id,observed[id],expected[id],[])))) {
+    throw new Error('CAT test connection: CAT observed coordinates differ');
+  }
+}"""]
+    if uses_observations and not uses_actions:
         lines[-1:-1]=[
-            "function observedResult(value: unknown, expected: Record<string,unknown>): unknown {",
+            "function observedResult(value: unknown, choices: Record<string,unknown>[]): unknown {",
             "  const isRecord = (v: unknown): v is Record<string,unknown> => v !== null && typeof v === 'object' && !Array.isArray(v);",
             "  const own = (v: Record<string,unknown>, id: string) => Object.prototype.hasOwnProperty.call(v,id);",
-            "  if (!isRecord(value) || Object.keys(value).length !== 2 || !own(value,'observations') || !own(value,'output')) throw new Error('CAT observed result shape mismatch');",
-            "  const observed = value.observations;",
-            "  if (!isRecord(observed) || Object.keys(observed).length !== Object.keys(expected).length || !Object.keys(expected).every(id => own(observed,id) && equalCATValue(id,observed[id],expected[id],[]))) throw new Error('CAT observed coordinates differ');",
+            "  if (!isRecord(value) || Object.keys(value).length !== 2 || !own(value,'observations') || !own(value,'output')) throw new Error('CAT test connection: CAT observed result shape mismatch');",
+            "  checkObservations(value.observations, choices);",
             "  if (!isRecord(value.output)) throw new Error('CAT observed output must be a field or operation record');",
             "  return value.output;",
             "}",
@@ -424,15 +433,12 @@ function commonValueAccept(value:unknown,kind:string,descriptor:string):boolean 
         ]
     if uses_actions:
         lines[-1:-1]=[r"""const actionTargets: Record<string,string> = __TARGETS__;
-function executionResult(value: unknown, expected: Record<string,unknown>): {output:unknown,actions:unknown} {
+function executionResult(value: unknown, choices: Record<string,unknown>[]): {output:unknown,actions:unknown} {
   const malformed=()=>{throw new Error('CAT result membership transport: invalid action execution receipt');};
   const record=(v:unknown): v is Record<string,unknown> => v!==null && typeof v==='object' && !Array.isArray(v);
   const own=(v:object,id:string)=>Object.prototype.hasOwnProperty.call(v,id);
   if(!record(value)||Object.keys(value).length!==3||!['output','observations','actions'].every(k=>own(value,k)))return malformed();
-  if(!record(value.observations))return malformed();
-  const observed=value.observations;
-  expect(Object.keys(observed).sort()).toEqual(Object.keys(expected).sort());
-  for(const id of Object.keys(expected))expect(equalCATValue(id,observed[id],expected[id],[])).toBe(true);
+  checkObservations(value.observations, choices);
   return {output:value.output,actions:value.actions};
 }
 function mergeActions(output: Record<string,unknown>, raw:unknown): Record<string,unknown> {
@@ -517,14 +523,14 @@ function mergeActions(output: Record<string,unknown>, raw:unknown): Record<strin
                 '    expect((driver as {observationTransport?: string}).observationTransport).toBe("js-driver-observed/v1")',
                 '    expect(typeof (driver as {prepareObservations?: unknown}).prepareObservations).toBe("function")',
                 *([] if uses_actions else ['    expect(typeof (driver as {triggerObserved?: unknown}).triggerObserved).toBe("function")']),
-                '    const expectedObservations = ' + _ts(c['observations']) + ' as Record<string,unknown>',
-                '    await (driver as {prepareObservations:(scope: Record<string,unknown>, values: Record<string,unknown>) => Promise<void>}).prepareObservations(' + _ts(scope) + ', structuredClone(expectedObservations))',
+                '    const observationChoices = ' + _ts(c.get('observation_choices',[c['observations']])) + ' as Record<string,unknown>[]',
+                '    await (driver as {prepareObservations:(scope: Record<string,unknown>, values: Record<string,unknown>) => Promise<void>}).prepareObservations(' + _ts(scope) + ', structuredClone(observationChoices[0]))',
             ]
             if framed_case:
                 observation_lines.insert(0,'    expect((driver as {outputOperationTransport?: string}).outputOperationTransport).toBe("js-driver-provides/v1")')
             output_lines=[
                 '    const observed = await (driver as {triggerObserved:(operations: string[], trigger: string, input: Record<string,unknown>) => Promise<unknown>}).triggerObserved(' + _ts(provide_operations) + ',' + _ts(c['trigger']) + ',input)',
-                '    const actualOutput = observedResult(observed, expectedObservations)',
+                '    const actualOutput = observedResult(observed, observationChoices)',
                 *(['    const inventory = ' + _ts(fields) + ' as Record<string,string[]>',
                    '    const actualOperations = observedOperationIDs(actualOutput, inventory)',
                    '    const output = flattenProvidedOperations(actualOutput, selectedFields(actualOperations, inventory))'] if explicit else
@@ -532,10 +538,10 @@ function mergeActions(output: Record<string,unknown>, raw:unknown): Record<strin
                    '    const output = actualOutput as Record<string,unknown>')]),
             ]
         if uses_actions:
-            if 'observations' not in c:observation_lines=['    const expectedObservations: Record<string,unknown> = {}']
+            if 'observations' not in c:observation_lines=['    const observationChoices: Record<string,unknown>[] = [{}]']
             output_lines=[
                 '    expect((driver as {actionTransport?: string}).actionTransport).toBe("cat-driver-actions/v1")',
-                '    const execution = executionResult(await (driver as {triggerExecuted:(operations:string[], trigger:string, input:Record<string,unknown>)=>Promise<unknown>}).triggerExecuted('+_ts(provide_operations)+','+_ts(c['trigger'])+',input),expectedObservations)',
+                '    const execution = executionResult(await (driver as {triggerExecuted:(operations:string[], trigger:string, input:Record<string,unknown>)=>Promise<unknown>}).triggerExecuted('+_ts(provide_operations)+','+_ts(c['trigger'])+',input),observationChoices)',
                 *(['    const inventory = '+_ts(fields)+' as Record<string,string[]>',
                    '    const actualOperations = observedOperationIDs(execution.output, inventory)',
                    '    const piOutput = flattenProvidedOperations(execution.output, selectedFields(actualOperations, inventory))'] if explicit else

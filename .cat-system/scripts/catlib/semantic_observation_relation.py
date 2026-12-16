@@ -103,3 +103,48 @@ def independent_prove(documents,process,fields,triggers,confirmed):
             if len(covered)==len(allowed):result[trigger]=rows
         except (Blocked,ValueError,TypeError,KeyError,ArithmeticError):continue
     return result
+
+
+def equivalent_witnesses(model, fields, rule, env, payload, constraints, allowed, expand):
+    """Finite joint observations for one selected rule at fixed input/state.
+
+    Compare complete alternatives as a set, never independent projections.
+    Exact post-state and identical frames preserve later transitions. Keep
+    structural or unproved coordinates fixed. No choices are read from a
+    caller-supplied Model, Vector or driver.
+    """
+    import json
+    from cat_compile_v2 import _bind_member_refs, eval_expr, parse_expr_text
+    from catlib.semantic_transition_relation import OBS_TOKEN, OBS_PREFIX
+    scopes = []
+    proved = set()
+    for proof in model.get('intrinsic_rule_proofs', []):
+        if proof.get('requirement') != OBS_TOKEN:continue
+        spec = json.loads(proof['scope'][len(OBS_PREFIX):])
+        if spec.get('trigger') == rule['trigger']:
+            proved.update(spec['observations'])
+            scopes.append(spec['when'])
+    names = sorted(proved.intersection(payload))
+    dimensions = [typed.finite_values(fields[k]['domain'], LIMIT) for k in names]
+    if not names or not all(dimensions) or prod(map(len, dimensions)) > LIMIT:
+        return [payload]
+    cuts = []
+    for text in scopes:
+        when = parse_expr_text(text)
+        _bind_member_refs(when,fields)
+        cuts.append((when, eval_expr(when,env,{})))
+    definitions = {d['id']:d for d in model['definitions']}
+    expected = {typed._signature(outcome) for outcome in allowed}
+    choices = [payload]
+    for values in product(*dimensions):
+        change = dict(zip(names,values))
+        if all(typed.same(env[k],v) for k,v in change.items()):continue
+        trial = {**env, **change}
+        if not all(eval_expr(expr,trial,definitions) is True for expr in constraints):continue
+        if any(eval_expr(when,trial,{}) is not result for when,result in cuts):continue
+        # Closed coverage proves uniqueness. Keep the selected guard and
+        # therefore its operation binding and explicit output frame inventory.
+        if eval_expr(rule['when'],trial,definitions) is not True:continue
+        if {typed._signature(outcome) for outcome in expand(trial)} == expected:
+            choices.append({**payload, **change})
+    return choices

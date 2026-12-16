@@ -414,6 +414,112 @@ export function createDriver(){let state:Record<string,unknown>={};const mode=pr
                 self.assertEqual(set(actual.values()),{'passed'} if mode in ('good','alternate') else {'passed','error' if mode=='transport' else 'failed'})
 
 
+def observation_drivers(scenario):
+    from test_observed_transport import JS_OBS_SUBJECT, JS_DRIVER, JAVA_OBS_DRIVER
+    if scenario=='choice':
+        return JS_DRIVER,JS_OBS_SUBJECT,JAVA_OBS_DRIVER
+    # Read the provider in the same invocation as the result. Only the
+    # preparation value is provided by the test, never a comparison class.
+    subject=JS_OBS_SUBJECT.replace('non-boolean','non-string').replace("typeof actual!=='boolean'","typeof actual!=='string'").replace(
+        '?!actual:actual',"?actual==='empty':actual!=='empty'")
+    js=JS_DRIVER.replace("const configured=values['observation.received'];", """const mode=process.env.CAT_OBS_MODE;
+      const configured=decode(values['observation.received']);""").replace(
+        "process.env.CAT_OBS_MODE==='wrong-observation'?!configured:configured",
+        "configured!=='a'?configured:mode==='wrong-observation'?'empty':mode==='invalid'?'unknown':mode==='direct'?'a':'b'").replace(
+        'reads[id]=JSON.parse(body)','reads[id]=encode(JSON.parse(body))')
+    java=JAVA_OBS_DRIVER.replace('boolean environment, called','boolean called; private String environment').replace(
+        '(Boolean)values.get("observation.received")','decode(values.get("observation.received"))').replace(
+        'boolean actual = mode.equals("wrong-observation") ? !environment : environment;',
+        '''String actual = !environment.equals("a") ? environment : switch(mode) {
+            case "wrong-observation" -> "empty"; case "invalid" -> "unknown"; case "direct" -> "a"; default -> "b";
+        };
+        boolean answer = mode.equals("wrong-output") == actual.equals("empty");''').replace(
+        'received",actual','received",encode(actual)').replace('mode.equals("wrong-output") ? !actual : actual','encode(answer)')
+    if scenario=='echo':
+        subject=subject.replace("return mode==='wrong-output'?actual==='empty':actual!=='empty';",
+            "return mode==='swap' && actual==='a'?'b':actual;")
+        js=js.replace("mode==='direct'?'a'", "mode==='direct'||mode==='swap'?'a'")
+        java=java.replace('case "direct"','case "direct","swap"').replace('encode(answer)',
+            'encode(mode.equals("swap") && actual.equals("a")?"b":actual)')
+    if scenario!='actions':
+        js+='\nfunction encode(x:unknown){return x;} function decode(x:unknown){return x;}\n'
+        java=java.replace('private Map<String,Object> state;', '''private Map<String,Object> state;
+    private String decode(Object x){ return (String)x; }
+    private Object encode(Object x){ return x; }''')
+        return js,subject,java
+    js+='''\nfunction encode(x:any){return typeof x==='boolean'?['boolean',x]:['string',Array.from(x as string,c=>c.codePointAt(0))];}
+function decode(x:any){return String.fromCodePoint(...x[1]);}\n'''
+    js=js.replace('observationTransport:',"semanticValueTransport:'cat-exact-values/v2',actionTransport:'cat-driver-actions/v1',observationTransport:").replace(
+        'triggerObserved','triggerExecuted').replace("'output.answer':actual}","""'output.answer':encode(actual)},
+        actions:actual?[{id:'action.effect',target:process.env.CAT_OBS_MODE==='target'?'other':'demo.target',value:encode(true)}]:[]""")
+    java=java.replace('private Map<String,Object> state;', '''private Map<String,Object> state;
+    private String decode(Object x){StringBuilder out=new StringBuilder(); for(Object n:(List<?>)((List<?>)x).get(1))out.appendCodePoint(((Number)n).intValue());return out.toString();}
+    private Object encode(Object x){return x instanceof Boolean ? List.of("boolean",x):List.of("string",((String)x).codePoints().boxed().toList());}''').replace(
+        'triggerObserved','triggerExecuted').replace('"observations",observed,','''"observations",observed,"actions",answer?List.of(Map.of("id","action.effect","target",mode.equals("target")?"other":"demo.target","value",encode(true))):List.of(),''')
+    return js,subject,java
+
+
+class ObservationChoices(unittest.TestCase):
+    def test_actual_vitest_fixed_observation_choices(self):
+        self.check_observations('CAT_SYNC_VITEST_ENTRY')
+
+    def test_generated_java_fixed_observation_choices(self):
+        self.check_observations('CAT_SYNC_JUNIT_JAR')
+
+    def check_observations(self, key):
+        from test_observed_transport import enum_source, source, OBS, bindings, render
+        from catlib import junit_evidence
+        runner=os.getenv(key)
+        if not runner:self.skipTest('requires '+key)
+        js=key=='CAT_SYNC_VITEST_ENTRY'
+        for scenario in ('basic','actions','echo','choice'):
+            with self.subTest(runner=key,scenario=scenario),tempfile.TemporaryDirectory() as td:
+                root=Path(td);actions=scenario=='actions'
+                if scenario=='choice':p,pi,t,r=source(root,OBS,'nondeterministic')
+                elif scenario=='basic':
+                    # Exercise the last value across multiple Java data builders.
+                    names=['empty','a',*(f'a{i}' for i in range(64)),'b']
+                    p,pi,t,r=enum_source(root,','.join(names))
+                else:p,pi,t,r=enum_source(root,actions=actions,echo=scenario=='echo')
+                model=c.load(p,pi,t,domain_specs=[r]);vectors=c.selection_vectors(model)
+                binding=bindings(model)[0 if js else 1]
+                binding['observation_transport']=('js' if js else 'java')+'-driver-observed/v1'
+                if actions:binding.update(action_transport='cat-driver-actions/v1',semantic_value_transport='cat-exact-values/v2')
+                driver,subject,java=observation_drivers(scenario)
+                report=root/('report.xml' if js else 'TEST-junit-jupiter.xml')
+                if js:
+                    (root/'node_modules').symlink_to(Path(runner).resolve().parent.parent,target_is_directory=True)
+                    (root/'driver.ts').write_text(driver,encoding='utf8')
+                    (root/'subject.ts').write_text(subject,encoding='utf8')
+                    cmd=['node',runner,'run','generated.test.ts','--reporter=junit','--outputFile='+str(report)]
+                else:
+                    (root/'ProbeDriver.java').write_text(java,encoding='utf8')
+                    cmd=['java','-jar',runner,'execute','--class-path',td,'--scan-class-path','--reports-dir',td,'--fail-if-no-tests']
+                for fixed in ((False,True) if scenario in ('basic','actions') else (False,)):
+                    if fixed:vectors.pop('selection_rule')
+                    code=render(root,model,vectors,binding,c.emit_vitest if js else c.emit_junit)
+                    path=root/('generated.test.ts' if js else 'Generated.java')
+                    path.write_text(code,encoding='utf8')
+                    if not js:
+                        subprocess.run(['javac','-encoding','UTF-8','-cp',runner,'-d',td,str(path),str(root/'ProbeDriver.java')],check=True)
+                    modes={'alternate':['error','passed']} if fixed else {
+                        'direct':['passed']*2,'alternate':['passed']*2,'wrong-observation':['error','passed'],
+                        'wrong-output':['failed']*2,'invalid':['error','passed'],'missing':['error']*2,'extra':['error']*2}
+                    if actions and not fixed:modes['target']=['failed','passed']
+                    if scenario=='echo':
+                        modes={'direct':['passed']*2,'swap':['failed','passed'],'alternate':['error','passed']}
+                    if scenario=='choice':
+                        modes={m:['passed'] for m in ('direct','wrong-output','wrong-observation')}
+                    for mode,want in modes.items():
+                        with self.subTest(mode=mode,fixed=fixed):
+                            report.unlink(missing_ok=True)
+                            run=subprocess.run(cmd,cwd=root,env={**runtime_env(),'CAT_OBS_MODE':mode},capture_output=True,text=True,timeout=60)
+                            self.assertTrue(report.is_file(),run.stdout+run.stderr)
+                            outcomes,_=junit_evidence.report(report,[])
+                            self.assertCountEqual(outcomes.values(),want,(outcomes,run.stdout[-1000:],run.stderr[-500:]))
+                            self.assertEqual(run.returncode==0,set(want)=={'passed'})
+
+
 class CombinedExecutionV2(unittest.TestCase):
     """Existing observation, operation-frame, Presence and action contracts compose."""
     MODES=('good','alternate','wrong-action','missing-action','wrong-target','extra-action',
@@ -469,7 +575,7 @@ class CombinedExecutionV2(unittest.TestCase):
         actual,_=junit_evidence.report(report,[])
         self.assertEqual(len(actual),3)
         expected=0 if mode in ('good','alternate') else 1 if mode=='inactive-output' else 2
-        self.assertEqual(list(actual.values()).count('failed'),expected,actual)
+        self.assertEqual(list(actual.values()).count('error' if mode=='wrong-observation' else 'failed'),expected,actual)
         self.assertEqual(list(actual.values()).count('passed'),3-expected,actual)
 
     @unittest.skipUnless(shutil.which('javac') and shutil.which('java'),'JDK unavailable')

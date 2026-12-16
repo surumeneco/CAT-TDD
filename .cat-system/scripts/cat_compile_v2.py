@@ -4858,6 +4858,8 @@ def exact_runner_cases(model,vectors,cases):
                     else runner_value.encode(v)) for k,v in case['input'].items()}
         projected={**case,'input':inputs,'initial_state':encode_map(case['initial_state'])}
         if 'observations' in case:projected['observations']=encode_map(case['observations'])
+        if 'observation_choices' in case:
+            projected['observation_choices']=[encode_map(row) for row in case['observation_choices']]
         projected['allowed']=[{**alt,'state':encode_map(alt['state']),'output':encode_map(alt['output']),
             **({'relations':{k:result_membership_descriptor(r) for k,r in alt['relations'].items()}} if alt.get('relations') else {})}
             for alt in case['allowed']]
@@ -5089,74 +5091,87 @@ def expand_cases(model, vectors):
         require(all(eval_expr(c,env,defs) is True for c in observation_constraints),
                 f'{test["id"]}: violates proved observation relation')
         rule=match_rules(model,test['trigger'],env)
-        explicit=bool(model.get('output_frames'))
-        if explicit:
-            alternative_frames=_explicit_vector_frames(model,fields,rule)
-            inventory=sorted({op['id'] for frame in alternative_frames for op in frame.values()})
-            require('output_operation' not in test and test.get('output_operations')==inventory,
-                    'vector.output_operations must equal explicit source-bound provider inventory (including empty)')
-        else:output_frames=_vector_output_operations(model,test,fields,rule)
-        defs={d['id']:d for d in model['definitions']}
-        allowed=[]
-        for index,out in enumerate(rule['allowed']):
-            if explicit:output_frames=alternative_frames[index]
-            constructive=[w for w in out['write'] if w['expr'].get('op')=='result-where' and len(w['expr'].get('args',[]))==4]
-            require(len(constructive)<=1,'only one constructive relation per Outcome')
-            relations={};record_results=None
-            for w in constructive:
-                scope=_proof_input_environment(fields,rule['trigger'],model.get('pi_operations',[]),model.get('operation_presence',[]))
-                carrier=typed.parse(w['expr']['args'][0]['literal'])
-                if carrier.get('type')=='record':
-                    try:
-                        record_results=(w['target'],_constructive_record_values(w,scope,env,defs,rule['when']))
-                    except Blocked:
-                        # Finite materialization is an optimization, never
-                        # a requirement on the mathematical result carrier.
-                        relations[w['target']]=_constructive_result_descriptor(w,scope,env,defs,rule['when'])
-                else:relations[w['target']]=_constructive_result_descriptor(w,scope,env,defs,rule['when'])
-            common=effect_assignments(out,env,defs,{w['target'] for w in out['write'] if w not in constructive})
-            if record_results is not None:
-                target,values=record_results
-                common=[{**assignment,target:value} for assignment in common for value in values]
-            for assignments in common:
-                after={key:deepcopy(env[key]) for key in states}; emitted={}
-                for target,val in assignments.items():
-                    require(in_domain(fields[target]['domain'],val),f'{test["id"]}: output {target} out of declared domain')
-                    if fields[target]['role']=='state':after[target]=val
-                    else:emitted[target]=val
-                emitted_keys=set(emitted)|set(relations)
-                if model.get('output_frames') or output_frames or _provided_output_frames(fields,model.get('pi_operations',[]),
-                        model.get('operation_presence',[]),test['trigger']) == {}:
-                    require(all(fields[target].get('source_pi') in output_frames
-                                for target in emitted_keys if fields[target]['role']=='output'),
-                            'output Effect belongs to another provided PI')
-                    for field in fields.values():
-                        owner=field.get('source_pi')
-                        if field['role']!='output' or owner not in output_frames:
-                            continue
-                        output_operation=output_frames[owner]
-                        pres=_vector_field_presence(model,output_operation,field)
-                        require(pres!='undefined',
-                                'undefined output effect requires explicit technology transport')
-                        require(pres!='required' or field['id'] in emitted_keys,
-                                'required output missing for operation '+output_operation['id']+': '+field['id'])
-                        require(pres!='absent' or field['id'] not in emitted_keys,
-                                'absent output emitted by operation '+output_operation['id']+': '+field['id'])
-                allowed.append({'state':{k:(_encode_vector_value(fields[k]['domain'],v) if exact_values else v) for k,v in after.items()},'output':{k:(_encode_vector_value(fields[k]['domain'],v) if exact_values else v) for k,v in emitted.items()},'unchanged':out['unchanged'],'absent_outputs':out['absent_outputs'],
-                                **({'relations':relations} if relations else {}),
-                                **({'output_operations':sorted(op['id'] for op in output_frames.values())} if explicit else {})})
-        case_data={'id':test['id'],'source_tce':rule['id'],'trigger':test['trigger'],
-                   'input':test['input'],'initial_state':test['state'],'allowed':allowed}
-        if observation_ids:case_data['observations']=payload
-        if explicit:
-            case_data['output_operations']=inventory
-        elif len(output_frames)==1:
-            case_data['output_operation']=next(iter(output_frames.values()))['id']
-        elif output_frames:
-            case_data['output_operations']=sorted(op['id'] for op in output_frames.values())
+        case_data=_expand_rule_case(model,test,fields,rule,env,states,exact_values)
+        if observation_ids:
+            case_data['observations']=payload
+            if vectors.get('selection_rule')=='rule-witness/v1':
+                from catlib.semantic_observation_relation import equivalent_witnesses
+                choices=equivalent_witnesses(model,fields,rule,env,payload,observation_constraints,
+                    case_data['allowed'],lambda trial:_expand_rule_case(
+                        model,test,fields,rule,trial,states,exact_values)['allowed'])
+                if len(choices)>1:case_data['observation_choices']=choices
         cases.append(case_data)
     unique([t['id'] for t in cases],'vector IDs')
     return cases
+
+def _expand_rule_case(model,test,fields,rule,env,states,exact_values):
+    """Expand all simultaneous outcomes at one legal cut, including provider frames."""
+    explicit=bool(model.get('output_frames'))
+    if explicit:
+        alternative_frames=_explicit_vector_frames(model,fields,rule)
+        inventory=sorted({op['id'] for frame in alternative_frames for op in frame.values()})
+        require('output_operation' not in test and test.get('output_operations')==inventory,
+                'vector.output_operations must equal explicit source-bound provider inventory (including empty)')
+    else:output_frames=_vector_output_operations(model,test,fields,rule)
+    defs={d['id']:d for d in model['definitions']}
+    allowed=[]
+    for index,out in enumerate(rule['allowed']):
+        if explicit:output_frames=alternative_frames[index]
+        constructive=[w for w in out['write'] if w['expr'].get('op')=='result-where' and len(w['expr'].get('args',[]))==4]
+        require(len(constructive)<=1,'only one constructive relation per Outcome')
+        relations={};record_results=None
+        for w in constructive:
+            scope=_proof_input_environment(fields,rule['trigger'],model.get('pi_operations',[]),model.get('operation_presence',[]))
+            carrier=typed.parse(w['expr']['args'][0]['literal'])
+            if carrier.get('type')=='record':
+                try:
+                    record_results=(w['target'],_constructive_record_values(w,scope,env,defs,rule['when']))
+                except Blocked:
+                    # Finite materialization is an optimization, never
+                    # a requirement on the mathematical result carrier.
+                    relations[w['target']]=_constructive_result_descriptor(w,scope,env,defs,rule['when'])
+            else:relations[w['target']]=_constructive_result_descriptor(w,scope,env,defs,rule['when'])
+        common=effect_assignments(out,env,defs,{w['target'] for w in out['write'] if w not in constructive})
+        if record_results is not None:
+            target,values=record_results
+            common=[{**assignment,target:value} for assignment in common for value in values]
+        for assignments in common:
+            after={key:deepcopy(env[key]) for key in states}; emitted={}
+            for target,val in assignments.items():
+                require(in_domain(fields[target]['domain'],val),f'{test["id"]}: output {target} out of declared domain')
+                if fields[target]['role']=='state':after[target]=val
+                else:emitted[target]=val
+            emitted_keys=set(emitted)|set(relations)
+            if model.get('output_frames') or output_frames or _provided_output_frames(fields,model.get('pi_operations',[]),
+                    model.get('operation_presence',[]),test['trigger']) == {}:
+                require(all(fields[target].get('source_pi') in output_frames
+                            for target in emitted_keys if fields[target]['role']=='output'),
+                        'output Effect belongs to another provided PI')
+                for field in fields.values():
+                    owner=field.get('source_pi')
+                    if field['role']!='output' or owner not in output_frames:
+                        continue
+                    output_operation=output_frames[owner]
+                    pres=_vector_field_presence(model,output_operation,field)
+                    require(pres!='undefined',
+                            'undefined output effect requires explicit technology transport')
+                    require(pres!='required' or field['id'] in emitted_keys,
+                            'required output missing for operation '+output_operation['id']+': '+field['id'])
+                    require(pres!='absent' or field['id'] not in emitted_keys,
+                            'absent output emitted by operation '+output_operation['id']+': '+field['id'])
+            allowed.append({'state':{k:(_encode_vector_value(fields[k]['domain'],v) if exact_values else v) for k,v in after.items()},'output':{k:(_encode_vector_value(fields[k]['domain'],v) if exact_values else v) for k,v in emitted.items()},'unchanged':out['unchanged'],'absent_outputs':out['absent_outputs'],
+                            **({'relations':relations} if relations else {}),
+                            **({'output_operations':sorted(op['id'] for op in output_frames.values())} if explicit else {})})
+    case_data={'id':test['id'],'source_tce':rule['id'],'trigger':test['trigger'],
+               'input':test['input'],'initial_state':test['state'],'allowed':allowed}
+    if explicit:
+        case_data['output_operations']=inventory
+    elif len(output_frames)==1:
+        case_data['output_operation']=next(iter(output_frames.values()))['id']
+    elif output_frames:
+        case_data['output_operations']=sorted(op['id'] for op in output_frames.values())
+    return case_data
+
 
 def _ordered_effect_witness_values(model, trigger, fields, guard_names, observed, presence, definitions):
     """Concrete values for guard-independent required structured fields only.
@@ -5556,7 +5571,15 @@ def _check_observation_transport(model, binding, expected):
     for trigger in model['triggers']:
         ids,_=_vector_observation_context(model,trigger['id'],fields,source_bindings=False)
         inventory.update(ids)
-    require(inventory==observations,'observation transport requires proved source-bound inventory for every declared observation')
+    # Unused capabilities supply no witness. Still reject an unbound or
+    # mis-scoped declaration instead of silently dropping an unknown ID.
+    from catlib.semantic_observation_relation import source_binding
+    triggers={t['id'] for t in model['triggers']}
+    for name in observations-inventory:
+        field=fields[name];cuts=field.get('available_on',[])
+        require(len(cuts)==1 and cuts[0] in triggers and
+                source_binding(field,cuts[0],model.get('pi_operations',[]),model.get('pi_boundaries',[])) is not None,
+                'observation transport requires proved source-bound inventory for every declared observation')
     require(binding.get('capability_scope') is None,
             'observation transport cannot be combined with PI-only-unverified scope')
     return True
@@ -5814,6 +5837,12 @@ def render_model_markdown(model):
         available=(entry['available_on'] if 'available_on' in entry else None)
         lines.append(f"| {_md(entry['id'])} | {_md(entry['source'])} | "+
                      '`'+json.dumps(available,ensure_ascii=False,separators=(',',':'))+'` |')
+    actions=[f for f in model['fields'] if f['role']=='action']
+    if actions:
+        lines += ['',('## 作用先' if ja else '## Action targets'),'',
+                  ('| 作用ID | 対象 |' if ja else '| Action ID | Target |'),'| --- | --- |']
+        for action in actions:
+            lines.append(f"| {_md(action['id'])} | {_md(action['target'])} |")
     # Only established Source-bound intrinsic structural predicates can have
     # proof certificates. Preserve the entire certificate in readable Models;
     # a Rule's `intrinsic-proved` label alone cannot prove its predicate.
