@@ -106,7 +106,29 @@ def prove(carrier, key, predicate, witness, fields, definitions, guard,
             if node == {'ref': key}:
                 return witness
             return {**node, 'args': [substitute(a) for a in node['args']]} if 'args' in node else node
-        substituted = substitute(predicate)
+        from catlib.semantic_collection_relation import projection_split
+        def contains_binder(node):
+            return (node.get('op') in rules.BINDERS or projection_split(node) is not None
+                    or any(contains_binder(a) for a in node.get('args',[])))
+        def reduce_projections(node):
+            # Do not cross lexical binders. The witness and original
+            # predicate were proved total in their respective scopes.
+            # Outside a binder, record construction followed by a named
+            # read is exact; the selected expression is re-proved below.
+            if node.get('op') in rules.BINDERS or projection_split(node) is not None:
+                return node
+            if 'args' not in node:return node
+            node={**node,'args':[reduce_projections(a) for a in node['args']]}
+            if node.get('op')!='record-get' or len(node['args'])!=2:return node
+            base,key=node['args']
+            if (base.get('op')!='record-value' or contains_binder(base)
+                    or set(key)!={'literal'} or type(key['literal']) is not str):return node
+            pairs=base.get('args',[])
+            if len(pairs)%2 or any(set(k)!={'literal'} or type(k['literal']) is not str for k in pairs[::2]):return node
+            names=[k['literal'] for k in pairs[::2]]
+            if len(names)!=len(set(names)) or key['literal'] not in names:return node
+            return pairs[2*names.index(key['literal'])+1]
+        substituted = reduce_projections(substitute(predicate))
         # The typed lexical proof rejects binder collisions after substitution
         # and rechecks all calls and totality at the actual Guard premise.
         if not rules.prove_predicate(substituted, readable, definitions, symbolic, inspect, guard=guard):
@@ -137,7 +159,7 @@ def prove(carrier, key, predicate, witness, fields, definitions, guard,
                 if body is not None and extensional(body):return simplify(body)
             from catlib import semantic_standard
             def normalize(term):
-                return semantic_standard.normalize_total_expression(term,guard,lambda obj:
+                return semantic_standard.normalize_total_expression(reduce_projections(term),guard,lambda obj:
                     rules.prove_value(obj,types.parse('json-object'),readable,definitions,symbolic,inspect,guard))
             node=normalize(node)
             op, args = node.get('op'), node.get('args', [])
