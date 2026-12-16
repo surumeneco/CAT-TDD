@@ -68,14 +68,60 @@ class StandardHocon {
         }
         String raw=((ConfigNode)node).render();
         if(cls.equals("ConfigNodeSimpleValue")) {
-            // The reference implementation tokenizes out-of-range integers as
-            // unquoted strings. Do not lose the mathematical numeric type.
+            // Retain the original number token before the exact-value
+            // adapter below corrects the pinned parser's overflow tagging.
             if(NUMBER.matcher(raw).matches()) {
-                Object v=method(node,"value");
-                if(!(v instanceof ConfigValue)||((ConfigValue)v).valueType()!=ConfigValueType.NUMBER)throw new UnprovedValue();
+                try { new java.math.BigDecimal(raw); }
+                catch(NumberFormatException e){throw new UnprovedValue();}
             }
         } else if(!cls.equals("ConfigNodeSubstitution"))throw new IllegalStateException("unknown pinned syntax node: "+cls);
         return "{\"kind\":"+quote(cls.equals("ConfigNodeSubstitution")?"substitution":"scalar")+",\"text\":"+quote(raw)+"}";
+    }
+    static Object invoke(Method m,Object target,Object... args) throws ReflectiveOperationException {
+        m.setAccessible(true);
+        try {return m.invoke(target,args);}
+        catch(InvocationTargetException e) {
+            if(e.getCause() instanceof RuntimeException r)throw r;
+            throw e;
+        }
+    }
+    // We adapt only value tokens which are mathematically numeric but the
+    // fixed parser misclassified as unquoted strings because Long overflowed.
+    // Config's NUMBER token retains originalText through copies, substitutions
+    // and concatenation. Closed HOCON has no numeric arithmetic. Resolution
+    // memoization uses object identity (not double equality); scalar overrides
+    // and object/list merges do not compare numeric magnitudes.
+    static boolean repairNumbers(Object node) throws ReflectiveOperationException {
+        String cls=node.getClass().getSimpleName();
+        if(cls.equals("ConfigNodeRoot")||cls.equals("ConfigNodeField"))return repairNumbers(method(node,"value"));
+        if(cls.equals("ConfigNodeObject")||cls.equals("ConfigNodeArray")||cls.equals("ConfigNodeConcatenation")) {
+            boolean changed=false;
+            for(Object child:(Collection<?>)method(node,"children"))changed=repairNumbers(child)||changed;
+            return changed;
+        }
+        if(!cls.equals("ConfigNodeSimpleValue"))return false;
+        String raw=((ConfigNode)node).render();
+        if(!NUMBER.matcher(raw).matches())return false;
+        ConfigValue v=(ConfigValue)method(node,"value");
+        if(v.valueType()==ConfigValueType.NUMBER)return false;
+        if(v.valueType()!=ConfigValueType.STRING)throw new UnprovedValue();
+        java.math.BigDecimal n;
+        try {n=new java.math.BigDecimal(raw);}
+        catch(NumberFormatException e){throw new UnprovedValue();}
+        Class<?> tokens=Class.forName("com.typesafe.config.impl.Tokens");
+        Method make=tokens.getDeclaredMethod("newDouble",ConfigOrigin.class,double.class,String.class);
+        Object token=invoke(make,null,v.origin(),n.doubleValue(),raw);
+        Field f=node.getClass().getDeclaredField("token");f.setAccessible(true);f.set(node,token);
+        return true;
+    }
+    static Config resolveDocument(Object root,ConfigParseOptions options) throws ReflectiveOperationException {
+        // The syntax traversal rejects all include nodes before this call.
+        // The literal document and fixed parse options are the only context.
+        Class<?> parser=Class.forName("com.typesafe.config.impl.ConfigParser");
+        Method parse=parser.getDeclaredMethod("parse",root.getClass(),ConfigOrigin.class,ConfigParseOptions.class,ConfigIncludeContext.class);
+        Object result=invoke(parse,null,root,field(root,"origin"),options,null);
+        if(!(result instanceof ConfigObject obj))throw new ConfigException.WrongType((ConfigOrigin)field(root,"origin"),"root","object","array");
+        return obj.toConfig().resolve(ConfigResolveOptions.noSystem());
     }
     static String exact(ConfigValue v) throws ReflectiveOperationException {
         switch(v.valueType()) {
@@ -107,8 +153,9 @@ class StandardHocon {
         ConfigParseOptions options=ConfigParseOptions.defaults().setSyntax(ConfigSyntax.CONF).setIncluder(new NoIncludes()).setAllowMissing(false);
         try {
             ConfigDocument doc=ConfigDocumentFactory.parseString(input,options);
-            String tree=syntax(field(doc,"configNodeTree"));
-            Config value=ConfigFactory.parseString(input,options).resolve(ConfigResolveOptions.noSystem());
+            Object root=field(doc,"configNodeTree");
+            String tree=syntax(root);
+            Config value=repairNumbers(root)?resolveDocument(root,options):ConfigFactory.parseString(input,options).resolve(ConfigResolveOptions.noSystem());
             System.out.print("{\"kind\":\"ok\",\"value\":"+exact(value.root())+",\"syntax\":"+tree+"}");
         } catch(MissingContext|ConfigException.UnresolvedSubstitution e){System.out.print(status("context-required"));}
           catch(UnprovedValue e){System.out.print(status("unproved"));}
