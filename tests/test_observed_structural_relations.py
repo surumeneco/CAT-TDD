@@ -158,8 +158,10 @@ class ExactRelationTests(unittest.TestCase):
                     self.assertNotIn('observation.received',c['input'])
                     value=c['observations']['observation.received']
                     if variant=='nondeterministic':
+                        self.assertEqual({row['observation.received'] for row in c['observation_choices']},{True,False})
                         self.assertEqual({a['output']['output.answer'] for a in c['allowed']},{True,False})
                     else:
+                        self.assertNotIn('observation_choices',c)
                         self.assertEqual({a['output']['output.answer'] for a in c['allowed']},{value})
                     if variant=='restricted':self.assertEqual(value,c['initial_state']['state.version'])
                 vitest=root/'VitestBinding.json';vitest.write_text(json.dumps({'schema':'cat-test-driver/v2','process':m['process'],'driver':'./driver'}))

@@ -37,6 +37,16 @@ class ObservationRecordProjection(unittest.TestCase):
                 result=conformance.validate(p,pi,tce,dest)
                 self.assertEqual(result['status'],'passed',result)
 
+    def test_model_cannot_change_the_observed_member(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp);p,pi,tce=self.fixture(root,domain='record<id:string,other:string>')
+            model=load(p,pi,tce,allow_draft=True)
+            model['rules'][0]['allowed'][0]['write'][-1]['expr']['args'][1]={'literal':'other'}
+            dest=root/'Model.json';dest.write_text(json.dumps(model),encoding='utf8')
+            result=conformance.validate(p,pi,tce,dest,allow_draft=True)
+            self.assertEqual(result['status'],'blocked',result)
+            self.assertIn('observed_transitions',str(result),result)
+
     def test_reject_unavailable_undeclared_optional_and_wrong_domain(self):
         for kwargs,reason in [({'available':'other'},'unavailable'),({'member':'unknown'},'record_get'),({'domain':'record<id[optional]:string>'},'record_get'),({'target':'boolean'},'projected member Domain mismatch')]:
             with self.subTest(kwargs=kwargs),tempfile.TemporaryDirectory() as tmp:
