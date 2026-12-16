@@ -102,6 +102,7 @@ def render_suite(work_path, work, prefix, report_ids=None):
                compiler.ROOT / "scripts/catlib/semantic_types.py",
                compiler.ROOT / "scripts/catlib/semantic_named_types.py",
                compiler.ROOT / "scripts/catlib/semantic_rules.py",
+               compiler.ROOT / "scripts/catlib/semantic_observation_relation.py",
                compiler.ROOT / "scripts/catlib/semantic_intrinsic_rules.py",
                compiler.ROOT / "skills/tech-vitest/scripts/cat_vitest_renderer.py"]
     inputs = {"source_sha256": digest(encoded(hashes)),

@@ -168,6 +168,19 @@ def _definition_display(item, language):
     return display+(format_expr(item['precondition'],item['params'],language),) if 'precondition' in item else display
 
 
+def _observed_transitions(rules, observed):
+    """Keep typed expressions and simultaneous writes together, before formatting.
+
+    The renderer derives observation alternatives only after conformance.
+    A Model cannot replace a guard, split a correlated outcome, or substitute
+    a look-alike literal in the relation used for that comparison.
+    """
+    if not observed:return []
+    return [{'id':r['id'], 'trigger':r['trigger'], 'when':r['when'],
+             'writes':[sorted(o['write'],key=lambda w:w['target']) for o in r['allowed']]}
+            for r in sorted(rules,key=lambda row:row['id'])]
+
+
 def source_semantics(process_path, pi_path, tce_path, domain_path=None, common_rules=(), domain_specs=(), allow_draft=False):
     pf, p = read_artifact(process_path, 'process', allow_draft)
     pi_paths=list(pi_path) if isinstance(pi_path,(list,tuple)) else [pi_path]
@@ -304,6 +317,8 @@ def source_semantics(process_path, pi_path, tce_path, domain_path=None, common_r
                     if op['direction']=='accept':require_active(parents,op['trigger'])
         for _,_,tce in tces:
             for rule in tce['rules']:
+                try:typed_domain_rule.check_invocations(p['process'],rule,defs)
+                except typed_domain_rule.RuleError as exc:raise Blocked(str(exc)) from exc
                 parents=bound(rule['when'],guard=True,trigger=rule['trigger'])
                 for outcome in rule['allowed']:
                     require(sum(e['expr'].get('op')=='result-where' for e in outcome['write'])<=1,'only one result relation per Outcome is supported')
@@ -527,6 +542,8 @@ def source_semantics(process_path, pi_path, tce_path, domain_path=None, common_r
         'triggers': {item['id']: item['origin'] for item in p['triggers']},
         'fields': fields, 'domains':domains, 'presence':presence,'field_owners':field_owners,
         'definition_reasons':definition_reasons,
+        'action_targets':{a['id']:a['target'] for a in p.get('actions',[])},
+        'observed_transitions':_observed_transitions(effect_rules,observation_availability),
         'observation_availability':observation_availability,
         'normative_rule_inputs': {d['id']:(d['kind'],d['process'],d['sha256']) for d in rule_docs},
         'named_type_definitions':named_type_definitions,
@@ -827,6 +844,13 @@ def markdown_model(path):
         observation_availability[ident]=(cell(row,'Source','出典'),
                                          tuple(available) if available is not None else None)
 
+    action_targets={}
+    if section(text,'Action targets','作用先') is not None:
+        for row in table(text,'Action targets','作用先'):
+            key=cell(row,'Action ID','作用ID')
+            require(key not in action_targets,'duplicate Markdown action target')
+            action_targets[key]=cell(row,'Target','対象')
+
     # A source-bound intrinsic proof has eight independently checkable fields.
     # A status label in the Rule table is not itself a proof certificate.
     intrinsic_proofs=[]
@@ -985,6 +1009,7 @@ def markdown_model(path):
             'named_type_definitions':named_types_data,
             'operation_presence':operation_presence,
             'output_frames':output_frames,
+            'action_targets':action_targets,
             'observation_availability':observation_availability,
             'markdown_domains':markdown_domains,
             'interfaces': interfaces, 'boundary': boundary, 'pi_boundaries':pi_boundaries,
@@ -1099,6 +1124,8 @@ def json_model(path):
         'triggers': {item['id']: item['origin'] for item in model.get('triggers', [])},
         'fields': fields, 'domains':domains,'presence':presence,'field_owners':field_owners,
         'definition_reasons':definition_reasons,
+        'action_targets':{f['id']:f.get('target') for f in model['fields'] if f['role']=='action'},
+        'observed_transitions':_observed_transitions(model.get('rules',[]),observation_availability),
         'observation_availability':observation_availability,
         'normative_rule_inputs':{d['id']:(d['kind'],d.get('process'),d['sha256']) for d in model.get('normative_rule_inputs',[])},
         'named_type_definitions':model.get('named_type_definitions',[]),
@@ -1137,7 +1164,7 @@ def validate(process, pi, tce, model, domain_rule=None,common_rules=(),domain_sp
     if expected['unjustified_effect_proofs']:
         mismatches.append('effect_totality_independent')
     checks = ('sources', 'interfaces', 'boundary', 'operations', 'triggers', 'fields', 'definition_reasons',
-              'constraints', 'definitions', 'rules', 'effects', 'frames', 'output_frames')
+              'constraints', 'definitions', 'rules', 'effects', 'frames', 'output_frames', 'action_targets')
     if Path(model).suffix.lower()!='.json':
         # Markdown need not carry JSON proof receipts, but it must preserve
         # the normative PI/Operation Trigger and unresolved result-time scope.
@@ -1146,7 +1173,7 @@ def validate(process, pi, tce, model, domain_rule=None,common_rules=(),domain_sp
                    'presence','field_owners','operation_owners','pi_boundaries')
     if Path(model).suffix.lower()=='.json':
         checks += ('process','pi_boundaries','operation_owners','field_owners','operation_presence','observation_availability','normative_rule_inputs','rule_obligations','domains','presence','named_type_definitions','intrinsic_rule_proofs','unverified_rule_ids','unverified_domain_rule_ids','effect_checks','unverified_effect_ids','constraint_scopes','unbound_pi_constraints')
-        checks += ('source_semantic_map','local_coverage_requirements','pi_artifacts','projection_inventory','typed_definition_ir')
+        checks += ('observed_transitions','source_semantic_map','local_coverage_requirements','pi_artifacts','projection_inventory','typed_definition_ir')
     if Path(model).suffix.lower()=='.json':
         # These are fixed Compiler proof-scope declarations, not product
         # assumptions a submitting Model can silently strengthen or remove.
@@ -1167,7 +1194,7 @@ def validate(process, pi, tce, model, domain_rule=None,common_rules=(),domain_sp
         # and named type definitions contain typed literal values and must
         # retain scalar identity throughout their nested inventory.
         same=(semantic_types.same(actual.get(key),expected.get(key))
-              if key in ('domains','named_type_definitions','unbound_pi_constraints','projection_inventory','typed_definition_ir')
+              if key in ('domains','named_type_definitions','unbound_pi_constraints','projection_inventory','typed_definition_ir','observed_transitions')
               else actual.get(key)==expected.get(key))
         if not same:
             mismatches.append(key)
