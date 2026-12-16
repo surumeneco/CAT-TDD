@@ -813,6 +813,13 @@ def _definition_partition(clauses, constraint_count, definitions, *, fields=None
                 if graph[candidate]==('projected-order','stable-sort-by',depth,(source,keys),carrier_key,projected):
                     return intern(('literal','true'))
             return intern(('projected-order',op,depth,outer,carrier_key,projected))
+        if op=='fold-sequence':
+            source,carrier,seed,state,a,b,body=args
+            names=['local.'+a['literal'],'local.'+b['literal']]
+            if names[0]==names[1] or any(n in locals_ for n in names):raise ValueError('fold binder collision')
+            outer=tuple(key(n,parameters,locals_,depth,active) for n in (source,carrier,seed,state))
+            scoped={**locals_,**{n:intern(('bound',depth,i)) for i,n in enumerate(names)}}
+            return intern(('fold-sequence',depth,outer,key(body,parameters,scoped,depth+1,active)))
         if op in rules.BINDERS:
             source,name=args[:2];local='local.'+name['literal']
             if local in locals_:raise ValueError('binder collision')

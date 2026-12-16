@@ -937,6 +937,10 @@ def _symbolic(expr, target, fields, guard=None):
     op,args=expr.get('op'),expr.get('args',[])
     scope=logical_guard.present_scope(fields,guard)
     from catlib import semantic_standard
+    if op=='fold-sequence':
+        from catlib import semantic_collection_relation as collection, typed_domain_rule
+        return collection.fold_proved(expr,target,scope,guard,
+                lambda term,d,fs,g:typed_domain_rule._contains(term,d,fs,_typed_rule_symbolic,inspect_expr,g))
     if op in semantic_standard.OPS:
         spec=semantic_standard.signature(op,args)
         if spec is None or subtyping.subset(spec[1],target) is not True:return False

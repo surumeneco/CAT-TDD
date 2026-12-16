@@ -136,12 +136,15 @@ def prove(carrier, key, predicate, witness, fields, definitions, guard,
                     ('param.'+p for p in definition['params']),node['args'])))
                 if body is not None and extensional(body):return simplify(body)
             from catlib import semantic_standard
-            node=semantic_standard.normalize_total_expression(node)
+            def normalize(term):
+                return semantic_standard.normalize_total_expression(term,guard,lambda obj:
+                    rules.prove_value(obj,types.parse('json-object'),readable,definitions,symbolic,inspect,guard))
+            node=normalize(node)
             op, args = node.get('op'), node.get('args', [])
             if op in ('and', 'or', 'not'):
                 return {**node, 'args': [simplify(a) for a in args]}
             if op in ('eq','ne','lt','le','gt','ge','bytes-equal','exact-equal','same-multiset'):
-                args=[semantic_standard.normalize_total_expression(a) for a in args]
+                args=[normalize(a) for a in args]
                 node={**node,'args':args}
             if op in ('eq', 'ne', 'lt', 'le', 'gt', 'ge', 'bytes-equal') and len(args) == 2 and types._signature(args[0]) == types._signature(args[1]):
                 # Reflexivity of a total exact comparison at one coordinate.

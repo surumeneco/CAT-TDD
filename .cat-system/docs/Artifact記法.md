@@ -385,6 +385,7 @@ Effectの `target = expression` は命令ではない。左辺が最終的に成
 | 列要素参照 | `sequence_at(s, i)` | `列参照(s, i)` |
 | record項目参照 | `record_get(r, "key")` | `項目参照(r, "key")` |
 | 有限添字総和 | `sum_indices(s, "i", zero, expression)` | `添字総和(s, "i", zero, expression)` |
+| 有限列の左畳み込み | `fold_sequence(s, "sequence<E>", seed, "A", "a", "e", step)` | `fold_sequence(s, "sequence<E>", seed, "A", "a", "e", step)` |
 | 条件付き添字総和 | `sum_indices(s, "i", zero, predicate, expression)` | `添字総和(s, "i", zero, predicate, expression)` |
 | 有限添字最小・最大 | `min_indices(s, "i", expression)` / `max_indices(s, "i", expression)` | `添字最小(s, "i", expression)` / `添字最大(s, "i", expression)` |
 | 条件付き添字内包 | `filter_map_indices(s, "i", predicate, expression)` | `添字内包(s, "i", predicate, expression)` |
@@ -400,6 +401,8 @@ Effectの `target = expression` は命令ではない。左辺が最終的に成
 
 `length` の文字列長は従来どおりcode point数であり、bytes/sequence/setでは要素数を表す。`utf16_length` は文字列専用で、U+FFFF以下（受理されている孤立surrogateを含む）は1、U+10000以上は2として合計した非負整数を返す。原文の正規化、trim、書記素数、UTF-8 byte数とは別である。文字列の受理・搬送・正規化の契約自体は変更しない。 `utf16_prefix(s,n)` は非負整数nに対して先頭min(n, UTF-16単位長)単位を返す。`utf16_trim(s,left_units,right_units)` はそれぞれ明示されたliteral整数単位集合（0..65535、空集合可）に属する最大の左右端部を除去し、内部単位と順序を保持する。両演算は入力のstring包含、countの非負整数包含又は明示集合の妥当性を証明し、結果をstringとして扱う。保持部分の元のコードポイント表現を保存し、補助文字が切断される場合だけ孤立surrogateを返す。文字列等値、暗黙の空白、Unicode正規化、実装方式を変更しない。入れ子の演算及び結果の `length` / `utf16_length` を合成できる。未証明の部分読取・負count・型外単位を拒否する。
 
+`fold_sequence` は有限順序列の先頭から末尾まで、状態 `local.a` と現在要素 `local.e` を束縛した純粋式stepを反復する。空列ではseedを返す。明示された列Domainと状態Domainは解決済みであり、seedの状態Domain包含、状態×要素の全域でstepが状態Domainへ閉じることを両検査器で確認する。有限長と帰納的閉包によって途中状態を含む停止・包含を証明し、任意の初期値や反復回数に対する未証明の性質を仮定しない。束縛の衝突・未知の局所参照・状態Domain外への遷移は拒否する。実装のループやデータ構造を指定しない。
+
 ### 固定標準意味の値演算
 
 以下はDomainRule・Effectの純粋な値演算であり、製品の実装関数、任意の外部関数、Gateを追加しない。各引数の全域性・型包含と結果Domainの包含を独立に検査する。規格実装の版を指定する引数は文字列literalとし、可変な「latest」は受理しない。
@@ -411,6 +414,9 @@ Effectの `target = expression` は命令ではない。左辺が最終的に成
 - `whatwg_url_parse(s, base, "node-22.16.0")`: string と nullable<string> → `nullable<record<href:string,origin:string,protocol:string,username:string,password:string,host:string,hostname:string,port:string,pathname:string,search:string,hash:string,query:sequence<record<name:string,value:string>>>>`。base=nullは絶対URL解析。構文上解析不能ならnull。外部通信・URLの到達性・安全性・業務上のendpoint制約は含まない。構成的存在証明では、単一の終端query区切り?を持ちfragmentを含まない絶対HTTP(S)のliteral prefixを固定parserで確認し、同じprofileの `concat(prefix, whatwg_form_encode(pairs, profile))` を解析した場合、非null、元endpointのorigin/protocol/username/password/host/hostname/port/pathname/hash、queryの `whatwg_form_usv(pairs, profile)` を証明できる。href/searchの原文等値、raw pairsの無条件同一性、任意prefixのvalidityを仮定しない。型・全域性確認後、束縛を持たない型付きRuleの本体を存在証明で利用できる。
 - `json_object_merge(left,right)`: json-object × json-object → json-object。両側がobjectの同一キーのみ再帰結合し、それ以外は右値で置換する。有限木の厳密な部分木だけを辿り、数値精度・配列・未更新項目を保持する。
 - `json_encode(value)`: json → string。既存の厳密JSON符号化。HOCONの全解析・全候補所属を証明するものではない。
+- `json_text_stable(value)`: json → boolean。厳密JSON符号化と復号の結果が同じJSON値である場合に限り真。surrogate対の正規化による異なる文字列又はobject keyの衝突は真としない。同一のjson-objectについてこの条件を真Guardで証明済みなら、固定閉HOCON演算で `hocon_document(json_encode(value), profile)` のkindがok、かつvalueが元と厳密等値となることを構成的存在証明に使用できる。別の値・否定条件・一部の選言・任意HOCON文書の全候補所属へ一般化しない。
+- `json_tree_entries(value)`: json → `sequence<record<path:sequence<union<string,integer[0..]>>,value:json>>`。root（空path）を含む全有限部分木をpreorderで返す。object keyはコードポイント順、array indexは昇順。stringのkeyと整数indexを区別し、各部分木の厳密値を保持する。
+- `directed_acyclic(edges)`: `sequence<record<from:string,to:string>>` → boolean。指定された有向有限グラフの循環不存在を判定する。自己辺は循環、同じ辺の重複は新たな循環を作らない。参照の存在・対象型・辺抽出の網羅性は別の仕様式で定義する。
 - `utf16_units(s)`: string → sequence<integer[0..65535]>。UTF-16単位列へ順に射影し、補助文字のsurrogate対・孤立surrogateを保存する。文字列に暗黙の照合順は付けない。
 - `same_multiset("sequence<Domain>", a, b)`: 同一の解決済みで厳密等値が全域な列Domainの値を、順序を無視し全要素の多重度を保持して比較する。集合への変換、keyのみの比較、型なし等値ではない。
 - `exact_equal("Domain", a, b)`: 明示された解決済みの厳密比較可能な同一Domainの値 → boolean。既存の型別等値（JSON数値の数学的等値、booleanとの区別、集合/列等）を使用する。
@@ -421,9 +427,10 @@ Effectの `target = expression` は命令ではない。左辺が最終的に成
 
 以下の演算は解析結果を型付き値として返す。`ok` / `parsed` / `decoded` は指定した処理の結果であり、別の規格、製品の許容集合、証明全体への合格証明ではない。
 
-- `hocon_document(s, "typesafe-config-1.4.3/closed")`: string → `union<record<kind:enum{ok},value:json-object,syntax:json-object>,record<kind:enum{invalid}>,record<kind:enum{context-required}>,record<kind:enum{unproved}>>`。HOCON object文書を固定Config 1.4.3で解析し、閉じた文書内のsubstitutionとobject mergeを解決する。外部include、必須の未解決参照はcontext-required。環境変数、file、URL、classpathを暗黙参照しない。閉じた文書での未解決optional substitutionは省略。syntaxは同一parserの構造、各代入path・順序・多重度・値構造を保持する（コメント等の原文は入力sが正本）。重複代入を解決後のvalueだけで隠さない。数値は元の数値字句を厳密値として取得する。実装が範囲外整数を文字列とする場合等、厳密な値解釈が不足する場合はunproved。JARは `CAT_STANDARD_HOCON_JAR` でホストが指定しSHA256 `8ada4c185ce72416712d63e0b5afdc5f009c0cdf405e5f26efecdf156aa5dfb6` を照合。Javaの固定ヘルパーも実行同一性に含む。製品の重複禁止、参照/shape、全候補membership、JSON符号化witnessの無条件往復は別。
+- `hocon_document(s, "typesafe-config-1.4.3/closed")`: string → `union<record<kind:enum{ok},value:json-object,syntax:json-object>,record<kind:enum{invalid}>,record<kind:enum{context-required}>,record<kind:enum{unproved}>>`。重複のない厳密JSON object部分集合を正確な数値字句・代入path・順序を保持して解析する（この部分集合のsyntaxのseparatorは":"）。それ以外のHOCON object文書を固定Config 1.4.3で解析し、閉じた文書内のsubstitutionとobject mergeを解決する。外部include、必須の未解決参照はcontext-required。環境変数、file、URL、classpathを暗黙参照しない。閉じた文書での未解決optional substitutionは省略。syntaxは解析時の構造、各代入path・順序・多重度・値構造を保持する（コメント等の原文は入力sが正本）。重複代入を解決後のvalueだけで隠さない。数値は元の数値字句を厳密値として取得する。実装が範囲外整数を文字列とする場合等、厳密な値解釈が不足する場合はunproved。JARは `CAT_STANDARD_HOCON_JAR` でホストが指定しSHA256 `8ada4c185ce72416712d63e0b5afdc5f009c0cdf405e5f26efecdf156aa5dfb6` を照合。Javaの固定ヘルパーも実行同一性に含む。製品の重複禁止、参照/shape、全候補membership、JSON符号化witnessの無条件往復は別。
 - `xml_document(b, "xml-1.0/expat-2.7.1")`: bytes → `union<record<kind:enum{ok},events:sequence<json-object>>,record<kind:enum{invalid}>,record<kind:enum{doctype}>,record<kind:enum{unproved}>>`。XML 1.0のnamespace付き構造を、展開名・prefix・属性値・テキスト・コメント・処理命令・namespace宣言の順序とともに保持する。DTDを認識した時点でdoctypeを返し、展開や外部読取はしない。doctypeは文書全体の妥当性を意味しない。対応外encoding/版・資源制約はunproved。SVGの要素・属性・CSS・参照・描画の意味は別。
 - `css_document(s, mode, "tinycss2-1.5.1")`: modeはstylesheet/declarations/values、結果 `record<kind:enum{parsed},nodes:sequence<json-object>>`。CSS構文木のtoken、関数・URL・at-rule・宣言・入れ子・parse errorを保持し、数値字句を丸めない。全CSS propertyの適用可能性・値域・cascade・描画は証明しない。
+- `zlib_stream(b, maximum, "rfc1950-1951/closed")`: bytes × integer[0..] → `union<record<kind:enum{ok},data:bytes>,record<kind:enum{invalid}>,record<kind:enum{dictionary-required}>,record<kind:enum{output-limit}>,record<kind:enum{unproved}>>`。RFC1950のheader/FCHECK/CMF、RFC1951の全block・Huffman・逆参照・終端、Adler-32、全入力byteの消費を検査し、閉じた単一streamの正確な展開値を返す。外部辞書は暗黙に探索せずdictionary-required。明示maximumを越える展開prefixが成立した時点でoutput-limit（後続の構文適合は未判定）。ホスト資源保護は別のunprovedであり規格不適合としない。余剰byte・途中切断・不正符号をokとしない。PNGのIDAT等の文書固有のchunk順、画素構造、展開後長さ/値域の制約は元byte列と結果のdataを用いる別の関係で定義する。
 - `raster_decode(b, format, "pillow-12.3.0/jpeg-turbo-3.1.4.1/webp-1.6.0/zlib-1.3.1")`: bytes、formatはJPEG/PNG/WEBP、結果 `union<record<kind:enum{decoded},frames:integer[1..]>,record<kind:enum{rejected}>,record<kind:enum{unproved}>>`。固定復号器の全フレーム読取結果。decoderのrejectedは規格上のinvalidの同義語ではなく、decodedはbyte全体のmarker/chunk・CRC・終端・全符号化構造の妥当性とは別。必要な構造条件を同じ元bytesに対する既存式で合成する。資源制約はunproved。復号器の成功だけで製品の画像妥当性を証明しない。
 
 各操作の固定実装が未導入・不一致・実行不能なら評価不能として扱う。解析結果を任意の外部成功flagで代替せず、未証明の規格意味を不正や合格に変換しない。

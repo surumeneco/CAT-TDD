@@ -52,7 +52,7 @@ OPS = {'eq','ne','lt','le','gt','ge','and','or','not','add','sub','mul',
        'radix-match','radix-decode','radix-encode',
        'bytes-equal','bytes-octets','octets-bytes','sequence-slice','sequence-concat','partition-offsets','sequence-flatten',
        'div','mod','rational','floor','abs','length','utf16-length','utf16-all-in','utf16-prefix','utf16-trim','ecma-regex-test','ascii-lower','concat','to-int','set-add','set-remove','sequence-at','sequence-append','sequence-swap','sequence-replace-member','record-value','call',
-       'json-kind-is','json-has-member','json-member-kind-is','json-member-equals','json-keys-equal','is-missing','is-undefined','is-present','member','record-get','filter-by','stable-sort-by','ordered-permutation','sum-indices','all-indices','any-indices','min-indices','max-indices','filter-map-indices'} | semantic_standard.OPS
+       'json-kind-is','json-has-member','json-member-kind-is','json-member-equals','json-keys-equal','is-missing','is-undefined','is-present','member','record-get','filter-by','stable-sort-by','ordered-permutation','sum-indices','all-indices','any-indices','min-indices','max-indices','filter-map-indices','fold-sequence'} | semantic_standard.OPS
 
 _PRESENT_GUARD_VALUE=object()
 
@@ -286,7 +286,7 @@ def parse_expr_text(text, params=()):
              'concat':'concat','set_add':'set-add','set_remove':'set-remove','sequence_at':'sequence-at','record_get':'record-get','sequence_append':'sequence-append','sequence_swap':'sequence-swap','sequence_replace_member':'sequence-replace-member','not_fn':'not',
              'is_missing':'is-missing','is_undefined':'is-undefined','is_present':'is-present',
              'json_kind_is':'json-kind-is','json_has_member':'json-has-member','json_member_kind_is':'json-member-kind-is','json_member_equals':'json-member-equals','json_keys_equal':'json-keys-equal',
-             'filter_by':'filter-by','stable_sort_by':'stable-sort-by','ordered_permutation':'ordered-permutation','sum_indices':'sum-indices','filter_map_indices':'filter-map-indices','min_indices':'min-indices','max_indices':'max-indices','all_indices':'all-indices','any_indices':'any-indices','result_where':'result-where'}
+             'filter_by':'filter-by','stable_sort_by':'stable-sort-by','ordered_permutation':'ordered-permutation','sum_indices':'sum-indices','filter_map_indices':'filter-map-indices','fold_sequence':'fold-sequence','min_indices':'min-indices','max_indices':'max-indices','all_indices':'all-indices','any_indices':'any-indices','result_where':'result-where'}
     builtin.update({op.replace('-','_'):op for op in semantic_standard.OPS})
     compare={ast.Eq:'eq',ast.NotEq:'ne',ast.Lt:'lt',ast.LtE:'le',ast.Gt:'gt',ast.GtE:'ge'}
     binary={ast.Add:'add',ast.Sub:'sub',ast.Mult:'mul',ast.Div:'div',ast.Mod:'mod'}
@@ -740,6 +740,10 @@ def _bind_member_refs(expr,fields):
 
 
 def _member_parents(expr):
+    if expr.get('op')=='fold-sequence' and len(expr.get('args',[]))==7:
+        source,_,seed,_,a,b,body=expr['args']
+        if all(set(n)=={'literal'} and type(n['literal']) is str for n in (a,b)):
+            return (_member_parents(body)-{'local.'+a['literal'],'local.'+b['literal']}) | _member_parents(source) | _member_parents(seed)
     split=collection_relation.projection_split(expr)
     if split is not None:
         args=expr['args'];name=args[split]
@@ -1349,6 +1353,14 @@ def inspect_expr(expr, fields, definitions, params=(), stack=()):
     check_keys(expr,['op','args'],['name'],where='operator expression')
     op=expr['op']; require(op in OPS,'unsupported operator '+str(op))
     args=expr['args']; require(isinstance(args,list),'operator args must be array')
+    if op=='fold-sequence':
+        shape=collection_relation.fold_shape(expr,fields)
+        require(shape is not None,'invalid fold_sequence Domain or binders')
+        seq,acc,locals_=shape
+        require(inspect_expr(args[0],fields,definitions,params,stack)=='sequence','fold_sequence requires a sequence')
+        inspect_expr(args[2],fields,definitions,params,stack)
+        inspect_expr(args[-1],{**fields,**locals_},definitions,params,stack)
+        return acc['type']
     if op in ('sum-indices','all-indices','any-indices','min-indices','max-indices'):
         kind,body,scoped,_=_index_scope(expr,fields)
         require(inspect_expr(body,scoped,definitions,params,stack)==kind,'index binder body must have the declared exact numeric or boolean type')
@@ -1632,6 +1644,18 @@ def eval_expr(expr, env, definitions, params=None):
                 'ordinary expression reads missing/undefined field '+v)
         return _copy_semantic_value(env[v])
     op=expr['op']
+    if op=='fold-sequence':
+        shape=collection_relation.fold_shape(expr,env)
+        require(shape is not None,'invalid fold_sequence Domain or binders')
+        seq,acc,locals_=shape;source,_,seed,_,_,_,body=expr['args']
+        items=eval_expr(source,env,definitions,params)
+        value=eval_expr(seed,env,definitions,params)
+        require(typed.contains(seq,items) and typed.contains(acc,value),'fold_sequence input outside Domain')
+        a,b=locals_
+        for item in items:
+            value=eval_expr(body,{**env,a:value,b:item},definitions,params)
+            require(typed.contains(acc,value),'fold_sequence step outside accumulator Domain')
+        return value
     split=collection_relation.projection_split(expr)
     if split is not None:
         args=expr['args'];name,carrier,body=args[split:]
@@ -1904,6 +1928,13 @@ def used_refs(expr, definitions, result=None, stack=()):
     if 'ref' in expr:
         if not expr['ref'].startswith('param.'):result.add(expr['ref'])
     elif 'op' in expr:
+        if expr['op']=='fold-sequence' and len(expr['args'])==7:
+            source,_,seed,_,a,b,body=expr['args']
+            used_refs(source,definitions,result,stack);used_refs(seed,definitions,result,stack)
+            body_refs=used_refs(body,definitions,set(),stack)
+            for name in (a,b):
+                if set(name)=={'literal'} and type(name['literal']) is str:body_refs.discard('local.'+name['literal'])
+            result.update(body_refs);return result
         split=collection_relation.projection_split(expr)
         if split is not None:
             for arg in expr['args'][:split]:used_refs(arg,definitions,result,stack)
@@ -2740,6 +2771,9 @@ def _symbolic_effect_containment(expr, target_domain, fields, guard=None):
     if not logical_guard.guarded_presence_reads(expr,logical_guard.present_scope(fields,guard)):return False
     op,args=expr.get('op'),expr.get('args',[])
     scope=logical_guard.present_scope(fields,guard)
+    if op=='fold-sequence':
+        return collection_relation.fold_proved(expr,target_domain,scope,guard,
+                lambda term,d,fs,g:typed_domain_rule._contains(term,d,fs,_typed_rule_symbolic,inspect_expr,g))
     if op in semantic_standard.OPS:
         spec=semantic_standard.signature(op,args)
         if spec is None or semantic_subtyping.subset(spec[1],target_domain) is not True:return False
@@ -5650,8 +5684,8 @@ def format_expr(expr, params=(), language='en'):
     if op=='not':return ('否定('+args[0]+')') if language=='ja' else '(not '+args[0]+')'
     if op in ('is-missing','is-undefined','is-present'):
         return op.replace('-','_')+'('+args[0]+')'
-    funcs_en={'partition-offsets':'partition_offsets','sequence-flatten':'sequence_flatten','radix-match':'radix_match','radix-decode':'radix_decode','radix-encode':'radix_encode','sequence-slice':'sequence_slice','sequence-concat':'sequence_concat','bytes-equal':'bytes_equal','bytes-octets':'bytes_octets','octets-bytes':'octets_bytes','result-where':'result_where','all-indices':'all_indices','any-indices':'any_indices','sum-indices':'sum_indices','filter-map-indices':'filter_map_indices','min-indices':'min_indices','max-indices':'max_indices','rational':'rational','floor':'floor','abs':'abs','length':'length','utf16-length':'utf16_length','concat':'concat','to-int':'to_int','set-add':'set_add','set-remove':'set_remove','sequence-at':'sequence_at','record-get':'record_get','sequence-append':'sequence_append','sequence-swap':'sequence_swap','sequence-replace-member':'sequence_replace_member'}
-    funcs_ja={'partition-offsets':'区画境界','sequence-flatten':'列平坦化','radix-match':'基数一致','radix-decode':'基数復号','radix-encode':'基数符号化','sequence-slice':'列区間','sequence-concat':'列連結','bytes-equal':'バイト列等値','bytes-octets':'オクテット列','octets-bytes':'バイト列化','result-where':'結果関係','all-indices':'添字全称','any-indices':'添字存在','sum-indices':'添字総和','filter-map-indices':'添字内包','min-indices':'添字最小','max-indices':'添字最大','rational':'有理数','floor':'floor','abs':'abs','length':'長さ','utf16-length':'UTF16長','concat':'連結','to-int':'整数化','set-add':'集合追加','set-remove':'集合削除','sequence-at':'列参照','record-get':'項目参照','sequence-append':'列追加','sequence-swap':'列交換','sequence-replace-member':'列項目更新'}
+    funcs_en={'partition-offsets':'partition_offsets','sequence-flatten':'sequence_flatten','radix-match':'radix_match','radix-decode':'radix_decode','radix-encode':'radix_encode','sequence-slice':'sequence_slice','sequence-concat':'sequence_concat','bytes-equal':'bytes_equal','bytes-octets':'bytes_octets','octets-bytes':'octets_bytes','result-where':'result_where','all-indices':'all_indices','any-indices':'any_indices','sum-indices':'sum_indices','fold-sequence':'fold_sequence','filter-map-indices':'filter_map_indices','min-indices':'min_indices','max-indices':'max_indices','rational':'rational','floor':'floor','abs':'abs','length':'length','utf16-length':'utf16_length','concat':'concat','to-int':'to_int','set-add':'set_add','set-remove':'set_remove','sequence-at':'sequence_at','record-get':'record_get','sequence-append':'sequence_append','sequence-swap':'sequence_swap','sequence-replace-member':'sequence_replace_member'}
+    funcs_ja={'partition-offsets':'区画境界','sequence-flatten':'列平坦化','radix-match':'基数一致','radix-decode':'基数復号','radix-encode':'基数符号化','sequence-slice':'列区間','sequence-concat':'列連結','bytes-equal':'バイト列等値','bytes-octets':'オクテット列','octets-bytes':'バイト列化','result-where':'結果関係','all-indices':'添字全称','any-indices':'添字存在','sum-indices':'添字総和','fold-sequence':'fold_sequence','filter-map-indices':'添字内包','min-indices':'添字最小','max-indices':'添字最大','rational':'有理数','floor':'floor','abs':'abs','length':'長さ','utf16-length':'UTF16長','concat':'連結','to-int':'整数化','set-add':'集合追加','set-remove':'集合削除','sequence-at':'列参照','record-get':'項目参照','sequence-append':'列追加','sequence-swap':'列交換','sequence-replace-member':'列項目更新'}
     if op=='call':return expr['name']+'('+', '.join(args)+')'
     if op in semantic_standard.OPS or op in collection_relation.PURE_OPERATORS or op in json_time.JSON_SHAPE_OPERATORS or op in ('utf16-all-in','utf16-prefix','utf16-trim','ecma-regex-test','ascii-lower'):return op.replace('-','_')+'('+', '.join(args)+')'
     funcs=funcs_ja if language=='ja' else funcs_en
