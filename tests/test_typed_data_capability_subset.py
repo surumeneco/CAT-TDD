@@ -726,11 +726,11 @@ try {
             process.write_text(PROCESS,encoding='utf-8')
 
     def test_conservative_scope_closure_preserves_independent_exact_input_witnesses(self):
-        for record in (False, True):
-            with self.subTest(record=record):
-                self.assert_conservative_scope_closure(record)
+        for record, modular in ((False, False), (True, False), (True, True)):
+            with self.subTest(record=record, modular=modular):
+                self.assert_conservative_scope_closure(record,modular)
 
-    def assert_conservative_scope_closure(self,record):
+    def assert_conservative_scope_closure(self,record,modular):
         # A single real subject takes two independent input paths, using
         # actual clock data or RNG control to make a real peer request.
         # Exact legal input rows prove use; the ordinary-input overapprox
@@ -766,6 +766,14 @@ try {
             correct=correct.replace('check(a:boolean){',
                 'check(r:{payload:{enabled:boolean}}){if(!Object.hasOwn(r.payload,"enabled"))return {result:false};const a=r.payload.enabled;')
             parameters=[{'payload':{'enabled':'入力.値'}}]
+        helper=self.repo/'module-helper.ts';config=self.repo/'tsconfig.json'
+        def write_subject(code):
+            if modular:
+                helper.write_text(code.replace('export function check(', 'export function decide(',1),encoding='utf-8')
+                api.write_text("import {decide} from './module-helper.ts';\n"
+                    'export function check(r:{payload:{enabled:boolean}}){return decide(r);}',encoding='utf-8')
+            else:
+                api.write_text(code,encoding='utf-8')
         try:
             process.write_text(source,encoding='utf-8')
             pi.write_text(PI.replace('| check | 受付 | 判定 |',
@@ -775,8 +783,14 @@ try {
             binding.update(capabilities=mapping,interface_symbols={'check':'reply'},
                            return_record_fields={'check':{'result':'出力.結果'}},
                            input_parameter_fields={'check':{'operation':'check','fields':parameters}})
+            if modular:
+                binding['source_globs'].append('module-helper.ts')
+                config.write_text(json.dumps({'compilerOptions':{'target':'ES2022','module':'NodeNext',
+                    'moduleResolution':'NodeNext','strict':True,'allowImportingTsExtensions':True,
+                    'noEmit':True,'types':[]},'files':['api.ts','module-helper.ts']}),encoding='utf-8')
+                write_subject(correct)
             bp.write_text(json.dumps(binding),encoding='utf-8')
-            repository={'name':'app','path':str(self.repo),'production_paths':['api.ts']}
+            repository={'name':'app','path':str(self.repo),'production_paths':list(binding['source_globs'])}
             work={'repositories':[repository]}
             def gate():
                 return inspector.inspect_work(self.root/'Work.json',work,self.repo,bp,
@@ -819,7 +833,14 @@ language: ja
                 {clock,random,audit,notify,'capability.closed-set'},result)
             self.assertEqual(result['capability_analysis']['proof_method'],'conservative-ordinary-paths/v1',result)
             self.assertTrue(all('input_values' in p for p in result['capability_identity_proofs']),result)
-            self.assertEqual(result['source_discovery']['possible_callable_flows'][0]['path_count'],4 if record else 3,result)
+            root=next(row for row in result['source_discovery']['possible_callable_flows']
+                      if row['module']=='api.ts' and row['symbol']=='check')
+            self.assertEqual(root['path_count'],4 if record else 3,result)
+            if modular:
+                self.assertTrue(all(p['symbol']=='check' and p['site']['path']=='module-helper.ts'
+                                    for p in result['capability_identity_proofs']),result)
+                self.assertEqual(set(result['capability_analysis']['analyzed_source_files']),
+                                 {'api.ts','module-helper.ts'})
             call=("[check({payload:{enabled:true}}),check({payload:{enabled:false}})]" if record
                   else "[check(true),check(false)]")
             actual=subprocess.run(['node','--experimental-strip-types','--input-type=module','-e',
@@ -835,7 +856,7 @@ language: ja
             # must not falsely refute a concrete obligation.
             extra=correct.replace('if(a){','if(a===true){').replace(
                 "const body=Math.random()", "if(a!==false){fetch("+json.dumps(url+'/undeclared')+");return {result:false};}const body=Math.random()")
-            api.write_text(extra,encoding='utf-8')
+            write_subject(extra)
             r=gate()
             self.assertNotIn('capability.closed-set',r['covered_obligation_ids'],r)
             self.assertFalse(r['refuted_obligation_ids'],r)
@@ -843,11 +864,11 @@ language: ja
             self.assertEqual(verdicts(r),{clock:'passed',random:'passed',audit:'passed',
                                          notify:'passed','capability.closed-set':'inconclusive'})
             # Incomplete analysis is not a complete upper bound.
-            api.write_text(correct.replace('if(a){','if(a){Math.abs(-1);'),encoding='utf-8')
+            write_subject(correct.replace('if(a){','if(a){Math.abs(-1);'))
             self.assertNotIn('capability.closed-set',gate()['covered_obligation_ids'])
             # Removing the exact legal-input binding removes the individual
             # witnesses, not the conservative closure proof.
-            api.write_text(correct,encoding='utf-8')
+            write_subject(correct)
             binding.pop('input_parameter_fields');bp.write_text(json.dumps(binding),encoding='utf-8')
             r=gate()
             self.assertEqual(r['covered_obligation_ids'],['capability.closed-set'],r)
@@ -856,6 +877,8 @@ language: ja
                 audit:'inconclusive',notify:'inconclusive','capability.closed-set':'passed'})
         finally:
             (self.root/'capability-acceptance.tce.md').unlink(missing_ok=True)
+            if modular:
+                for path in (helper,config):path.unlink(missing_ok=True)
             server.shutdown();server.server_close();thread.join(timeout=5)
             process.write_text(PROCESS,encoding='utf-8')
             pi.write_text(PI,encoding='utf-8')
@@ -1095,6 +1118,95 @@ language: ja
         ]:
             with self.subTest(code=code):
                 r=self.observe(code);self.assertNotIn('capability.closed-set',r['covered_obligation_ids'],r)
+    def test_complete_module_scope_reuses_same_value_flow(self):
+        # Splitting an implementation into local modules must not change
+        # its PI correspondence or require calling a helper a public PI.
+        # The closure bound still inspects EVERY selected runtime export.
+        process=self.root/'Process.md';pi=self.root/'PI.md';bp=self.root/'binding.json'
+        api=self.repo/'api.ts';helper=self.repo/'module-helper.ts'
+        config=self.repo/'tsconfig.json'
+        repository={'name':'app','path':str(self.repo),'production_paths':['api.ts','module-helper.ts']}
+        work={'repositories':[repository]}
+        try:
+            self.observe('export function check(a:boolean){return {result:a};}')
+            config.write_text(json.dumps({'compilerOptions':{'target':'ES2022','module':'NodeNext',
+                'moduleResolution':'NodeNext','strict':True,'allowImportingTsExtensions':True,'noEmit':True,
+                'types':[]},'files':['api.ts','module-helper.ts']}),encoding='utf-8')
+            pi.write_text(PI.replace('| check | 受付 | 判定 |',
+                '| check | 受付 | 判定 |\n| reply | 提供 | — |'),encoding='utf-8')
+            binding=json.loads(bp.read_bytes())
+            binding.update(source_globs=['api.ts','module-helper.ts'],public_entrypoints=['api.ts'],
+                interface_symbols={'check':'reply'},return_record_fields={'check':{'result':'出力.結果'}},
+                input_parameter_fields={'check':{'operation':'check','fields':['入力.値']}})
+            bp.write_text(json.dumps(binding),encoding='utf-8')
+            def gate():
+                return inspector.inspect_work(self.root/'Work.json',work,self.repo,bp,
+                    repository=repository,technologies={'TypeScript'},
+                    sources={'process':str(process),'pis':[str(pi)]})[0]
+            for imported,expression in (
+                    ("import {decide as evaluate} from './module-helper.ts';","evaluate(a)"),
+                    ("import * as helper from './module-helper.ts';","helper.decide(a)")):
+                with self.subTest(imported=imported):
+                    api.write_text(imported+'\nexport function check(a:boolean){return {result:'+expression+'};}',encoding='utf-8')
+                    for code in ('export function decide(a:boolean){return a;}',
+                                 'export const decide=(a:boolean)=>a===true;'):
+                        helper.write_text(code,encoding='utf-8')
+                        result=gate()
+                        self.assertEqual(set(result['covered_obligation_ids']),
+                                         {'interface.reply','capability.closed-set'},result)
+                        self.assertFalse(result['refuted_obligation_ids'],result)
+                        self.assertEqual({p['input_values'][0] for p in result['interface_record_proofs']},{False,True})
+                        actual=subprocess.run(['node','--experimental-strip-types','--input-type=module','-e',
+                            "import {check} from './api.ts'; console.log(JSON.stringify([check(false),check(true)]));"],
+                            cwd=self.repo,capture_output=True,text=True,timeout=20,check=True)
+                        self.assertEqual(json.loads(actual.stdout),[{'result':False},{'result':True}])
+                    # Same mapped operation, actual observation via an imported
+                    # helper. A helper export is not itself another PI.
+                    helper.write_text('export function decide(a:boolean){return a?Date.now()>0:false;}',encoding='utf-8')
+                    result=gate()
+                    self.assertEqual(result['refuted_obligation_ids'],['capability.closed-set'],result)
+                    proof=next(v['proof'] for v in result['violations'] if v['kind']=='observation')
+                    self.assertEqual(proof['symbol'],'check')
+                    self.assertEqual(proof['site']['path'],'module-helper.ts')
+                    # Unmapped exports are not positive witnesses or violations;
+                    # nevertheless they cannot disappear from the upper bound.
+                    helper.write_text('export function decide(a:boolean){return a;} export function extra(){return Date.now();}',encoding='utf-8')
+                    result=gate()
+                    self.assertIn('interface.reply',result['covered_obligation_ids'],result)
+                    self.assertNotIn('capability.closed-set',result['covered_obligation_ids'],result)
+                    self.assertFalse(result['refuted_obligation_ids'],result)
+                    # Module initialization must not be ignored.
+                    helper.write_text('Date.now(); export function decide(a:boolean){return a;}',encoding='utf-8')
+                    self.assertFalse(gate()['covered_obligation_ids'])
+            # A barrel re-export resolves the actual callable in the helper.
+            # Its duplicate language export is not a second declared PI.
+            helper.write_text('export function check(a:boolean){return {result:a};}',encoding='utf-8')
+            api.write_text("export {check} from './module-helper.ts';",encoding='utf-8')
+            result=gate()
+            self.assertEqual(set(result['covered_obligation_ids']),
+                             {'interface.reply','capability.closed-set'},result)
+            connection,=result['raw_callable_connections']
+            self.assertEqual(connection['module'],'api.ts')
+            self.assertTrue(connection['function_id'].startswith('module-helper.ts:'))
+            self.assertEqual({p['input_values'][0] for p in result['interface_record_proofs']},{False,True})
+            actual=subprocess.run(['node','--experimental-strip-types','--input-type=module','-e',
+                "import {check} from './api.ts'; console.log(JSON.stringify([check(false),check(true)]));"],
+                cwd=self.repo,capture_output=True,text=True,timeout=20,check=True)
+            self.assertEqual(json.loads(actual.stdout),[{'result':False},{'result':True}])
+            binding['public_entrypoints'].append('module-helper.ts')
+            bp.write_text(json.dumps(binding),encoding='utf-8')
+            ambiguous=gate()
+            self.assertNotIn('interface.reply',ambiguous['covered_obligation_ids'],ambiguous)
+            self.assertFalse(ambiguous.get('raw_callable_connections',[]),ambiguous)
+            self.assertFalse(ambiguous['refuted_obligation_ids'],ambiguous)
+            binding['public_entrypoints']=['api.ts']
+            # A hashed but uninspected dependency is not closed Work scope.
+            binding['source_globs']=['api.ts'];bp.write_text(json.dumps(binding),encoding='utf-8')
+            self.assertFalse(gate()['covered_obligation_ids'])
+        finally:
+            for path in (helper,config):path.unlink(missing_ok=True)
+            pi.write_text(PI,encoding='utf-8')
+
     def test_actual_resolution_distinguishes_local_helper_and_standard_clock(self):
         pure='function fetch(a:boolean):boolean{return a;}\nexport function check(a:boolean){return fetch(a);}'
         r=self.observe(pure)

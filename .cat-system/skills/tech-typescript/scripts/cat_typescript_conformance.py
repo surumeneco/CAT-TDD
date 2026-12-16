@@ -605,7 +605,10 @@ def inspect(repo, binding_path, process_path, pi_path, pi_extras=()):
             mapped_records[symbol] = (pif['id'], op, mapping, fields, overrides)
             record_constraints[symbol]=pi_constraint_partition(pi)
 
+    public_paths={Path(p).as_posix() for p in entrypoints}
     flow_inputs=finite_callable_inputs(binding,process,pi_docs,interface_symbols)
+    for entry in flow_inputs.values():
+        entry['entrypoint_modules']=sorted(public_paths)
     observed_exports = set()
     wildcard_exports = []
     for raw in entrypoints:
@@ -675,12 +678,11 @@ def inspect(repo, binding_path, process_path, pi_path, pi_extras=()):
         for symbol, entry in binding.get('input_parameter_fields',{}).items():
             if symbol not in mapped_records:
                 continue
-            matches=[e for e in roots if e['symbol']==symbol]
+            matches=[e for e in roots if e['symbol']==symbol and e['module'] in public_paths]
             if len(matches)!=1:
                 continue
             root=matches[0]
             if (not root.get('function_id') or root.get('fixed_arity')!=len(entry['fields'])
-                    or root.get('module') not in {Path(p).as_posix() for p in entrypoints}
                     or root.get('module') not in discovery.get('source_sha256',{})):
                 continue
             # Reuse exact resolved carrier evidence; never infer a carrier
@@ -714,7 +716,11 @@ def inspect(repo, binding_path, process_path, pi_path, pi_extras=()):
             and isinstance(discovery,dict) and discovery.get('status')=='candidate'):
         actual={p.relative_to(repo).as_posix() for p in sources}
         declared=[Path(p).as_posix() for p in source_globs]
-        if len(declared)==len(set(declared)) and set(declared)==actual=={Path(p).as_posix() for p in entrypoints}:
+        if (len(declared)==len(set(declared)) and set(declared)==actual
+                and public_paths and public_paths<=actual):
+            # Inspect all selected runtime exports, even in helper modules,
+            # as an upper bound. Only declared entrypoint correspondence
+            # can provide individual PI/observation/actuation evidence.
             # Reuse the same successful value flows for the empty capability
             # set. Every exported runtime root must be inspected; no candidate,
             # unknown path, or partially analyzed module can complete the set.
@@ -723,6 +729,8 @@ def inspect(repo, binding_path, process_path, pi_path, pi_extras=()):
             def root_key(row):
                 return (row.get('module'),row.get('symbol'),row.get('function_id'))
             root_ids={root_key(e) for e in roots}
+            public_roots=[e for e in roots if e['module'] in public_paths]
+            public_root_ids={root_key(e) for e in public_roots}
             # Validate exact argument tuples and callable identity independently
             # before using any finite evaluation as an obligation proof.
             finite={}
@@ -730,7 +738,7 @@ def inspect(repo, binding_path, process_path, pi_path, pi_extras=()):
                 symbol=f.get('symbol')
                 candidate=flow_inputs.get(symbol,{})
                 candidates=candidate.get('cases',[])
-                if (root_key(f) in root_ids and sum(e['symbol']==symbol for e in roots)==1
+                if (root_key(f) in public_root_ids and sum(e['symbol']==symbol for e in public_roots)==1
                         and f.get('input_undefined_paths',[])==candidate.get('undefined_paths',[])
                         and sum(semantic_types.same(f.get('input_values'),v) for v in candidates)==1):
                     finite.setdefault(symbol,[]).append(f)
@@ -755,9 +763,9 @@ def inspect(repo, binding_path, process_path, pi_path, pi_extras=()):
             capability_declarations={cap['id']:cap for cap in
                                      process.get('observations',[])+process.get('actions',[])}
             def mapped_root(flow):
-                return (root_key(flow) in root_ids and flow['module'] in actual
+                return (root_key(flow) in public_root_ids
                         and flow['symbol'] in interface_symbols
-                        and sum(e['symbol']==flow['symbol'] for e in roots)==1)
+                        and sum(e['symbol']==flow['symbol'] for e in public_roots)==1)
             for declared, key, entries, method, kind, reason in (
                     (observations, 'direct_return_flows', 'observations', 'direct-return-identity/v1', 'observation',
                      'declared callable depends on an external observation; closed Process declares none'),
@@ -790,7 +798,8 @@ def inspect(repo, binding_path, process_path, pi_path, pi_extras=()):
                 if flow.get('external_result_observed') or flow.get('unresolved_external_control'):
                     return False
                 for entries,declared in (('observations',observations),('actions',actions)):
-                    if any(not mapped_root(flow) or identities.get(used.get('identity')) not in declared
+                    if any((flow['module'] in public_paths and not mapped_root(flow))
+                           or identities.get(used.get('identity')) not in declared
                            for used in flow[entries]):
                         return False
                 return True
@@ -819,6 +828,7 @@ def inspect(repo, binding_path, process_path, pi_path, pi_extras=()):
             expected_records={}
             incomplete_records=set()
             for row in [f for f in flows if f['symbol'] not in flow_inputs]+finite_rows:
+                if not mapped_root(row):continue
                 symbol=row['symbol']
                 alternatives=row.get('return_records',[])
                 if not alternatives or not row.get('return_records_complete'):
@@ -828,9 +838,10 @@ def inspect(repo, binding_path, process_path, pi_path, pi_extras=()):
                                for record in alternatives)
             for record in records:
                 symbol = record['symbol']
-                if symbol not in mapped_records or record['method'] != 'direct-return-record/v1':
+                if (symbol not in mapped_records or record['method'] != 'direct-return-record/v1'
+                        or not mapped_root(record)):
                     continue
-                matching = [e for e in discovery.get('exports', []) if e['symbol'] == symbol]
+                matching = [e for e in public_roots if e['symbol'] == symbol]
                 if (record['module'] not in actual or len(matching) != 1 or
                         matching[0].get('function_id') != record['function_id'] or
                         matching[0]['module'] != record['module']):
@@ -914,7 +925,7 @@ def inspect(repo, binding_path, process_path, pi_path, pi_extras=()):
                 # Positive coverage requires complete declared callable scope;
                 # a second candidate with no proved boundary cannot stand in
                 # for the mapped operation. Negative evidence remains local.
-                if complete and set(interface_symbols)=={e['symbol'] for e in roots}:
+                if complete and set(interface_symbols)=={e['symbol'] for e in public_roots}:
                     counts=record_coverage.setdefault(op,{})
                     counts[symbol]=counts.get(symbol,0)+1
                     record_proofs.append({'method':record['method'],'module':record['module'],
