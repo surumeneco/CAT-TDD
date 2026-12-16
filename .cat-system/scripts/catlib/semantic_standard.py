@@ -17,8 +17,10 @@ PAIRS = 'sequence<record<name:string,value:string>>'
 JSON_PATH = 'sequence<union<string,integer[0..]>>'
 JSON_ENTRIES = 'sequence<record<path:'+JSON_PATH+',value:json>>'
 GRAPH_EDGES = 'sequence<record<from:string,to:string>>'
+JSON_ARRAY_VIEW = 'union<record<kind:enum{array},items:sequence<json>>,record<kind:enum{other}>>'
+JSON_OBJECT_VIEW = 'union<record<kind:enum{object},members:sequence<record<key:string,value:json>>>,record<kind:enum{other}>>'
 URL = 'nullable<record<href:string,origin:string,protocol:string,username:string,password:string,host:string,hostname:string,port:string,pathname:string,search:string,hash:string,query:'+PAIRS+'>>'
-OPS = frozenset(('unicode-nfkc','unicode-lower','utf8-byte-length','whatwg-usv-string','whatwg-form-parse','whatwg-form-encode','whatwg-form-usv','whatwg-url-parse','json-object-merge','exact-equal','same-multiset','utf16-units','json-text-stable','json-tree-entries','directed-acyclic','json-encode','hocon-document','xml-document','css-document','raster-decode','zlib-stream','png-scanlines-valid'))
+OPS = frozenset(('unicode-nfkc','unicode-lower','utf8-byte-length','whatwg-usv-string','whatwg-form-parse','whatwg-form-encode','whatwg-form-usv','whatwg-url-parse','json-object-merge','exact-equal','same-multiset','utf16-units','json-text-stable','json-tree-entries','directed-acyclic','json-encode','hocon-document','xml-document','css-document','raster-decode','zlib-stream','png-scanlines-valid','json-array-items','json-object-members'))
 
 
 def signature(op,args):
@@ -47,7 +49,8 @@ def signature(op,args):
         if op=='same-multiset' and domain.get('type')!='sequence':return None
         return ([types.parse('string'),domain,domain],types.parse('boolean'))
     structural={'json-text-stable':('json','boolean'),'json-tree-entries':('json',JSON_ENTRIES),
-                'directed-acyclic':(GRAPH_EDGES,'boolean')}
+                'directed-acyclic':(GRAPH_EDGES,'boolean'),'json-array-items':('json',JSON_ARRAY_VIEW),
+                'json-object-members':('json',JSON_OBJECT_VIEW)}
     if op in structural:
         a,b=structural[op]
         return ([types.parse(a)],types.parse(b)) if len(args)==1 else None
@@ -172,6 +175,8 @@ def evaluate(op,values):
         # Exact JSON text may combine an explicitly represented UTF-16
         # surrogate pair into a single scalar; never assume raw identity.
         return jt.json_equal(values[0],jt.json_loads_exact(jt.json_dumps_exact(values[0])))
+    if op=='json-array-items':return {'kind':'array','items':values[0]} if type(values[0]) is list else {'kind':'other'}
+    if op=='json-object-members':return {'kind':'object','members':[{'key':k,'value':v} for k,v in sorted(values[0].items())]} if type(values[0]) is dict else {'kind':'other'}
     if op=='json-tree-entries':return _json_entries(values[0])
     if op=='directed-acyclic':return _acyclic(values[0])
     if op=='json-encode':return jt.json_dumps_exact(values[0])

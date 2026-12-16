@@ -268,6 +268,15 @@ def _evaluated_facts(node, truth, fields, lexical_facts):
     domains = {ref: field['domain'] for ref, field in fields.items()}
     if op in _ORDERS and _condition_shape(node, domains):
         return [node if truth else {'op': _COMPLEMENT[op], 'args': args}]
+    # Preserve exact tag/non-null premises established by a total
+    # short-circuit comparison of the same projected standard result. This
+    # is not an inferred truth of another parser invocation or another
+    # possible variant. The caller independently proves totality first.
+    if op in ('eq','ne') and len(args)==2:
+        for term,constant in (args,args[::-1]):
+            if (set(constant)=={'literal'} and (constant['literal'] is None or type(constant['literal']) is str)
+                    and term.get('op')=='record-get'):
+                return [node if truth else {'op':_COMPLEMENT[op],'args':args}]
     if truth and _lexical_precondition(node, fields):
         return [node]
     return _json_member_atoms(node,truth,fields)
@@ -650,7 +659,14 @@ def _normalize(expr, fields, refs, definitions, verify, symbolic, inspect, calls
             # when the fact came from a previously proved typed predicate.
             require(_contains(projection,domain,scope,symbolic,inspect,premise),
                     'typed JSON member projection not proved at the read')
-            if local_fields:return {'ref':_fresh(fields,domain,local_fields)}
+            # Preserve the same iteration-invariant member coordinate in
+            # the binder source and its body, but only if value dependencies
+            # AND the read/shape premise are independently invariant. A
+            # per-element read or a narrowing licensed only inside the
+            # current iteration still has a fresh scoped coordinate.
+            if local_fields and (_local_read(projection,fields)
+                    or not _contains(projection,domain,fields,symbolic,inspect,invariant_premise)):
+                return {'ref':_fresh(fields,domain,local_fields)}
             key=('json-member-projection',types._signature(projection),types._signature(domain))
             if key not in calls:calls[key]=_fresh(fields,domain)
             return {'ref':calls[key]}

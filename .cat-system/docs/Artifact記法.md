@@ -415,6 +415,8 @@ Effectの `target = expression` は命令ではない。左辺が最終的に成
 - `json_object_merge(left,right)`: json-object × json-object → json-object。両側がobjectの同一キーのみ再帰結合し、それ以外は右値で置換する。有限木の厳密な部分木だけを辿り、数値精度・配列・未更新項目を保持する。
 - `json_encode(value)`: json → string。既存の厳密JSON符号化。HOCONの全解析・全候補所属を証明するものではない。
 - `json_text_stable(value)`: json → boolean。厳密JSON符号化と復号の結果が同じJSON値である場合に限り真。surrogate対の正規化による異なる文字列又はobject keyの衝突は真としない。同一のjson-objectについてこの条件を真Guardで証明済みなら、固定閉HOCON演算で `hocon_document(json_encode(value), profile)` のkindがok、かつvalueが元と厳密等値となることを構成的存在証明に使用できる。別の値・否定条件・一部の選言・任意HOCON文書の全候補所属へ一般化しない。
+- `json_array_items(value)`: json → `union<record<kind:enum{array},items:sequence<json>>,record<kind:enum{other}>>`。配列なら正確な要素列を返し、空配列・null・非配列を区別する。
+- `json_object_members(value)`: json → `union<record<kind:enum{object},members:sequence<record<key:string,value:json>>>,record<kind:enum{other}>>`。objectなら全キーと厳密値をコードポイント順の列として返す。空object・null・非objectを区別する。いずれも同じviewの真のkind条件からvariant項目を射影し、添字量化・内包に合成できる。反復前に読取りと値Domainが証明され、局所変数に依存しない同一JSON項目は量化のsource/bodyで同じ座標として扱う。反復内の事実のみに依存する別座標を共有しない。既存JSON種別/形状述語は読取全域性を証明した `record_get` のJSON値にも適用できる。先行する全域な同一標準結果のtag/非null比較は短絡評価で成立する極性にのみ、その中の型付きRule呼出・束縛の前提として保持する。
 - `json_tree_entries(value)`: json → `sequence<record<path:sequence<union<string,integer[0..]>>,value:json>>`。root（空path）を含む全有限部分木をpreorderで返す。object keyはコードポイント順、array indexは昇順。stringのkeyと整数indexを区別し、各部分木の厳密値を保持する。
 - `directed_acyclic(edges)`: `sequence<record<from:string,to:string>>` → boolean。指定された有向有限グラフの循環不存在を判定する。自己辺は循環、同じ辺の重複は新たな循環を作らない。参照の存在・対象型・辺抽出の網羅性は別の仕様式で定義する。
 - `utf16_units(s)`: string → sequence<integer[0..65535]>。UTF-16単位列へ順に射影し、補助文字のsurrogate対・孤立surrogateを保存する。文字列に暗黙の照合順は付けない。

@@ -1391,7 +1391,7 @@ def inspect_expr(expr, fields, definitions, params=(), stack=()):
         require(typed.direct_utf16_all_in(expr,fields,lambda term:_record_get_domain(term,fields)),'utf16_all_in requires a required direct string and literal UTF-16 unit list')
         return 'boolean'
     if op in json_time.JSON_SHAPE_OPERATORS:
-        require(typed.direct_json_shape(expr,fields,lambda term:_sequence_at_element_domain(term,fields)),'JSON shape predicate requires a declared JSON carrier or compatible record and literal key/kind')
+        require(typed.direct_json_shape(expr,fields,lambda term:_record_get_domain(term,fields) if term.get('op')=='record-get' else _sequence_at_element_domain(term,fields)),'JSON shape predicate requires a declared JSON carrier or compatible record and literal key/kind')
         return 'boolean'
     if op=='member':return _member_domain(expr,fields)['type']
     if op=='record-get':
@@ -2664,7 +2664,7 @@ def _total_index_predicate(expr,fields,guard):
     if not logical_guard.guarded_presence_reads(expr,fields):return False
     if logical_guard.direct_presence_predicate(expr,fields) or logical_guard.direct_nullable_comparison(expr,fields):return True
     resolve=lambda term:_record_get_domain(term,fields,guard,prove=True)
-    if typed.direct_ecma_regex(expr,fields,resolve) or typed.direct_json_shape(expr,fields,lambda term:_sequence_at_proved_domain(term,fields,guard)) or typed.direct_utf16_all_in(expr,fields,resolve) or typed.direct_utf16_length_order(expr,fields,resolve) or typed.direct_record_tag_comparison(expr,fields):return True
+    if typed.direct_ecma_regex(expr,fields,resolve) or typed.direct_json_shape(expr,fields,lambda term:resolve(term) if term.get('op')=='record-get' else _sequence_at_proved_domain(term,fields,guard)) or typed.direct_utf16_all_in(expr,fields,resolve) or typed.direct_utf16_length_order(expr,fields,resolve) or typed.direct_record_tag_comparison(expr,fields):return True
     if set(expr)=={'literal'}:return type(expr['literal']) is bool
     if set(expr)=={'ref'}:
         f=fields.get(expr['ref'],{})
