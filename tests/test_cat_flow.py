@@ -302,6 +302,48 @@ class CatFlowTest(unittest.TestCase):
         self.assertEqual(r['verdict'], 'passed')
         self.assertEqual(r['observed_targets'], {'target': 'passed'})
 
+    def test_retry_preserves_only_last_named_green_and_never_replays_it(self):
+        from unittest.mock import patch
+        self.confirmed()
+        check = self.junit_check('green', '', 0)
+        self.work['checks'] = [check]
+        self.save()
+        runtime = self.workpath.parent / '.cat-flow'
+        files = [runtime/'evidence/green.json', runtime/'reports/green.xml']
+        def run():
+            return flow.command_work(self.workpath, self.work, 'green', True)
+        self.assertEqual(run()['verdict'], 'passed')
+        before = [p.read_bytes() for p in files]
+        def assert_inactive():
+            self.assertNotEqual(flow.check_evidence_status(self.workpath, self.work, check)['status'], 'passed')
+            self.assertEqual([(runtime/'previous'/p.name).read_bytes() for p in files], before)
+        check['argv'][0] = str(self.workpath.parent / 'missing-runner')
+        self.save()
+        self.assertNotEqual(run()['verdict'], 'passed')
+        assert_inactive()
+        check['argv'] = [sys.executable, '-c', 'import time; time.sleep(5)', '{report}']
+        check['timeout_seconds'] = 0.1
+        self.save()
+        self.assertNotEqual(run()['verdict'], 'passed')
+        assert_inactive()
+        del check['timeout_seconds']
+        check['argv'] = self.junit_check('green', '<failure/>', 1)['argv']
+        self.save()
+        self.assertEqual(run()['verdict'], 'blocked')
+        assert_inactive()
+        check['argv'] = self.junit_check('green', '', 0)['argv']
+        self.save()
+        write = flow.atomic_write
+        def fail_commit(path, data):
+            if path == files[0] and json.loads(data).get('verdict') == 'passed':
+                raise OSError('simulated interrupted save')
+            write(path, data)
+        with patch.object(flow, 'atomic_write', side_effect=fail_commit), self.assertRaises(OSError):
+            run()
+        assert_inactive()
+        self.assertEqual(run()['verdict'], 'passed')
+        self.assertFalse(any((runtime/'previous'/p.name).exists() for p in files))
+
     def test_skipped_is_not_green(self):
         self.confirmed()
         self.work['checks'] = [self.junit_check('green', '<skipped />', 0)]
