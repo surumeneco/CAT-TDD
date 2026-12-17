@@ -20,9 +20,11 @@ from pathlib import Path, PurePath
 
 from catlib.common import Blocked, json_bytes, read_json, require, sha, scope_patterns, git_file_names
 from catlib.markdown import parse_frontmatter
-from catlib import test_renderers, junit_evidence
+from catlib import test_renderers, junit_evidence, guard_scope, decimal_integer
 from catlib.work import RETIRED_EFFECT_FIELDS, ALL_GATES, CONFORMANCE_GATES, EXTERNAL_GATES, ID, STAGES, read_work_markdown, render_work_markdown, validate, work_file
 import cat_queue
+import cat_room
+from catlib.guard_session import Session
 import cat_suite_manifest as suite_manifest
 from cat_suite_manifest import atomic_write
 import cat_compile_v2 as compiler
@@ -80,22 +82,21 @@ def git_snapshot(wpath, w):
             head = git_cmd(repo, 'rev-parse', 'HEAD')
             branch = git_cmd(repo, 'branch', '--show-current')
             remote = git_cmd(repo, 'remote', '-v').splitlines()
-            base = r.get('base_ref')
-            changed = set()
-            if base:
-                base_commit = git_cmd(repo, 'rev-parse', f'{base}^{{commit}}')
-                changed.update(filter(None, git_cmd(repo, 'diff', '--name-only', '--diff-filter=ACMRDT', base_commit).splitlines()))
-            else:
-                changed.update(filter(None, git_cmd(repo, 'diff', '--name-only', 'HEAD').splitlines()))
-            changed.update(filter(None, git_cmd(repo, 'ls-files', '--others', '--exclude-standard').splitlines()))
+            context = guard_scope.comparison(workspace_root(wpath),wpath,w,r,repo,branch,head)
+            changed = guard_scope.diff_names(repo,context['base_commit'])
+            staged = guard_scope.diff_names(repo,head,'--cached')
+            untracked = git_file_names(repo,'--others','--exclude-standard')
+            dirty = guard_scope.diff_names(repo,head) | staged | untracked
+            changed.update(dirty)
             allowed = scope_patterns(repo, r.get('allowed_paths', []), changed)
             disallowed = sorted(p for p in changed if not any(fnmatch.fnmatchcase(p, pattern) for pattern in allowed))
             branch_ok = not r.get('branch_pattern') or fnmatch.fnmatchcase(branch, r['branch_pattern'])
             item.update(status='passed' if not disallowed and branch_ok else 'blocked',
-                        head=head, branch=branch, base_ref=base, changes=sorted(changed),
+                        head=head, branch=branch, **context, changes=sorted(changed),
+                        dirty=sorted(dirty), untracked=sorted(untracked),
                         disallowed_changes=disallowed, branch_ok=branch_ok,
                         remote_names=sorted({line.split()[0] for line in remote if line.split()}))
-        except (Blocked, subprocess.TimeoutExpired, OSError) as exc:
+        except (Blocked, subprocess.TimeoutExpired, OSError, ValueError) as exc:
             item.update(status='inconclusive', reason=str(exc))
         results.append(item)
     return results
@@ -157,6 +158,7 @@ def route(w, stage):
                          (spec.get('status') != 'confirmed' or not spec.get('decision_ref')))
     return {'stage': stage, 'flow': flow, 'executor': executor, 'guard_required': guard_required,
             'conditional': s.get('conditional', {}), 'permissions': s.get('permissions', {}),
+            'agent_edit_policy': c.get('agent_edit_policy'),
             'evidence_policy': s.get('evidence_policy', {}),
             'on_result': on_result, 'skills': sorted(set(items)),
             'unknown_technologies': unknown, 'missing_skills': absent,
@@ -1259,28 +1261,8 @@ def _workspace_state(wpath, w, extra_paths=()):
     return _snapshot_files(root, ignored_patterns=patterns, installed_paths=installed,
                            declared=_declared_check_files(wpath,w,root) |
                                {p.relative_to(root).as_posix() for p in extra_paths if p.is_relative_to(root)},
-                           excluded_roots=(*repo_roots, guard_root))
-
-
-def _workspace_write_patterns(wpath, w, permissions):
-    mapping = {
-        'Lifecycle/Tasks': ['Lifecycle/Tasks/**'],
-        'Lifecycle/Works': ['Lifecycle/Works/**'],
-        'CAT/Candidates': ['Lifecycle/CAT/Candidates/**'],
-        'CAT/Draft': ['Lifecycle/CAT/Draft/**'],
-        'Review': ['Lifecycle/CAT/Reviews/**', 'Lifecycle/TDD/Results/**', 'Lifecycle/Reviews/**'],
-        'REF/Scopes': ['Lifecycle/REF/Scopes/**'],
-        'Workflow': ['Lifecycle/Workflow/**'],
-    }
-    patterns = []
-    for token in permissions.get('write', []):
-        patterns.extend(mapping.get(token, []))
-    root = workspace_root(wpath)
-    if '.cat-flow/evidence' in permissions.get('write', []):
-        ev = (wpath.parent / '.cat-flow' / 'evidence').resolve()
-        if under(ev, root):
-            patterns.append(_guard_relative_name(ev.relative_to(root)) + '/**')
-    return patterns
+                           excluded_roots=(*repo_roots, guard_root, root/'.cat-flow/active-guards.json',
+                                           root/'.cat-flow/rooms.lock'))
 
 
 def _lifecycle_scope_ready(wpath,w):
@@ -1324,8 +1306,8 @@ def _pending_guard(wpath,w,except_stage=None,except_conditional=None):
     for path in sorted(folder.glob('*.json')):
         try:
             data=read_json(path)
-        except Exception:
-            continue
+        except Blocked:
+            return {'verdict':'unreadable','path':str(path)}
         if data.get('work_id')!=w['id']:
             continue
         if data.get('stage')==except_stage and data.get('conditional')==except_conditional:
@@ -1485,7 +1467,7 @@ def _verified_refactor_guard(wpath,w):
     guard=read_json(wpath.parent/'.cat-flow/guards/refactor.json')
     manifest=sha(wpath.read_bytes())
     baseline_ids={c['id'] for c in w['checks'] if c['stage']=='refactor-baseline'}
-    require(guard.get('schema')=='cat-write-guard/v5'
+    require(guard.get('schema')=='cat-write-guard/v6'
             and guard.get('work_id')==w['id'] and guard.get('stage')=='refactor'
             and guard.get('conditional') is None and guard.get('verdict')=='passed'
             and guard.get('manifest_sha256')==manifest
@@ -1501,7 +1483,7 @@ def _verified_refactor_guard(wpath,w):
         name=repo['name']; root=resolve_dir(wpath,w,'@repo:'+name)
         before=guard['repo_state'][name]; after=current[name]
         known=set(before)|set(after)
-        production=scope_patterns(root, repo.get('production_paths') or repo.get('allowed_paths',[]), known)
+        production=scope_patterns(root, repo.get('production_paths',[]), known)
         tests=scope_patterns(root, repo.get('test_paths',[])+repo.get('test_support_paths',[]), known)
         for path in sorted(known):
             explicit=(root/path) in inputs
@@ -1621,7 +1603,30 @@ def validate_prepared_binding(wpath,w,binding,support):
     # Renderability is not proof of a real driver connection or a passed Red/Green.
 
 
-def guard_work(wpath,w,stage,phase,conditional=None):
+def guard_work(wpath,w,stage,phase,conditional=None,*,edit=None):
+    wpath = wpath.parent.resolve() / wpath.name
+    root = workspace_root(wpath)
+    if wpath.is_relative_to(root/'Lifecycle/Works'):
+        with cat_room.workspace_lock(root):
+            require(work_file(wpath)[1] == w, 'Work changed before Guard transaction')
+            return _guard(wpath,w,stage,phase,conditional,root,True,edit)
+    require(phase != 'edit', 'mediated edits require Lifecycle/Works placement')
+    return _guard(wpath,w,stage,phase,conditional,root,False,edit)
+
+
+def _guard_inputs(root,wpath,w):
+    refs = [v['uri'] for k in ('normative','evidence') for v in w.get(k,[])]
+    refs += w['specification'].get('artifact_refs',[])
+    for value in w.get('compilation',{}).values():
+        refs.extend(value if isinstance(value,list) else [value])
+    inputs = {guard_scope.exact(root,name) for name in w.get('workspace_inputs',[])}
+    for ref in refs:
+        if isinstance(ref,str) and ref.startswith(('@workspace/', 'Lifecycle/', 'Docs/', 'TestModels/')):
+            inputs.add(guard_scope.exact(root,ref.removeprefix('@workspace/')))
+    return inputs | {root/name for name in _declared_check_files(wpath,w,root)}
+
+
+def _guard(wpath,w,stage,phase,conditional,root,managed,edit):
     review_context=None
     if phase=='start':
         review_context=_require_conditional_inconclusive(wpath,w,stage,conditional)
@@ -1633,6 +1638,9 @@ def guard_work(wpath,w,stage,phase,conditional=None):
     path=guard_root/(guard_id+'.json')
     require(guard_root.resolve()==guard_root and not path.is_symlink(),
             'guard evidence path must not use symlinks or redirected directories')
+    policy=r['agent_edit_policy']
+    require(policy and policy.get('default')=='deny-custom-programs','Agent edit contract missing')
+    session=Session(root,path,w['id']) if managed else None
     binding,support=(preparation_paths(wpath,w) if stage=='test-preparation' else (None,set()))
     extra=support | ({binding} if binding is not None else set())
     if phase=='start':
@@ -1655,8 +1663,32 @@ def guard_work(wpath,w,stage,phase,conditional=None):
                 regression_baseline=_verified_regression_failure(wpath,w)
             else:
                 red_baseline=_verified_red_failure(wpath,w)
+        git = git_snapshot(wpath,w)
+        product = 'repo:production' in r['permissions']['write']
+        for repo, row in zip(w['repositories'],git):
+            if product or managed or binding:
+                require(row['status']=='passed' and row.get('registered') is not False,
+                        f'Git scope blocks write (verify registration and paths): {row}')
+            if product:
+                require(repo.get('production_paths'), 'declare production_paths for '+repo['name'])
+        allowed_ws=guard_scope.destinations(root,w,r['permissions'])
+        if stage=='intake':
+            require(not any((root/name).exists() for name in allowed_ws),
+                    'intake requires a new child destination')
+        if managed:
+            repos = [Path(row['path']) for row in git]
+            for repo, entry in zip(repos,w['repositories']):
+                cat_room.plain(Path(os.path.abspath(wpath.parent/entry['path'])))
+                require(repo != root and repo.is_relative_to(root) and
+                        not repo.is_relative_to(root/'Lifecycle') and
+                        Path(cat_room.git(repo,'rev-parse','--show-toplevel')) == repo,
+                        f'expected a separate workspace checkout: {repo}')
+            require(len(set(repos)) == len(repos), 'duplicate worktree')
+            writes = {root/name for name in allowed_ws} | extra | set(repos)
+            session.reserve(writes,_guard_inputs(root,wpath,w),list(map(str,repos)))
         path.parent.mkdir(parents=True,exist_ok=True)
-        payload={'schema':'cat-write-guard/v5','work_id':w['id'],'stage':stage,
+        payload={'schema':'cat-write-guard/v6','git':git,'workspace_allowed':allowed_ws,
+                 'write_mode':'mediated' if managed else 'audit','work_id':w['id'],'stage':stage,
                  'conditional':conditional,
                  'manifest_sha256':sha(wpath.read_bytes()),'repo_state':_repo_state(wpath,w,extra_paths=extra),
                  'workspace_state':_workspace_state(wpath,w,extra_paths=extra),
@@ -1665,14 +1697,31 @@ def guard_work(wpath,w,stage,phase,conditional=None):
                  **({'review_context':review_context} if review_context is not None else {}),
                  **({'red_baseline':red_baseline} if red_baseline is not None else {}),
                  **({'regression_baseline':regression_baseline} if regression_baseline is not None else {})}
-        path.write_bytes(json_bytes(payload))
+        if managed:
+            session.save_guard(payload)
+        else:
+            atomic_write(path,json_bytes(payload))
         return {'status':'passed','guard':str(path),'stage':stage,'conditional':conditional,
+                'write_mode':payload['write_mode'],'workspace_allowed':allowed_ws,'git':git,
                 'scope_order':scope,
                 **({'review_context':review_context} if review_context is not None else {}),
                 **({'regression_baseline':regression_baseline} if regression_baseline is not None else {})}
     require(path.is_file(),'guard baseline missing')
     base=read_json(path);require(base.get('manifest_sha256')==sha(wpath.read_bytes()),'Work changed after guard start')
-    require(base.get('schema')=='cat-write-guard/v5','guard baseline schema stale; restart guard')
+    require(base.get('schema')=='cat-write-guard/v6','stale Guard: retain evidence and revalidate in an isolated Work')
+    require((base['work_id'],base['stage'],base['conditional'],base['permissions'],base['write_mode']) ==
+            (w['id'],stage,conditional,r['permissions'],'mediated' if managed else 'audit'),
+            'Guard identity or permissions changed')
+    current=git_snapshot(wpath,w)
+    for old,new in zip(base['git'],current):
+        if managed or 'repo:production' in r['permissions']['write'] or binding:
+            require((new['status']=='passed' or (phase=='finish' and new['status']=='blocked'))
+                    and all(new.get(k)==old.get(k) for k in
+                    ('path','name','branch','head','base_commit','handoff_sha256','registered')),
+                    f'Git identity or scope changed: {new}')
+    if phase == 'edit':
+        return session.edit(edit,base,w,binding,support,policy)
+    require(phase == 'finish','invalid Guard phase')
     after=_repo_state(wpath,w,extra_paths=extra,baseline=base['repo_state']);violations=[]
     if conditional is not None and (stage in CONFORMANCE_GATES or stage=='spec-closure'):
         try:
@@ -1681,29 +1730,31 @@ def guard_work(wpath,w,stage,phase,conditional=None):
         except (Blocked,OSError,ValueError,KeyError,TypeError) as exc:
             violations.append({'reason':'conformance review evidence changed: '+str(exc)})
     repo_write='repo:production' in r['permissions'].get('write',[])
-    for repo in w['repositories']:
+    for repo,git_row in zip(w['repositories'],current):
         before=base['repo_state'].get(repo['name'],{});now=after.get(repo['name'],{})
         changed=sorted(k for k in set(before)|set(now) if before.get(k)!=now.get(k))
-        if repo_write:
-            root=resolve_dir(wpath,w,'@repo:'+repo['name'])
-            allowed=scope_patterns(root, repo.get('production_paths') or repo.get('allowed_paths',[]),
-                                   set(before)|set(now))
+        checkout=resolve_dir(wpath,w,'@repo:'+repo['name'])
+        if managed:
+            bad=session.unexpected(checkout,before,now)
+        elif binding is not None:
+            bad=[p for p in changed if (checkout/p)!=binding and
+                 ((checkout/p) not in support or p in before)]
+        elif repo_write:
+            bad=[p for p in changed if not guard_scope.production_allowed(checkout,repo,p,set(before)|set(now))]
         else:
-            allowed=[]
-        if binding is not None:
-            root=resolve_dir(wpath,w,'@repo:'+repo['name'])
-            bad=[p for p in changed if (root/p)!=binding and
-                 ((root/p) not in support or p in before)]
-        else:
-            bad=[p for p in changed if not any(fnmatch.fnmatchcase(p,pat) for pat in allowed)]
+            bad=changed
+        if managed or repo_write or binding:
+            bad=sorted(set(bad).union(git_row.get('disallowed_changes',[])))
         if bad: violations.append({'repository':repo['name'],'paths':bad})
     before_ws=base.get('workspace_state',{});now_ws=_workspace_state(wpath,w,extra_paths=extra)
     changed_ws=sorted(k for k in set(before_ws)|set(now_ws) if before_ws.get(k)!=now_ws.get(k))
-    allowed_ws=_workspace_write_patterns(wpath,w,r['permissions'])
-    if binding is not None:
+    allowed_ws=base['workspace_allowed']
+    if managed:
+        bad_ws=session.unexpected(root,before_ws,now_ws)
+    elif binding is not None:
         bad_ws=[p for p in changed_ws if workspace_root(wpath)/p!=binding]
     else:
-        bad_ws=[p for p in changed_ws if not any(fnmatch.fnmatchcase(p,pat) for pat in allowed_ws)]
+        bad_ws=[p for p in changed_ws if p not in allowed_ws or (stage=='intake' and p in before_ws)]
     if bad_ws: violations.append({'workspace':str(workspace_root(wpath)),'paths':bad_ws})
     if binding is not None:
         base.pop('prepared_connection_sha256',None)
@@ -1726,7 +1777,10 @@ def guard_work(wpath,w,stage,phase,conditional=None):
                         'violations':base.get('violations',[]),
                         'finished_manifest_sha256':base.get('finished_manifest_sha256')})
     base['verdict']=verdict;base['violations']=violations;base['finished_manifest_sha256']=sha(wpath.read_bytes())
-    path.write_bytes(json_bytes(base))
+    if managed:
+        session.save_guard(base)
+    else:
+        atomic_write(path,json_bytes(base))
     return {'status':verdict,'stage':stage,'conditional':conditional,'violations':violations,
             'workspace_allowed':allowed_ws,'guard':str(path),
             **({'next_stage':'regression' if base.get('regression_baseline') else 'green'}
@@ -1811,13 +1865,14 @@ def handoff_work(wpath,w,stage,conditional=None):
            if k in st['applicable_checks'] and v['status']=='stale']
     return {'schema':'cat-handoff/v1','work_id':w['id'],'flow':r['flow'],'stage':stage,
             'executor':r['executor'],'permissions':r['permissions'],'source_state':source,
+            'agent_edit_policy':r['agent_edit_policy'],
             'current_queue_item':current,'specification':st['specification'],
             'unresolved_decision':w['specification']['status']!='confirmed',
             'evidence_refs':[x['uri'] for x in w['evidence']],
             'stale_inputs':stale,'next_permitted_action':r['executor'] if r['status']=='ready' else None,
             'skills':r['skills'],'unknown_technologies':r['unknown_technologies'],
             'missing_skills':r['missing_skills'],'missing_agents':r['missing_agents'],
-            'git':st['git'],
+            'git':guard['git'] if guard else st['git'],
             'work_path':str(wpath.resolve()),
             'repositories':[{**entry,'path':str(resolve_dir(wpath,w,'@repo:'+entry['name'])),
                              'test_paths':entry.get('test_paths',[]),
@@ -2641,8 +2696,10 @@ def status_work(wpath, w):
     if flow=='spec-implementation' and not selected:
         next_actions.append('Define executable checks for the scoped implementation Work')
     git = git_snapshot(wpath, w)
-    git_ok = all(x['status'] == 'passed' for x in git)
+    git_ok = all(x['status'] == 'passed' and x.get('registered') is not False for x in git)
     for item in git:
+        if item.get('registered') is False:
+            next_actions.append('Verify Room registration before writing: '+item['name'])
         if item['status']!='passed':
             next_actions.append('Git scope '+item['name']+': '+item['status']+'; '+str(item.get('reason') or item.get('disallowed_changes',[])))
     gates_ok = (all(gate_map[g]['status']=='passed' for g in required_machine) and
@@ -2680,11 +2737,18 @@ def status_work(wpath, w):
             'applicable_checks':[c['id'] for c in selected],
             'specification': spec_gate, 'checks': evidence, 'gates': gate_map,
             'review_claims': review_claims,
-            'git': git, 'next_actions': next_actions,
+            'git': git, 'git_scope_ok':git_ok, 'pending_guard':pending, 'next_actions': next_actions,
             'external_evidence_verification': 'required',
             'independent_unverified_gates': [g for g in required_machine if gate_map[g]['status']!='passed']+
                 [g for g in required_external if gate_map[g]['status'] not in ('passed','not-applicable')],
             'overall': overall}
+
+
+def _emit_json(value, stream):
+    # Redirected Windows streams can use a legacy code page. Escape JSON
+    # strings there without changing the UTF-8 bytes used for evidence.
+    escape = getattr(stream, 'encoding', None) not in (None, 'utf-8', 'utf8')
+    print(decimal_integer.dumps(value, ensure_ascii=escape, sort_keys=True, indent=2), file=stream)
 
 
 def main(argv=None):
@@ -2707,7 +2771,7 @@ def main(argv=None):
             p.add_argument('--kind', choices=CONFORMANCE_GATES, required=True)
         if key == 'guard':
             p.add_argument('--stage', choices=STAGES, required=True)
-            p.add_argument('--phase', choices=('start','finish'), required=True)
+            p.add_argument('--phase', choices=('start','edit','finish'), required=True)
             p.add_argument('--conditional')
         if key == 'queue-state':
             p.add_argument('--evidence', required=True)
@@ -2762,7 +2826,8 @@ def main(argv=None):
                 result = record_conformance_evidence(p, w, args.kind,
                     conformance_work(p, w, args.kind), expected_identity=before)
             elif args.cmd == 'guard':
-                result = guard_work(p, w, args.stage, args.phase, args.conditional)
+                result = guard_work(p, w, args.stage, args.phase, args.conditional,
+                                    edit=sys.stdin.buffer.read() if args.phase=='edit' else None)
             elif args.cmd == 'queue-state':
                 result = queue_state_work(p, w, args.evidence)
             elif args.cmd == 'run':
@@ -2771,7 +2836,7 @@ def main(argv=None):
                 result = handoff_work(p, w, args.stage, args.conditional)
             else:
                 result = status_work(p, w)
-        print(json_bytes(result).decode(), end='')
+        _emit_json(result, sys.stdout)
         if args.cmd == 'validate' and result['status'] != 'passed':
             return 2
         if args.cmd == 'handoff' and result['route_status'] != 'ready':
@@ -2779,8 +2844,8 @@ def main(argv=None):
         if args.cmd in ('route', 'compile', 'obligations', 'conformance', 'guard', 'run') and result['status' if args.cmd != 'run' else 'verdict'] not in ('passed', 'ready', 'inconclusive'):
             return 2
         return 0
-    except (Blocked, OSError, subprocess.TimeoutExpired) as exc:
-        print(json_bytes({'status': 'blocked', 'error': str(exc)}).decode(), file=sys.stderr, end='')
+    except (Blocked, OSError, ValueError, subprocess.TimeoutExpired) as exc:
+        _emit_json({'status': 'blocked', 'error': str(exc)}, sys.stderr)
         return 2
 
 

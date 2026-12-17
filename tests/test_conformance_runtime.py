@@ -540,7 +540,7 @@ class ConformanceRuntimeTest(unittest.TestCase):
             self.assertEqual(context['evaluated_obligations'],{'path':str(evaluated),'sha256':flow.sha(original)})
             self.assertEqual(context['obligations'],expected)
             self.assertEqual(context['tce_test_evidence']['status'],'not-run')
-            review=root/'Lifecycle/CAT/Reviews/implementation.md';review.parent.mkdir(parents=True)
+            review=root/'Lifecycle/CAT/Reviews'/(work['id']+'.md');review.parent.mkdir(parents=True)
             review.write_text('Independent interpretation, no Gate promotion.',encoding='utf-8')
             code,finish=cli(*finish_args);self.assertEqual(code,0,finish);self.assertEqual(finish['status'],'passed')
             self.assertEqual(receipt.read_bytes(),receipt_bytes);self.assertEqual(evaluated.read_bytes(),original)

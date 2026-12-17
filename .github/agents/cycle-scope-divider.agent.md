@@ -20,3 +20,5 @@ Processへの分解に先立ち、保証すべき性質、外部から意味を�
 
 ## 分離
 依存cycle検出、depth算出、readyな最深scope列挙は`cat_scope_order.py`へ委譲する。Task/Work分解そのものをScriptへ委譲せず、未決定の意味だけを規範決定主体へ返す。
+
+`.cat-system/docs/AI実行契約.md`「補助スクリプトと編集権限」に従う。入力と出力を区別し、共有先の正確なパスと新規子の宛先を先に宣言する。

@@ -15,6 +15,7 @@ def work():
     return {
         'schema': 'cat-work/v1',
         'id': 'demo.guard.work',
+        'workspace_outputs': ['Lifecycle/CAT/Draft/demo.md'],
         'entry': 'issue',
         'mode': 'implementation',
         'flow': 'issue-work',
@@ -163,6 +164,9 @@ class WriteGuardTest(unittest.TestCase):
             subprocess.run(['git','init',str(repo)],check=True,capture_output=True)
             source=repo/'src'/'main.py';test=repo/'tests'/'test_main.py'
             source.write_text('value=1\n',encoding='utf-8');test.write_text('assert True\n',encoding='utf-8')
+            subprocess.run(['git','-C',str(repo),'add','.'],check=True)
+            subprocess.run(['git','-C',str(repo),'-c','user.name=test','-c','user.email=test@example.invalid',
+                            'commit','-qm','initial'],check=True)
             w=work()
             w.update(entry='confirmed-spec',flow='spec-implementation',work_kind='implementation')
             w['specification']={'status':'confirmed','decision_ref':'decision','artifact_refs':['demo.tce']}

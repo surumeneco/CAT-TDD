@@ -14,3 +14,5 @@ agents: []
 
 ## 停止条件
 外部観測意味の変更が必要になったらRefactor内で実装せずspecification/Issueへhandoffする。
+
+`.cat-system/docs/AI実行契約.md`「補助スクリプトと編集権限」に従う。機械的な編集の例外は担当する実装の変換に限る。
