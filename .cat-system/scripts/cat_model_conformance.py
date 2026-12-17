@@ -14,7 +14,7 @@ import re
 import sys
 from pathlib import Path
 
-from cat_compile_v2 import Blocked, format_expr, format_domain, read_artifact, _effect_totality_checks
+from cat_compile_v2 import is_markdown_model, Blocked, format_expr, format_domain, read_artifact, _effect_totality_checks
 from catlib import semantic_rules
 from catlib import decimal_integer
 from catlib import semantic_types
@@ -48,23 +48,7 @@ def section(text, *names):
 def split_row(line):
     line = line.strip()
     require(line.startswith('|') and line.endswith('|'), 'invalid Markdown table row')
-    cells = []
-    buf = []
-    escaped = False
-    for ch in line[1:-1]:
-        if escaped:
-            buf.append(ch)
-            escaped = False
-        elif ch == '\\':
-            escaped = True
-            buf.append(ch)
-        elif ch == '|':
-            cells.append(''.join(buf).strip().replace('\\|', '|'))
-            buf = []
-        else:
-            buf.append(ch)
-    cells.append(''.join(buf).strip().replace('\\|', '|'))
-    return cells
+    return semantic_rules._row(line)
 
 
 def table(text, *names):
@@ -76,7 +60,9 @@ def table(text, *names):
     header = split_row(lines[0])
     if 'Fields' in names or '仕様要素' in names:
         require(sum(c in ('Definition reason','定義理由') for c in header)<=1,'duplicate model definition reason column')
-    return [dict(zip(header, split_row(line))) for line in lines[2:]]
+    rows = [split_row(line) for line in lines[1:]]
+    require(all(len(row) == len(header) for row in rows), 'wrong column count in ' + '/'.join(names))
+    return [dict(zip(header, row)) for row in rows[1:]]
 
 
 def cell(row, *names):
@@ -1023,7 +1009,14 @@ def markdown_model(path):
 
 
 def json_model(path):
-    model = decimal_integer.loads(Path(path).read_text(encoding='utf-8'))
+    try:
+        model = decimal_integer.loads(Path(path).read_text(encoding='utf-8'))
+    except json.JSONDecodeError as exc:
+        raise Blocked('invalid TestModel JSON, regenerate Markdown with a .md extension') from exc
+    return json_semantics(model)
+
+
+def json_semantics(model):
     require(isinstance(model,dict),'TestModel JSON must be an object')
     # Inventory comparisons use dictionaries; reject duplicates before their
     # last-wins normalization can conceal a corrupted or forged source entry.
@@ -1157,24 +1150,22 @@ def json_model(path):
     }
 
 
-def validate(process, pi, tce, model, domain_rule=None,common_rules=(),domain_specs=(),allow_draft=False):
-    expected = source_semantics(process, pi, tce, domain_rule,common_rules,domain_specs,allow_draft)
-    actual = json_model(model) if Path(model).suffix.lower() == '.json' else markdown_model(model)
+def _model_mismatches(expected, actual, markdown):
     mismatches = []
     if expected['unjustified_effect_proofs']:
         mismatches.append('effect_totality_independent')
     checks = ('sources', 'interfaces', 'boundary', 'operations', 'triggers', 'fields', 'definition_reasons',
               'constraints', 'definitions', 'rules', 'effects', 'frames', 'output_frames', 'action_targets')
-    if Path(model).suffix.lower()!='.json':
+    if markdown:
         # Markdown need not carry JSON proof receipts, but it must preserve
         # the normative PI/Operation Trigger and unresolved result-time scope.
         checks += ('constraint_bindings','normative_rule_inputs','rule_obligations','intrinsic_rule_proofs',
                    'named_type_definitions','operation_presence','observation_availability',
                    'presence','field_owners','operation_owners','pi_boundaries')
-    if Path(model).suffix.lower()=='.json':
+    if not markdown:
         checks += ('process','pi_boundaries','operation_owners','field_owners','operation_presence','observation_availability','normative_rule_inputs','rule_obligations','domains','presence','named_type_definitions','intrinsic_rule_proofs','unverified_rule_ids','unverified_domain_rule_ids','effect_checks','unverified_effect_ids','constraint_scopes','unbound_pi_constraints')
         checks += ('observed_transitions','source_semantic_map','local_coverage_requirements','pi_artifacts','projection_inventory','typed_definition_ir')
-    if Path(model).suffix.lower()=='.json':
+    if not markdown:
         # These are fixed Compiler proof-scope declarations, not product
         # assumptions a submitting Model can silently strengthen or remove.
         for key,claim in (
@@ -1198,12 +1189,12 @@ def validate(process, pi, tce, model, domain_rule=None,common_rules=(),domain_sp
               else actual.get(key)==expected.get(key))
         if not same:
             mismatches.append(key)
-    if Path(model).suffix.lower()!='.json':
+    if markdown:
         expected_display={ident:format_domain(domain,expected['source_language'])
                           for ident,domain in expected['domains'].items()}
         if actual['markdown_domains']!=expected_display:
             mismatches.append('domains')
-    if Path(model).suffix.lower()=='.json':
+    if not markdown:
         if actual.get('source_metadata_integrity') is not True:
             mismatches.append('source_metadata_integrity')
         # Independently recompute Source Guard partitions, not Compiler receipts.
@@ -1287,7 +1278,7 @@ def validate(process, pi, tce, model, domain_rule=None,common_rules=(),domain_sp
                 or actual.get('unresolved_domains')!=[]
                 or actual.get('unresolved_interfaces')!=[]):
             mismatches.append('normative_status_unjustified')
-    if Path(model).suffix.lower()!='.json':
+    if markdown:
         # A genuine Markdown Model has no JSON proof receipts, but it still
         # makes explicit claims in YAML and the Coverage requirement section.
         # Recompute only what Source proves, never derive authority from those
@@ -1321,8 +1312,22 @@ def validate(process, pi, tce, model, domain_rule=None,common_rules=(),domain_sp
                 or not expected['process_closed_world'] or not guard_proved
                 or expected['unverified_rule_ids'] or expected['unverified_effect_ids']):
             mismatches.append('markdown_normative_status_unjustified')
-    if Path(model).suffix.lower()!='.json' and expected.get('unverified_effect_ids'):
+    if markdown and expected.get('unverified_effect_ids'):
         mismatches.append('effect_totality: Markdown renderer lacks source-bound Effect proof receipts')
+    return mismatches
+
+
+def validate(process, pi, tce, model, domain_rule=None,common_rules=(),domain_specs=(),allow_draft=False,
+             *, reconstructed=None):
+    expected = source_semantics(process, pi, tce, domain_rule,common_rules,domain_specs,allow_draft)
+    markdown = is_markdown_model(model)
+    actual = markdown_model(model) if markdown else json_model(model)
+    mismatches = _model_mismatches(expected, actual, markdown)
+    if reconstructed is not None:
+        require(markdown, 'only a Markdown TestModel needs reconstruction')
+        # Composition consumes more than the displayed cells. Independently
+        # check the full internal inventory against the same Source as well.
+        mismatches.extend(_model_mismatches(expected, json_semantics(reconstructed), False))
     return {
         'schema': 'cat-model-conformance/v1',
         'status': 'passed' if not mismatches else 'blocked',

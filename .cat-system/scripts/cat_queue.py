@@ -11,6 +11,7 @@ from pathlib import Path
 import sys
 
 from catlib.common import Blocked, require
+from catlib.work import ID as CHECK_ID
 
 Q = 'cat-tdd-queue/v1'
 STATUSES = ('pending','current','done','blocked')
@@ -57,9 +58,43 @@ def activate_next(q):
     return None
 
 
+WORK_EVIDENCE = '@work/.cat-flow/evidence/'
+
+
+def resolve_evidence(ref, evidence_root):
+    """Resolve an address without searching for a replacement after a move."""
+    require(isinstance(ref, str) and ref, 'missing Queue evidence reference')
+    root = Path(evidence_root) if evidence_root is not None else None
+    if ref.startswith(WORK_EVIDENCE):
+        require(root is not None and root.parts[-2:] == ('.cat-flow', 'evidence'),
+                'Work root required to verify a Work-relative receipt')
+        name = ref[len(WORK_EVIDENCE):]
+        require(name.endswith('.json') and CHECK_ID.fullmatch(name[:-5]),
+                'invalid Work evidence reference')
+        path = root / name
+    else:
+        path = Path(ref)
+        require(path.is_absolute(), 'absolute or @work evidence reference required')
+    if root is not None:
+        require(not root.is_symlink() and not root.parent.is_symlink()
+                and path.parent.resolve() == root.resolve() and not path.parent.is_symlink()
+                and not path.parent.parent.is_symlink(), 'Green evidence outside script-owned evidence directory')
+    require(path.is_file() and not path.is_symlink() and path.stat().st_nlink == 1,
+            'Green evidence file missing or linked, rerun the Check in its original Work')
+    return path.resolve(strict=True)
+
+
+def evidence_ref(path, root):
+    if root is not None and Path(root).parts[-2:] == ('.cat-flow', 'evidence'):
+        require(path.suffix == '.json' and CHECK_ID.fullmatch(path.stem), 'invalid Work evidence filename')
+        return WORK_EVIDENCE + path.name
+    return str(path)
+
+
 def _evidence(path):
     p=Path(path).resolve()
-    require(p.is_file(),'Queue transition evidence file missing')
+    require(p.is_file() and not Path(path).is_symlink() and p.parent.parts[-2:] != ('.cat-flow','previous'),
+            'Queue transition evidence file missing or inactive')
     data=json.loads(p.read_text(encoding='utf-8'))
     require(data.get('schema')=='cat-flow-evidence/v1','Queue transition requires cat-flow execution evidence')
     return p,data
@@ -68,13 +103,15 @@ def _evidence(path):
 def require_unused_evidence(q, evidence_path, check_id=None, evidence_root=None):
     """Do not overwrite an accepted item's receipt or its named report."""
     path=Path(evidence_path).resolve()
-    root=Path(evidence_root).resolve() if evidence_root is not None else None
+    root = evidence_root
+    if root is None and path.parent.parts[-2:] == ('.cat-flow','evidence'):
+        root = path.parent
     for item in q['items']:
         if item['status']!='done' or not item['evidence_ref']:
             continue
-        previous=Path(item['evidence_ref']).resolve()
+        previous=resolve_evidence(item['evidence_ref'], root)
         require(previous!=path, 'Check evidence already belongs to a completed Queue item: '+item['id'])
-        if check_id is not None and (root is None or previous.is_relative_to(root)) and previous.is_file():
+        if check_id is not None:
             _,receipt=_evidence(previous)
             require(receipt.get('check_id')!=check_id,
                     'Check report already belongs to a completed Queue item: '+item['id'])
@@ -85,11 +122,9 @@ def done_from_green(queue_path,evidence_path,expected_work_id=None,allowed_evide
     before=hashlib.sha256(path.read_bytes()).hexdigest()
     item=current(q)
     require(item is not None,'Queue has no current item')
-    ep,ev=_evidence(evidence_path)
     if allowed_evidence_root is not None:
-        root=Path(allowed_evidence_root).resolve()
-        try: ep.relative_to(root)
-        except ValueError as exc: raise Blocked('Queue evidence is outside script-owned evidence root') from exc
+        evidence_path = resolve_evidence(str(evidence_path), allowed_evidence_root)
+    ep,ev=_evidence(evidence_path)
     require_unused_evidence(q,ep,ev.get('check_id'),allowed_evidence_root)
     if expected_work_id is not None:
         require(ev.get('work_id')==expected_work_id,'Green evidence Work mismatch')
@@ -98,7 +133,7 @@ def done_from_green(queue_path,evidence_path,expected_work_id=None,allowed_evide
     context=ev.get('queue_context') or {}
     require(context.get('current_item_id')==item['id'],'Green evidence does not belong to current Queue item')
     require(context.get('sha256')==before,'Queue changed since Green evidence')
-    item['status']='done';item['evidence_ref']=str(ep)
+    item['status']='done';item['evidence_ref']=evidence_ref(ep,allowed_evidence_root)
     nxt=activate_next(q)
     save(path,q)
     return {'status':'passed','transitioned':item['id'],'new_status':'done','current':nxt,
@@ -106,17 +141,19 @@ def done_from_green(queue_path,evidence_path,expected_work_id=None,allowed_evide
             'queue_sha256':hashlib.sha256(path.read_bytes()).hexdigest()}
 
 
-def block_from_evidence(queue_path,evidence_path):
+def block_from_evidence(queue_path,evidence_path,allowed_evidence_root=None):
     path,q=load(queue_path)
     before=hashlib.sha256(path.read_bytes()).hexdigest()
     item=current(q);require(item is not None,'Queue has no current item')
+    if allowed_evidence_root is not None:
+        evidence_path = resolve_evidence(str(evidence_path), allowed_evidence_root)
     ep,ev=_evidence(evidence_path)
-    require_unused_evidence(q,ep,ev.get('check_id'))
+    require_unused_evidence(q,ep,ev.get('check_id'),allowed_evidence_root)
     context=ev.get('queue_context') or {}
     require(context.get('current_item_id')==item['id'],'evidence does not belong to current Queue item')
     require(context.get('sha256')==before,'Queue changed since transition evidence')
     require(ev.get('verdict') in ('blocked','inconclusive'),'block requires blocked/inconclusive execution evidence')
-    item['status']='blocked';item['evidence_ref']=str(ep);save(path,q)
+    item['status']='blocked';item['evidence_ref']=evidence_ref(ep,allowed_evidence_root);save(path,q)
     return {'status':'passed','transitioned':item['id'],'new_status':'blocked','current':None,
             'queue_sha256':hashlib.sha256(path.read_bytes()).hexdigest()}
 

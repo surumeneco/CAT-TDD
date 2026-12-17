@@ -19,6 +19,19 @@ def encoded(value):
     return (json.dumps(value, sort_keys=True, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
 
 
+def execution_result(executed, evidence_path):
+    verdict = executed["verdict"]
+    if verdict not in ('passed','blocked','inconclusive'):
+        raise ValueError('invalid suite execution verdict')
+    state = ("test-execution-passed" if verdict == "passed" else
+             "test-execution-failed" if verdict == "blocked" else
+             "test-execution-not-run")
+    return {"status": state, "check_id": executed["check_id"],
+            "work_evidence_sha256": digest(evidence_path.read_bytes()),
+            "observed_targets": executed["observed_targets"],
+            "reason": executed["reason"], "exit_code": executed["exit_code"]}
+
+
 def checked_path(root, relative):
     if (not isinstance(relative, str) or not relative or relative.startswith("/") or
         "\\" in relative or any(x in ("", ".", "..") for x in relative.split("/")) or

@@ -78,7 +78,7 @@ def verify(work_id,queue_path,model_path,vectors_path,evidence_root,*,binding_pa
     qpath,q=cat_queue.load(queue_path)
     model_bytes=Path(model_path).read_bytes()
     vectors_bytes=Path(vectors_path).read_bytes()
-    if Path(model_path).suffix.lower()=='.md':
+    if compiler.is_markdown_model(model_path):
         require(isinstance(model,dict) and model_bytes==compiler.render_model_markdown(model).encode('utf-8'),
                 'canonical Source-derived TestModel Markdown required')
     else:
@@ -106,12 +106,7 @@ def verify(work_id,queue_path,model_path,vectors_path,evidence_root,*,binding_pa
         require(not seen_not_done,'Queue done items must be an ordered prefix')
         ref=item.get('evidence_ref')
         require(isinstance(ref,str) and ref,'done Queue item lacks evidence_ref')
-        original=Path(ref)
-        require(original.is_file() and not original.is_symlink(),
-                'Green evidence file missing or not regular')
-        path=original.resolve(strict=True)
-        require(path.is_relative_to(evidence_dir),
-                'Green evidence outside script-owned evidence directory')
+        path=cat_queue.resolve_evidence(ref, evidence_root)
         raw=path.read_bytes()
         try:receipt=json.loads(raw)
         except (ValueError,TypeError) as exc:raise Blocked('Green evidence is not JSON') from exc
@@ -120,6 +115,8 @@ def verify(work_id,queue_path,model_path,vectors_path,evidence_root,*,binding_pa
         require(receipt.get('work_id')==work_id and receipt.get('stage')=='green'
                 and receipt.get('verdict')=='passed',
                 'Green evidence does not prove passed work stage')
+        if ref.startswith(cat_queue.WORK_EVIDENCE):
+            require(path.stem == receipt.get('check_id'), 'Work receipt name differs from its Check ID')
         previous=deepcopy(q)
         for n,entry in enumerate(previous['items']):
             if n<index:continue
