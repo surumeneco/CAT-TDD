@@ -3,7 +3,8 @@ import hashlib, json, subprocess, sys, tempfile, unittest
 from pathlib import Path
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'.cat-system/scripts'))
 from test_cat_compile_readable import write_v2
-from cat_compile_v2 import load
+from cat_compile_v2 import load, render_model_markdown
+from catlib import decimal_integer
 from cat_process_composition import compose, CompositionError
 
 
@@ -25,6 +26,79 @@ def fixture(root,wrong=False,receiver_constraint=True):
     path=root/'Bindings.json';path.write_text(json.dumps(binding),encoding='utf8');return models,path,binding
 
 class SourceBoundCompositionRelation(unittest.TestCase):
+    def test_composition_preserves_integer_domain_and_original_byte_hash(self):
+        for length in (4300, 4301, 5000):
+            with self.subTest(length=length), tempfile.TemporaryDirectory() as d:
+                root = Path(d)
+                models, path, binding = fixture(root, receiver_constraint=False)
+                producer = models[0].parent
+                process = producer/'Process.md'
+                digits = '7' * length
+                line = '| state.ready | boolean |'
+                domain = '| state.counter | integer[' + digits + '..' + digits + '] |'
+                process.write_text(process.read_text(encoding='utf-8').replace(line, line + '\n' + domain), encoding='utf-8')
+                binding['source_assemblies']['demo.producer']['process']['sha256'] = hashlib.sha256(process.read_bytes()).hexdigest()
+                model = load(process, producer/'PI.md', producer/'TCE.md')
+                raw = decimal_integer.dumps(model).encode('utf-8')
+                self.assertIn(digits.encode(), raw)
+                for altered in (False, True):
+                    data = raw.replace(digits.encode(), (digits[:-1]+'8').encode(), 1) if altered else raw
+                    models[0].write_bytes(data)
+                    binding['model_sha256']['demo.producer'] = hashlib.sha256(data).hexdigest()
+                    path.write_text(json.dumps(binding), encoding='utf-8')
+                    if altered:
+                        with self.assertRaisesRegex(CompositionError, 'Source-to-Model'):
+                            compose(models, path)
+                    else:
+                        result = compose(models, path)
+                        self.assertEqual(result['model_sha256'], binding['model_sha256'])
+                        self.assertEqual(result['status'], 'inconclusive')
+                        self.assertEqual(result['bindings'][0]['relation_status'], 'proved')
+
+    def test_markdown_and_mixed_models_require_unambiguous_sources(self):
+        for formats in (('md','MD'), ('json','md'), ('md','json')):
+            with self.subTest(formats=formats), tempfile.TemporaryDirectory() as d:
+                root = Path(d)
+                models, path, binding = fixture(root, receiver_constraint=False)
+                expected = compose(models, path)
+                for i, extension in enumerate(formats):
+                    if extension == 'json':
+                        continue
+                    model = json.loads(models[i].read_bytes())
+                    models[i] = models[i].with_suffix('.'+extension)
+                    models[i].write_bytes(render_model_markdown(model).encode('utf-8'))
+                    pid = model['process']
+                    binding['model_sha256'][pid] = hashlib.sha256(models[i].read_bytes()).hexdigest()
+                    markdown = models[i]
+                def save():
+                    path.write_text(json.dumps(binding), encoding='utf-8')
+                save()
+                actual = compose(models[::-1], path)
+                self.assertEqual(actual['bindings'], expected['bindings'])
+                self.assertEqual(actual['status'], 'inconclusive')
+                self.assertEqual(actual['model_sha256'], binding['model_sha256'])
+                assemblies = binding.pop('source_assemblies')
+                save()
+                with self.assertRaisesRegex(CompositionError, 'source_assemblies'):
+                    compose(models, path)
+                binding['source_assemblies'] = assemblies
+                pis = assemblies[pid].pop('pis')
+                save()
+                with self.assertRaises(CompositionError):
+                    compose(models, path)
+                assemblies[pid]['pis'] = pis
+                hashes = dict(binding['model_sha256'])
+                binding['model_sha256'] = dict.fromkeys(hashes, hashes[pid])
+                save()
+                with self.assertRaises(CompositionError):
+                    compose(models, path)
+                binding['model_sha256'] = hashes
+                markdown.write_bytes(markdown.read_bytes()+b'\n')
+                hashes[pid] = hashlib.sha256(markdown.read_bytes()).hexdigest()
+                save()
+                with self.assertRaisesRegex(CompositionError, 'Markdown'):
+                    compose(models, path)
+
     def test_joint_relation_and_counterexample(self):
         for constrained,wrong in ((False,False),(False,True),(True,False),(True,True)):
             with self.subTest(constrained=constrained,wrong=wrong),tempfile.TemporaryDirectory() as d:
