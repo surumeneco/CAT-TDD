@@ -8,11 +8,11 @@ and runtime effects are never inferred from names or domains.
 from __future__ import annotations
 import argparse
 import hashlib
-import json
 from pathlib import Path
 import sys
 
-from catlib import peer_binding
+from catlib import decimal_integer, peer_binding
+import cat_compile_v2 as compiler
 
 class CompositionError(ValueError):
     pass
@@ -21,7 +21,7 @@ def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 def _load(path):
-    return json.loads(Path(path).read_bytes())
+    return decimal_integer.loads(Path(path).read_bytes())
 
 def _bounds(model):
     out=[]
@@ -378,7 +378,7 @@ def _check_static_pi_group(group,models,links,limit=65536):
                 if set(expr)=={'ref'}:
                     ref=expr['ref']
                     return ('coordinate',coordinates[n][ref]) if ref in coordinates[n] else ('local',ref)
-                if set(expr)=={'literal'}:return ('literal',json.dumps(expr['literal'],sort_keys=True,ensure_ascii=False))
+                if set(expr)=={'literal'}:return ('literal',decimal_integer.dumps(expr['literal'],sort_keys=True,ensure_ascii=False))
                 if set(expr)!={'op','args'}:raise ValueError('unsupported structural constraint identity')
                 return (expr['op'],tuple(canonical(a,n) for a in expr['args']))
             def conjuncts(expr):
@@ -477,7 +477,7 @@ def _check_static_pi_group(group,models,links,limit=65536):
                             # representable by the existing JSON counterexample.
                             # Never issue an unserializable or approximated receipt.
                             if factorized:
-                                try:json.dumps(result,allow_nan=False)
+                                try:decimal_integer.dumps(result,allow_nan=False)
                                 except (TypeError,ValueError):return pending('factorized counterexample transport unsupported')
                             return result
                         # Checking only the witness is insufficient: every
@@ -771,7 +771,8 @@ def _conform_sources(models,model_files,assemblies,model_hashes,require_local_cl
     for process,entry in assemblies.items():
         try:
             proof=validate(entry['process'],entry['pis'],entry['tces'],model_files[process],
-                           entry.get('domain_rule'),entry.get('common_rules',[]),entry.get('domain_specs',[]))
+                           entry.get('domain_rule'),entry.get('common_rules',[]),entry.get('domain_specs',[]),
+                           reconstructed=models[process] if compiler.is_markdown_model(model_files[process]) else None)
         except (Blocked,ValueError,KeyError,TypeError) as exc:
             raise CompositionError('Source-to-Model conformance failed: '+process) from exc
         if (proof['status']!='passed' or proof['model_sha256']!=model_hashes[process]
@@ -904,32 +905,56 @@ def _check_finite_connection(link,models):
     except (Blocked,ValueError,KeyError,TypeError,ArithmeticError):return pending('unsupported finite relation expression')
 
 
+def _composition_model(path, raw, sha256, hashes, assemblies):
+    if not compiler.is_markdown_model(path):
+        return decimal_integer.loads(raw)
+    candidates = [pid for pid, expected in hashes.items() if expected == sha256]
+    if len(candidates) != 1 or candidates[0] not in assemblies:
+        raise CompositionError('Markdown needs one matching model_sha256 and source_assemblies entry')
+    pid = candidates[0]
+    entry = assemblies[pid]
+    try:
+        model = compiler.load(entry['process'], entry['pis'], entry['tces'],
+                              entry.get('domain_rule'), False, entry.get('common_rules', []),
+                              entry.get('domain_specs', []), allow_partial=True)
+        if model['process'] != pid or compiler.render_model_markdown(model).encode('utf-8') != raw:
+            raise CompositionError('Markdown differs from canonical Source rendering: ' + pid)
+    except compiler.Blocked as exc:
+        raise CompositionError('cannot reconstruct Markdown from Source: ' + pid) from exc
+    return model
+
+
 def compose(model_paths,binding_path=None):
     if len(model_paths)<2:raise CompositionError('composition requires >=2 Processes')
-    models={};hashes={};model_files={}
-    for path in model_paths:
-        raw=Path(path).read_bytes();model=json.loads(raw)
-        pid=model.get('process')
-        if not isinstance(pid,str) or not pid or pid in models:
-            raise CompositionError('duplicate or missing Process ID')
-        models[pid]=model;hashes[pid]=digest(raw);model_files[pid]=path
     binding={'schema':'cat-process-bindings/v1','links':[]}
     binding_hash=None
     if binding_path is not None:
-        raw=Path(binding_path).read_bytes();binding=json.loads(raw)
+        raw=Path(binding_path).read_bytes();binding=decimal_integer.loads(raw)
         binding_hash=digest(raw)
-    if binding.get('schema')!='cat-process-bindings/v1' or not isinstance(binding.get('links'),list):
+    if (not isinstance(binding, dict) or binding.get('schema')!='cat-process-bindings/v1'
+            or not isinstance(binding.get('links'),list) or not isinstance(binding.get('model_sha256',{}),dict)):
         raise CompositionError('invalid composition binding schema')
+    assemblies,source_hashes = ({},{}) if binding_path is None else composition_source_inputs(binding_path)
+    models={};hashes={};model_files={}
+    for path in model_paths:
+        raw=Path(path).read_bytes()
+        sha256=digest(raw)
+        model=_composition_model(path,raw,sha256,binding.get('model_sha256',{}),assemblies)
+        pid=model.get('process') if isinstance(model,dict) else None
+        if not isinstance(pid,str) or not pid or pid in models:
+            raise CompositionError('duplicate or missing Process ID')
+        models[pid]=model;hashes[pid]=sha256;model_files[pid]=path
     if binding.get('model_sha256',hashes)!=hashes:
         raise CompositionError('composition model hash mismatch')
-    source_conformance={};source_hashes={}
-    if binding.get('source_assemblies') is not None:
-        assemblies,source_hashes=composition_source_inputs(binding_path)
+    source_conformance={}
+    if assemblies:
         if binding.get('model_sha256')!=hashes:
             raise CompositionError('Source-bound composition requires exact model hash inventory')
         source_conformance=_conform_sources(models,model_files,assemblies,hashes,require_local_closure=False)
         if composition_source_inputs(binding_path)[1]!=source_hashes:
             raise CompositionError('composition Source changed during conformance')
+    if binding_path is not None and digest(Path(binding_path).read_bytes()) != binding_hash:
+        raise CompositionError('composition binding changed during conformance')
     local_conformance={pid for pid in source_conformance if _local_claim_consistent(models[pid])}
     def relation(verified):
         if {verified['source_process'],verified['target_process']}<=local_conformance:
@@ -1085,11 +1110,11 @@ def main(argv=None):
     try:
         result=compose(a.model,a.binding)
         path=Path(a.output);path.parent.mkdir(parents=True,exist_ok=True)
-        path.write_text(json.dumps(result,ensure_ascii=False,sort_keys=True,indent=2)+'\n',encoding='utf-8')
-        print(json.dumps({'status':result['status'],'path':str(path)},ensure_ascii=False))
+        path.write_text(decimal_integer.dumps(result,ensure_ascii=False,sort_keys=True,indent=2)+'\n',encoding='utf-8')
+        print(decimal_integer.dumps({'status':result['status'],'path':str(path)},ensure_ascii=False))
         return 0
     except (CompositionError,ValueError,OSError,KeyError,TypeError) as exc:
-        print(json.dumps({'status':'blocked','reason':str(exc)},ensure_ascii=False),file=sys.stderr)
+        print(decimal_integer.dumps({'status':'blocked','reason':str(exc)},ensure_ascii=False),file=sys.stderr)
         return 2
 
 if __name__=='__main__':

@@ -12,6 +12,7 @@ import cat_compile_v2 as compiler
 from catlib import decimal_integer
 import cat_flow
 from cat_suite_manifest import (
+    execution_result,
     checked_path, create_plan, digest, encoded, atomic_write,
     synchronize, verify_plan,
 )
@@ -61,7 +62,7 @@ def render_suite(work_path, work, prefix):
     if model.get("status") != "confirmed":
         raise Blocked("confirmed TestModel required")
     model_bytes = Path(paths["model"]).read_bytes()
-    if Path(paths["model"]).suffix.lower() == ".md":
+    if compiler.is_markdown_model(paths["model"]):
         if model_bytes.decode("utf-8") != compiler.render_model_markdown(model):
             raise Blocked("stale TestModel Markdown")
     elif decimal_integer.loads(model_bytes) != model:
@@ -136,7 +137,7 @@ def run_tests(root, argv, timeout):
 
 
 
-def run_declared_check(work_path, work, root, selected_ids, check_id, direct_outputs=()):
+def run_declared_check(work_path, work, root, selected_ids, check_id, direct_outputs=(), *, summary=None):
     """Run a Work-declared JUnit check, not an arbitrary caller-supplied command."""
     check = next((item for item in work["checks"] if item["id"] == check_id), None)
     if not check or check["stage"] != "suite-run" or check["runner"] != "junit":
@@ -155,21 +156,8 @@ def run_declared_check(work_path, work, root, selected_ids, check_id, direct_out
             cat_flow.direct_callable_source(work_path,work,binding,output,check)
     if cat_flow.route(work, "suite-run")["status"] != "ready":
         raise Blocked("suite-run stage is not ready")
-    executed = cat_flow.command_work(work_path, work, check_id, True)
+    executed = cat_flow.command_work(work_path, work, check_id, True, suite_summary=summary)
     return execution_result(executed, Path(executed['evidence']))
-
-
-def execution_result(executed, evidence_path):
-    verdict = executed["verdict"]
-    if verdict not in ('passed','blocked','inconclusive'):
-        raise Blocked('invalid suite execution verdict')
-    state = ("test-execution-passed" if verdict == "passed" else
-             "test-execution-failed" if verdict == "blocked" else
-             "test-execution-not-run")
-    return {"status": state, "check_id": executed["check_id"],
-            "work_evidence_sha256": digest(evidence_path.read_bytes()),
-            "observed_targets": executed["observed_targets"],
-            "reason": executed["reason"], "exit_code": executed["exit_code"]}
 
 
 def execute(args):
@@ -219,7 +207,12 @@ def execute(args):
     if args.phase == "run":
         if not args.check_id:
             raise Blocked("run requires --check-id for a declared Work JUnit check")
-        execution = run_declared_check(work_path, work, root, list(report_ids.values()), args.check_id, direct_outputs)
+        summary = {"path": args.report_path, "manifest": args.manifest,
+                   "manifest_sha256": verified["manifest_sha256"],
+                   "repo_revision": args.repo_revision, "vector_report_ids": report_ids}
+        previous = cat_flow.prepare_suite_summary(work_path, work, root, args.check_id, summary)
+        execution = run_declared_check(work_path, work, root, list(report_ids.values()),
+                                       args.check_id, direct_outputs, summary=summary)
         # Revalidate the already rendered suite against current disk/manifest;
         # do not rerender all vectors merely to check freshness.
         repo_sha(root, args.repo_revision)
@@ -234,15 +227,18 @@ def execute(args):
             raise Blocked("suite Manifest changed during execution")
         outcome = {**verified, "repo_revision": args.repo_revision,
                    "vector_report_ids": report_ids, "test_execution": execution}
+        if cat_flow.suite_summary_snapshot(work_path, work, root, summary) != previous:
+            raise Blocked("execution summary changed during run")
         atomic_write(evidence_path, encoded(outcome))
         return outcome
     record = json.loads(evidence_path.read_text(encoding="utf-8"))
-    if (record.get("manifest_sha256") != verified["manifest_sha256"] or
+    if (not isinstance(record, dict) or not isinstance(record.get("test_execution"), dict)
+            or record.get("manifest_sha256") != verified["manifest_sha256"] or
             record.get("repo_revision") != args.repo_revision):
         raise Blocked("stale test execution evidence")
     check_id = record.get("test_execution", {}).get("check_id")
-    if not check_id:
-        raise Blocked("run report requires declared suite-run evidence")
+    if not check_id or (args.check_id and args.check_id != check_id):
+        raise Blocked("run report requires matching declared suite-run evidence")
     check = next((item for item in work["checks"] if item["id"] == check_id
                   and item["stage"] == "suite-run" and item["runner"] == "junit"), None)
     if (not check or len(check.get('test_ids', [])) != len(report_ids)
@@ -261,6 +257,9 @@ def execute(args):
             or receipt.get('check_id') != check_id or receipt.get('stage') != 'suite-run'
             or receipt.get('runner') != 'junit' or receipt.get('verdict') != check_state):
         raise Blocked('suite execution receipt context mismatch')
+    stored = receipt.get("suite_summary")
+    if stored is not None and (stored["path"] != args.report_path or stored["manifest"] != args.manifest):
+        raise Blocked("summary path or Manifest differs from named receipt")
     actual = {**verified, "repo_revision": args.repo_revision, "vector_report_ids": report_ids,
               "test_execution": execution_result(receipt, expected)}
     if record != actual:
@@ -285,7 +284,7 @@ def main(argv=None):
         result = execute(args)
         print(json.dumps(result, ensure_ascii=False, sort_keys=True))
         return 2 if result.get("status") == "blocked" or result.get("test_execution", {}).get("status") in ("test-execution-failed", "test-execution-not-run") else 0
-    except (Blocked, compiler.Blocked, ValueError, KeyError, TypeError, OSError) as exc:
+    except (Blocked, cat_flow.Blocked, compiler.Blocked, ValueError, KeyError, TypeError, OSError) as exc:
         print(json.dumps({"status": "blocked", "reason": str(exc)},
                          ensure_ascii=False), file=sys.stderr)
         return 2
