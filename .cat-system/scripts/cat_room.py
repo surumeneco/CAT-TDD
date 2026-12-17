@@ -262,6 +262,8 @@ def acquire(root, wp, raw, work, entry, path, origin, rows, used, args):
             'invalid branch or outside Work branch pattern')
     base = args.base or entry.get('base_ref')
     require(isinstance(base, str) and base, 'specify --base or declare the Work base ref')
+    require(not entry.get('base_ref') or entry['base_ref'] == base,
+            'Room base must match Work base_ref')
     matches = [p for p, row in rows.items() if row.get('branch') == 'refs/heads/' + branch]
     require(len(matches) <= 1, 'multiple Git registrations for branch')
     target = matches[0] if matches else free_path(root, origin.name, rows, used, wp)
@@ -300,7 +302,7 @@ def acquire(root, wp, raw, work, entry, path, origin, rows, used, args):
     if not matches:
         with marker.open('xb') as handle:
             handle.write(json_bytes(dict(work=work['id'], repo=args.repo, branch=branch,
-                                         base=base, original=entry['path'])))
+                                         base=base, base_commit=start, original=entry['path'])))
     owner = read_owner(marker)
     require(owner['work'] == work['id'] and owner['repo'] == args.repo
             and owner['branch'] == branch and owner['base'] == base,
@@ -309,6 +311,7 @@ def acquire(root, wp, raw, work, entry, path, origin, rows, used, args):
         require(owner['original'] == entry['path'], 'original Work path changed')
         publish(wp, raw, work, entry, Path(os.path.relpath(target, wp.parent)).as_posix())
     return {'path': str(target), 'branch': branch, 'head': rows[target]['HEAD'],
+            'base_commit': owner.get('base_commit'),
             'created': not matches}
 
 

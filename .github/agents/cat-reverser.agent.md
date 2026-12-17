@@ -11,3 +11,5 @@ agents: []
 
 ## 書込み・権限
 `CAT/Candidates`とReviewだけ。confirmed/Draft、TestModel、Queue、tests、production code、execution evidenceを変更しない。実装事実を正しい仕様へ自動昇格しない。
+
+`.cat-system/docs/AI実行契約.md`「補助スクリプトと編集権限」に従う。機械的な編集の例外は担当Candidate本文に限る。

@@ -20,6 +20,9 @@ class TestPreparation(unittest.TestCase):
         (app/'src').mkdir()
         (app/'src/main.ts').write_text('export const actual = true;\n')
         (app/'tests/manual.ts').write_text('// existing handwritten test\n')
+        for args in (['init','-q'],['add','.'],['-c','user.name=test','-c','user.email=test@example.invalid',
+                                                 'commit','-qm','fixture']):
+            subprocess.run(['git','-C',str(app),*args],check=True)
         process,pi,tce=write_v2(root,False)
         for p in (process,pi,tce):
             p.write_text(p.read_text(encoding='utf-8').replace('status: draft','status: confirmed').replace("decision_ref: ''",'decision_ref: https://example.org/approved'),encoding='utf-8')

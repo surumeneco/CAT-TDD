@@ -140,6 +140,8 @@ def read_work_markdown(path):
                 'test_paths': _items(_cell(row, 'Test paths', 'Test Paths', 'test_paths', 'Test許可パス', required=False))}
         support = _items(_cell(row, 'Test support paths', 'test_support_paths', required=False))
         if support: repo['test_support_paths'] = support
+        handoff = _cell(row, 'Handoff ref', 'handoff_ref', '引継ぎ根拠', required=False)
+        if not _none(handoff): repo['handoff_ref'] = handoff
         base = _cell(row, 'Base ref', 'Base Ref', 'base_ref', '基準ref', required=False)
         branch = _cell(row, 'Branch pattern', 'Branch Pattern', 'branch_pattern', 'ブランチ規則', required=False)
         if not _none(base): repo['base_ref'] = base
@@ -213,6 +215,7 @@ def read_work_markdown(path):
     if _none(str(decision or '')): decision = None
     return {'schema': 'cat-work/v1', 'id': fm.get('id'), 'entry': fm.get('entry'), 'mode': fm.get('mode'),
             'flow': fm.get('flow'), 'work_kind': fm.get('work_kind'), 'parent': fm.get('parent'),
+            **{key: fm[key] for key in ('workspace_inputs', 'workspace_outputs') if key in fm},
             'depends_on': fm.get('depends_on', []),
             'issue_ref': fm.get('issue_ref'), 'project_entry_ref': fm.get('project_entry_ref'),
             'normative': [{'uri': x} for x in fm.get('source_refs', [])], 'evidence': evidence,
@@ -367,6 +370,10 @@ def validate(w):
         errs.append('scope.process_ids: must contain nonempty strings')
     if not isinstance(w.get('technologies'), list) or not all(isinstance(t, str) and t for t in w['technologies']):
         errs.append('technologies: string array required (empty permitted)')
+    for key in ('workspace_inputs', 'workspace_outputs'):
+        paths = w.get(key, [])
+        if not isinstance(paths, list) or not all(isinstance(v, str) and v for v in paths):
+            errs.append(key + ': expected exact workspace paths')
     repos = w.get('repositories')
     if not isinstance(repos, list):
         errs.append('repositories must be an array')
