@@ -14,3 +14,5 @@ current Queue item 1件と固定されたexecutable testを満たす最小のpro
 
 ## 仕様Gap
 固定oracleを満たすため新しい意味が必要なら実装内で決めず、specification flowへhandoffする。
+
+`.cat-system/docs/AI実行契約.md`「補助スクリプトと編集権限」に従う。実装先は明示されたproduction範囲に限定し、補助処理でテストや工程を代行しない。

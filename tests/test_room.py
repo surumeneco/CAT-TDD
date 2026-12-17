@@ -22,7 +22,7 @@ def git(directory, *args):
 
 
 @unittest.skipUnless(shutil.which('git'), 'Git CLI is required')
-class Rooms(unittest.TestCase):
+class RoomFixture(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
@@ -78,6 +78,8 @@ class Rooms(unittest.TestCase):
         self.assertEqual(data['status'], 'blocked' if blocked else 'passed')
         return data
 
+
+class Rooms(RoomFixture):
     def test_real_third_room_other_repo_and_handoff_then_reuse(self):
         self.repo('api')
         work = self.manifest('three', ('app', 'api'), markdown=True)

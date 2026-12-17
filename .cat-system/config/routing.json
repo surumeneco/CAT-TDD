@@ -1,5 +1,12 @@
 {
   "schema": "cat-routing/v2",
+  "agent_edit_policy": {
+    "default": "deny-custom-programs",
+    "mechanical_edit_stages": ["spec", "reverse", "implementation", "refactor"],
+    "host_requirements": ["bind-work-stage", "read-only-workspace", "no-arbitrary-commands"],
+    "denied_forms": ["script-file", "inline-code", "shell-stdin"],
+    "contract": "docs/AI実行契約.md#補助スクリプトと編集権限"
+  },
   "technology_skills": {
     "TypeScript": "tech-typescript",
     "Node": "tech-node",
