@@ -6,13 +6,13 @@ from pathlib import Path
 import cat_compile_v2 as c
 import cat_model_conformance as independent
 import cat_flow
-from test_ascii_lexical_rule import AsciiLexicalRule
+from test_ascii_lexical_rule import write_lexical_source
 from catlib import logical_guard as lg, semantic_types as types, typed_domain_rule as dr, independent_effect_proof as proof
 
 
 class TypedLengthGuard(unittest.TestCase):
     def source(self, root, body='length(p) >= 3 and any_indices(p,"i",sequence_at(p,local.i)>0)'):
-        p,pi,tce,d=AsciiLexicalRule().source(root)
+        p,pi,tce,d=write_lexical_source(root)
         pi.write_text(pi.read_text(encoding='utf-8').replace('input.raw | receive | string','input.raw | receive | record<values:sequence<integer>,other:sequence<integer>>'),encoding='utf-8')
         header=tce.read_text(encoding='utf-8').split('| demo.accept |')[0]
         rules=['length(record_get(input.raw,"values")) < 3',

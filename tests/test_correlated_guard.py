@@ -6,7 +6,7 @@ import cat_compile_v2 as c
 import cat_model_conformance as independent
 import cat_flow
 from catlib import logical_guard as lg, semantic_types as types
-from test_ascii_lexical_rule import AsciiLexicalRule
+from test_ascii_lexical_rule import write_lexical_source
 
 class CorrelatedGuard(unittest.TestCase):
     def test_tagged_profiles(self):
@@ -40,7 +40,7 @@ class CorrelatedGuard(unittest.TestCase):
 
     def test_tagged_union_source(self):
         with tempfile.TemporaryDirectory() as td:
-            root=Path(td);p,pi,tce,d=AsciiLexicalRule().source(root)
+            root=Path(td);p,pi,tce,d=write_lexical_source(root)
             pi.write_text(pi.read_text(encoding='utf-8').replace('| output.accepted | send | string | required |','| input.auth | receive | union<record<kind:enum{allowed},id:string>,record<kind:enum{exception},reason:enum{unauthorized,forbidden,lookup_error}>> | required |\n| output.accepted | send | string | required |'), encoding='utf-8')
             allowed='record_get(input.auth,"kind") == "allowed"';exception='record_get(input.auth,"kind") == "exception"'
             guards=[f'{allowed} and Valid(input.raw)',f'{allowed} and not Valid(input.raw)',*[f'{exception} and record_get(input.auth,"reason") == "{v}"' for v in ('unauthorized','forbidden','lookup_error')]]
@@ -58,7 +58,7 @@ class CorrelatedGuard(unittest.TestCase):
 
     def test_compound_rows_source(self):
         with tempfile.TemporaryDirectory() as td:
-            root=Path(td);p,pi,tce,d=AsciiLexicalRule().source(root)
+            root=Path(td);p,pi,tce,d=write_lexical_source(root)
             pi.write_text(pi.read_text(encoding='utf-8').replace('input.raw | receive | string','input.raw | receive | record<id:string,kind:string>').replace('| output.accepted | send | string | required |','| input.rows | receive | sequence<record<id:string,status:enum{draft,published},kind:enum{public,tourist}>> | required |\n| output.accepted | send | string | required |'), encoding='utf-8')
             prefix='(input.raw.kind == "public" or input.raw.kind == "tourist") and Valid(input.raw.id)'
             match='any_indices(input.rows,"i",record_get(sequence_at(input.rows, local.i),"status") == "published" and record_get(sequence_at(input.rows, local.i),"id") == Value(input.raw.id) and record_get(sequence_at(input.rows,local.i),"kind") == input.raw.kind)'

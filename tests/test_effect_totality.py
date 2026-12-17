@@ -5,38 +5,40 @@ sys.path[:0]=[str(Path(__file__).resolve().parent),str(Path(__file__).resolve().
 from test_cat_compile_readable import write_v2
 from cat_compile_v2 import load
 
-class EffectTotalityTests(unittest.TestCase):
-    def fixture(self,root,score_domain='integer[0..1]',output_domain='integer[0..1]',effect='input.score + 1'):
-        p,pi,tce=write_v2(root,False)
-        pi.write_text(pi.read_text().replace(
-            '| output.accepted | send | boolean | required |',
-            '| input.score | receive | '+score_domain+' | required |\n'
-            '| output.accepted | send | '+output_domain+' | required |'))
-        tce.write_text(tce.read_text().replace('output.accepted = true',
-            'output.accepted = '+effect).replace('output.accepted = false',
-            'output.accepted = '+effect))
-        for f in p,pi,tce:
-            f.write_text(f.read_text().replace('status: draft','status: confirmed')
-                .replace("decision_ref: ''",'decision_ref: https://example.org/decision'))
-        return p,pi,tce
 
+def write_effect_source(root,score_domain='integer[0..1]',output_domain='integer[0..1]',effect='input.score + 1'):
+    p,pi,tce=write_v2(root,False)
+    pi.write_text(pi.read_text().replace(
+        '| output.accepted | send | boolean | required |',
+        '| input.score | receive | '+score_domain+' | required |\n'
+        '| output.accepted | send | '+output_domain+' | required |'))
+    tce.write_text(tce.read_text().replace('output.accepted = true',
+        'output.accepted = '+effect).replace('output.accepted = false',
+        'output.accepted = '+effect))
+    for f in p,pi,tce:
+        f.write_text(f.read_text().replace('status: draft','status: confirmed')
+            .replace("decision_ref: ''",'decision_ref: https://example.org/decision'))
+    return p,pi,tce
+
+
+class EffectTotalityTests(unittest.TestCase):
     def test_out_of_domain_operator_does_not_confirm_closed_guard(self):
         with tempfile.TemporaryDirectory() as td:
-            model=load(*self.fixture(Path(td)),allow_partial=True)
+            model=load(*write_effect_source(Path(td)),allow_partial=True)
             self.assertEqual(model['coverage_checks']['submit']['result'],'proved')
             self.assertEqual(model['status'],'draft')
             self.assertTrue(model['unverified_effect_ids'])
 
     def test_bounded_operator_proved_and_status_confirmed(self):
         with tempfile.TemporaryDirectory() as td:
-            model=load(*self.fixture(Path(td),output_domain='integer[0..2]'),allow_partial=True)
+            model=load(*write_effect_source(Path(td),output_domain='integer[0..2]'),allow_partial=True)
             self.assertEqual(model['status'],'confirmed')
             self.assertEqual(model['unverified_effect_ids'],[])
             self.assertTrue(all(v['result']=='proved' for v in model['effect_checks'].values()))
 
     def test_unbounded_integer_addition_uses_exact_domain_closure(self):
         with tempfile.TemporaryDirectory() as td:
-            model=load(*self.fixture(Path(td),score_domain='integer',output_domain='integer'),allow_partial=True)
+            model=load(*write_effect_source(Path(td),score_domain='integer',output_domain='integer'),allow_partial=True)
             self.assertEqual(model['status'],'confirmed')
             self.assertEqual(model['unverified_effect_ids'],[])
             self.assertTrue(all(x['result']=='proved' for x in model['effect_checks'].values()))
@@ -46,7 +48,7 @@ class EffectTotalityTests(unittest.TestCase):
         from cat_model_conformance import validate
         with tempfile.TemporaryDirectory() as td:
             root=Path(td)
-            p,pi,tce=self.fixture(root)
+            p,pi,tce=write_effect_source(root)
             model=load(p,pi,tce,allow_partial=True)
             path=root/'TestModel.json'
             path.write_text(json.dumps(model),encoding='utf-8')
@@ -70,7 +72,7 @@ class EffectTotalityTests(unittest.TestCase):
         from cat_model_conformance import validate
         with tempfile.TemporaryDirectory() as td:
             root=Path(td)
-            p,pi,tce=self.fixture(root)
+            p,pi,tce=write_effect_source(root)
             model=load(p,pi,tce,allow_partial=True)
             self.assertTrue(model['unverified_effect_ids'])
             forged={key:{'result':'proved'} for key in model['effect_checks']}
@@ -87,7 +89,7 @@ class EffectTotalityTests(unittest.TestCase):
         from cat_model_conformance import validate
         with tempfile.TemporaryDirectory() as td:
             root=Path(td)
-            p,pi,tce=self.fixture(root,output_domain='integer[0..2]')
+            p,pi,tce=write_effect_source(root,output_domain='integer[0..2]')
             model=load(p,pi,tce,allow_partial=True)
             path=root/'Model.json'
             path.write_text(json.dumps(model),encoding='utf-8')
@@ -102,7 +104,7 @@ class EffectTotalityTests(unittest.TestCase):
         from cat_compile_v2 import selection_vectors,expand_cases,make_queue,emit_vitest
         with tempfile.TemporaryDirectory() as td:
             root=Path(td)
-            p,pi,tce=self.fixture(root,output_domain='integer[0..2]')
+            p,pi,tce=write_effect_source(root,output_domain='integer[0..2]')
             model=load(p,pi,tce,allow_partial=True)
             self.assertEqual(model['status'],'confirmed')
             vectors=selection_vectors(model)
@@ -122,7 +124,7 @@ class EffectTotalityTests(unittest.TestCase):
     def test_implementation_obligations_preserve_effect_gaps(self):
         from cat_implementation_obligations import generate
         with tempfile.TemporaryDirectory() as td:
-            p,pi,tce=self.fixture(Path(td))
+            p,pi,tce=write_effect_source(Path(td))
             obligations=generate(p,pi,[tce])
             self.assertEqual(obligations['model_status'],'draft')
             self.assertTrue(obligations['unresolved_effect_ids'])
@@ -133,7 +135,7 @@ class EffectTotalityTests(unittest.TestCase):
         from cat_model_conformance import validate
         with tempfile.TemporaryDirectory() as td:
             root=Path(td)
-            p,pi,tce=self.fixture(root)
+            p,pi,tce=write_effect_source(root)
             model=load(p,pi,tce,allow_partial=True)
             path=root/'Model.md'
             path.write_text(render_model_markdown(model),encoding='utf-8')
@@ -143,7 +145,7 @@ class EffectTotalityTests(unittest.TestCase):
 
     def test_output_from_nonrequired_input_needs_presence_proof(self):
         with tempfile.TemporaryDirectory() as td:
-            p,pi,tce=self.fixture(Path(td),effect='input.score')
+            p,pi,tce=write_effect_source(Path(td),effect='input.score')
             pi.write_text(pi.read_text().replace('| input.score | receive | integer[0..1] | required |',
                                                  '| input.score | receive | integer[0..1] | optional |'))
             model=load(p,pi,tce,allow_partial=True)

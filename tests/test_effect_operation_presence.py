@@ -9,12 +9,12 @@ sys.path[:0]=[str(Path(__file__).resolve().parent),
               str(Path(__file__).resolve().parents[1]/'.cat-system'/'scripts')]
 from cat_compile_v2 import load
 from cat_model_conformance import validate
-from test_effect_totality import EffectTotalityTests
+from test_effect_totality import write_effect_source
 
 
 class EffectOperationPresenceTests(unittest.TestCase):
     def fixture(self,root,base='required',override='optional'):
-        p,pi,tce=EffectTotalityTests().fixture(
+        p,pi,tce=write_effect_source(
             root,score_domain='integer[0..1]',output_domain='integer[0..2]',
             effect='input.score')
         pi.write_text(pi.read_text().replace(
