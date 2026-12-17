@@ -537,6 +537,18 @@ DomainRuleは式関数であり、DOM、視覚、統計、複数実行間の関�
 
 `Verification`はその規則をどのTestModel・静的検査・領域別検証へ接続するかを示す。 `domain-conformance` の `Verification` に `cat:check/<check-id>`（Work Check IDと同じ記法）を明示すると、同一Workの `implementation-conformance` Checkの実行証拠を対応する個別Rule義務へ紐付ける。これは実行手段の選択であり、Ruleの意味変更・合格認定ではない。
 
+### DomainSpecの全対象検証
+
+`Responsibility` が `domain-conformance` の規則で、適用範囲全体を検査する方法と対象を仕様の決定者が確認できる場合、`Verification` に次の形式を1行で記述できる。例は真偽値それぞれについて、同じ引数で連続して呼んだときに独立したレコードを返す規則を想定する。
+
+~~~text
+cat:check-all/v1 {"id":"isolation","repository":"app","subjects":["src/subject.ts"],"targets":["isolation true","isolation false"],"verifier":{"tests/isolation.test.ts":"<sha256>"}}
+~~~
+
+- `id` は同じWorkの実装適合Check、`repository` は実行先、`subjects` はその規則の検証対象となる全実装ファイルを指す。パスはリポジトリ相対とする。
+- `targets` は実行する全テストID、`verifier` は検査コードとその検査用依存ファイルのパスから実バイトのSHA-256（例の `<sha256>` を小文字16進64桁に置換）への対応を表す。各集合は空にできず、重複も認めない。
+- `Condition` と `Requirement` に対して検査内容と列挙が十分である根拠を確認し、契約を含むSourceを承認する。検査器はこの意味上の十分性を自動推定しない。範囲未確定・抜き取り検査は従来どおり証拠の関連付けに留める。検査コードまたは適用範囲を変更した場合は契約を見直す。
+
 ### nullable参照の等値Guard分割
 
 `nullable-reference-equality-partition/v1` は同一の非null基底Domain（制約なしstringまたは同じ整数区間）のrequired参照とそのnullable参照の直接 `==` / `!=` に限定する。Boolean結合の下で、参照比較による連結成分ごとに最大5参照、少なくとも1つnullable参照を含む場合、全比較定数・null（nullableのみ）・参照数以下の相異なる非null代表を用いて全等値パターンを保存する。有限基底区間は実在値を超えて代表を作らない。nullableの単独参照と非null定数の比較も同じ分割で扱う（既存のnullのみの文字列分割は維持）。別連結成分は独立に分割し、通常の証明予算を適用する。これは任意のIDや改訂値の具体列挙ではない。optional/absent/undefinedとの混同、異種基底型間比較、順序・加工・非対応関数の混在はこのprofileでは証明しない。独立Source検査が同じ許容真理値類を再導出する。局所Guardの証明に限定し、観測元の真正性、Effectの全域適合、任意の外部作用、到達可能性を証明しない。

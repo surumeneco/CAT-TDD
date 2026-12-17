@@ -18,7 +18,7 @@ import sys
 import xml.etree.ElementTree as ET
 from pathlib import Path, PurePath
 
-from catlib.common import Blocked, json_bytes, read_json, require, sha, scope_patterns, git_file_names
+from catlib.common import Blocked, json_bytes, read_json, require, sha, scope_patterns, git_file_names, scope_file_sets
 from catlib.markdown import parse_frontmatter
 from catlib import test_renderers, junit_evidence, guard_scope, decimal_integer
 from catlib.work import RETIRED_EFFECT_FIELDS, ALL_GATES, CONFORMANCE_GATES, EXTERNAL_GATES, ID, STAGES, read_work_markdown, render_work_markdown, validate, work_file
@@ -724,7 +724,8 @@ def conformance_runtime_fingerprint(kind, w):
         if conf.get(field) and adopted.intersection(row['technologies']):
             selected_scripts.add(relative.as_posix())
     files = [*scripts.rglob('*.py'), *((ROOT / 'skills').rglob('*.py')),
-             *scripts.rglob('*.mjs'), *((ROOT / 'skills').rglob('*.mjs')), *scripts.rglob('*.java'), routing]
+             *scripts.rglob('*.mjs'), *scripts.rglob('*.cjs'), *((ROOT / 'skills').rglob('*.mjs')),
+             *scripts.rglob('*.java'), routing]
     inventory = []
     for path in sorted(files, key=lambda x: x.relative_to(ROOT).as_posix()):
         relative = path.relative_to(ROOT)
@@ -2533,6 +2534,10 @@ def check_evidence_status(wpath,w,check):
                 stale_reason='implementation Check Source or Model changed after run'
             elif e.get('implementation_repository_sha256')!=_implementation_repository_fingerprint(wpath,w):
                 stale_reason='implementation Check repository identity changed after run'
+            elif e.get('test_technology') and (not isinstance(e['test_technology'],dict) or
+                    {k:v for k,v in e['test_technology'].items() if k!='browser'}!=
+                    test_technology.identity(cwd,argv,w['technologies'])):
+                stale_reason='implementation Check runner changed after run'
             elif e.get('verdict')=='passed' and check.get('output_paths') and e.get('implementation_refreshed_outputs')!=sorted(check['output_paths']):
                 stale_reason='passing implementation Check lacks current output refresh evidence'
         if not stale_reason and check['runner']=='junit':
@@ -2559,8 +2564,61 @@ def check_evidence_status(wpath,w,check):
     return {**result,'status':e['verdict'],'reason':e['reason']}
 
 
+def evaluate_domain_plan(wpath,w,item,check,receipt,report):
+    """Evaluate only the Source-approved verifier, subjects and exhaustive named targets."""
+    plan=item['verification_plan']
+    repo=next((r for r in w['repositories'] if r['name']==plan['repository']),None)
+    require(repo and check['cwd']=='@repo:'+repo['name'],'domain subject repository differs')
+    cwd=resolve_dir(wpath,w,check['cwd'])
+    subjects=set(plan['subjects'])
+    verifier=plan['verifier']
+    kind,test=test_technology.command_kind(check['argv'])
+    require(kind and test in verifier and not test.startswith('-') and not check.get('output_paths')
+            and set(check['input_paths'])==subjects.union(verifier)
+            and set(check['test_ids'])==set(plan['targets']),'domain verification scope differs')
+    def inventory(key):
+        return set().union(*scope_file_sets(cwd,repo.get(key,[])).values())
+    production=inventory('production_paths')
+    tests=inventory('test_paths')
+    for name in subjects.union(verifier):
+        path=cwd/name
+        require(path.resolve()==path and path.is_relative_to(cwd) and path.is_file()
+                and path.relative_to(cwd).as_posix()==name,'noncanonical domain input')
+        if name in subjects:
+            require(path in production,'domain subject outside production scope')
+        else:
+            require(path in tests and path not in production and sha(path.read_bytes())==verifier[name],
+                    'unapproved domain verifier or dependency')
+    data=read_json(receipt)
+    cases,named=junit_report(report,plan['targets'])
+    require(cases==named==data.get('observed_targets'),'domain report does not cover exactly the approved targets')
+    xml=ET.parse(report)
+    if kind=='vitest':
+        require(all(node.get('classname')==test for node in xml.findall('.//testcase')),
+                'domain target belongs to another test module')
+    observed=data.get('test_technology') or {}
+    require(observed.get('kind')==kind and observed.get('test')==test,'domain runner not established')
+    if check in test_technology.independent_checks(w):
+        events=observed.get('browser') or {}
+        require('playwright' in observed and events.get('launched') and events['launched']==events.get('clean_exit'),
+                'browser execution not established')
+    if data['verdict']=='passed':
+        require(data['exit_code']==0 and set(named.values())=={'passed'},'domain execution did not pass')
+        outcome='passed'
+    else:
+        # A broken runner or an arbitrary exception is not a Rule counterexample.
+        failures=xml.findall('.//testcase/failure')
+        require(data['verdict']=='blocked' and data['exit_code']==1 and failures and
+                set(named.values())<={'failed','passed'} and 'failed' in named.values() and
+                all(f.get('type')=='AssertionError' for f in failures),'unproved domain contradiction')
+        outcome='failed'
+    item.pop('reason',None)
+    item.update(status=outcome,evidence='cat:check-all/v1:'+sha(receipt.read_bytes()),
+                limitation='only the approved verifier and complete named subject scope')
+
+
 def attach_domain_check_results(wpath,w,document,checks,model_gate):
-    """Link explicit Source selectors to fresh Check evidence without proving semantics."""
+    """Evidence-only links stay separate from explicit complete verification contracts."""
     selected={c['id']:c for c in w.get('checks',[]) if c['stage']=='implementation-conformance'}
     for item in document.get('items',[]):
         key=item.get('verification_check_id')
@@ -2580,6 +2638,8 @@ def attach_domain_check_results(wpath,w,document,checks,model_gate):
         check=selected[key]
         result.update(checks[key],runner=check['runner'],test_ids=check.get('test_ids',[]))
         if result['status'] in ('not-run','stale'):
+            if 'verification_plan' in item and result['status']=='not-run':
+                item.update(status='not-run',reason='approved domain Check has not run')
             continue
         # The containing Gate independently binds these same files and
         # validates the Check's Source/Model/Work/repository dependencies.
@@ -2597,6 +2657,11 @@ def attach_domain_check_results(wpath,w,document,checks,model_gate):
                     and report.is_file() and sha(report.read_bytes())==digest,
                     'implementation Check report changed during attribution')
             result['report']={'path':str(report.resolve()),'sha256':digest}
+            if 'verification_plan' in item:
+                try:
+                    evaluate_domain_plan(wpath,w,item,check,receipt,report)
+                except (Blocked,OSError,ValueError,KeyError,TypeError,ET.ParseError) as exc:
+                    item['reason']='domain verification incomplete: '+str(exc)
 
 
 def implementation_check_results(wpath,w):
