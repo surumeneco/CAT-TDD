@@ -14,7 +14,7 @@ from pathlib import Path
 import cat_compile_v2 as compiler
 import cat_queue
 from catlib.common import Blocked, read_json, require, sha
-from catlib import junit_evidence
+from catlib import junit_evidence, runner_value
 
 VITEST = ['node', 'node_modules/vitest/vitest.mjs', 'run']
 NODE_TEST = ['node', '--test', '--test-reporter=junit']
@@ -254,4 +254,14 @@ def inspect(wpath, work, cwd, model, vectors, queue, binding, test_path, *, requ
                         'covered_obligation_ids':['implementation-constraint.'+tech.lower()] if passed else [],
                         'reason': 'bounded execution of adopted test technology verified' if passed else reason,
                         'observations': observed if passed else []})
+        if (passed and tech=='Vitest' and regression_check and 'direct_callable' in selected_binding
+                and driver_base.is_relative_to(cwd) and driver_base.is_file()):
+            direct=selected_binding['direct_callable']
+            if set(direct)=={'export','parameters','return_fields'} and 'undefined_transport' not in selected_binding:
+                results[-1]['direct_execution']={
+                    'repository':declared['name'],'process':model['process'],
+                    'module':driver_base.relative_to(cwd).as_posix(),'source_sha256':file_hash(driver_base),
+                    'symbol':direct['export'],'parameters':direct['parameters'],'return_fields':direct['return_fields'],
+                    **renderer.direct_operation_cut(model),
+                    'cases':[runner_value.pack_arguments(direct['parameters'],v['input']) for v in vectors['cases']]}
     return results

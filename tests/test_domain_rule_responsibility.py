@@ -115,6 +115,27 @@ def sha(data):return hashlib.sha256(data).hexdigest()
 
 
 class DomainRuleResponsibility(unittest.TestCase):
+    def test_complete_domain_contract_requires_unambiguous_scope_and_role(self):
+        parse=semantic_rules.domain_check_contract
+        valid={'id':'check-all','repository':'app','subjects':['src/handler.ts'],
+               'targets':['a','b'],'verifier':{'test/spec.ts':'1'*64}}
+        prefix='cat:check-all/v1 '
+        self.assertIsNone(parse('cat:check/check-all'))
+        self.assertEqual(parse(prefix+json.dumps(valid)),valid)
+        for change in ({'subjects':[]},{'targets':['a','a']},{'targets':['']},
+                       {'targets':[]},{'verifier':{}},{'verifier':{'test/spec.ts':'bad'}},
+                       {'subjects':['test/spec.ts']},{'id':'../other'},{'extra':True}):
+            with self.subTest(change=change),self.assertRaises(semantic_rules.RuleError):
+                parse(prefix+json.dumps({**valid,**change}))
+        for raw in (prefix+'{"id":"different",'+json.dumps(valid)[1:],
+                    prefix.replace('v1','v2')+json.dumps(valid)):
+            with self.assertRaises(semantic_rules.RuleError):
+                parse(raw)
+        with tempfile.TemporaryDirectory() as td:
+            rule=fixture(Path(td),role='model',verification=prefix+json.dumps(valid))[-1]
+            with self.assertRaisesRegex(semantic_rules.RuleError,'domain-conformance responsibility'):
+                semantic_rules.load(rule,'demo.process')
+
     def test_domain_rule_is_pending_only_in_implementation(self):
         with tempfile.TemporaryDirectory() as td:
             root=Path(td);paths=fixture(root);model=load(paths)

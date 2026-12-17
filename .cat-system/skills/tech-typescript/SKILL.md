@@ -28,6 +28,12 @@ Workの`Compilation / Conformance binding`は`cat-typescript-conformance-binding
 
 このInspectorはTypeScript AST全体や任意ライブラリの副作用を完全証明するものではない。宣言された検査能力の範囲を超える意味はImplementation Conformance Obligationとして`inconclusive`に残す。
 
+### 公開境界と委譲
+
+実際に外部から直接呼び出されるモジュールだけに `module_boundary` を指定する。`entry` を唯一の `public_entrypoints` と一致させ、`peer` にPIの静的な相手を指定する。`typed-data-functions/v1` の全域検査と、同じ公開関数・入出力対応を使ったVitestの `direct_callable` による全合法入力の実行を照合する。内部関数やHTTP経由の実装には直接呼出し境界を指定しない。
+
+NestJSの `nest.handler` による委譲では、型解析が担当したモジュールの証拠を実HTTP・起動処理・Controllerの検査結果と照合する。対象範囲と判定条件は `docs/機械的変換.md` を参照する。
+
 ### 限定された能力閉集合の証明
 
 任意のTypeScriptを静的に完全解析する代わりに、Bindingに任意項目 `capability_analysis: "primitive-pure-functions/v1"` を指定できる。閉世界Processで追加のObservation/Actionが存在せず、`source_globs`が明示的なファイル一覧で`public_entrypoints`と完全一致し、全ファイルが限定純粋関数構文に収まる場合のみ`capability.closed-set`をcoverage IDに加える。
