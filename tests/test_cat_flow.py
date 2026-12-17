@@ -308,7 +308,7 @@ class CatFlowTest(unittest.TestCase):
         check = self.junit_check('green', '', 0)
         self.work['checks'] = [check]
         self.save()
-        runtime = self.workpath.parent / '.cat-flow'
+        runtime = self.workpath.resolve().parent / '.cat-flow'
         files = [runtime/'evidence/green.json', runtime/'reports/green.xml']
         def run():
             return flow.command_work(self.workpath, self.work, 'green', True)
