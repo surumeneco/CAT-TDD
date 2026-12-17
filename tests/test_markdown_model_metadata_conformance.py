@@ -16,7 +16,7 @@ from cat_compile_v2 import load, render_model_markdown
 from cat_model_conformance import validate
 from test_intrinsic_rule_proofs import approve_fixture
 from test_pi_constraint_operation_scope import fixture
-from test_model_conformance import ModelConformanceTest
+from test_model_conformance import write_confirmed_fixture
 
 
 def result_time_draft(root: Path):
@@ -88,7 +88,7 @@ class MarkdownMetadataConformanceTest(unittest.TestCase):
     def test_genuine_confirmed_model_metadata_stays_valid(self):
         with tempfile.TemporaryDirectory() as td:
             root=Path(td)
-            process,pi,tce=ModelConformanceTest().confirmed_fixture(root)
+            process,pi,tce=write_confirmed_fixture(root)
             model=load(process,pi,tce,allow_draft=False)
             self.assertEqual(model['status'],'confirmed')
             path=root/'Model.md'

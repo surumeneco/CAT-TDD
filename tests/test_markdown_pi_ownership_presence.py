@@ -9,7 +9,7 @@ sys.path.insert(0, str(ROOT / '.cat-system' / 'scripts'))
 from cat_compile_v2 import Blocked, load, render_model_markdown
 from cat_model_conformance import validate
 from test_cat_compile_readable import write_v2
-from test_operation_presence import OperationPresenceTests
+from test_operation_presence import write_operation_presence
 
 
 class MarkdownPIOwnershipPresenceTests(unittest.TestCase):
@@ -66,7 +66,7 @@ class MarkdownPIOwnershipPresenceTests(unittest.TestCase):
     def test_multi_pi_ownership_and_operation_overrides_remain_distinct(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            p, first, second, t, _, _ = OperationPresenceTests().create(root)
+            p, first, second, t, _, _ = write_operation_presence(root)
             dest = root / 'Model.md'
             text = self.model(p, [first, second], t, dest)
             self.assertIn('## Operation presence', text)

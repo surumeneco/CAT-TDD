@@ -10,7 +10,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from test_model_conformance import ModelConformanceTest
+from test_model_conformance import write_confirmed_fixture
 import cat_compile_v2 as compiler
 import cat_model_conformance as validator
 
@@ -19,7 +19,7 @@ class SourceSemanticMapIntegrityTests(unittest.TestCase):
     def test_source_claims_and_proof_limits_are_derived_from_original_artifacts(self):
         with tempfile.TemporaryDirectory() as td:
             root=Path(td)
-            p,pi,t=ModelConformanceTest().confirmed_fixture(root)
+            p,pi,t=write_confirmed_fixture(root)
             original=compiler.load(p,pi,t)
             model_path=root/'Model.json'
             def check(m):

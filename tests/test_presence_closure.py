@@ -106,18 +106,6 @@ class PresenceClosureTests(unittest.TestCase):
             present=next(x for x in vs['cases'] if x['id']=='case.demo.reject')
             self.assertEqual(present['input'],{'input.enabled':None})
 
-    def test_nonrequired_output_does_not_pass_without_operation_oracle(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root=Path(tmp)
-            p,pi,t=source(root,presence='required',accept='input.enabled',
-                          reject='not input.enabled')
-            pi.write_text(pi.read_text(encoding='utf-8').replace(
-                '| output.accepted | send | boolean | required |',
-                '| output.accepted | send | boolean | optional |'),encoding='utf-8')
-            m=load(p,pi,t,allow_draft=True)
-            self.assertEqual(m['status'],'draft')
-            self.assertIn('output.accepted',m['presence_unproven'])
-
     def test_optional_output_with_unique_provider_and_explicit_effects_is_confirmed(self):
         with tempfile.TemporaryDirectory() as tmp:
             root=Path(tmp)

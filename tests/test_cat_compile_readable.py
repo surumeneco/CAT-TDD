@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
 import json
-import shutil
 import sys
 import tempfile
 import unittest
@@ -27,6 +26,15 @@ decision_ref: ''
 semantic_contract: {contract}
 {lang}---
 """
+
+
+def confirm_sources(*paths, decision_ref='https://example.org/approved'):
+    """Set the decision on synthetic sources created for the current test."""
+    for path in paths:
+        text = path.read_text(encoding='utf-8')
+        text = text.replace('status: draft', 'status: confirmed')
+        text = text.replace("decision_ref: ''", f'decision_ref: {decision_ref}')
+        path.write_text(text, encoding='utf-8')
 
 
 def write_v2(root, ja):
