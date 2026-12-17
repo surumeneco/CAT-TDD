@@ -89,6 +89,42 @@ Closed world: true
     return p,a,b,t,cr,ds
 
 
+class TestComposition(unittest.TestCase):
+    def test_module_cut_requires_typed_complete_same_callable(self):
+        cut=dict(repository='app',process='process',pi='pi',accept_operation='start',provide_operation='done',
+                 module='api.ts',source_sha256='a'*64,symbol='call',parameters=['in'],return_fields={'f':'out'},
+                 cases=[[False],[True]])
+        def combine(**changes):
+            return impl.compose_module_evidence([
+                dict(technology='TypeScript',status='passed',module_surface=cut),
+                dict(technology='Vitest',status='passed',direct_execution={**cut,**changes})])
+        self.assertEqual(combine(cases=[[True],[False]]),{'interface.start','interface-set.closed'})
+        for delta in (dict(cases=[[True]]),dict(cases=[[True],[0]]),dict(cases=[[True],[False],[1]]),
+                      dict(source_sha256='b'*64),dict(module='other.ts'),dict(repository='other'),dict(pi='other'),
+                      dict(symbol='other'),dict(parameters=['other']),dict(return_fields={'g':'out'})):
+            with self.subTest(delta=delta):
+                self.assertFalse(combine(**delta))
+
+    def test_delegation_requires_current_production_and_both_inspectors(self):
+        link=dict(module='api.ts',source_sha256='a'*64,symbols=['handle'],compiler_sha256='b'*64)
+        inputs={'api.ts':'a'*64,'start.cjs':'c'*64,'controller.cjs':'d'*64}
+        outer=dict(technology='NestJS',status='passed',observed_input_repository='app',
+                   observed_input_sha256=inputs,delegated_capabilities=link,covered_obligation_ids=['interface-set.closed'])
+        inner=dict(technology='TypeScript',status='inconclusive',observed_input_repository='app',
+                   production_sha256=inputs,local_capabilities=link)
+        self.assertTrue(impl.complete_delegation([outer,inner]))
+        self.assertFalse(impl.complete_delegation([inner]))
+        self.assertFalse(impl.complete_delegation([{**outer,'status':'blocked'},inner]))
+        for delta in (dict(local_capabilities={**link,'symbols':['other']}),
+                      dict(local_capabilities={**link,'compiler_sha256':'e'*64}),
+                      dict(observed_input_repository='other'),dict(status='blocked'),
+                      dict(production_sha256={**inputs,'start.cjs':'f'*64}),
+                      dict(production_sha256={**inputs,'extra.ts':'a'*64})):
+            with self.subTest(delta=delta):
+                self.assertFalse(impl.complete_delegation([outer,{**inner,**delta}]))
+
+
+
 class TestObligations(unittest.TestCase):
  def test_generate(self):
   with tempfile.TemporaryDirectory() as tmp:

@@ -18,6 +18,7 @@ import cat_queue_evidence
 from catlib.common import sha
 from cat_spec_test_sync import main as sync_main
 from test_cat_compile_readable import confirm_sources, write_v2
+from implementation_fixtures import add_domain_contract, add_service
 
 def real_runner_fixture(root, framework):
     """Use an existing installed real runner; copy its XML bytes unchanged."""
@@ -994,6 +995,104 @@ class ConfirmedSyncIntegration(unittest.TestCase):
     def test_confirmed_process_real_structural_and_tce_aggregate(self):
         self.assert_final_regression('vitest',typed_boundary=True)
 
+    def test_confirmed_process_complete_cli(self):
+        for domain in (False, True):
+            with self.subTest(domain=domain):
+                self.assert_final_regression('vitest', typed_boundary=True, complete=True, domain=domain)
+
+    @unittest.skipUnless(os.environ.get('CAT_LIVE_SERVICE_SMOKE_DIR') and os.environ.get('CAT_SYNC_VITEST_ENTRY'),
+                         'requires isolated Nest and Vitest toolchains')
+    def test_nest_composed_cli(self):
+        from unittest.mock import patch
+        with patch.dict(os.environ):
+            os.environ.pop('DATABASE_URL',None)
+            self.assert_final_regression('vitest',typed_boundary=True,complete=True,nest=True)
+
+    def complete_cli(self, wp, production, correct, domain, nest):
+        def cli(command, *args, exit_code=0):
+            proc=subprocess.run([sys.executable,cat_flow.__file__,command,'--work',str(wp),*args],
+                                capture_output=True,encoding='utf-8',timeout=150)
+            self.assertEqual(proc.returncode,exit_code,(command,args,proc.stdout[-900:],proc.stderr[-900:]))
+            return json.loads(proc.stdout)
+        for key in ('process-closure','model','model-conformance','vectors','queue','obligations'):
+            result=(cli('obligations') if key=='obligations' else
+                    cli('conformance' if key in ('process-closure','model-conformance') else 'compile','--kind',key))
+            self.assertEqual(result['status'],'passed',result)
+        for index in range(2):
+            cli('compile','--kind','tests')
+            red=cli('run','--id',f'red-{index}','--execute')
+            self.assertEqual(list(red['observed_targets'].values()),['failed'])
+            cli('handoff','--stage','implementation')
+            production.write_text(correct.replace('return enabled;', 'return true;') if index==0 else correct,encoding='utf-8')
+            cli('guard','--stage','implementation','--phase','finish')
+            green=cli('run','--id',f'green-{index}','--execute')
+            self.assertEqual(green['verdict'],'passed',green)
+            cli('queue-state','--evidence',green['evidence'])
+        cli('compile','--kind','regression')
+        cli('run','--id','final-regression','--execute')
+        if domain:
+            missing=cli('conformance','--kind','implementation-conformance')
+            self.assertEqual(missing['status'],'inconclusive')
+            pending=json.loads(Path(missing['evaluated_obligations']).read_bytes())['items']
+            self.assertEqual(next(o['status'] for o in pending if o['id']=='normative-rule.isolation'),'not-run')
+            cli('run','--id','isolation','--execute')
+        if nest:
+            cli('run','--id','service','--execute')
+        gate=cli('conformance','--kind','implementation-conformance')
+        self.assertEqual(gate['tce_test_evidence']['status'],'passed',gate['reason'])
+        items=json.loads(Path(gate['evaluated_obligations']).read_bytes())['items']
+        self.assertEqual({o['id']:o['status'] for o in items if o['status']!='passed'}, {})
+        self.assertEqual(gate['status'],'passed',gate['reason'])
+        self.assertEqual(cli('status')['gates']['implementation-conformance']['status'],'passed')
+        self.assertEqual(cli('route','--stage','implementation-conformance')['on_result']['passed'],'integration')
+        def evaluate(status):
+            result=cli('conformance','--kind','implementation-conformance',exit_code=2 if status=='blocked' else 0)
+            self.assertEqual(result['status'],status,result['reason'])
+            return {o['id']:o for o in json.loads(Path(result['evaluated_obligations']).read_bytes())['items']}
+        if nest:
+            adapter=wp.parent/'src/api.cjs'
+            adapter.write_text(adapter.read_text(encoding='utf-8').replace('return submit','Date.now();return submit'),encoding='utf-8')
+            cli('run','--id','final-regression','--execute')
+            cli('run','--id','service','--execute')
+            partial=evaluate('inconclusive')
+            self.assertEqual(partial['interface-set.closed']['status'],'passed')
+            self.assertEqual(partial['capability.closed-set']['status'],'inconclusive')
+        elif domain:
+            rule='normative-rule.isolation'
+            self.assertEqual(next(o for o in items if o['id']==rule)['status'],'passed')
+            verifier=wp.parent/'tests/isolation.test.ts'
+            approved=verifier.read_bytes()
+            verifier.write_bytes(approved.replace(b'expect(submit(input)).not.toBe(submit(input))',b'expect(true).toBe(true)'))
+            self.assertEqual(cli('status')['gates']['implementation-conformance']['status'],'stale')
+            cli('run','--id','isolation','--execute')
+            item=evaluate('inconclusive')[rule]
+            self.assertEqual(item['domain_check']['status'],'passed')
+            self.assertIn('unapproved domain verifier',item['reason'])
+            verifier.write_bytes(approved)
+            production.write_text('const fixed={accepted:true}; export function submit(enabled:boolean){'
+                                  'return enabled ? fixed : {accepted:false};}',encoding='utf-8')
+            cli('run','--id','final-regression','--execute')
+            cli('run','--id','isolation','--execute',exit_code=2)
+            item=evaluate('blocked')[rule]
+            self.assertEqual(item['status'],'failed',item)
+        else:
+            alternate='export function submit(enabled:boolean){return {accepted:enabled===true};}'
+            production.write_text(alternate,encoding='utf-8')
+            self.assertEqual(cli('status')['gates']['implementation-conformance']['status'],'stale')
+            cli('run','--id','final-regression','--execute')
+            evaluate('passed')
+            production.write_text(alternate+' export function extra(){return true;}',encoding='utf-8')
+            cli('run','--id','final-regression','--execute')
+            self.assertEqual(evaluate('blocked')['interface-set.closed']['status'],'failed')
+            # Static counterexamples only. Never invoke the new external call.
+            for body in ('return {accepted:Date.now()};',
+                         'fetch("https://example.invalid/");return {accepted:enabled};'):
+                production.write_text('export function submit(enabled:boolean){'+body+'}',encoding='utf-8')
+                self.assertEqual(evaluate('blocked')['capability.closed-set']['status'],'failed')
+            production.write_text('export function submit(enabled:boolean){return JSON.parse(JSON.stringify({accepted:enabled}));}',encoding='utf-8')
+            cli('run','--id','final-regression','--execute')
+            self.assertEqual(evaluate('inconclusive')['interface-set.closed']['status'],'inconclusive')
+
     def write_regression_subject(self, root, framework, driver, argv):
         binding = driver_binding(framework)
         runner_inputs = []
@@ -1171,10 +1270,11 @@ export function createDriver(){
             path.write_bytes(original)
         self.assertEqual(history,{p:p.read_bytes() for p in history})
 
-    def assert_final_regression(self,framework,exact_action=False,independent_boundary=False,typed_boundary=False):
+    def assert_final_regression(self,framework,exact_action=False,independent_boundary=False,typed_boundary=False,
+                                complete=False,domain=False,nest=False):
         # This is a synthetic Confirmed source and a real application subject.
         # The thin Driver only delegates; the oracle remains in generated code.
-        with tempfile.TemporaryDirectory() as directory:
+        with tempfile.TemporaryDirectory(dir=os.environ.get('CAT_LIVE_SERVICE_SMOKE_DIR') if nest else None) as directory:
             base=Path(directory).resolve();root=base/'app';root.mkdir()
             other=base/'other';other.mkdir();dependency=other/'subject.txt'
             dependency.write_text('dependency',encoding='utf-8')
@@ -1188,6 +1288,15 @@ export function createDriver(){
             needle = 'return enabled;'
             if typed_boundary:
                 correct = self.write_typed_boundary(root, driver)
+                if complete and not nest:
+                    path=root/'Conformance.json'
+                    mapping=json.loads(path.read_bytes())
+                    mapping['module_boundary']={'entry':'src/subject.ts','peer':'demo.user'}
+                    path.write_bytes(cat_flow.json_bytes(mapping))
+                    binding.update(driver='../../src/subject.ts',direct_callable={
+                        'export':'submit','parameters':['input.enabled'],'return_fields':{'accepted':'output.accepted'}})
+                    if domain:
+                        correct=correct.replace('accepted:decide(enabled)','accepted:decide(enabled) ? true : false')
             if independent_boundary:
                 correct = add_http_boundary(root, driver, correct)
                 runner_inputs.append('tests/http-client.ts')
@@ -1224,6 +1333,10 @@ export function createDriver(){
                 work['repositories']=work['repositories'][:1]
                 work['repositories'][0]['production_paths']=['src/subject.ts']
                 work['compilation'].update(conformance_binding='Conformance.json',technology_constraints='Typecheck.json')
+            if domain:
+                add_domain_contract(root,work)
+            if nest:
+                add_service(root,work,driver,runner_inputs)
             wp.write_bytes(cat_flow.json_bytes(work))
             def gate(kind):
                 return cat_flow.record_conformance_evidence(wp,work,kind,cat_flow.conformance_work(wp,work,kind))
@@ -1238,6 +1351,8 @@ export function createDriver(){
             self.assertEqual([c['input']['input.enabled'] for c in vectors['cases']],[True,False])
             _,renderer,_=compiler.resolve_test_renderer(bp,technologies=work['technologies'])
             inputs=[generated,bp.name,driver.relative_to(root).as_posix(),production.relative_to(root).as_posix(),*runner_inputs]
+            if complete and not nest:
+                inputs.remove(driver.relative_to(root).as_posix())
             def check(key,stage,ids):
                 return {'id':key,'stage':stage,'runner':'junit','cwd':'@repo:app','argv':argv,'test_ids':ids,
                         'input_paths':inputs,'timeout_seconds':120}
@@ -1259,6 +1374,8 @@ export function createDriver(){
             wp.write_bytes(cat_flow.json_bytes(work));self.assertEqual(cat_flow.validate(work),[])
             for repo in (root,other):
                 commit_fixture(repo)
+            if complete:
+                return self.complete_cli(wp,production,correct,domain,nest)
             q=root/'Queue.json'
             for index,vector in enumerate(vectors['cases']):
                 result=cat_flow.compile_work(wp,work,'tests',False)

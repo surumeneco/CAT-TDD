@@ -8,7 +8,7 @@ import json
 from pathlib import Path
 
 from cat_compile_v2 import Blocked, load, read_artifact
-from catlib import semantic_transition_relation
+from catlib import semantic_transition_relation, semantic_rules, semantic_types
 from catlib.work import ID
 
 
@@ -111,6 +111,9 @@ def generate(process_path, pi_path, tce_paths, domain_path=None, technologies=()
             selector=rule.get('verification_contract','')
             if selector.startswith('cat:check/') and ID.fullmatch(selector[len('cat:check/'):]):
                 obligations[-1]['verification_check_id']=selector[len('cat:check/'):]
+            plan=semantic_rules.domain_check_contract(selector)
+            if plan:
+                obligations[-1].update(verification_check_id=plan['id'],verification_plan=plan)
 
     # DomainRule definitions are expressions in the Source/Model relation,
     # not required runtime functions. The existing semantic-map obligation
@@ -157,6 +160,44 @@ def generate(process_path, pi_path, tce_paths, domain_path=None, technologies=()
 
 
 
+def compose_module_evidence(results):
+    """Require the same fully inspected callable and actual complete legal input cut."""
+    def single(key,technology):
+        matches=[row[key] for row in results if row.get('status')=='passed'
+                 and row.get('technology')==technology and key in row]
+        return matches[0] if len(matches)==1 else None
+    surface=single('module_surface','TypeScript')
+    observed=single('direct_execution','Vitest')
+    if not surface or not observed:
+        return
+    keys=('repository','process','pi','accept_operation','provide_operation','module',
+          'source_sha256','symbol','parameters','return_fields')
+    if not all(k in surface and k in observed and surface[k]==observed[k] for k in keys):
+        return
+    expected=surface.get('cases')
+    actual=observed.get('cases')
+    if (expected and actual and all(any(semantic_types.same(a,b) for b in right)
+            for left,right in ((expected,actual),(actual,expected)) for a in left)):
+        return {'interface.'+surface['accept_operation'],'interface-set.closed'}
+
+
+def complete_delegation(results):
+    """Check an exact closed dependency across two partial scopes on the same revision."""
+    for outer in results:
+        delegated=outer.get('delegated_capabilities')
+        if (not delegated or outer.get('status')!='passed' or outer.get('technology')!='NestJS'
+                or not outer.get('observed_input_repository') or 'interface-set.closed' not in outer.get('covered_obligation_ids',[])):
+            continue
+        for inner in results:
+            if (inner.get('technology')=='TypeScript' and inner.get('local_capabilities')==delegated
+                    and inner.get('status') in ('passed','inconclusive')
+                    and inner.get('observed_input_repository')==outer['observed_input_repository']
+                    and inner.get('production_sha256') and all(outer['observed_input_sha256'].get(p)==digest
+                        for p,digest in inner['production_sha256'].items())):
+                return True
+    return False
+
+
 def aggregate(document, queue=None, technology_results=(), model_conformance=None,
               rule_verification=None, verified_green=None):
     """Evaluate non-TCE obligations. The legacy rule_verification argument is ignored: fixture assertions are diagnostics only."""
@@ -168,6 +209,9 @@ def aggregate(document, queue=None, technology_results=(), model_conformance=Non
     tech=list(technology_results or [])
     tech_pass=bool(tech) and all(x.get('status')=='passed' for x in tech)
     model_pass=bool(model_conformance and model_conformance.get('status')=='passed')
+    composed={k:'module_surface + direct_execution' for k in (compose_module_evidence(tech) or ())} if model_pass else {}
+    if model_pass and complete_delegation(tech):
+        composed['capability.closed-set']='delegated_capabilities + local_capabilities'
     model_evidence=(model_conformance or {}).get('evidence','')
     for ob in items:
         method=ob.get('method','')
@@ -261,6 +305,12 @@ def aggregate(document, queue=None, technology_results=(), model_conformance=Non
                     for x in refuted))
                 ob.pop('reason',None)
                 limitation='explicit bounded contradiction of this obligation; detailed proof in technology results'
+            elif ob['id'] in composed:
+                ob.update(status='passed',evidence=composed[ob['id']])
+                ob.pop('reason',None)
+                limitation=('explicit delegation and complete inspected application scope only'
+                            if ob['category']=='capability' else
+                            'explicit module boundary, static test peer and exhaustive finite direct calls only')
             elif matched:
                 ob.update(status='passed',evidence=';'.join('technology-inspector:'+x.get('technology','unknown')
                                                          for x in matched))
