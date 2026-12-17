@@ -1241,10 +1241,69 @@ describe('raw boundary',()=>{
                 path.write_bytes(original)
             self.assertEqual(history,{p:p.read_bytes() for p in history})
 
-    def assert_suite(self, framework, exact_action=False):
+    def check_report_layout(self, args, root, workpath, work, layout):
+        from unittest.mock import patch
+        evidence = root / ".cat-flow/evidence"
+        check = workpath.parent / ".cat-flow/evidence/suite.json"
+        xml = workpath.parent / ".cat-flow/reports/suite.xml"
+        if layout == "collision":
+            for phase in ("plan", "sync", "verify"):
+                self.assertEqual(sync_main([phase, *args]), 0)
+            with patch("cat_spec_test_sync.run_declared_check", side_effect=AssertionError("runner called")):
+                self.assertEqual(sync_main(["run", *args, "--check-id", "test-suite-execution"]), 2)
+            options = ["--report-path", ".cat-flow/evidence/other.json"]
+            self.assertEqual(sync_main(["run", *args, "--check-id", "test-suite-execution", *options]), 0)
+            self.assertEqual(sync_main(["report", *args, *options]), 0)
+            return
+        for name in ("test-suite-execution", "custom"):
+            options = [] if name == "test-suite-execution" else ["--report-path", ".cat-flow/evidence/custom.json"]
+            for _ in range(2):
+                for phase in ("plan", "sync", "verify"):
+                    self.assertEqual(sync_main([phase, *args]), 0, phase)
+                if layout == "colocated" and not options:
+                    with patch("cat_spec_test_sync.run_declared_check", side_effect=AssertionError("runner called")):
+                        self.assertEqual(sync_main(["run", *args, "--check-id", "suite",
+                                                    "--report-path", ".cat-flow/evidence/suite.json"]), 2)
+                self.assertEqual(sync_main(["run", *args, "--check-id", "suite", *options]), 0)
+                self.assertEqual(sync_main(["report", *args, *options]), 0)
+                report = evidence / (name + ".json")
+                self.assertEqual(cat_flow.check_evidence_status(workpath, work, work["checks"][0])["status"], "passed")
+                if layout == "external":
+                    other = evidence / "another.py"
+                    other.write_text("changed")
+                    self.assertEqual(sync_main(["report", *args, *options]), 2)
+                    other.unlink()
+                for file in (report, check, xml, root / ".cat-flow/test-suite-manifest.json"):
+                    saved = file.read_bytes()
+                    file.write_bytes(b"{}")
+                    self.assertEqual(sync_main(["report", *args, *options]), 2)
+                    file.write_bytes(saved)
+                self.assertEqual(sync_main(["report", *args, *options]), 0)
+        protected = evidence / "foreign.json"
+        protected.write_text("{}")
+        before = [path.read_bytes() for path in (protected, check, xml, report)]
+        with patch("cat_spec_test_sync.run_declared_check", side_effect=AssertionError("runner called")):
+            self.assertEqual(sync_main(["run", *args, "--check-id", "suite",
+                                        "--report-path", ".cat-flow/evidence/foreign.json"]), 2)
+        self.assertEqual(before, [path.read_bytes() for path in (protected, check, xml, report)])
+        subprocess.run(["git", "-C", str(root), "add", "-f", str(report)], check=True)
+        with patch("cat_spec_test_sync.run_declared_check", side_effect=AssertionError("runner called")):
+            self.assertEqual(sync_main(["run", *args, "--check-id", "suite", *options]), 2)
+        self.assertEqual(before, [path.read_bytes() for path in (protected, check, xml, report)])
+        subprocess.run(["git", "-C", str(root), "commit", "-qm", "changed HEAD"], check=True)
+        self.assertEqual(sync_main(["report", *args, *options]), 2)
+
+    def test_confirmed_process_suite_report_ownership_and_freshness(self):
+        for layout in ("external", "colocated", "collision"):
+            with self.subTest(layout=layout):
+                self.assert_suite("vitest", report_layout=layout)
+
+    def assert_suite(self, framework, exact_action=False, report_layout=None):
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            process, pi, tce = write_v2(root, False)
+            workspace = Path(directory)
+            root = workspace / "app" if report_layout == "external" else workspace
+            root.mkdir(exist_ok=True)
+            process, pi, tce = write_v2(workspace, False)
             if exact_action:add_exact_action_source(process,pi,tce)
             for source in (process, pi, tce):
                 txt = source.read_text(encoding="utf-8")
@@ -1252,11 +1311,11 @@ describe('raw boundary',()=>{
                 txt = txt.replace("decision_ref: ''", "decision_ref: https://example.org/approved")
                 source.write_text(txt, encoding="utf-8")
             model = compiler.load(process, pi, [tce], None, False)
-            (root / "Model.json").write_text(
+            (workspace / "Model.json").write_text(
                 json.dumps(model, sort_keys=True, ensure_ascii=False, indent=2) + "\n",
                 encoding="utf-8")
             vectors = compiler.selection_vectors(model)
-            (root / "Vectors.json").write_text(
+            (workspace / "Vectors.json").write_text(
                 json.dumps(vectors, sort_keys=True, ensure_ascii=False, indent=2) + "\n",
                 encoding="utf-8")
             binding = ({"schema": compiler.D, "process": "demo.process", "driver": "./driver"}
@@ -1265,7 +1324,7 @@ describe('raw boundary',()=>{
                         "test_package": "cat.generated", "test_class": "SyncTest",
                         "driver_class": "cat.generated.SyncDriver"})
             if exact_action:binding.update(semantic_value_transport='cat-exact-values/v2',action_transport='cat-driver-actions/v1')
-            (root / "binding.json").write_text(json.dumps(binding), encoding="utf-8")
+            (workspace / "binding.json").write_text(json.dumps(binding), encoding="utf-8")
             work = {
                 "schema": "cat-work/v1", "id": "demo.sync", "entry": "confirmed-spec",
                 "mode": "implementation", "flow": "spec-test-sync",
@@ -1283,7 +1342,7 @@ describe('raw boundary',()=>{
                                 "allow_draft": False},
             }
 
-            _, renderer, _ = compiler.resolve_test_renderer(root / 'binding.json', technologies=work['technologies'])
+            _, renderer, _ = compiler.resolve_test_renderer(workspace / 'binding.json', technologies=work['technologies'])
             report_ids = {case['id']: renderer.suite_report_id(model, binding, case['id']) for case in vectors['cases']}
             suite_xml = "<testsuite>" + "".join(
                 ('<testcase classname="' + target.split('#',1)[0] + '" name="' + target.split('#',1)[1] + '"/>'
@@ -1312,7 +1371,14 @@ describe('raw boundary',()=>{
                 if exact_action:
                     work['checks'][0]['input_paths'].append(production.relative_to(root).as_posix())
                     if framework=='junit':work['checks'][0]['input_paths'].append('run_junit_fixture.py')
-            workpath = root / "Work.json"
+            if report_layout is not None:
+                # Leave the summary visible to Git, including with real Vitest.
+                if real:
+                    (root / ".gitignore").write_text("node_modules\n.vite/\n", encoding="utf-8")
+                if report_layout == "collision":
+                    work['checks'][0]['id'] = "test-suite-execution"
+                (root / "app.py").write_text("initial")
+            workpath = workspace / "Work.json"
             workpath.write_text(json.dumps(work), encoding="utf-8")
             self.assertEqual(cat_flow.validate(work), [])
             for gate in ("process-closure", "model-conformance"):
@@ -1328,6 +1394,8 @@ describe('raw boundary',()=>{
             git("commit", "-qm", "fixture")
             args = ["--work", str(workpath), "--repo", str(root),
                     "--repo-revision", git("rev-parse", "HEAD")]
+            if report_layout is not None:
+                return self.check_report_layout(args, root, workpath, work, report_layout)
             for phase in ("plan", "sync", "verify"):
                 self.assertEqual(sync_main([phase, *args]), 0, phase)
             generated = list((root / "tests/generated").glob("*.test.ts" if framework == "vitest" else "*.java"))
