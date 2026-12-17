@@ -18,6 +18,25 @@ def definition(name, params, domains, expression, result='boolean'):
 
 
 class TypedSemanticRule(unittest.TestCase):
+    def assert_closed_models(self, root, process, pi, tce, rule, model):
+        work = {
+            'id': 'demo.work',
+            'scope': {'process_ids': ['demo.process']},
+            'compilation': {
+                'process': process.name, 'pi': pi.name, 'tce': tce.name,
+                'domain_rule': rule.name, 'allow_partial': False, 'allow_draft': False,
+            },
+        }
+        path = root / 'Work.json'
+        path.write_text(json.dumps(work), encoding='utf-8')
+        closure = cat_flow.conformance_work(path, work, 'process-closure')
+        self.assertEqual(closure['status'], 'passed', closure)
+        for name, body in [('Model.json', json.dumps(model)), ('Model.md', c.render_model_markdown(model))]:
+            dest = root / name
+            dest.write_text(body, encoding='utf-8')
+            result = independent.validate(process, pi, tce, dest, rule)
+            self.assertEqual(result['status'], 'passed', (name, result))
+
     def test_admitted_proofs_and_exact_evaluation(self):
         definitions={
             'Blank':definition('Blank',['s'],['string'],'utf16_all_in(s,[9,32])'),
@@ -122,14 +141,7 @@ class TypedSemanticRule(unittest.TestCase):
                 model=c.load(p,pi,tce,rule)
                 self.assertEqual(model['coverage_claim'],'closed')
                 self.assertEqual(len(c.selection_vectors(model)['cases']),2)
-                work={'id':'demo.work','scope':{'process_ids':['demo.process']},
-                      'compilation':{'process':p.name,'pi':pi.name,'tce':tce.name,'domain_rule':rule.name,
-                                     'allow_partial':False,'allow_draft':False}}
-                wp=root/'Work.json';wp.write_text(json.dumps(work),encoding='utf-8')
-                self.assertEqual(cat_flow.conformance_work(wp,work,'process-closure')['status'],'passed')
-                for name,body in [('Model.json',json.dumps(model)),('Model.md',c.render_model_markdown(model))]:
-                    dest=root/name;dest.write_text(body,encoding='utf-8')
-                    self.assertEqual(independent.validate(p,pi,tce,dest,rule)['status'],'passed')
+                self.assert_closed_models(root, p, pi, tce, rule, model)
 
     def test_instant_guard_and_exact_identity_effects(self):
         with tempfile.TemporaryDirectory() as td:
@@ -195,14 +207,7 @@ class TypedSemanticRule(unittest.TestCase):
                 model=c.load(p,pi,tce,rule)
                 self.assertEqual(model['coverage_claim'],'closed')
                 self.assertEqual(len(c.selection_vectors(model)['cases']),2)
-                work={'id':'demo.work','scope':{'process_ids':['demo.process']},
-                      'compilation':{'process':p.name,'pi':pi.name,'tce':tce.name,'domain_rule':rule.name,
-                                     'allow_partial':False,'allow_draft':False}}
-                wp=root/'Work.json';wp.write_text(json.dumps(work),encoding='utf-8')
-                self.assertEqual(cat_flow.conformance_work(wp,work,'process-closure')['status'],'passed')
-                for name,body in [('Model.json',json.dumps(model)),('Model.md',c.render_model_markdown(model))]:
-                    dest=root/name;dest.write_text(body,encoding='utf-8')
-                    self.assertEqual(independent.validate(p,pi,tce,dest,rule)['status'],'passed')
+                self.assert_closed_models(root, p, pi, tce, rule, model)
 
     def test_string_concat_composes_existing_typed_rules(self):
         defs={'Join':definition('Join',['a','b'],['string','string'],'concat(a,b)','string'),
@@ -237,14 +242,7 @@ class TypedSemanticRule(unittest.TestCase):
             case=c.expand_cases(model,c.selection_vectors(model))[0]
             self.assertEqual(case['allowed'][0]['output']['output.accepted'],
                              '['+case['input']['input.value']+'😀]')
-            work={'id':'demo.work','scope':{'process_ids':['demo.process']},
-                  'compilation':{'process':p.name,'pi':pi.name,'tce':tce.name,'domain_rule':rule.name,
-                                 'allow_partial':False,'allow_draft':False}}
-            wp=root/'Work.json';wp.write_text(json.dumps(work),encoding='utf-8')
-            self.assertEqual(cat_flow.conformance_work(wp,work,'process-closure')['status'],'passed')
-            for name,body in [('Model.json',json.dumps(model)),('Model.md',c.render_model_markdown(model))]:
-                dest=root/name;dest.write_text(body,encoding='utf-8')
-                self.assertEqual(independent.validate(p,pi,tce,dest,rule)['status'],'passed')
+            self.assert_closed_models(root, p, pi, tce, rule, model)
 
     def test_typed_parameter_presence_matches_proof(self):
         for kind,values in [('string',['abc']),('nullable<string>',[None,'abc']),('json',[None,{},False,0,''])]:
@@ -355,14 +353,7 @@ class TypedSemanticRule(unittest.TestCase):
                         out=case['allowed'][0]['output']
                         if out['output.accepted']:
                             self.assertEqual(out['output.body'],case['input']['input.value'])
-                work={'id':'demo.work','scope':{'process_ids':['demo.process']},
-                      'compilation':{'process':p.name,'pi':pi.name,'tce':tce.name,'domain_rule':rule.name,
-                                     'allow_partial':False,'allow_draft':False}}
-                wp=root/'Work.json';wp.write_text(json.dumps(work),encoding='utf-8')
-                self.assertEqual(cat_flow.conformance_work(wp,work,'process-closure')['status'],'passed')
-                for name,body in [('Model.json',json.dumps(model)),('Model.md',c.render_model_markdown(model))]:
-                    dest=root/name;dest.write_text(body,encoding='utf-8')
-                    self.assertEqual(independent.validate(p,pi,tce,dest,rule)['status'],'passed')
+                self.assert_closed_models(root, p, pi, tce, rule, model)
 
     def test_guarded_json_member_projection_contract(self):
         fields={n:{'id':n,'role':'input','presence':'optional','domain':types.parse('json')}
@@ -432,14 +423,7 @@ class TypedSemanticRule(unittest.TestCase):
                     if out['output.accepted']:
                         original=codec.decode_json_transport(case['input']['input.value'])
                         self.assertEqual(out['output.body'],original['content'])
-                work={'id':'demo.work','scope':{'process_ids':['demo.process']},
-                      'compilation':{'process':p.name,'pi':pi.name,'tce':tce.name,'domain_rule':rule.name,
-                                     'allow_partial':False,'allow_draft':False}}
-                wp=root/'Work.json';wp.write_text(json.dumps(work),encoding='utf-8')
-                self.assertEqual(cat_flow.conformance_work(wp,work,'process-closure')['status'],'passed')
-                for name,body in [('Model.json',json.dumps(model)),('Model.md',c.render_model_markdown(model))]:
-                    dest=root/name;dest.write_text(body,encoding='utf-8')
-                    self.assertEqual(independent.validate(p,pi,tce,dest,rule)['status'],'passed')
+                self.assert_closed_models(root, p, pi, tce, rule, model)
 
     def test_exact_json_key_sets_and_totality(self):
         fields={'input.x':{'id':'input.x','role':'input','presence':'required','domain':types.parse('json')}}
@@ -521,14 +505,7 @@ class TypedSemanticRule(unittest.TestCase):
                         original=codec.decode_json_transport(case['input']['input.value'])
                         self.assertEqual(set(original),{'content'})
                         self.assertEqual(out['output.body'],original['content'])
-                work={'id':'demo.work','scope':{'process_ids':['demo.process']},
-                      'compilation':{'process':p.name,'pi':pi.name,'tce':tce.name,'domain_rule':rule.name,
-                                     'allow_partial':False,'allow_draft':False}}
-                wp=root/'Work.json';wp.write_text(json.dumps(work),encoding='utf-8')
-                self.assertEqual(cat_flow.conformance_work(wp,work,'process-closure')['status'],'passed')
-                for name,body in [('Model.json',json.dumps(model)),('Model.md',c.render_model_markdown(model))]:
-                    dest=root/name;dest.write_text(body,encoding='utf-8')
-                    self.assertEqual(independent.validate(p,pi,tce,dest,rule)['status'],'passed')
+                self.assert_closed_models(root, p, pi, tce, rule, model)
 
     def test_deep_json_parameter(self):
         data={}

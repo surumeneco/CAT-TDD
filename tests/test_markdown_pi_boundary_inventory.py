@@ -9,7 +9,7 @@ sys.path.insert(0,str(ROOT/'.cat-system'/'scripts'))
 from cat_compile_v2 import Blocked,load,render_model_markdown
 from cat_model_conformance import validate
 from test_cat_compile_readable import write_v2
-from test_operation_presence import OperationPresenceTests
+from test_operation_presence import write_operation_presence
 from test_multi_peer_operation_binding import peer_pi
 
 
@@ -46,7 +46,7 @@ class MarkdownPIBoundaryInventoryTests(unittest.TestCase):
 
     def test_multi_pi_boundaries_remain_distinguishable(self):
         with tempfile.TemporaryDirectory() as td:
-            root=Path(td);p,a,b,t,_,_=OperationPresenceTests().create(root)
+            root=Path(td);p,a,b,t,_,_=write_operation_presence(root)
             text,dest=self.check(p,[a,b],t,root)
             first='| demo.process.first | peer.first | bidirectional | `null` |'
             second='| demo.process.second | peer.second | bidirectional | `null` |'

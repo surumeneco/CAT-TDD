@@ -3,6 +3,28 @@ import json, os, shutil, subprocess, tempfile, unittest
 from pathlib import Path
 from test_typescript_capability_subset import PROCESS, PI, inspector
 
+
+REPLY_PI = PI.replace('| check | 受付 | 判定 |', '| check | 受付 | 判定 |\n| reply | 提供 | — |')
+
+
+def api_binding(*, mapping=None, capabilities=None):
+    return {
+        'schema': 'cat-typescript-conformance-binding/v1', 'repository': 'app',
+        'source_globs': ['api.ts'], 'public_entrypoints': ['api.ts'],
+        'interface_symbols': {'check': 'check'} if mapping is None else mapping,
+        'capabilities': {} if capabilities is None else capabilities,
+        'capability_analysis': 'typed-data-functions/v1',
+    }
+
+
+def reply_binding(*, inputs=None, outputs=None, capabilities=None):
+    binding = api_binding(mapping={'check': 'reply'}, capabilities=capabilities)
+    binding['return_record_fields'] = {'check': {'result': '出力.結果'} if outputs is None else outputs}
+    if inputs is not None:
+        binding['input_parameter_fields'] = {'check': {'operation': 'check', 'fields': inputs}}
+    return binding
+
+
 class TypedDataCapabilityTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -18,26 +40,36 @@ class TypedDataCapabilityTest(unittest.TestCase):
         (cls.root/'PI.md').write_text(PI,encoding='utf-8')
         (cls.repo/'record.ts').write_text('export interface RecordData { id: string; name: string }')
 
-    def observe(self, code, version=None, mapping=None):
-        (self.repo/'package-lock.json').write_text(json.dumps({'packages':{'node_modules/typescript':{'version':version or self.version}}}))
-        (self.repo/'api.ts').write_text(code,encoding='utf-8')
-        binding={'schema':'cat-typescript-conformance-binding/v1','repository':'app','source_globs':['api.ts'],'public_entrypoints':['api.ts'],'interface_symbols':{'check':'check'} if mapping is None else mapping,'capabilities':{},'capability_analysis':'typed-data-functions/v1'}
-        (self.root/'binding.json').write_text(json.dumps(binding))
-        return inspector.inspect(self.repo,self.root/'binding.json',self.root/'Process.md',self.root/'PI.md')
+    def setUp(self):
+        self.write_lock(self.version)
+
+    def write_lock(self, version):
+        lock = {'packages': {'node_modules/typescript': {'version': version}}}
+        (self.repo / 'package-lock.json').write_text(json.dumps(lock), encoding='utf-8')
+
+    def write_api(self, code):
+        (self.repo / 'api.ts').write_text(code, encoding='utf-8')
+
+    def observe(self, code, version=None, mapping=None, *, capabilities=None):
+        if version is not None:
+            self.write_lock(version)
+        self.write_api(code)
+        binding = api_binding(mapping=mapping, capabilities=capabilities)
+        path = self.root / 'binding.json'
+        path.write_text(json.dumps(binding), encoding='utf-8')
+        return inspector.inspect(self.repo, path, self.root / 'Process.md', self.root / 'PI.md')
 
     def test_work_glob_scope_matches_actual_inspected_inventory(self):
         pi=self.root/'PI.md';bp=self.root/'binding.json'
         src=self.repo/'src';src.mkdir()
         api=src/'api.ts';extra=src/'extra.ts'
         try:
-            self.observe('export function check(){return {result:true};}')
-            api.write_text((self.repo/'api.ts').read_text(encoding='utf-8'),encoding='utf-8')
-            pi.write_text(PI.replace('| check | 受付 | 判定 |',
-                '| check | 受付 | 判定 |\n| reply | 提供 | — |'),encoding='utf-8')
-            binding=json.loads(bp.read_bytes())
-            binding.update(source_globs=['src/api.ts'],public_entrypoints=['src/api.ts'],
-                           interface_symbols={'check':'reply'},
-                           return_record_fields={'check':{'result':'出力.結果'}})
+            code = 'export function check(){return {result:true};}'
+            self.write_api(code)
+            api.write_text(code, encoding='utf-8')
+            pi.write_text(REPLY_PI,encoding='utf-8')
+            binding = reply_binding()
+            binding.update(source_globs=['src/api.ts'], public_entrypoints=['src/api.ts'])
             bp.write_text(json.dumps(binding),encoding='utf-8')
             repo={'name':'app','path':str(self.repo),'production_paths':['src/**']}
             work={'repositories':[repo]}
@@ -97,12 +129,9 @@ try {
 """
         try:
             pi.write_text(source,encoding='utf-8')
-            self.observe('export function check(a:boolean){return Response.json({result:a,other:a});}')
-            binding=json.loads(bp.read_bytes())
-            binding.update(interface_symbols={'check':'reply'},
-                return_record_fields={'check':{'result':'出力.結果','other':'出力.補助'}},
-                input_parameter_fields={'check':{'operation':'check','fields':['入力.値']}},
-                return_record_carriers={'check':'standard-response-json'})
+            self.write_api('export function check(a:boolean){return Response.json({result:a,other:a});}')
+            binding = reply_binding(inputs=['入力.値'], outputs={'result': '出力.結果', 'other': '出力.補助'})
+            binding['return_record_carriers'] = {'check': 'standard-response-json'}
             bp.write_text(json.dumps(binding),encoding='utf-8')
             repo={'name':'app','path':str(self.repo),'production_paths':['api.ts']}
             work={'repositories':[repo]}
@@ -162,13 +191,8 @@ try {
         # The actual unprojected return record is explicitly mapped to a provide
         # Operation, not inferred from TypeScript property or export names.
         pi=self.root/'PI.md'
-        source=PI.replace('| check | 受付 | 判定 |', '| check | 受付 | 判定 |\n| reply | 提供 | — |')
-        (self.repo/'package-lock.json').write_text(json.dumps({'packages':{'node_modules/typescript':{'version':self.version}}}))
-        binding={'schema':'cat-typescript-conformance-binding/v1','repository':'app',
-                 'source_globs':['api.ts'],'public_entrypoints':['api.ts'],
-                 'interface_symbols':{'check':'reply'},'capabilities':{},
-                 'capability_analysis':'typed-data-functions/v1',
-                 'return_record_fields':{'check':{'result':'出力.結果'}}}
+        source=REPLY_PI
+        binding = reply_binding()
         bp=self.root/'binding.json'
         try:
             for code, kind in [
@@ -183,7 +207,7 @@ try {
             ]:
                 with self.subTest(code=code):
                     pi.write_text(source,encoding='utf-8')
-                    (self.repo/'api.ts').write_text(code,encoding='utf-8')
+                    self.write_api(code)
                     bp.write_text(json.dumps(binding),encoding='utf-8')
                     r=inspector.inspect(self.repo,bp,self.root/'Process.md',pi)
                     self.assertNotIn('interface.reply',r['covered_obligation_ids'],r)
@@ -215,7 +239,6 @@ try {
     def test_independent_interface_and_capability_refutations(self):
         process, pi = self.root/'Process.md', self.root/'PI.md'
         binding_path = self.root/'binding.json'
-        (self.repo/'package-lock.json').write_text(json.dumps({'packages':{'node_modules/typescript':{'version':self.version}}}))
         observation = '| 観測.時刻 | システム時刻 | 整数 |'
         action = '| 作用.通知 | 外部通知先 | 真偽 |'
         # The presence of a different responsibility must not suppress a
@@ -228,14 +251,11 @@ try {
                 if has_action:
                     spec = spec.replace('## 起点', action+'\n\n## 起点')
                 process.write_text(spec,encoding='utf-8')
-                pi.write_text(PI.replace('| check | 受付 | 判定 |', '| check | 受付 | 判定 |\n| reply | 提供 | — |'),encoding='utf-8')
+                pi.write_text(REPLY_PI,encoding='utf-8')
                 capabilities = {}
                 if has_observation: capabilities['clock'] = '観測.時刻'
                 if has_action: capabilities['network'] = '作用.通知'
-                binding = {'schema':'cat-typescript-conformance-binding/v1','repository':'app',
-                           'source_globs':['api.ts'],'public_entrypoints':['api.ts'],
-                           'interface_symbols':{'check':'check'},'capabilities':capabilities,
-                           'capability_analysis':'typed-data-functions/v1'}
+                binding = api_binding(capabilities=capabilities)
                 for code, expected in (
                     ('export function check(){return {result:true,debug:true};}', {'interface.reply'}),
                     ('export function check(){return {result:null};}', {'interface.reply'}),
@@ -250,7 +270,7 @@ try {
                             case_binding.update(interface_symbols={'check':'reply'},
                                 return_record_fields={'check':{'result':'出力.結果'}})
                         binding_path.write_text(json.dumps(case_binding),encoding='utf-8')
-                        (self.repo/'api.ts').write_text(code,encoding='utf-8')
+                        self.write_api(code)
                         r=inspector.inspect(self.repo,binding_path,process,pi)
                         self.assertEqual(set(r['refuted_obligation_ids']),expected,r)
                         self.assertEqual('interface.reply' in r['covered_obligation_ids'],
@@ -264,13 +284,8 @@ try {
 
     def test_positive_exact_boundary_and_unused_capability_composition(self):
         pi=self.root/'PI.md'; bp=self.root/'binding.json'
-        source=PI.replace('| check | 受付 | 判定 |', '| check | 受付 | 判定 |\n| reply | 提供 | — |')
-        binding={'schema':'cat-typescript-conformance-binding/v1','repository':'app',
-                 'source_globs':['api.ts'],'public_entrypoints':['api.ts'],
-                 'interface_symbols':{'check':'reply'},'capabilities':{},
-                 'capability_analysis':'typed-data-functions/v1',
-                 'return_record_fields':{'check':{'result':'出力.結果'}}}
-        (self.repo/'package-lock.json').write_text(json.dumps({'packages':{'node_modules/typescript':{'version':self.version}}}))
+        source=REPLY_PI
+        binding = reply_binding()
         try:
             pi.write_text(source,encoding='utf-8');bp.write_text(json.dumps(binding),encoding='utf-8')
             for code,expected in [
@@ -282,7 +297,7 @@ try {
                 ('export function check(){const data={result:true};return data;} export function extra(){return false;}', {'capability.closed-set'}),
             ]:
                 with self.subTest(code=code):
-                    (self.repo/'api.ts').write_text(code,encoding='utf-8')
+                    self.write_api(code)
                     r=inspector.inspect(self.repo,bp,self.root/'Process.md',pi)
                     self.assertEqual(set(r['covered_obligation_ids']),expected,r)
                     self.assertNotIn('interface-set.closed',r['covered_obligation_ids'],r)
@@ -295,13 +310,7 @@ try {
         pi=self.root/'PI.md';bp=self.root/'binding.json'
         source=(PI.replace('| 出力.結果 |','| 入力.条件 | 受信 | 真偽 | 必須 |\n| 出力.結果 |')
                 .replace('| check | 受付 | 判定 |','| check | 受付 | 判定 |\n| reply | 提供 | — |'))
-        binding={'schema':'cat-typescript-conformance-binding/v1','repository':'app',
-                 'source_globs':['api.ts'],'public_entrypoints':['api.ts'],
-                 'interface_symbols':{'check':'reply'},'capabilities':{},
-                 'capability_analysis':'typed-data-functions/v1',
-                 'return_record_fields':{'check':{'result':'出力.結果'}},
-                 'input_parameter_fields':{'check':{'operation':'check','fields':['入力.値','入力.条件']}}}
-        (self.repo/'package-lock.json').write_text(json.dumps({'packages':{'node_modules/typescript':{'version':self.version}}}))
+        binding = reply_binding(inputs=['入力.値', '入力.条件'])
         try:
             bp.write_text(json.dumps(binding),encoding='utf-8')
             for constraint,code,covered,refuted in [
@@ -313,7 +322,7 @@ try {
             ]:
                 with self.subTest(constraint=constraint,code=code):
                     pi.write_text(source+(' | '+constraint+' |\n' if constraint else ''),encoding='utf-8')
-                    (self.repo/'api.ts').write_text(code,encoding='utf-8')
+                    self.write_api(code)
                     result=inspector.inspect(self.repo,bp,self.root/'Process.md',pi)
                     self.assertEqual('interface.reply' in result['covered_obligation_ids'],covered,result)
                     self.assertEqual('interface.reply' in result['refuted_obligation_ids'],refuted,result)
@@ -328,13 +337,7 @@ try {
         pi=self.root/'PI.md';bp=self.root/'binding.json'
         source=(PI.replace('| 出力.結果 |','| 出力.補助 | 送信 | 真偽 | 必須 |\n| 出力.結果 |')
                 .replace('| check | 受付 | 判定 |','| check | 受付 | 判定 |\n| reply | 提供 | — |'))
-        binding={'schema':'cat-typescript-conformance-binding/v1','repository':'app',
-                 'source_globs':['api.ts'],'public_entrypoints':['api.ts'],
-                 'interface_symbols':{'check':'reply'},'capabilities':{},
-                 'capability_analysis':'typed-data-functions/v1',
-                 'return_record_fields':{'check':{'result':'出力.結果','other':'出力.補助'}},
-                 'input_parameter_fields':{'check':{'operation':'check','fields':['入力.値']}}}
-        (self.repo/'package-lock.json').write_text(json.dumps({'packages':{'node_modules/typescript':{'version':self.version}}}))
+        binding = reply_binding(inputs=['入力.値'], outputs={'result': '出力.結果', 'other': '出力.補助'})
         try:
             bp.write_text(json.dumps(binding),encoding='utf-8')
             relation='出力.結果 == 出力.補助'
@@ -350,7 +353,7 @@ try {
             ]:
                 with self.subTest(constraints=constraints,code=code):
                     pi.write_text(source+''.join(' | '+c+' |\n' for c in constraints),encoding='utf-8')
-                    (self.repo/'api.ts').write_text(code,encoding='utf-8')
+                    self.write_api(code)
                     result=inspector.inspect(self.repo,bp,self.root/'Process.md',pi)
                     actual=(True if 'interface.reply' in result['covered_obligation_ids']
                             else False if 'interface.reply' in result['refuted_obligation_ids'] else None)
@@ -365,19 +368,13 @@ try {
 
     def test_record_argument_correspondence_and_presence(self):
         pi=self.root/'PI.md'; bp=self.root/'binding.json'
-        source=PI.replace('| check | 受付 | 判定 |', '| check | 受付 | 判定 |\n| reply | 提供 | — |')
+        source=REPLY_PI
         source=source.replace('| 入力.値 | 受信 | 真偽 | 必須 |', '| 入力.値 | 受信 | 真偽 | 必須 |\n| 入力.追加 | 受信 | 真偽 | 任意 |')
-        binding={'schema':'cat-typescript-conformance-binding/v1','repository':'app',
-                 'source_globs':['api.ts'],'public_entrypoints':['api.ts'],
-                 'interface_symbols':{'check':'reply'},'capabilities':{},
-                 'capability_analysis':'typed-data-functions/v1',
-                 'return_record_fields':{'check':{'result':'出力.結果'}},
-                 'input_parameter_fields':{'check':{'operation':'check','fields':[{'payload':{'enabled':'入力.値','extra':'入力.追加'}}]}}}
-        (self.repo/'package-lock.json').write_text(json.dumps({'packages':{'node_modules/typescript':{'version':self.version}}}))
+        binding = reply_binding(inputs=[{'payload': {'enabled': '入力.値', 'extra': '入力.追加'}}])
         try:
             pi.write_text(source,encoding='utf-8');bp.write_text(json.dumps(binding),encoding='utf-8')
             code='export function check(r:{payload:{enabled:boolean,extra?:boolean}}){if(Object.hasOwn(r.payload,"extra"))return {result:r.payload.extra};return {result:r.payload.enabled};}'
-            (self.repo/'api.ts').write_text(code,encoding='utf-8')
+            self.write_api(code)
             report=inspector.inspect(self.repo,bp,self.root/'Process.md',pi)
             self.assertIn('interface.reply',report['covered_obligation_ids'],report)
             inputs=[row['input_values'][0]['payload'] for row in report['interface_record_proofs']]
@@ -398,19 +395,14 @@ try {
         # explicit/absent/optional distinctions in every nested argument,
         # actual execution, and independently checked PI/capability result.
         pi=self.root/'PI.md'; bp=self.root/'binding.json'
-        source=(PI.replace('| check | 受付 | 判定 |','| check | 受付 | 判定 |\n| reply | 提供 | — |')
+        source=(REPLY_PI
                   .replace('| 入力.値 | 受信 | 真偽 | 必須 |',
                            '| 入力.値 | 受信 | 真偽 | 必須 |\n| 入力.任意 | 受信 | 真偽 | 任意 |\n| 入力.不在 | 受信 | 真偽 | 不在 |\n| 入力.明示 | 受信 | 真偽 | 未定義 |\n| 入力.位置 | 受信 | 真偽 | 必須 |'))
         source+='| is_undefined(入力.明示) and is_undefined(入力.位置) |\n\n## 操作別存在\n| 操作 | 項目 | 存在 |\n| --- | --- | --- |\n| check | 入力.位置 | 未定義 |\n'
-        binding={'schema':'cat-typescript-conformance-binding/v1','repository':'app',
-                 'source_globs':['api.ts'],'public_entrypoints':['api.ts'],
-                 'interface_symbols':{'check':'reply'},'capabilities':{},
-                 'capability_analysis':'typed-data-functions/v1',
-                 'return_record_fields':{'check':{'result':'出力.結果'}},
-                 'input_parameter_fields':{'check':{'operation':'check','fields':[
-                     {'payload':{'enabled':'入力.値','optional':'入力.任意','omitted':'入力.不在','explicit':'入力.明示'}},
-                     '入力.位置']}}}
-        (self.repo/'package-lock.json').write_text(json.dumps({'packages':{'node_modules/typescript':{'version':self.version}}}))
+        binding = reply_binding(inputs=[
+            {'payload': {'enabled': '入力.値', 'optional': '入力.任意', 'omitted': '入力.不在', 'explicit': '入力.明示'}},
+            '入力.位置',
+        ])
         correct=('function received(p:undefined){return p===undefined;} '
                  'export function check(r:{payload:{enabled:boolean,optional?:boolean,omitted?:boolean,explicit:undefined}},p:undefined){'
                  'if(!Object.hasOwn(r.payload,"explicit")||Object.hasOwn(r.payload,"omitted")||'
@@ -449,7 +441,6 @@ try {
 
     def test_source_presence_marker_is_not_an_ordinary_record_coercion(self):
         marker={'$cat_presence':'undefined'}
-        (self.repo/'package-lock.json').write_text(json.dumps({'packages':{'node_modules/typescript':{'version':self.version}}}))
         code=('function identity(undefined:boolean){return undefined;} '
               'export function check(r:{literal:{$cat_presence:string},explicit:undefined}){'
               'return {result:identity(r.literal.$cat_presence==="undefined"&&r.explicit===undefined)};}')
@@ -470,15 +461,9 @@ try {
         # Use the same Source-derived legal tuples, return-record check and
         # independent capability evidence, not a separate numeric profile.
         pi=self.root/'PI.md'; bp=self.root/'binding.json'
-        source=(PI.replace('| check | 受付 | 判定 |','| check | 受付 | 判定 |\n| reply | 提供 | — |')
+        source=(REPLY_PI
                   .replace('| 入力.値 | 受信 | 真偽 | 必須 |','| 入力.値 | 受信 | 整数[-2..2] | 必須 |'))
-        binding={'schema':'cat-typescript-conformance-binding/v1','repository':'app',
-                 'source_globs':['api.ts'],'public_entrypoints':['api.ts'],
-                 'interface_symbols':{'check':'reply'},'capabilities':{},
-                 'capability_analysis':'typed-data-functions/v1',
-                 'return_record_fields':{'check':{'result':'出力.結果'}},
-                 'input_parameter_fields':{'check':{'operation':'check','fields':['入力.値']}}}
-        (self.repo/'package-lock.json').write_text(json.dumps({'packages':{'node_modules/typescript':{'version':self.version}}}))
+        binding = reply_binding(inputs=['入力.値'])
         try:
             bp.write_text(json.dumps(binding),encoding='utf-8')
             cases=[
@@ -497,7 +482,7 @@ try {
             for constraint,code,covered,refuted,inputs in cases:
                 with self.subTest(code=code,constraint=constraint):
                     pi.write_text(source+constraint,encoding='utf-8')
-                    (self.repo/'api.ts').write_text(code,encoding='utf-8')
+                    self.write_api(code)
                     result=inspector.inspect(self.repo,bp,self.root/'Process.md',pi)
                     self.assertEqual('interface.reply' in result['covered_obligation_ids'],covered,result)
                     self.assertEqual(result['refuted_obligation_ids'],refuted,result)
@@ -519,14 +504,8 @@ try {
 
     def test_finite_source_input_partition_composes_existing_value_flow(self):
         pi=self.root/'PI.md'; bp=self.root/'binding.json'
-        source=PI.replace('| check | 受付 | 判定 |', '| check | 受付 | 判定 |\n| reply | 提供 | — |')
-        binding={'schema':'cat-typescript-conformance-binding/v1','repository':'app',
-                 'source_globs':['api.ts'],'public_entrypoints':['api.ts'],
-                 'interface_symbols':{'check':'reply'},'capabilities':{},
-                 'capability_analysis':'typed-data-functions/v1',
-                 'return_record_fields':{'check':{'result':'出力.結果'}},
-                 'input_parameter_fields':{'check':{'operation':'check','fields':['入力.値']}}}
-        (self.repo/'package-lock.json').write_text(json.dumps({'packages':{'node_modules/typescript':{'version':self.version}}}))
+        source=REPLY_PI
+        binding = reply_binding(inputs=['入力.値'])
         try:
             pi.write_text(source,encoding='utf-8');bp.write_text(json.dumps(binding),encoding='utf-8')
             for code,covered,refuted in [
@@ -539,7 +518,7 @@ try {
                 ('export function check(a:boolean){return a?{result:true}:{result:Math.abs(-1)};}',False,set()),
             ]:
                 with self.subTest(code=code):
-                    (self.repo/'api.ts').write_text(code,encoding='utf-8')
+                    self.write_api(code)
                     r=inspector.inspect(self.repo,bp,self.root/'Process.md',pi)
                     self.assertEqual('interface.reply' in r['covered_obligation_ids'],covered,r)
                     self.assertEqual(set(r['refuted_obligation_ids']),refuted,r)
@@ -595,10 +574,7 @@ try {
             ]
             for code,mapping,expected in cases:
                 with self.subTest(code=code,mapping=mapping):
-                    self.observe(code)
-                    binding=json.loads(bp.read_text(encoding='utf-8'))
-                    binding['capabilities']=mapping;bp.write_text(json.dumps(binding),encoding='utf-8')
-                    result=inspector.inspect(self.repo,bp,process,self.root/'PI.md')
+                    result = self.observe(code, capabilities=mapping)
                     self.assertEqual(set(result['covered_obligation_ids']),expected,result)
                     self.assertEqual({'capability.'+p['semantic_ref'] for p in result['capability_identity_proofs']},
                                      expected-{'capability.closed-set'},result)
@@ -609,10 +585,7 @@ try {
                             repository=repo,technologies={'TypeScript'},
                             sources={'process':str(process),'pis':[str(self.root/'PI.md')]})[0]
                         self.assertFalse(out['covered_obligation_ids'],out)
-            self.observe('export function check(){return Date.now();}')
-            binding=json.loads(bp.read_text(encoding='utf-8'))
-            binding['capabilities']={'clock:Date.now':'作用.監査'};bp.write_text(json.dumps(binding),encoding='utf-8')
-            rejected=inspector.inspect(self.repo,bp,process,self.root/'PI.md')
+            rejected = self.observe('export function check(){return Date.now();}', capabilities={'clock:Date.now': '作用.監査'})
             self.assertEqual(rejected['status'],'blocked',rejected)
             self.assertFalse(rejected['covered_obligation_ids'],rejected)
         finally:
@@ -620,7 +593,6 @@ try {
 
     def test_resolved_control_dependency_composes_value_flow(self):
         process=self.root/'Process.md'
-        bp=self.root/'binding.json'
         source=PROCESS.replace('## 作用能力','| 観測.乱数 | システム乱数 | 実数 |\n\n## 作用能力')
         source=source.replace('## 起点','| 作用.監査 | 監査通知先 | 真偽 |\n| 作用.通知 | 利用者通知先 | 真偽 |\n\n## 起点')
         mapping={'random:Math.random':'観測.乱数','network:https://example.org/audit':'作用.監査',
@@ -647,10 +619,7 @@ try {
             process.write_text(source,encoding='utf-8')
             for code,expected in cases:
                 with self.subTest(code=code):
-                    self.observe(code)
-                    binding=json.loads(bp.read_text(encoding='utf-8'))
-                    binding['capabilities']=mapping;bp.write_text(json.dumps(binding),encoding='utf-8')
-                    r=inspector.inspect(self.repo,bp,process,self.root/'PI.md')
+                    r = self.observe(code, capabilities=mapping)
                     self.assertEqual(set(r['covered_obligation_ids']),expected,r)
                     self.assertFalse(r['refuted_obligation_ids'],r)
                     if obs<=expected:
@@ -679,7 +648,7 @@ try {
             def log_message(self,*args):pass
         server=ThreadingHTTPServer(('127.0.0.1',0),Provider)
         thread=Thread(target=server.serve_forever,daemon=True);thread.start()
-        process=self.root/'Process.md';bp=self.root/'binding.json'
+        process=self.root/'Process.md'
         url='http://127.0.0.1:'+str(server.server_port)+'/audit'
         source=PROCESS.replace('## 作用能力','| 観測.時刻 | システム時計 | 整数 |\n| 観測.応答 | 外部応答 | 真偽 |\n\n## 作用能力')
         source=source.replace('## 起点','| 作用.監査 | 監査通知先 | 真偽 |\n\n## 起点')
@@ -699,10 +668,7 @@ try {
                 (prefix+'return reply.ok && false;}',action,[False,False]),
             ]:
                 with self.subTest(code=code):
-                    self.observe(code)
-                    binding=json.loads(bp.read_text(encoding='utf-8'))
-                    binding['capabilities']=mapping;bp.write_text(json.dumps(binding),encoding='utf-8')
-                    result=inspector.inspect(self.repo,bp,process,self.root/'PI.md')
+                    result = self.observe(code, capabilities=mapping)
                     self.assertEqual(set(result['covered_obligation_ids']),expected,result)
                     self.assertFalse(result['refuted_obligation_ids'],result)
                     if actual is not None:
@@ -716,10 +682,7 @@ try {
                         self.assertTrue(any(p.get('dependency')=='control' for p in result['capability_identity_proofs']),result)
             process.write_text(PROCESS.replace('## 起点','| 作用.監査 | 監査通知先 | 真偽 |\n\n## 起点'),encoding='utf-8')
             for code in ('export function check(){return Date.now()>0;}',prefix+'if(reply.ok)return true;return false;}'):
-                (self.repo/'api.ts').write_text(code,encoding='utf-8')
-                binding=json.loads(bp.read_text(encoding='utf-8'));binding['capabilities']={'network:'+url:'作用.監査'}
-                bp.write_text(json.dumps(binding),encoding='utf-8')
-                result=inspector.inspect(self.repo,bp,process,self.root/'PI.md')
+                result = self.observe(code, capabilities={'network:' + url: '作用.監査'})
                 self.assertIn('capability.closed-set',result['refuted_obligation_ids'],result)
         finally:
             server.shutdown();server.server_close();thread.join(timeout=5)
@@ -776,13 +739,9 @@ try {
                 api.write_text(code,encoding='utf-8')
         try:
             process.write_text(source,encoding='utf-8')
-            pi.write_text(PI.replace('| check | 受付 | 判定 |',
-                '| check | 受付 | 判定 |\n| reply | 提供 | — |'),encoding='utf-8')
-            self.observe(correct)
-            binding=json.loads(bp.read_bytes())
-            binding.update(capabilities=mapping,interface_symbols={'check':'reply'},
-                           return_record_fields={'check':{'result':'出力.結果'}},
-                           input_parameter_fields={'check':{'operation':'check','fields':parameters}})
+            pi.write_text(REPLY_PI,encoding='utf-8')
+            self.write_api(correct)
+            binding = reply_binding(inputs=parameters, capabilities=mapping)
             if modular:
                 binding['source_globs'].append('module-helper.ts')
                 config.write_text(json.dumps({'compilerOptions':{'target':'ES2022','module':'NodeNext',
@@ -926,7 +885,7 @@ language: ja
         # Request identity includes order, method and encoded body, not
         # merely the declared destination. Incomplete or observed bodies
         # cannot establish inertness.
-        process=self.root/'Process.md';bp=self.root/'binding.json'
+        process=self.root/'Process.md'
         url='http://127.0.0.1:12345/audit'
         source=PROCESS.replace('## 起点','| 作用.監査 | 監査通知先 | 文字列 |\n\n## 起点')
         send=lambda body: "fetch("+json.dumps(url)+",{method:'POST',body:"+body+"});"
@@ -945,11 +904,7 @@ language: ja
                 with self.subTest(yes=yes,no=no):
                     code=("export function check(a:boolean){if(a){if(Math.random()<0.5){"+
                           yes+"}else{"+no+"}return true;}return false;}")
-                    self.observe(code)
-                    binding=json.loads(bp.read_bytes())
-                    binding['capabilities']={'network:'+url:'作用.監査'}
-                    bp.write_text(json.dumps(binding),encoding='utf-8')
-                    result=inspector.inspect(self.repo,bp,process,self.root/'PI.md')
+                    result = self.observe(code, capabilities={'network:' + url: '作用.監査'})
                     self.assertEqual('capability.closed-set' in result['covered_obligation_ids'],expected,result)
                     self.assertFalse(result['refuted_obligation_ids'],result)
                     self.assertFalse(result['capability_identity_proofs'],result)
@@ -957,7 +912,7 @@ language: ja
             process.write_text(PROCESS,encoding='utf-8')
 
     def test_actual_network_argument_and_response_value_flow(self):
-        process=self.root/'Process.md';bp=self.root/'binding.json'
+        process=self.root/'Process.md'
         source=PROCESS.replace('## 作用能力','| 観測.時刻 | システム時計 | 整数 |\n| 観測.乱数 | システム乱数 | 実数 |\n| 観測.応答 | 外部応答 | 真偽 |\n\n## 作用能力')
         source=source.replace('## 起点','| 作用.監査 | 監査通知先 | 真偽 |\n\n## 起点')
         url='https://example.org/audit'
@@ -985,10 +940,7 @@ language: ja
             process.write_text(source,encoding='utf-8')
             for code,expected in cases:
                 with self.subTest(code=code):
-                    self.observe(code)
-                    binding=json.loads(bp.read_text(encoding='utf-8'))
-                    binding['capabilities']={**clock,**random,**response,**audit};bp.write_text(json.dumps(binding),encoding='utf-8')
-                    result=inspector.inspect(self.repo,bp,process,self.root/'PI.md')
+                    result = self.observe(code, capabilities={**clock, **random, **response, **audit})
                     actual=set(result['covered_obligation_ids'])
                     self.assertEqual(actual-closed,expected,result)
                     self.assertFalse(result['refuted_obligation_ids'],result)
@@ -1003,23 +955,15 @@ language: ja
             process.write_text(PROCESS.replace('## 起点','| 作用.監査 | 監査通知先 | 真偽 |\n\n## 起点'),encoding='utf-8')
             for code in (cases[1][0],cases[2][0],cases[6][0]):
                 with self.subTest(code=code):
-                    (self.repo/'api.ts').write_text(code,encoding='utf-8')
-                    binding=json.loads(bp.read_text(encoding='utf-8'));binding['capabilities']=audit
-                    bp.write_text(json.dumps(binding),encoding='utf-8')
-                    result=inspector.inspect(self.repo,bp,process,self.root/'PI.md')
+                    result = self.observe(code, capabilities=audit)
                     self.assertEqual(result['refuted_obligation_ids'],['capability.closed-set'],result)
         finally:process.write_text(PROCESS,encoding='utf-8')
 
     def test_partitioned_return_records_share_capability_value_flow(self):
         process=self.root/'Process.md';pi=self.root/'PI.md';bp=self.root/'binding.json'
         source=PROCESS.replace('## 作用能力','| 観測.乱数 | システム乱数 | 実数 |\n\n## 作用能力')
-        pi_source=PI.replace('| check | 受付 | 判定 |','| check | 受付 | 判定 |\n| reply | 提供 | — |')
-        binding={'schema':'cat-typescript-conformance-binding/v1','repository':'app',
-                 'source_globs':['api.ts'],'public_entrypoints':['api.ts'],
-                 'interface_symbols':{'check':'reply'},'capabilities':{'random:Math.random':'観測.乱数'},
-                 'capability_analysis':'typed-data-functions/v1',
-                 'return_record_fields':{'check':{'result':'出力.結果'}}}
-        (self.repo/'package-lock.json').write_text(json.dumps({'packages':{'node_modules/typescript':{'version':self.version}}}))
+        pi_source=REPLY_PI
+        binding = reply_binding(capabilities={'random:Math.random': '観測.乱数'})
         try:
             process.write_text(source,encoding='utf-8');pi.write_text(pi_source,encoding='utf-8')
             for code,expected,mismatch,branch in [
@@ -1031,7 +975,7 @@ language: ja
                 ('export function check(){return Math.random()<0.5?{result:true}:false;}',False,None,None),
             ]:
                 with self.subTest(code=code):
-                    (self.repo/'api.ts').write_text(code,encoding='utf-8');bp.write_text(json.dumps(binding),encoding='utf-8')
+                    self.write_api(code);bp.write_text(json.dumps(binding),encoding='utf-8')
                     r=inspector.inspect(self.repo,bp,process,pi)
                     self.assertEqual('interface.reply' in r['covered_obligation_ids'],expected,r)
                     self.assertEqual(r['refuted_obligation_ids'],['interface.reply'] if mismatch else [],r)
@@ -1128,16 +1072,13 @@ language: ja
         repository={'name':'app','path':str(self.repo),'production_paths':['api.ts','module-helper.ts']}
         work={'repositories':[repository]}
         try:
-            self.observe('export function check(a:boolean){return {result:a};}')
+            self.write_api('export function check(a:boolean){return {result:a};}')
             config.write_text(json.dumps({'compilerOptions':{'target':'ES2022','module':'NodeNext',
                 'moduleResolution':'NodeNext','strict':True,'allowImportingTsExtensions':True,'noEmit':True,
                 'types':[]},'files':['api.ts','module-helper.ts']}),encoding='utf-8')
-            pi.write_text(PI.replace('| check | 受付 | 判定 |',
-                '| check | 受付 | 判定 |\n| reply | 提供 | — |'),encoding='utf-8')
-            binding=json.loads(bp.read_bytes())
-            binding.update(source_globs=['api.ts','module-helper.ts'],public_entrypoints=['api.ts'],
-                interface_symbols={'check':'reply'},return_record_fields={'check':{'result':'出力.結果'}},
-                input_parameter_fields={'check':{'operation':'check','fields':['入力.値']}})
+            pi.write_text(REPLY_PI,encoding='utf-8')
+            binding = reply_binding(inputs=['入力.値'])
+            binding['source_globs'].append('module-helper.ts')
             bp.write_text(json.dumps(binding),encoding='utf-8')
             def gate():
                 return inspector.inspect_work(self.root/'Work.json',work,self.repo,bp,
@@ -1381,13 +1322,8 @@ language: ja
 
     def test_composed_return_record_refutes_same_pi_fields(self):
         pi=self.root/'PI.md'; bp=self.root/'binding.json'
-        source=PI.replace('| check | 受付 | 判定 |', '| check | 受付 | 判定 |\n| reply | 提供 | — |')
-        binding={'schema':'cat-typescript-conformance-binding/v1','repository':'app',
-                 'source_globs':['api.ts'],'public_entrypoints':['api.ts'],
-                 'interface_symbols':{'check':'reply'},'capabilities':{},
-                 'capability_analysis':'typed-data-functions/v1',
-                 'return_record_fields':{'check':{'result':'出力.結果'}}}
-        (self.repo/'package-lock.json').write_text(json.dumps({'packages':{'node_modules/typescript':{'version':self.version}}}))
+        source=REPLY_PI
+        binding = reply_binding()
         try:
             pi.write_text(source,encoding='utf-8'); bp.write_text(json.dumps(binding),encoding='utf-8')
             for code, expected in [
@@ -1399,7 +1335,7 @@ language: ja
                 ('export function check(){const value={output:{result:null}};return value.output;}', 'null'),
             ]:
                 with self.subTest(code=code):
-                    (self.repo/'api.ts').write_text(code,encoding='utf-8')
+                    self.write_api(code)
                     r=inspector.inspect(self.repo,bp,self.root/'Process.md',pi)
                     self.assertNotIn('interface.reply',r['covered_obligation_ids'],r)
                     self.assertEqual(r['refuted_obligation_ids'],['interface.reply'] if expected else [],r)
@@ -1468,8 +1404,9 @@ language: ja
                 'moduleResolution':'Bundler','strict':True,'baseUrl':'.','paths':{'@clock':['clock.ts']}}}))
             config.write_text(json.dumps({'extends':'./tsconfig.base.json','files':['api.ts','clock.ts']}))
             clock.write_text('export function readClock(){return Date.now();}',encoding='utf-8')
-            self.observe('import {readClock} from "@clock"; export function check(a:boolean){return a?true:readClock()>0;}')
-            binding=self.root/'binding.json';raw=json.loads(binding.read_bytes())
+            self.write_api('import {readClock} from "@clock"; export function check(a:boolean){return a?true:readClock()>0;}')
+            binding = self.root / 'binding.json'
+            raw = api_binding()
             raw.update(source_globs=['api.ts','clock.ts'],public_entrypoints=['api.ts','clock.ts'])
             binding.write_text(json.dumps(raw))
             r=inspector.inspect(self.repo,binding,self.root/'Process.md',self.root/'PI.md')
@@ -1504,7 +1441,6 @@ language: ja
                            'export function check(enabled:boolean){return enabled&&helper.readClock()>0;}\n'
                            'const other={readClock(){return Date.now();}};\n'
                            'export function alternate(enabled:boolean){return enabled&&other.readClock()>0;}\n',encoding='utf-8')
-            (self.repo/'package-lock.json').write_text(json.dumps({'packages':{'node_modules/typescript':{'version':self.version}}}))
             code,raw=inspector.compiler_source_analysis(self.repo,[api,helper],discovery_only=True)
             self.assertEqual(code,0,raw)
             data=raw['source_discovery'];self.assertEqual(data['status'],'candidate')

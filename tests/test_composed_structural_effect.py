@@ -101,7 +101,7 @@ class ComposedStructuralEffect(unittest.TestCase):
     def test_closed_source_and_independent_models_for_composed_append(self):
         with tempfile.TemporaryDirectory() as td:
             root=Path(td)
-            p,pi,tce=test_effect_totality.EffectTotalityTests().fixture(root,score_domain='sequence<integer>',
+            p,pi,tce=test_effect_totality.write_effect_source(root,score_domain='sequence<integer>',
                 output_domain='record<values:sequence<integer>>',
                 effect='{"values":sequence_append(sequence_append(input.score,1),2)}')
             m=c.load(p,pi,tce,allow_partial=True)
@@ -138,7 +138,7 @@ class ComposedStructuralEffect(unittest.TestCase):
     def test_forged_nested_append_is_rejected_independently(self):
         with tempfile.TemporaryDirectory() as td:
             root=Path(td)
-            p,pi,tce=test_effect_totality.EffectTotalityTests().fixture(root,score_domain='sequence<integer>',
+            p,pi,tce=test_effect_totality.write_effect_source(root,score_domain='sequence<integer>',
                 output_domain='record<values:sequence<integer>>',
                 effect='{"values":sequence_append(input.score,"bad")}')
             m=c.load(p,pi,tce,allow_partial=True)

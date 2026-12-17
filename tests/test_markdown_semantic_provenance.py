@@ -1,5 +1,4 @@
 """Source-bound Markdown Model semantics: resolved nominal types, PI operation Presence, observation timing."""
-import json
 import sys
 import tempfile
 import unittest
@@ -11,7 +10,7 @@ from cat_compile_v2 import load,render_model_markdown,Blocked
 from cat_model_conformance import validate
 from test_cat_compile_readable import write_v2
 from test_named_type_resolution import add_named_field,spec
-from test_operation_presence import OperationPresenceTests
+from test_operation_presence import write_operation_presence
 from test_observation_operation_availability import sample
 
 
@@ -52,7 +51,7 @@ class MarkdownSemanticProvenanceTests(unittest.TestCase):
 
     def test_operation_presence_exact_source_binding(self):
         with tempfile.TemporaryDirectory() as td:
-            root=Path(td);p,a,b,t,cr,ds=OperationPresenceTests().create(root)
+            root=Path(td);p,a,b,t,cr,ds=write_operation_presence(root)
             model=load(p,[a,b],[t],allow_partial=True,allow_draft=True);dest=root/'Model.md'
             original=self.check(p,[a,b],t,model,dest)
             self.assertIn('Operation presence',original)

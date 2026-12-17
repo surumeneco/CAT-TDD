@@ -8,7 +8,7 @@ from catlib import semantic_types as types
 from catlib import semantic_interval_partition as part
 from catlib.independent_coverage import _independent_real_cells
 from test_domain_rule_responsibility import fixture
-from test_bounded_numeric_effect import BoundedNumericEffect
+from test_bounded_numeric_effect import numeric_proof
 
 class ScaledReal(unittest.TestCase):
     def test_rounded_transitions(self):
@@ -62,8 +62,7 @@ class ScaledReal(unittest.TestCase):
                 self.assertEqual(m['coverage_checks']['submit']['result'],expected)
 
     def test_wrong_product_or_disjunction(self):
-        test=BoundedNumericEffect()
         g='input.position>=0.0 and input.position<=1.0'
         expr='floor(255 * ((359 * input.position)/60) + 0.5)'
         for condition,ok in [(g+' and 359 * input.position < 60.0',True),(g+' and 358 * input.position < 60.0',False),(g+' and (359 * input.position < 60.0 or input.position > 0.5)',False)]:
-            self.assertEqual(test.proof(expr,condition,'integer[0..255]'),(ok,ok))
+            self.assertEqual(numeric_proof(expr,condition,'integer[0..255]'),(ok,ok))
