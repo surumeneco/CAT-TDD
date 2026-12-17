@@ -9,12 +9,51 @@ from pathlib import Path
 ROOT=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT/'.cat-system'/'scripts'))
 from catlib import semantic_rules
-from cat_compile_v2 import load, render_model_markdown
+from cat_compile_v2 import load, render_model_markdown, _model_content, selection_vectors, Blocked
 import cat_model_conformance as independent
 from test_intrinsic_rule_proofs import build
 
 
 class RuleMarkdownEscapeTests(unittest.TestCase):
+    def test_model_round_trip_for_escaped_pipes_and_aliases(self):
+        from test_cat_compile_readable import write_v2
+        from test_intrinsic_rule_proofs import approve_fixture
+        for japanese in (False, True):
+            with self.subTest(japanese=japanese), tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                value = r'Match \d at C:\src\sample ' + ' '.join('\\' * i + '||' for i in range(5))
+                source = value.replace('\\', '\\\\').replace('|', '\\|')
+                p, pi, t, r = build(root, requirement=source, condition='demo.process.other')
+                if japanese:
+                    p, pi, t = write_v2(root, True)
+                    for item in (p, pi, t):
+                        approve_fixture(item)
+                model = load(p, pi, t, common_rules=[r])
+                self.assertEqual(model['rule_obligations'][0]['requirement'], value)
+                for filename in ('Model.md', 'Model.MD', 'Model', 'Model.markdown', 'Model.json.tmp', 'Model.json'):
+                    with self.subTest(filename=filename):
+                        path = root / filename
+                        raw = _model_content(model, path)
+                        path.write_text(raw, encoding='utf-8')
+                        self.assertEqual(independent.validate(p, pi, [t], path, common_rules=[r])['status'], 'passed')
+                        if filename.lower().endswith('.md'):
+                            self.assertIn(source, raw)
+                            path.write_text(raw.replace('demo.process.other', 'demo.process.changed'), encoding='utf-8')
+                            self.assertEqual(independent.validate(p, pi, [t], path, common_rules=[r])['status'], 'blocked')
+                        else:
+                            self.assertEqual(raw, _model_content(model, 'Model.json'))
+                            self.assertEqual(selection_vectors(json.loads(raw)), selection_vectors(model))
+                for filename, other in (('Model.md','Model.json'), ('Model.markdown','Model.md')):
+                    path = root / filename
+                    path.write_text(_model_content(model, other), encoding='utf-8')
+                    with self.assertRaises((Blocked, ValueError)):
+                        independent.validate(p, pi, [t], path, common_rules=[r])
+
+    def test_model_row_width_must_be_exact(self):
+        for row in ('| x |', '| x | y | extra |'):
+            with self.subTest(row=row), self.assertRaises(Blocked):
+                independent.table('## Rules\n| ID | Scope |\n| --- | --- |\n' + row, 'Rules')
+
     def test_backslash_before_ordinary_letter_is_not_discarded(self):
         with tempfile.TemporaryDirectory() as td:
             root=Path(td)
@@ -79,7 +118,7 @@ class RuleMarkdownEscapeTests(unittest.TestCase):
 
             markdown=root/'Model.md'
             markdown.write_text(render_model_markdown(model),encoding='utf-8')
-            self.assertIn(r'Keep left \| right and literal \ path',markdown.read_text(encoding='utf-8'))
+            self.assertIn(r'Keep left \| right and literal \\ path',markdown.read_text(encoding='utf-8'))
             self.assertEqual(independent.validate(p,pi,[t],markdown,
                                                  common_rules=[r],allow_draft=True)['status'],'passed')
 
