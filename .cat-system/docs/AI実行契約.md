@@ -49,6 +49,30 @@ confirmed promotion、merge、deploy等の高権限操作は通常の設計・�
 
 共有処理の変更権限と製品Workの書込み権限を分ける。GuardはGitが無視する共有Runtime・拡張・各配布先の変更も検査する。人間の承認があっても製品Workの権限外変更は通さない。違反を解消して元のGuardで再検査し、共有側の変更は権限を持つ対象で扱う。
 
+## 補助スクリプトと編集権限
+
+Agentの自作処理は原則禁止する。保存ファイル、インラインコード、シェル標準入力、実行後に消す処理にも同じ規則を適用する。調査・レビュー・管理には許可された既存ツールだけを使う。工程制御、仕様判断、検査、合否判定、証拠生成は正規の担当に限る。製品仕様で求めるスクリプトは実装として扱い、テスト接続は `test-preparation` のBindingと新規Driverだけを扱う。
+
+編集用の自作処理は次の条件をすべて満たす場合だけ許可する。
+
+1. `spec`・`reverse` の担当Draft・Candidate本文、または `implementation`・`refactor` の許可済みソースに対して、あらかじめ決めた機械的な変換だけを行う。
+2. 読取りと書込みを当該Work・Stageの許可範囲に隔離する。参照だけの資料には書き込まない。
+3. 直接編集、下記の文字列置換、正規CLIや標準ツールで合理的に実行できる場合はそれを使う。
+4. 保存が必要な場合はWork・Stage専用の一時領域を使う。成功・失敗時に片付け、中断後は所有者を確認して回収する。成果物・コミット・配布物に混ぜない。
+5. 編集処理を削除しても成果物の利用と検証ができる。
+6. 仕様・判定・工程に関する処理を代行しない。検査に合うまで仕様を調整したり、テスト結果を加工したりしない。
+
+### 実行環境とGuardの分担
+
+信頼できる実行環境が `routing.json` の `agent_edit_policy` を適用する。Agentには読取り専用の作業領域を渡す。Work・Stage・conditionalと許可コマンドは起動側で固定する。Agentに任意シェルや別Workを指定できるCLI、管理ファイルへの直接書込みを渡さない。目的・変換内容と一時領域の管理は実行環境で確認する。制限できなければ自作処理を許可しない。書込みを分離できない場合は独立した作業領域か直列実行を選び、信頼できる担当だけが編集を反映する。直列化や差分検査だけで越境防止を証明しない。
+
+標準 `Lifecycle/Works/<state>/<id>/` のhandoffは `write_mode=mediated`。起動側が固定した `cat_flow.py guard --work <Work> --stage <stage> --phase edit` に、Agentから受け取った**データだけ**をUTF-8のJSONで標準入力する。conditionalの場合は開始と同じ指定を付ける。編集はworkspace相対の1ファイルごとに行う。
+
+- `{"path":"Lifecycle/CAT/Draft/example.md","text":"本文"}` は作成・置換。削除は `text` をnullとする。
+- `{"path":"Room1/app/src/main.py","find":"old_name","replace":"new_name"}` は許可された本文または実装内の完全一致文字列を一括置換する。入力をプログラムとして実行しない。
+- `finish` は開始時の内容と各編集の前後のハッシュを照合する。正規の他Workの編集・Guard更新だけを個別に識別する。不明な変更は競合として扱い、自動で戻さない。作成後に消えたファイルや任意コマンドの実行者を終了時の差分から推定しない。
+- 標準配置外の従来のWorkは `write_mode=audit` で差分の事後検査だけを行う。同じ作業領域で並行書込みを行わない。旧Guard、破損、記録の不一致は原本を保持して停止し、元のWork・Git・Guardの対応を復旧する。復旧できなければ隔離したWorkで再検収する。
+
 ## Evidence
 
 execution evidenceはRunner / Validator / Providerが生成する。AI Agentはevidence本文を書き換えない。意味解釈が必要ならReview / Interpretation Artifactからevidenceを参照する。

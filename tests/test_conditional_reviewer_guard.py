@@ -18,6 +18,7 @@ def work():
         'normative':[{'uri':'spec'}],'evidence':[{'uri':'evidence'}],
         'specification':{'status':'confirmed','decision_ref':'decision','artifact_refs':['demo.tce']},
         'scope':{'process_ids':['demo'],'changed_ids':[],'preserved_ids':[]},
+        'workspace_outputs':['Lifecycle/CAT/Reviews/review.md','Lifecycle/CAT/Reviews/red.md'],
         'technologies':[],'repositories':[],'checks':[],'gates':[]
     }
 

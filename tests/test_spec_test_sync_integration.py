@@ -819,7 +819,7 @@ class ConfirmedSyncIntegration(unittest.TestCase):
                 work = demo_work('demo.prepared', framework, mode, (process, pi, tce),
                                  evidence='fixture', binding=binding_rel)
                 work['repositories'] = [{
-                    'name': 'app', 'path': str(root), 'allowed_paths': ['src/**', 'tests/**', '.cat-flow/*'],
+                    'name': 'app', 'path': str(root), 'allowed_paths': ['src/**', 'tests/**', '.cat-flow/*', 'Queue.json'],
                     'production_paths': ['src/**'], 'test_paths': ['tests/**'],
                     'test_support_paths': [binding_rel] if direct else [binding_rel, driver_rel],
                 }]
