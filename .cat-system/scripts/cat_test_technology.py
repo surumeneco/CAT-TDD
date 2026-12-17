@@ -12,6 +12,7 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 
 import cat_compile_v2 as compiler
+import cat_queue
 from catlib.common import Blocked, read_json, require, sha
 from catlib import junit_evidence
 
@@ -211,7 +212,7 @@ def inspect(wpath, work, cwd, model, vectors, queue, binding, test_path, *, requ
         else:
             executions=[]
             for item in queue['items']:
-                path=Path(item['evidence_ref'])
+                path=cat_queue.resolve_evidence(item['evidence_ref'], wpath.parent/'.cat-flow/evidence')
                 check=checks.get(read_json(path).get('check_id'))
                 require(check and check['stage']=='green','missing Green check declaration')
                 chosen=[x for x in vectors['cases'] if x['id']==item['vector_ref']]

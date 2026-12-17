@@ -5767,7 +5767,7 @@ def format_expr(expr, params=(), language='en'):
 
 
 def _md(value):
-    return str(value).replace('|','\\|').replace('\n','<br>')
+    return str(value).replace('\\','\\\\').replace('|','\\|').replace('\n','<br>')
 
 
 def render_model_markdown(model):
@@ -5962,8 +5962,12 @@ def render_model_markdown(model):
     lines += ['',('## 制限' if ja else '## Limits'),'']+[f'- `{x}`' for x in model['limits']]
     return '\n'.join(lines)+'\n'
 
+def is_markdown_model(path):
+    return Path(path).suffix.lower() == '.md'
+
+
 def _model_content(model, output_path):
-    return render_model_markdown(model) if Path(output_path).suffix.lower()=='.md' else decimal_integer.dumps(model,sort_keys=True,ensure_ascii=False,indent=2)+'\n'
+    return render_model_markdown(model) if is_markdown_model(output_path) else decimal_integer.dumps(model,sort_keys=True,ensure_ascii=False,indent=2)+'\n'
 
 def write(path,content,check):
     p=Path(path);require(not check or (p.exists() and p.read_bytes()==content.encode()),f'{p}: output differs or missing')
@@ -5990,7 +5994,7 @@ def main(argv=None):
                        args.domain_rule,args.allow_draft,args.common_rule,
                        args.domain_spec,args.allow_partial)
             model_bytes=Path(args.model).read_bytes()
-            if Path(args.model).suffix.lower()=='.md':
+            if is_markdown_model(args.model):
                 require(model_bytes.decode('utf-8')==render_model_markdown(fresh),
                         'test model does not match current CAT source: regenerate')
                 model=fresh

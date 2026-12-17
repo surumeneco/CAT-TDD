@@ -77,6 +77,49 @@ class ImplementationTestCompletion(unittest.TestCase):
         with patch.object(cat_flow,'obligations_work',return_value={'status':'passed'}),patch.object(cat_flow,'conformance_evidence_status',return_value={'status':'passed','evidence':'fixture'}):
             return cat_flow.conformance_work(wp,w,'implementation-conformance')
 
+    def test_history_survives_state_moves_without_rewriting_queue(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td).resolve() / 'Lifecycle/Works'
+            root = base / 'InProgress/demo.work'
+            root.mkdir(parents=True)
+            wp, w, m, v = self.prepare(root)
+            self.queue(wp, m, v, len(v['cases']))
+            queue = (root/'Queue.json').read_bytes()
+            for state in ('Blocked', 'InProgress', 'Completed'):
+                target = base / state / root.name
+                target.parent.mkdir(exist_ok=True)
+                root.rename(target)
+                root = target
+                self.assertEqual((root/'Queue.json').read_bytes(), queue)
+                gate = self.gate(root/'Work.json', w)
+                self.assertEqual(gate['tce_test_evidence']['history_status'], 'passed', gate)
+                self.assertNotEqual(gate['status'], 'passed')
+                inputs = cat_flow.conformance_input_hashes(root/'Work.json', w, 'implementation-conformance')
+                self.assertEqual(sum(k.startswith('green:') for k in inputs), len(v['cases']))
+            (root/'.cat-flow/reports/green-0.xml').write_bytes(b'<testsuite/>')
+            self.assertEqual(self.gate(root/'Work.json', w)['status'], 'blocked')
+
+    def test_regression_retry_cannot_reuse_a_previous_pass(self):
+        with tempfile.TemporaryDirectory() as td:
+            wp, w, m, v = self.prepare(Path(td))
+            self.queue(wp, m, v, len(v['cases']))
+            self.regression(wp, w)
+            runtime = wp.parent / '.cat-flow'
+            files = [runtime/'evidence/regression.json', runtime/'reports/regression.xml']
+            before = [p.read_bytes() for p in files]
+            with patch.object(cat_flow, 'conformance_evidence_status', return_value={'status':'passed'}):
+                w['checks'][0]['argv'][0] = str(wp.parent / 'missing-runner')
+                wp.write_bytes(json_bytes(w))
+                self.assertNotEqual(cat_flow.command_work(wp, w, 'regression', True)['verdict'], 'passed')
+                self.assertNotEqual(cat_flow.final_regression_evidence(wp, w)['status'], 'passed')
+                self.assertNotEqual(self.gate(wp, w)['status'], 'passed')
+                self.assertEqual([(runtime/'previous'/p.name).read_bytes() for p in files], before)
+                w['checks'][0]['argv'][0] = sys.executable
+                wp.write_bytes(json_bytes(w))
+                self.assertEqual(cat_flow.command_work(wp, w, 'regression', True)['verdict'], 'passed')
+                self.assertEqual(self.gate(wp, w)['status'], 'passed')
+                self.assertFalse(any((runtime/'previous'/p.name).exists() for p in files))
+
     def test_partial_queue_cannot_pass_even_if_other_obligations_pass(self):
         with tempfile.TemporaryDirectory() as td:
             wp,w,m,v=self.prepare(Path(td));self.queue(wp,m,v,1)

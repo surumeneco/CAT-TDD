@@ -49,7 +49,7 @@ class QueueStateFlowTest(unittest.TestCase):
             updated=json.loads(qpath.read_text(encoding='utf-8'))
             self.assertEqual(updated['items'][0]['status'],'done')
             self.assertEqual(updated['items'][1]['status'],'current')
-            self.assertEqual(updated['items'][0]['evidence_ref'],str(evidence.resolve()))
+            self.assertEqual(updated['items'][0]['evidence_ref'],'@work/.cat-flow/evidence/green.json')
 
     def test_completed_receipt_and_report_identity_cannot_be_reused(self):
         import cat_queue
@@ -87,6 +87,34 @@ class QueueStateFlowTest(unittest.TestCase):
             with self.assertRaisesRegex(cat_queue.Blocked,'completed Queue item'):
                 cat_queue.done_from_green(qpath,evidence)
             self.assertEqual(qpath.read_bytes(),before[0])
+
+    def test_blocked_receipt_and_legacy_address_are_root_bound(self):
+        import cat_queue
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            queue = root / 'Queue.json'
+            queue.write_bytes(flow.json_bytes(self.queue()))
+            path = self.green(root, self.work(), queue, 'case.one')
+            record = json.loads(path.read_bytes())
+            path.write_bytes(flow.json_bytes({**record, 'verdict':'blocked'}))
+            cat_queue.block_from_evidence(queue, path, allowed_evidence_root=path.parent)
+            ref = cat_queue.load(queue)[1]['items'][0]['evidence_ref']
+            self.assertEqual(ref, '@work/.cat-flow/evidence/green.json')
+            self.assertEqual(cat_queue.resolve_evidence(str(path), path.parent), path)
+            self.assertEqual(cat_queue.resolve_evidence(ref, path.parent), path)
+            archived = root / '.cat-flow/previous/green.json'
+            archived.parent.mkdir()
+            archived.write_bytes(path.read_bytes())
+            for bad in (str(archived), ref.replace('green', '../previous/green'), str(root/'foreign.json')):
+                with self.assertRaises(flow.Blocked):
+                    cat_queue.resolve_evidence(bad, path.parent)
+            alias = path.parent / 'alias.json'
+            try:
+                alias.symlink_to(path)
+            except OSError:
+                return  # Symlink creation may be unavailable on Windows.
+            with self.assertRaises(flow.Blocked):
+                cat_queue.resolve_evidence(str(alias), path.parent)
 
     def test_stale_green_evidence_cannot_advance_queue(self):
         with tempfile.TemporaryDirectory() as td:
