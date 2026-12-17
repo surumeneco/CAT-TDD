@@ -338,6 +338,25 @@ def _http(repo, paths, package, module, nest, sources, evidence, production):
     return result
 
 
+def _wiring(repo, nest, paths, production, result):
+    """Report only a bounded delegation. The handler needs independent closure evidence."""
+    bootstrap,module,handler=(_pinned(repo,paths,nest[key]) for key in ('bootstrap','module','handler'))
+    require({bootstrap,module,handler}==production and len(production)==3
+            and bootstrap.suffix==module.suffix=='.cjs' and handler.suffix=='.ts',
+            'uncovered or unsupported Nest production scope')
+    script=Path(__file__).parent/'catlib/nest_wiring.mjs'
+    compiler=file(repo,'node_modules/typescript/lib/typescript.js')
+    digest=sha(compiler.read_bytes())
+    run=subprocess.run(['node',str(script),str(compiler),str(bootstrap),str(module),str(handler),nest['export']],
+                       cwd=repo,capture_output=True,encoding='utf-8',timeout=30,check=False)
+    require(run.returncode==0 and sha(compiler.read_bytes())==digest,'unresolved Nest application wiring')
+    called=json.loads(run.stdout)
+    key=handler.relative_to(repo).as_posix()
+    result['observed_input_sha256']['node_modules/typescript/lib/typescript.js']=digest
+    result['delegated_capabilities']={'module':key,'source_sha256':result['observed_input_sha256'][key],
+                                      'symbols':called,'compiler_sha256':digest}
+
+
 def inspect_work(wpath, work, repo, binding_path, *, repository, technologies, sources):
     return inspect(wpath,work,repo,binding_path,sources=sources)
 
@@ -377,7 +396,7 @@ def inspect(wpath, work, repo, binding_path, *, sources=None):
                                        runtime={'postgres':actual},**evidence))
             else:
                 n=b.get('nest')
-                require(isinstance(n,dict) and {'module','export'}<=set(n)<= {'module','export','health_path','health_fields','bootstrap','routes'},
+                require(isinstance(n,dict) and {'module','export'}<=set(n)<= {'module','export','health_path','health_fields','bootstrap','routes','handler'},
                         'no compatible opt-in NestJS HTTP probe; other execution boundaries remain unverified')
                 require(isinstance(n['export'],str) and re.fullmatch(r'[A-Za-z_$][\w$]*',n['export']), 'invalid Nest module export')
                 package=_pinned(repo,paths,b.get('package'))
@@ -396,6 +415,11 @@ def inspect(wpath, work, repo, binding_path, *, sources=None):
                     require(identity and read_json(receipt).get('implementation_source_context')==identity,
                             'HTTP check bound to different specification or model')
                     result=_http(repo,paths,package,module,n,sources,evidence,production)
+                    if result['status']=='passed' and 'handler' in n and 'TypeScript' in work['technologies']:
+                        try:
+                            _wiring(repo,n,paths,production,result)
+                        except errors as exc:
+                            result['unverified_wiring']=str(exc)
                     require(identity==implementation_check_source_context(wpath,work)
                             and (paths,observed)==_bound_check(wpath,work,repo,binding_path,b),
                             'HTTP inputs changed during observation')

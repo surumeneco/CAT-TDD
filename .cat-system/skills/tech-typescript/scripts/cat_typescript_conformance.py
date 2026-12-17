@@ -23,7 +23,7 @@ sys.path.insert(0, str(PACKAGE / 'scripts'))
 from cat_compile_v2 import Blocked, read_artifact, inspect_expr, eval_expr
 from catlib.interface_values import (direct_scalar_domain, legal_tuples,
                                      ordinary_exact_value, pi_constraint_partition)
-from catlib import semantic_types, runner_value
+from catlib import semantic_types, runner_value, peer_binding
 
 
 KNOWN_CAPABILITIES = {
@@ -887,6 +887,55 @@ def inspect(repo, binding_path, process_path, pi_path, pi_extras=()):
     }
 
 
+def module_surface(payload, binding, sources, repository):
+    """One explicitly selected stateless module. Actual delivery needs the runner too."""
+    boundary=binding['module_boundary']
+    if not isinstance(boundary,dict) or set(boundary)!={'entry','peer'}:
+        return
+    entry=boundary['entry']
+    if (not isinstance(entry,str) or binding.get('public_entrypoints')!=[entry]
+            or binding.get('capability_analysis')!=TYPED_DATA_CONTRACT
+            or len(sources['pis'])!=1 or len(binding.get('interface_symbols',{}))!=1):
+        return
+    _,process=read_artifact(sources['process'],'process',False)
+    owner,pi=read_artifact(sources['pis'][0],'pi',False)
+    peer=pi['boundary']['peer']
+    if (not process['closed_world'] or process['state_fields'] or process['interfaces']!=[owner['id']]
+            or len(process['triggers'])!=1 or process['triggers'][0]['origin']!=owner['id']
+            or pi['process']!=process['process'] or pi['boundary']['direction']!='bidirectional'
+            or peer_binding.match_operation([peer],peer,boundary['peer'])!='static'):
+        return
+    symbol,provide=next(iter(binding['interface_symbols'].items()))
+    discovery=payload['source_discovery']
+    roots=[e for e in discovery['exports'] if e['module']==entry]
+    # A module is the whole declared external surface only by explicit opt-in.
+    # Helper modules do not become API. Do not count type-only declarations.
+    if not roots or not all(e.get('function_id') for e in roots):
+        return
+    if {e['symbol'] for e in roots}!={symbol}:
+        payload['refuted_obligation_ids']=sorted(set(payload['refuted_obligation_ids'])|{'interface-set.closed'})
+        payload['violations'].append({'kind':'module-export-set','entry':entry,
+                                      'actual':sorted(e['symbol'] for e in roots),'expected':[symbol]})
+        payload['status']='blocked'
+        return
+    connections=payload.get('raw_callable_connections',[])
+    if len(connections)!=1 or payload['status']!='passed':
+        return
+    connection=connections[0]
+    accept=connection['accept_operation']
+    trigger=process['triggers'][0]['id']
+    if (connection['module']!=entry or connection['symbol']!=symbol or 'return_carrier' in connection
+            or len(pi['operations'])!=2 or any(op.get('trigger') not in (None,trigger) for op in pi['operations'])
+            or {op['id'] for op in pi['operations']}!={accept,provide}
+            or not {'interface.'+provide,'capability.closed-set'}<=set(payload['covered_obligation_ids'])):
+        return
+    inputs=finite_callable_inputs(binding,process,[(owner,pi)],binding['interface_symbols']).get(symbol)
+    if not inputs or inputs['undefined_paths']:
+        return
+    payload['module_surface']={'repository':repository['name'],'peer':peer,
+        'source_sha256':discovery['source_sha256'][entry],'cases':inputs['cases'],**connection}
+
+
 def inspect_work(wpath, work, repo, binding_path, *, repository, technologies, sources):
     # Preserve the existing inspector and its independent CLI boundary.
     from catlib.common import require as work_require, scope_file_sets, sha
@@ -947,6 +996,22 @@ def inspect_work(wpath, work, repo, binding_path, *, repository, technologies, s
         analyzed=set(proof.get('analyzed_source_files',[]))
         complete=covers_scope(analyzed,hashes)
         if not complete:
+            # A local closure can discharge a proved delegation, never the
+            # whole Work in isolation. Bind every remaining production byte.
+            discovery=payload.get('source_discovery',{})
+            if (scope_complete and len(analyzed)==1 and analyzed<production
+                    and proof.get('status')=='passed' and proof.get('contract')==TYPED_DATA_CONTRACT
+                    and set(discovery.get('source_files',[]))==analyzed and analyzed<=set(hashes)
+                    and proof.get('compiler',{}).get('sha256') and all(
+                        hashes[path]==discovery['source_sha256'].get(path)==sha((repo/path).read_bytes())
+                        for path in analyzed)
+                    and discovery.get('exports') and all(e.get('function_id') for e in discovery['exports'])):
+                module=next(iter(analyzed))
+                payload['local_capabilities']={
+                    'module':module,'source_sha256':hashes[module],
+                    'symbols':sorted(e['symbol'] for e in discovery['exports']),
+                    'compiler_sha256':proof['compiler']['sha256']}
+                payload['production_sha256']={p:sha((repo/p).read_bytes()) for p in sorted(production)}
             payload['covered_obligation_ids']=[x for x in payload['covered_obligation_ids']
                                               if x!='capability.closed-set']
             if payload['status']=='passed' and not payload['covered_obligation_ids']:
@@ -966,6 +1031,11 @@ def inspect_work(wpath, work, repo, binding_path, *, repository, technologies, s
             if payload['status']=='passed' and not payload['covered_obligation_ids']:
                 payload['status']='inconclusive'
             payload.setdefault('incomplete',[]).append('interface/capability identity proof does not cover the declared Work production scope')
+    if 'module_boundary' in binding:
+        discovery=payload.get('source_discovery',{})
+        if (discovery.get('status')=='candidate' and
+                covers_scope(set(discovery['source_files']),discovery['source_sha256'],exact=True)):
+            module_surface(payload,binding,sources,repository)
     # Export already measured dependency hashes to the common Gate. Both
     # bounded proof and actual-project discovery may contribute; disagreement
     # is an input change, not an invitation to replace the older digest.

@@ -3,10 +3,12 @@
 A textual contract creates an unresolved obligation, not a verified predicate.
 """
 import hashlib
+import json
 import re
 from catlib import semantic_types
 from pathlib import Path
 from catlib.markdown import parse_frontmatter
+from catlib.work import ID
 
 class RuleError(ValueError):
     pass
@@ -14,6 +16,34 @@ class RuleError(ValueError):
 
 MODEL_RESPONSIBILITY='model'
 DOMAIN_RESPONSIBILITY='domain-conformance'
+
+def domain_check_contract(selector):
+    """An opt-in complete verification plan. A bare cat:check/ only links evidence."""
+    if not selector.startswith('cat:check-all/'):
+        return None
+    def unique(pairs):
+        if len(dict(pairs))!=len(pairs):
+            raise RuleError('duplicate field in domain check contract')
+        return dict(pairs)
+    def names(values):
+        return (isinstance(values,list) and values and
+                all(isinstance(v,str) and v and v==v.strip() for v in values) and
+                len(set(values))==len(values))
+    version,_,raw=selector.partition(' ')
+    try:
+        plan=json.loads(raw,object_pairs_hook=unique)
+    except (ValueError,RecursionError) as exc:
+        raise RuleError('invalid domain check contract: '+str(exc)) from exc
+    if not (version=='cat:check-all/v1' and isinstance(plan,dict)
+            and set(plan)=={'id','repository','targets','subjects','verifier'}
+            and all(isinstance(plan[k],str) and ID.fullmatch(plan[k])
+                    for k in ('id','repository'))
+            and names(plan['targets']) and names(plan['subjects'])
+            and isinstance(plan['verifier'],dict) and names(list(plan['verifier']))
+            and all(isinstance(d,str) and re.fullmatch('[0-9a-f]{64}',d) for d in plan['verifier'].values())
+            and not set(plan['subjects']).intersection(plan['verifier'])):
+        raise RuleError('invalid domain check contract or incomplete inventory')
+    return plan
 
 def _row(text):
     if not text.startswith('|') or not text.endswith('|'):
@@ -93,6 +123,8 @@ def load(path, process, allow_draft=False):
         responsibility=row.get('responsibility',row.get('責務',MODEL_RESPONSIBILITY))
         if responsibility not in (MODEL_RESPONSIBILITY,DOMAIN_RESPONSIBILITY):
             raise RuleError('unsupported rule responsibility: '+responsibility)
+        if domain_check_contract(verification) and responsibility!=DOMAIN_RESPONSIBILITY:
+            raise RuleError('complete domain check requires domain-conformance responsibility')
         if responsibility==DOMAIN_RESPONSIBILITY:
             # A model predicate must never evade its closure obligation by
             # acquiring an implementation responsibility label. Legacy rules
