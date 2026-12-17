@@ -23,6 +23,8 @@ from catlib.markdown import parse_frontmatter
 from catlib import test_renderers, junit_evidence
 from catlib.work import RETIRED_EFFECT_FIELDS, ALL_GATES, CONFORMANCE_GATES, EXTERNAL_GATES, ID, STAGES, read_work_markdown, render_work_markdown, validate, work_file
 import cat_queue
+import cat_suite_manifest as suite_manifest
+from cat_suite_manifest import atomic_write
 import cat_compile_v2 as compiler
 import cat_test_technology as test_technology
 import cat_queue_evidence as queue_evidence
@@ -614,16 +616,10 @@ def conformance_input_hashes(wpath, w, kind):
                     result['regression:generated']={'path':str(path),'sha256':sha(path.read_bytes())}
         queue_file=Path(compilation_path(wpath,w,conf,'queue',True))
         queue_data=read_json(queue_file)
-        root=(wpath.parent/'.cat-flow'/'evidence').resolve()
+        root=wpath.parent/'.cat-flow'/'evidence'
         for item in queue_data.get('items',[]):
             if item.get('status')!='done':continue
-            ref=item.get('evidence_ref')
-            require(isinstance(ref,str) and bool(ref),
-                    'done Queue missing Green evidence ref')
-            evidence=Path(ref)
-            require(evidence.is_file() and not evidence.is_symlink() and
-                    evidence.resolve().is_relative_to(root),
-                    'Queue Green evidence must remain in script-owned root')
+            evidence=cat_queue.resolve_evidence(item.get('evidence_ref'), root)
             result['green:'+item['id']]={'path':str(evidence.resolve()),
                                          'sha256':sha(evidence.read_bytes())}
             try:
@@ -1741,18 +1737,19 @@ def queue_state_work(wpath,w,evidence_path):
     conf=w.get('compilation') or {}
     require(conf.get('queue'),'queue-state requires Compilation Queue')
     qpath=Path(compilation_path(wpath,w,conf,'queue',True))
-    allowed=(wpath.parent/'.cat-flow'/'evidence').resolve()
+    allowed=wpath.parent/'.cat-flow'/'evidence'
+    ref = str(evidence_path)
+    receipt_path = cat_queue.resolve_evidence(
+        ref if ref.startswith(cat_queue.WORK_EVIDENCE) else str(Path(ref).absolute()), allowed)
     if conf.get('binding'):
         # Refuse an incorrectly named report before mutating a formal Queue.
-        receipt_path=Path(evidence_path).resolve()
-        require(receipt_path.is_relative_to(allowed),'Queue evidence is outside script-owned evidence root')
         target=current_tdd_target(wpath,w)
         receipt=read_json(receipt_path)
         queue_evidence.verify_target(receipt,target,allowed)
         _, expected=current_tdd_generated(wpath,w)
         queue_evidence.verify_generated(receipt,expected)
     result=cat_queue.done_from_green(
-        qpath,Path(evidence_path).resolve(),
+        qpath,receipt_path,
         expected_work_id=w['id'],allowed_evidence_root=allowed)
     result.update(queue=str(qpath),
                   next_stage='tests' if result['outcome']=='next-item' else ('regression' if conf.get('binding') else 'implementation-conformance'))
@@ -1836,7 +1833,75 @@ def handoff_work(wpath,w,stage,conditional=None):
 junit_report = junit_evidence.report
 
 
-def _git_context_fingerprint(cwd, evidence_root, ignored_patterns=()):
+def suite_summary_snapshot(wpath, w, root, summary):
+    """Only a single, untracked executor output can be omitted from Git inputs."""
+    name = summary['path']
+    require(isinstance(name, str) and name.startswith('.cat-flow/evidence/'),
+            'expected a suite report under .cat-flow/evidence/')
+    path = suite_manifest.checked_path(root, name)
+    manifest = suite_manifest.checked_path(root, summary['manifest'])
+    require(manifest.parent == root / '.cat-flow' and manifest.name.startswith('test-suite-manifest.')
+            and sha(suite_manifest.encoded(read_json(manifest))) == summary['manifest_sha256']
+            and git_cmd(root, 'rev-parse', 'HEAD') == summary['repo_revision'],
+            'suite Manifest or HEAD changed')
+    message = f'suite report conflicts with {name}, choose a different --report-path'
+    require(not path.exists() or (path.is_file() and path.stat().st_nlink == 1), message)
+    require(not git_cmd(root, '--literal-pathspecs', 'ls-files', '--', name)
+            and not git_cmd(root, '--literal-pathspecs', 'ls-tree', 'HEAD', '--', name), message)
+    require(any(fnmatch.fnmatchcase(name, pattern) for repo in w['repositories']
+                if resolve_dir(wpath, w, '@repo:' + repo['name']) == root
+                for pattern in scope_patterns(root, repo.get('allowed_paths', []), [name])), message)
+    protected = {wpath, manifest}
+    for check in w['checks']:
+        runtime = wpath.parent / '.cat-flow'
+        protected.update((runtime / 'evidence' / (check['id'] + '.json'),
+                          runtime / 'reports' / (check['id'] + '.xml')))
+        cwd = resolve_dir(wpath, w, check['cwd'])
+        protected.update(cwd / value for kind in ('input_paths', 'output_paths')
+                         for value in check.get(kind, []))
+    require(all(not path.is_relative_to(item.resolve()) for item in protected), message)
+    return sha(path.read_bytes()) if path.exists() else None
+
+
+def prepare_suite_summary(wpath, w, root, key, summary):
+    previous = suite_summary_snapshot(wpath, w, root, summary)
+    if previous is not None:
+        # An existing summary is replaceable only alongside its own named receipt.
+        stored = read_json(root / summary['path'])
+        check = next((c for c in w['checks'] if c['id'] == key and c['stage'] == 'suite-run'), None)
+        message = 'unowned suite report at ' + summary['path'] + ', choose a different --report-path'
+        require(check and isinstance(stored, dict) and isinstance(stored.get('test_execution'), dict), message)
+        receipt = wpath.parent / '.cat-flow/evidence' / (key + '.json')
+        require(receipt.is_file() and not receipt.is_symlink() and
+                stored['test_execution'].get('work_evidence_sha256') == sha(receipt.read_bytes()), message)
+        old = read_json(receipt)
+        require(isinstance(old, dict) and isinstance(old.get('suite_summary', {}), dict)
+                and old.get('schema') == 'cat-flow-evidence/v1' and old.get('stage') == 'suite-run'
+                and old.get('work_id') == w['id'] and old.get('cwd') == str(root)
+                and old.get('check_id') == stored['test_execution'].get('check_id') == key
+                and old.get('suite_summary', {}).get('path', summary['path']) == summary['path'], message)
+    return previous
+
+
+def verified_suite_summary(wpath, w, check, cwd, receipt, evidence):
+    summary = receipt.get('suite_summary')
+    if summary is None:
+        return None
+    require(check['stage'] == 'suite-run' and check['runner'] == 'junit'
+            and check['cwd'].startswith('@repo:') and isinstance(summary, dict)
+            and isinstance(summary.get('vector_report_ids'), dict)
+            and sorted(summary['vector_report_ids'].values()) == sorted(check['test_ids']),
+            'invalid suite summary binding')
+    suite_summary_snapshot(wpath, w, cwd, summary)
+    path = cwd / summary['path']
+    expected = {'status': 'test-suite-verified', 'manifest_sha256': summary['manifest_sha256'],
+                'repo_revision': summary['repo_revision'], 'vector_report_ids': summary['vector_report_ids'],
+                'test_execution': suite_manifest.execution_result(receipt, evidence)}
+    require(read_json(path) == expected, 'suite summary differs from current named receipt')
+    return path
+
+
+def _git_context_fingerprint(cwd, evidence_root, ignored_patterns=(), suite_report=None):
     probe = subprocess.run(['git', '-C', str(cwd), 'rev-parse', '--show-toplevel'],
                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=False)
     if probe.returncode != 0:
@@ -1875,7 +1940,7 @@ def _git_context_fingerprint(cwd, evidence_root, ignored_patterns=()):
     h = hashlib.sha256(); h.update(head.stdout); h.update(sha(diff.stdout).encode('ascii'))
     for raw in sorted(candidates):
         rel = raw.decode(errors='surrogateescape'); path = root / rel
-        if path.is_relative_to(evidence_root):
+        if path.is_relative_to(evidence_root) or path == suite_report:
             continue  # only this Work's executor-owned evidence
         require(not path.is_symlink() and path.resolve() == path,
                 f'context fingerprint refuses linked path: {rel}')
@@ -1884,13 +1949,13 @@ def _git_context_fingerprint(cwd, evidence_root, ignored_patterns=()):
     return 'git:' + h.hexdigest()
 
 
-def context_fingerprint(cwd, *, evidence_root=None, declared_paths=(), ignored_patterns=()):
+def context_fingerprint(cwd, *, evidence_root=None, declared_paths=(), ignored_patterns=(), suite_report=None):
     cwd = Path(cwd).resolve()
     evidence_root = Path(evidence_root).absolute() if evidence_root is not None else cwd / '.cat-flow'
     require(not evidence_root.is_symlink(), 'context evidence root must not be a symlink')
     # Match cwd/Git root normalization, including Windows short-path aliases.
     evidence_root = evidence_root.resolve()
-    git = _git_context_fingerprint(cwd, evidence_root, ignored_patterns)
+    git = _git_context_fingerprint(cwd, evidence_root, ignored_patterns, suite_report)
     h = hashlib.sha256()
     if git is not None:
         h.update(git.encode('ascii'))
@@ -1939,7 +2004,7 @@ def context_fingerprint(cwd, *, evidence_root=None, declared_paths=(), ignored_p
     return prefix + h.hexdigest()
 
 
-def check_context_fingerprint(wpath, w, check):
+def check_context_fingerprint(wpath, w, check, *, suite_report=None):
     # The declared production/test scope is relevant even when Git ignores
     # those files. Write-only allowance is not itself a Check dependency.
     patterns = ()
@@ -1950,7 +2015,7 @@ def check_context_fingerprint(wpath, w, check):
     return context_fingerprint(resolve_dir(wpath, w, check['cwd']),
                                evidence_root=wpath.parent / '.cat-flow',
                                declared_paths=check.get('input_paths', []) + check.get('output_paths', []),
-                               ignored_patterns=patterns)
+                               ignored_patterns=patterns, suite_report=suite_report)
 
 
 def _queue_context(wpath,w):
@@ -1968,7 +2033,7 @@ def _queue_context(wpath,w):
 def work_test_model(wpath,w):
     conf=w['compilation']
     path=Path(compilation_path(wpath,w,conf,'model',True))
-    if path.suffix.lower()!='.md':
+    if not compiler.is_markdown_model(path):
         return read_json(path)
     # Markdown TestModel is a canonical rendering, not an alternate parser.
     # Reconstruct it from exactly the same Source inventory as the Compiler.
@@ -2115,7 +2180,34 @@ def _check_output_snapshot(cwd, name):
             sha(dest.read_bytes()))
 
 
-def command_work(wpath, w, key, execute=False):
+def begin_named_attempt(runtime, receipt_path, report, work_id, check):
+    """Retain one matching receipt/XML pair, never a second source of verdicts."""
+    previous = runtime / 'previous'
+    require(not previous.is_symlink(), 'linked previous evidence directory')
+    saved = (previous / receipt_path.name, previous / report.name)
+    if receipt_path.is_file() and report.is_file():
+        old_bytes = receipt_path.read_bytes()
+        old = compiler.decimal_integer.loads(old_bytes)
+        xml = report.read_bytes()
+        if (isinstance(old, dict) and old.get('schema') == 'cat-flow-evidence/v1'
+                and old.get('work_id') == work_id
+                and old.get('stage') == check['stage'] and old.get('check_id') == check['id']
+                and old.get('runner') == 'junit' and old.get('verdict') == 'passed'
+                and old.get('exit_code') == 0 and old.get('junit_sha256') == sha(xml)
+                and old.get('observed_targets')):
+            cases, named = junit_report(report, list(old['observed_targets']))
+            require(named == old['observed_targets'] and all(v == 'passed' for v in cases.values()),
+                    'prior named report disagrees with the receipt')
+            atomic_write(saved[1], xml)
+            atomic_write(saved[0], old_bytes)
+    # Invalidate before removing the XML. Interruption, even with byte-identical
+    # new XML, must not leave an active success from the previous invocation.
+    atomic_write(receipt_path, json_bytes({'schema': 'cat-check-pending/v1', 'work_id': work_id,
+                                           'check_id': check['id'], 'stage': check['stage']}))
+    return saved
+
+
+def command_work(wpath, w, key, execute=False, *, suite_summary=None):
     # Use the same Work identity as work_file(), including Windows path aliases.
     wpath = Path(wpath).resolve()
     require_test_preparation_finished(wpath,w)
@@ -2157,9 +2249,11 @@ def command_work(wpath, w, key, execute=False):
             _,queue=cat_queue.load(qpath)
             cat_queue.require_unused_evidence(queue,evidence_path,key,runtime/'evidence')
     reports = runtime / 'reports'
+    require(not any(p.is_symlink() for p in (runtime, reports, evidence_path.parent, evidence_path)),
+            'linked Check output')
     reports.mkdir(parents=True, exist_ok=True)
     report = reports / (key + '.xml')
-    require(under(report, runtime), 'invalid report path')
+    require(under(report, runtime) and not report.is_symlink(), 'invalid report path')
     argv = [a.replace('{report}', str(report)) for a in check['argv']]
     if check['runner'] == 'junit':
         require(any('{report}' in x for x in check['argv']), 'JUnit command must include {report}')
@@ -2200,6 +2294,14 @@ def command_work(wpath, w, key, execute=False):
     started = dt.datetime.now(dt.timezone.utc).isoformat()
     outcome = 'inconclusive'
     reason = ''
+    if suite_summary is not None:
+        require(check['stage'] == 'suite-run' and check['runner'] == 'junit'
+                and check['cwd'].startswith('@repo:')
+                and sorted(suite_summary['vector_report_ids'].values()) == sorted(check['test_ids']),
+                'summary requires its declared suite-run targets')
+    saved = ()
+    if check['runner'] == 'junit' and check['stage'] in ('green', 'regression'):
+        saved = begin_named_attempt(runtime, evidence_path, report, w['id'], check)
     try:
         if check['runner']=='junit' and report.exists():
             report.unlink()  # remove stale report only after preflight succeeds
@@ -2213,7 +2315,8 @@ def command_work(wpath, w, key, execute=False):
             reason = 'exit=0 for configured command' if code == 0 else 'configured command failed'
             named = None
         else:
-            require(report.exists(), 'JUnit evidence missing from current invocation')
+            require(report.is_file() and not report.is_symlink(), 'JUnit evidence missing from current invocation')
+            report_digest = sha(report.read_bytes())
             all_cases, named = junit_report(report, check['test_ids'])
             others = [k for k, v in all_cases.items() if v in ('failed', 'error') and k not in named]
             any_skipped = [k for k, v in all_cases.items() if v == 'skipped']
@@ -2275,7 +2378,11 @@ def command_work(wpath, w, key, execute=False):
                     'implementation Check Source or Model changed during execution')
         except (Blocked,OSError,ValueError,KeyError,TypeError) as exc:
             outcome='blocked';reason=str(exc)
-    context_sha = check_context_fingerprint(wpath,w,check)
+    suite_report = None
+    if suite_summary is not None:
+        prepare_suite_summary(wpath, w, cwd, key, suite_summary)
+        suite_report = cwd / suite_summary['path']
+    context_sha = check_context_fingerprint(wpath, w, check, suite_report=suite_report)
     if canonical is not None:
         try:
             _, after=current_tdd_generated(wpath,w)
@@ -2317,12 +2424,17 @@ def command_work(wpath, w, key, execute=False):
         evidence['implementation_source_context']=implementation_context
         evidence['implementation_repository_sha256']=implementation_repo_sha
         evidence['implementation_refreshed_outputs']=sorted(refreshed_outputs)
+    if suite_summary is not None:
+        evidence['suite_summary'] = suite_summary
     if tdd_regression:
         evidence.update(regression_context=regression,regression_repo_sha256=regression_repo_sha)
-    evpath = runtime / 'evidence' / (key + '.json')
-    evpath.parent.mkdir(parents=True, exist_ok=True)
-    evpath.write_bytes(json_bytes(evidence))
-    return {'evidence': str(evpath), **evidence}
+    if outcome == 'passed' and check['runner'] == 'junit':
+        require(report_digest == evidence['junit_sha256'], 'JUnit report changed during execution')
+    atomic_write(evidence_path, json_bytes(evidence))
+    if outcome == 'passed':
+        for path in saved:
+            path.unlink(missing_ok=True)
+    return {'evidence': str(evidence_path), **evidence}
 
 
 def check_evidence_status(wpath,w,check):
@@ -2346,7 +2458,8 @@ def check_evidence_status(wpath,w,check):
             stale_reason='Check execution identity changed after run'
         elif e.get('manifest_sha256')!=sha(wpath.read_bytes()):
             stale_reason='manifest changed after run'
-        elif e.get('context_sha256')!=check_context_fingerprint(wpath,w,check):
+        elif e.get('context_sha256') != check_context_fingerprint(wpath, w, check,
+                suite_report=verified_suite_summary(wpath, w, check, cwd, e, path)):
             stale_reason='command context changed after run'
         for path_kind in ('input','output'):
             if stale_reason:
