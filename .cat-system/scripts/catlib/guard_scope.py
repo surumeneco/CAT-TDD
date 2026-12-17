@@ -44,7 +44,7 @@ def comparison(root, wp, work, entry, repo, branch, head):
         # Outside a numbered Room, reuse the first Guard's resolved baseline.
         # Never turn a later HEAD or an advanced ref into an implicit transfer.
         pins = set()
-        for path in (wp.parent/'.cat-flow/guards').glob('*.json'):
+        for path in (wp.parent.resolve()/'.cat-flow/guards').glob('*.json'):
             previous = read_json(cat_room.plain(path))
             if previous.get('work_id') != work['id']:
                 continue

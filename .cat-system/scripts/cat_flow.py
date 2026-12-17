@@ -20,7 +20,7 @@ from pathlib import Path, PurePath
 
 from catlib.common import Blocked, json_bytes, read_json, require, sha, scope_patterns, git_file_names
 from catlib.markdown import parse_frontmatter
-from catlib import test_renderers, junit_evidence, guard_scope
+from catlib import test_renderers, junit_evidence, guard_scope, decimal_integer
 from catlib.work import RETIRED_EFFECT_FIELDS, ALL_GATES, CONFORMANCE_GATES, EXTERNAL_GATES, ID, STAGES, read_work_markdown, render_work_markdown, validate, work_file
 import cat_queue
 import cat_room
@@ -1604,6 +1604,7 @@ def validate_prepared_binding(wpath,w,binding,support):
 
 
 def guard_work(wpath,w,stage,phase,conditional=None,*,edit=None):
+    wpath = wpath.parent.resolve() / wpath.name
     root = workspace_root(wpath)
     if wpath.is_relative_to(root/'Lifecycle/Works'):
         with cat_room.workspace_lock(root):
@@ -2743,6 +2744,13 @@ def status_work(wpath, w):
             'overall': overall}
 
 
+def _emit_json(value, stream):
+    # Redirected Windows streams can use a legacy code page. Escape JSON
+    # strings there without changing the UTF-8 bytes used for evidence.
+    escape = getattr(stream, 'encoding', None) not in (None, 'utf-8', 'utf8')
+    print(decimal_integer.dumps(value, ensure_ascii=escape, sort_keys=True, indent=2), file=stream)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest='cmd', required=True)
@@ -2828,7 +2836,7 @@ def main(argv=None):
                 result = handoff_work(p, w, args.stage, args.conditional)
             else:
                 result = status_work(p, w)
-        print(json_bytes(result).decode(), end='')
+        _emit_json(result, sys.stdout)
         if args.cmd == 'validate' and result['status'] != 'passed':
             return 2
         if args.cmd == 'handoff' and result['route_status'] != 'ready':
@@ -2837,7 +2845,7 @@ def main(argv=None):
             return 2
         return 0
     except (Blocked, OSError, ValueError, subprocess.TimeoutExpired) as exc:
-        print(json_bytes({'status': 'blocked', 'error': str(exc)}).decode(), file=sys.stderr, end='')
+        _emit_json({'status': 'blocked', 'error': str(exc)}, sys.stderr)
         return 2
 
 

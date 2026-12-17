@@ -1,5 +1,6 @@
 """Black-box checks on independent Lifecycle Works, real worktrees and CLI."""
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -40,6 +41,7 @@ class ParallelGuard(test_room.RoomFixture):
         if action != 'git':
             command += ['--stage',stage]
         run = subprocess.run(command, capture_output=True, timeout=45,
+                             env={**os.environ, 'PYTHONIOENCODING':'cp1252'},
                              input=json.dumps(edit).encode() if edit else b'')
         self.assertEqual(run.returncode, 2 if blocked else 0, run.stdout+run.stderr)
         return json.loads(run.stdout or run.stderr)
@@ -135,6 +137,7 @@ class ParallelGuard(test_room.RoomFixture):
     def test_literal_edit_and_no_program_execution(self):
         out = self.cli(self.work)
         self.assertEqual(out['agent_edit_policy']['default'],'deny-custom-programs')
+        self.assertIn('AI実行契約.md',out['agent_edit_policy']['contract'])
         name = 'Lifecycle/CAT/Draft/one.md'
         self.edit(self.work,name)
         self.cli(self.work,'edit',edit={'path':name,'find':'changed','replace':'new'})
