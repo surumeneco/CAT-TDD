@@ -6,7 +6,9 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import xml.etree.ElementTree as ET
 from pathlib import Path
+from typing import NamedTuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / ".cat-system" / "scripts"))
 import cat_compile_v2 as compiler
@@ -15,7 +17,7 @@ import cat_queue
 import cat_queue_evidence
 from catlib.common import sha
 from cat_spec_test_sync import main as sync_main
-from test_cat_compile_readable import write_v2
+from test_cat_compile_readable import confirm_sources, write_v2
 
 def real_runner_fixture(root, framework):
     """Use an existing installed real runner; copy its XML bytes unchanged."""
@@ -127,6 +129,329 @@ public class SyncDriver {
     return production, correct
 
 
+def demo_work(work_id, framework, flow, sources, *, evidence='current-source', binding='binding.json'):
+    process, pi, tce = sources
+    return {
+        'schema': 'cat-work/v1', 'id': work_id, 'entry': 'confirmed-spec',
+        'mode': 'implementation', 'flow': flow,
+        'work_kind': 'implementation' if flow == 'spec-implementation' else 'test-maintenance',
+        'issue_ref': 'issue:demo', 'project_entry_ref': 'https://example.org/project',
+        'normative': [{'uri': 'https://example.org/confirmed'}],
+        'evidence': [{'uri': 'https://example.org/' + evidence}],
+        'specification': {'status': 'confirmed', 'decision_ref': 'https://example.org/approved', 'artifact_refs': []},
+        'scope': {'process_ids': ['demo.process'], 'changed_ids': [], 'preserved_ids': []},
+        'technologies': ['Vitest' if framework == 'vitest' else 'JUnit'],
+        'repositories': [], 'checks': [], 'gates': [],
+        'compilation': {'schema': 'cat-compile/v2', 'process': process.name, 'pi': pi.name, 'tce': tce.name,
+                        'model': 'Model.json', 'vectors': 'Vectors.json', 'binding': binding, 'allow_draft': False},
+    }
+
+
+def driver_binding(framework, *, test_class='CurrentTest'):
+    if framework == 'vitest':
+        return {'schema': compiler.D, 'process': 'demo.process', 'driver': './driver'}
+    return {'schema': 'cat-junit-driver-binding/v1', 'process': 'demo.process',
+            'test_package': 'cat.generated', 'test_class': test_class,
+            'driver_class': 'cat.generated.SyncDriver'}
+
+
+def commit_fixture(repo, message='fixture', *, author='CAT test', email='cat@example.invalid'):
+    for command in [('init', '-q'), ('config', 'user.name', author), ('config', 'user.email', email),
+                    ('add', '.'), ('commit', '-qm', message)]:
+        subprocess.run(['git', '-C', str(repo), *command], check=True, capture_output=True)
+
+
+def sync_args(wp, repo):
+    head = subprocess.check_output(['git', '-C', str(repo), 'rev-parse', 'HEAD'], text=True).strip()
+    return ['--work', str(wp), '--repo', str(repo), '--repo-revision', head]
+
+
+class Connection(NamedTuple):
+    """Implementations of one test subject sharing the same binding and driver."""
+    baseline: str
+    correct: str
+    alternative: str
+    incorrect: str
+    binding: dict
+    adapter: str | None = None
+
+
+def direct_connection(mode, *, stateful, record_arguments, undefined_arguments, response_carrier):
+    baseline='export function submit(enabled:boolean){return {};}'
+    correct='export function submit(enabled:boolean){return {accepted:enabled};}'
+    alternative='export function submit(enabled:boolean){return {accepted:enabled===true};}'
+    incorrect='export function submit(enabled:boolean){return {accepted:!enabled};}'
+    binding={'schema':compiler.D,'process':'demo.process','driver':'../../src/subject.ts',
+             'direct_callable':{'export':'submit','parameters':['input.enabled'],
+                                'return_fields':{'accepted':'output.accepted'}}}
+    if record_arguments:
+        def record_arg(code):
+            return code.replace('enabled:boolean','request:{payload:{enabled:boolean}}').replace('accepted:enabled','accepted:request.payload.enabled').replace('accepted:!enabled','accepted:!request.payload.enabled')
+        baseline,correct,alternative,incorrect=map(record_arg,(baseline,correct,alternative,incorrect))
+        binding['direct_callable']['parameters']=[{'payload':{'enabled':'input.enabled'}}]
+    if undefined_arguments:
+        def add_undefined(code):
+            return code.replace('enabled:boolean}})', 'enabled:boolean,undef:undefined}},pos:undefined)').replace('){', '){if(arguments.length!==2||pos!==undefined||!Object.hasOwn(request.payload,"undef")||request.payload.undef!==undefined)return {};',1)
+        baseline,correct,alternative,incorrect=map(add_undefined,(baseline,correct,alternative,incorrect))
+        binding['direct_callable']['parameters'][0]['payload']['undef']='input.undef'
+        binding['direct_callable']['parameters'].append('input.pos')
+        binding['undefined_transport']='js-undefined/v1'
+    if response_carrier:
+        baseline=baseline.replace('return {};','return Response.json({});')
+        correct=correct.replace('return {accepted:enabled};','return Response.json({accepted:enabled});')
+        alternative=alternative.replace('return {accepted:enabled===true};','return Response.json({accepted:enabled===true});')
+        incorrect=incorrect.replace('return {accepted:!enabled};','return Response.json({accepted:!enabled});')
+        binding['direct_callable']['return_carrier']='standard-response-json'
+    if stateful:
+        baseline="""export class Subject {
+  constructor(private ready:boolean) {}
+  submit(enabled:boolean) { return {}; }
+  observe() { return {ready:this.ready}; }
+}
+"""
+        correct=baseline.replace('return {};','if (enabled) this.ready = true; return {accepted:enabled};')
+        alternative=correct.replace('if (enabled) this.ready = true;', 'this.ready = this.ready || enabled;')
+        incorrect=correct.replace('if (enabled) this.ready = true;', '')
+        # Exercise both actual constructor and factory connections.
+        kind='constructor' if mode=='spec-implementation' else 'factory'
+        export='Subject' if kind=='constructor' else 'createSubject'
+        if kind=='factory':
+            factory='export function createSubject(ready:boolean){return new Subject(ready);}\n'
+            baseline+=factory; correct+=factory; alternative+=factory; incorrect+=factory
+        binding['direct_callable']={'method':'submit','parameters':['input.enabled'],
+            'return_fields':{'accepted':'output.accepted'},
+            'receiver':{'export':export,'kind':kind,'parameters':['state.ready'],
+                        'observe':'observe','return_fields':{'ready':'state.ready'}}}
+    return Connection(baseline, correct, alternative, incorrect, binding)
+
+
+def action_connection():
+    # Actual HTTP peer, independently received bytes/target.
+    # The production subject has no receipt log to echo.
+    # Only the existing test-preparation guard may write the
+    # test-only Driver and binding below.
+    baseline="""export class Subject {
+  constructor(private ready:boolean, private endpoint:string) {}
+  async dispatch(id:string, enabled:boolean) {
+    if(id==='ping') return true;
+    return undefined;
+  }
+  observe(){ return this.ready; }
+}
+"""
+    correct=baseline.replace('    return undefined;', """    if(id==='submit') {
+      if(enabled) {
+        this.ready=true;
+        const response=await fetch(this.endpoint+'/audit',{method:'POST',body:'different'});
+        if(!response.ok) throw new Error('peer rejected delivery');
+      }
+      return enabled;
+    }
+    return undefined;""")
+    alternative=correct.replace('this.ready=true;', 'this.ready=this.ready||enabled;').replace("'different'","'another'")
+    incorrect=correct.replace("+'/audit'","+'/other'")
+    adapter="""import {Subject} from '../../src/subject';
+import {createServer, type Server} from 'node:http';
+import {afterEach} from 'vitest';
+const bool=(value:boolean)=>['boolean',value];
+const text=(value:string)=>['string',Array.from(value,x=>x.codePointAt(0))];
+const active=new Set<Server>();
+afterEach(async()=>{
+  await Promise.all([...active].map(server=>new Promise<void>((resolve,reject)=>{
+    server.close(error=>error?reject(error):resolve()); server.closeAllConnections();
+  })));
+  active.clear();
+});
+export function createDriver(){
+  let subject:Subject;
+  const deliveries:{path:string,value:string}[]=[];
+  return {
+    semanticValueTransport:'cat-exact-values/v2',actionTransport:'cat-driver-actions/v1',
+    async prepare(before:Record<string,unknown>,input:Record<string,unknown>){
+      if(Object.hasOwn(input,'input.omit') || JSON.stringify(input['input.undef'])!=='["undefined"]')
+        throw new Error('CAT result membership transport: input Presence lost');
+      const server=createServer(async(req,res)=>{
+        if(req.method!=='POST'){res.writeHead(405).end();return;}
+        const chunks:Buffer[]=[];
+        for await(const chunk of req) chunks.push(Buffer.from(chunk));
+        deliveries.push({path:req.url??'',value:Buffer.concat(chunks).toString('utf8')});
+        res.writeHead(204).end();
+      });
+      await new Promise<void>((resolve,reject)=>{
+        server.once('error',reject);server.listen(0,'127.0.0.1',resolve);
+      });
+      active.add(server);
+      const address=server.address();
+      if(!address||typeof address==='string') throw new Error('CAT test connection: missing peer address');
+      subject=new Subject(JSON.stringify(before['state.ready'])==='["boolean",true]','http://127.0.0.1:'+address.port);
+    },
+    async observeState(){return {'state.ready':bool(subject.observe())};},
+    async triggerExecuted(_operations:string[],id:string,input:Record<string,unknown>){
+      const accepted=await subject.dispatch(id,JSON.stringify(input['input.enabled'])==='["boolean",true]');
+      return {output:accepted===undefined?{}:{'output.accepted':bool(accepted)},observations:{},
+        actions:deliveries.map(d=>({id:'action.effect',target:d.path==='/audit'?'demo.target':d.path,value:text(d.value)}))};
+    }
+  };
+}
+"""
+    binding={'schema':compiler.D,'process':'demo.process','driver':'./driver',
+             'semantic_value_transport':'cat-exact-values/v2','action_transport':'cat-driver-actions/v1'}
+    return Connection(baseline, correct, alternative, incorrect, binding, adapter)
+
+
+def vitest_connection():
+    baseline="""export class Subject {
+  constructor(private ready: boolean) {}
+  dispatch(id: string, _enabled: boolean): boolean | undefined {
+    if (id === 'ping') return true;
+    return undefined;
+  }
+  observe() { return this.ready; }
+}
+"""
+    correct=baseline.replace('_enabled: boolean','enabled: boolean').replace(
+        '    return undefined;',
+        "    if (id === 'submit') { if (enabled) this.ready = true; return enabled; }\n    return undefined;")
+    alternative=correct.replace('if (enabled) this.ready = true;', 'this.ready = this.ready || enabled;')
+    incorrect=correct.replace('return enabled;', 'return !enabled;')
+    adapter="""import {Subject} from '../../src/subject';
+export function createDriver() {
+  let subject: Subject;
+  return {
+    async prepare(before: Record<string, unknown>) { subject = new Subject(before['state.ready'] as boolean); },
+    async trigger(id: string, input: Record<string, unknown>) {
+      const result = subject.dispatch(id, input['input.enabled'] as boolean);
+      return result === undefined ? {} : {'output.accepted': result};
+    },
+    async observeState() { return {'state.ready': subject.observe()}; }
+  };
+}
+"""
+    return Connection(baseline, correct, alternative, incorrect, driver_binding('vitest'), adapter)
+
+
+def junit_connection():
+    baseline="""package cat.generated;
+import java.util.Optional;
+public class Subject {
+  private boolean ready;
+  public Subject(boolean before) { ready=before; }
+  public Optional<Boolean> dispatch(String id, boolean enabled) {
+    if ("ping".equals(id)) return Optional.of(true);
+    return Optional.empty();
+  }
+  public boolean observe() { return ready; }
+}
+"""
+    correct=baseline.replace('    return Optional.empty();',
+        '    if ("submit".equals(id)) { if (enabled) ready=true; return Optional.of(enabled); }\n    return Optional.empty();')
+    alternative=correct.replace('if (enabled) ready=true;', 'ready=ready || enabled;')
+    incorrect=correct.replace('return Optional.of(enabled);','return Optional.of(!enabled);')
+    adapter="""package cat.generated;
+import java.util.*;
+public class SyncDriver {
+  private Subject subject;
+  public void prepare(Map<String,Object> before,Map<String,Object> input) {
+    subject=new Subject((Boolean)before.get("state.ready"));
+  }
+  public Map<String,Object> observeState() { return Map.of("state.ready",subject.observe()); }
+  public Map<String,Object> trigger(String id,Map<String,Object> input) {
+    Optional<Boolean> result=subject.dispatch(id,(Boolean)input.get("input.enabled"));
+    return result.isPresent() ? Map.of("output.accepted",result.get()) : Map.of();
+  }
+}
+"""
+    return Connection(baseline, correct, alternative, incorrect, driver_binding('junit'), adapter)
+
+
+def add_http_boundary(root, driver, correct):
+    # Actual loopback HTTP boundary. The TCE driver projects the
+    # declared output; the independent Check inspects the whole
+    # provided record, never a synthetic receipt or mock server.
+    correct="import {createServer} from 'node:http';\n"+correct+"""
+export function endpoint(subject: Subject) {
+  return createServer((req,res)=>{
+    const enabled=new URL(req.url!, 'http://localhost').searchParams.get('enabled')==='true';
+    res.setHeader('Content-Type','application/json');
+    res.end(JSON.stringify({accepted:subject.submit(enabled)}));
+  });
+}
+"""
+    (root/'tests/http-client.ts').write_text("""import {endpoint,Subject} from '../src/subject';
+export async function invoke(subject:Subject,enabled:boolean) {
+  const server=endpoint(subject);
+  try {
+    await new Promise<void>(resolve=>server.listen(0,'127.0.0.1',resolve));
+    const address=server.address();
+    if (!address || typeof address==='string') throw Error('listener missing');
+    const response=await fetch('http://127.0.0.1:'+address.port+'/?enabled='+enabled);
+    if (!response.ok) throw Error('HTTP status '+response.status);
+    return await response.json();
+  } finally {
+    await new Promise<void>((resolve,reject)=>server.close(error=>error?reject(error):resolve()));
+  }
+}
+""",encoding='utf-8')
+    source=driver.read_text(encoding='utf-8')
+    driver.write_text("import {invoke} from '../http-client';\n"+source.replace(
+        "subject.submit(input['input.enabled'] as boolean)",
+        "(await invoke(subject,input['input.enabled'] as boolean)).accepted"),encoding='utf-8')
+    (root/'tests/raw-boundary.test.ts').write_text("""import {describe,it,expect} from 'vitest';
+import {Subject} from '../src/subject';
+import {invoke} from './http-client';
+describe('raw boundary',()=>{
+  it('complete response',async ()=>{
+    for (const enabled of [true,false]) {
+      const actual=await invoke(new Subject(false),enabled);
+      expect(Object.keys(actual)).toEqual(['accepted']);
+      expect(typeof actual.accepted).toBe('boolean');
+    }
+  });
+});
+""",encoding='utf-8')
+    return correct
+
+
+def export_smoke_suite(framework, generated):
+    # Export verified sources to the disposable Vitest or JUnit project used by CI.
+    if framework == "vitest" and os.environ.get("CAT_SYNC_VITEST_SMOKE_DIR"):
+        target = Path(os.environ["CAT_SYNC_VITEST_SMOKE_DIR"])
+        target.mkdir(parents=True, exist_ok=True)
+        for source in generated:
+            shutil.copyfile(source, target / source.name)
+        (target / "driver.ts").write_text(
+            "export function createDriver() {\n"
+            "  let state: Record<string, unknown> = {};\n"
+            "  return {\n"
+            "    async prepare(before: Record<string, unknown>) { state = { ...before }; },\n"
+            "    async observeState() { return { ...state }; },\n"
+            "    async trigger(_trigger: string, input: Record<string, unknown>) {\n"
+            "      const enabled = input['input.enabled'] === true;\n"
+            "      if (enabled) state['state.ready'] = true;\n"
+            "      return { 'output.accepted': enabled };\n"
+            "    },\n"
+            "  };\n"
+            "}\n", encoding="utf-8")
+    if framework == "junit" and os.environ.get("CAT_SYNC_JUNIT_SMOKE_DIR"):
+        target = Path(os.environ["CAT_SYNC_JUNIT_SMOKE_DIR"])
+        target.mkdir(parents=True, exist_ok=True)
+        for source in generated:
+            shutil.copyfile(source, target / source.name)
+        (target / "SyncDriver.java").write_text("""package cat.generated;
+import java.util.*;
+public class SyncDriver {
+  private Map<String,Object> state;
+  public void prepare(Map<String,Object> before,Map<String,Object> input) { state=new HashMap<>(before); }
+  public Map<String,Object> observeState() { return new HashMap<>(state); }
+  public Map<String,Object> trigger(String id,Map<String,Object> input) {
+    boolean enabled=Boolean.TRUE.equals(input.get("input.enabled"));
+    if(enabled) state.put("state.ready",Boolean.TRUE);
+    return Map.of("output.accepted", "wrong".equals(System.getenv("CAT_SYNC_MODE")) ? !enabled : enabled);
+  }
+}
+""", encoding="utf-8")
+
+
 class ConfirmedSyncIntegration(unittest.TestCase):
     def test_confirmed_process_generates_all_rule_tests_without_red_queue(self):
         self.assert_suite('vitest')
@@ -180,7 +505,6 @@ class ConfirmedSyncIntegration(unittest.TestCase):
         self.assert_direct_argument_presence(True,operation_overrides=True)
 
     def assert_direct_argument_presence(self,explicit_undefined,operation_overrides=False):
-        import xml.etree.ElementTree as ET
         with tempfile.TemporaryDirectory() as directory:
             root=Path(directory).resolve()
             process,pi,tce=write_v2(root,False)
@@ -192,9 +516,7 @@ class ConfirmedSyncIntegration(unittest.TestCase):
                 .replace('`input.enabled`','`is_present(input.enabled) and input.enabled`')
                 .replace('`not input.enabled`','`is_present(input.enabled) and not input.enabled`')
                 +'| demo.missing | submit | `is_missing(input.enabled)` | 1 | `output.accepted = false` |\n',encoding='utf-8')
-            for source in (process,pi,tce):
-                source.write_text(source.read_text(encoding='utf-8').replace('status: draft','status: confirmed')
-                    .replace("decision_ref: ''",'decision_ref: https://example.org/approved'),encoding='utf-8')
+            confirm_sources(process, pi, tce)
             if operation_overrides:
                 source=pi.read_text(encoding='utf-8')
                 for field,old,new in (
@@ -254,13 +576,205 @@ class ConfirmedSyncIntegration(unittest.TestCase):
                 self.assertEqual(sorted(x.get('name').split(' > ')[-1] for x in cases if x.find('failure') is not None),expected)
                 self.assertTrue(all(x.find('error') is None and x.find('skipped') is None for x in cases))
 
-    def assert_prepared_connection(self,framework,direct=False,stateful=False,external_action=False,reuse_discovery=False,response_carrier=False,record_arguments=False,undefined_arguments=False,modular=False):
+    def include_java_subject(self, root):
+        runner = root / 'run_junit_fixture.py'
+        data = runner.read_text(encoding='utf-8')
+        generated = "sources = sorted((root/'tests/generated').glob('*.java'))"
+        self.assertEqual(data.count(generated), 1)
+        sources = generated + " + sorted((root/'src').glob('*.java'))"
+        runner.write_text(data.replace(generated, sources), encoding='utf-8')
+        return runner.name
+
+    def install_local_compiler(self, root):
+        # Share the Vitest installation but isolate the compiler and pin it in this repo.
+        modules=root/'node_modules'
+        toolchain=modules.resolve()
+        ts_package=toolchain/'typescript'
+        if not (ts_package/'lib/typescript.js').is_file():
+            self.skipTest('requires the installed real TypeScript compiler')
+        modules.unlink();modules.mkdir()
+        (modules/'vitest').symlink_to(toolchain/'vitest',target_is_directory=True)
+        shutil.copytree(ts_package,modules/'typescript')
+        version=json.loads((modules/'typescript/package.json').read_text(encoding='utf-8'))['version']
+        (root/'package-lock.json').write_text(json.dumps({'packages':{'node_modules/typescript':{'version':version}}}),encoding='utf-8')
+
+    def configure_discovery(self, root, work, binding, pi, runner_inputs, *, modular, response_carrier):
+        self.install_local_compiler(root)
+        pi.write_text(pi.read_text(encoding='utf-8').replace('| submit_op | accept | submit |',
+            '| submit_op | accept | submit |\n| reply | provide | — |'),encoding='utf-8')
+        inventory=['src/subject.ts']
+        entry='src/subject.ts'
+        if modular:
+            entry='src/index.ts'
+            inventory.append(entry)
+            (root/entry).write_text("export {submit} from './subject.ts';\n",encoding='utf-8')
+            (root/'tsconfig.json').write_bytes(cat_flow.json_bytes({
+                'compilerOptions':{'target':'ES2022','module':'NodeNext','moduleResolution':'NodeNext',
+                                   'allowImportingTsExtensions':True,'noEmit':True,'strict':True,'types':[]},
+                'files':inventory}))
+            binding['driver']='../../'+entry
+            runner_inputs.extend([entry,'tsconfig.json'])
+        (root/'Conformance.json').write_bytes(cat_flow.json_bytes({
+            'schema':'cat-typescript-conformance-binding/v1','repository':'app',
+            'source_globs':inventory,'public_entrypoints':[entry],
+            'interface_symbols':{'submit':'reply'},'capabilities':{},
+            'capability_analysis':'typed-data-functions/v1',
+            'input_parameter_fields':{'submit':{'operation':'submit_op','fields':binding['direct_callable']['parameters']}},
+            'return_record_fields':{'submit':{'accepted':'output.accepted'}},
+            **({'return_record_carriers':{'submit':'standard-response-json'}} if response_carrier else {})}))
+        work['technologies'].append('TypeScript')
+        work['repositories'][0]['production_paths']=inventory
+        work['compilation']['conformance_binding']='Conformance.json'
+        return entry
+
+    def assert_preparation_handoff(self, wp, work, production, bp, binding, entry, *, record_arguments, response_carrier):
+        root = wp.parent
+        if entry:
+            # Actual compiler discovery, not a fabricated report or
+            # a return-value projection. A missing or rest-parameter
+            # callable cannot be selected by a stale symbol name.
+            command=[sys.executable,str(cat_flow.ROOT/'skills/tech-vitest/scripts/cat_vitest_renderer.py'),
+                     '--work',str(wp)]
+            original=production.read_text(encoding='utf-8')
+            bad_sources=[original.replace('function submit','function unrelated'),
+                         original.replace('enabled:boolean','...enabled:boolean[]').replace('accepted:enabled','accepted:enabled[0]')]
+            if record_arguments:
+                bad_sources[1]='export function submit(...requests:unknown[]){return {};}'
+            if response_carrier:
+                bad_sources.append('export function submit(enabled:boolean){return {accepted:enabled};}')
+            for bad in bad_sources:
+                self.assertNotEqual(bad,original)
+                production.write_text(bad,encoding='utf-8')
+                failed=subprocess.run(command,text=True,capture_output=True,check=False)
+                self.assertEqual(failed.returncode,3,failed.stdout+failed.stderr)
+                self.assertEqual(json.loads(failed.stdout)['status'],'inconclusive')
+                self.assertFalse(bp.exists())
+            production.write_text(original,encoding='utf-8')
+        result=cat_flow.handoff_work(wp,work,'test-preparation')
+        self.assertEqual(result['guard']['status'],'passed')
+        if entry:
+            derived=subprocess.run(command,text=True,capture_output=True,check=False)
+            self.assertEqual(derived.returncode,0,derived.stdout+derived.stderr)
+            candidate=json.loads(derived.stdout)
+            self.assertEqual(candidate['status'],'candidate',candidate)
+            self.assertEqual(candidate['binding'],binding,candidate)
+            self.assertEqual(candidate['source_sha256']['src/subject.ts'],sha(production.read_bytes()))
+            if entry != 'src/subject.ts':
+                self.assertEqual(candidate['correspondence']['module'],entry)
+                self.assertEqual(candidate['source_sha256'][entry],sha((root/entry).read_bytes()))
+            self.assertFalse(bp.exists())
+            self.assertEqual(production.read_text(encoding='utf-8'),original)
+            binding=candidate['binding']
+        return binding
+
+    def assert_prepared_tdd(self, wp, work, production, connection, ids, framework, *, stateful, response_carrier):
+        root = wp.parent
+        baseline = connection.baseline
+        for phase in ('queue','tests'):
+            result=cat_flow.compile_work(wp,work,phase,False)
+            self.assertEqual(result['status'],'passed',result)
+        self.assertEqual(production.read_text(encoding='utf-8'),baseline)
+        with self.assertRaisesRegex(cat_flow.Blocked,'current named Red failure evidence required'):
+            cat_flow.handoff_work(wp,work,'implementation')
+        if stateful:
+            # A generated connection must not authorize implementation
+            # from missing methods, a failed constructor or an
+            # unestablished initial semantic coordinate.
+            for disconnected in (
+                baseline.replace('observe()', 'notObserve()'),
+                baseline.replace('submit(enabled:', 'notSubmit(enabled:'),
+                baseline.replace('constructor(private ready:boolean) {}',
+                                 'constructor(private ready:boolean) {throw new Error("not initialized");}'),
+                baseline.replace('return {ready:this.ready};','return {ready:!this.ready};'),
+            ):
+                self.assertNotEqual(disconnected,baseline)
+                production.write_text(disconnected,encoding='utf-8')
+                invalid=cat_flow.command_work(wp,work,'red',True)
+                self.assertEqual(invalid['observed_targets'],{ids[0]:'error'},invalid)
+                self.assertEqual(invalid['verdict'],'blocked',invalid)
+                with self.assertRaisesRegex(cat_flow.Blocked,'current named Red failure evidence required'):
+                    cat_flow.handoff_work(wp,work,'implementation')
+            production.write_text(baseline,encoding='utf-8')
+        if response_carrier:
+            production.write_text('export function submit(enabled:boolean){return {accepted:enabled};}',encoding='utf-8')
+            disconnected=cat_flow.command_work(wp,work,'red',True)
+            self.assertEqual(disconnected['observed_targets'],{ids[0]:'error'},disconnected)
+            self.assertEqual(disconnected['verdict'],'blocked',disconnected)
+            with self.assertRaisesRegex(cat_flow.Blocked,'current named Red failure evidence required'):
+                cat_flow.handoff_work(wp,work,'implementation')
+            production.write_text(baseline,encoding='utf-8')
+        red=cat_flow.command_work(wp,work,'red',True)
+        self.assertEqual(red['observed_targets'],{ids[0]:'failed'},red)
+        self.assertEqual(red['verdict'],'inconclusive',red)
+        cases=ET.parse(root/'.cat-flow/reports/red.xml').getroot().findall('.//testcase')
+        self.assertEqual(len(cases),1)
+        failure=cases[0].find('failure')
+        self.assertIsNotNone(failure)
+        failure_text=failure.get('message','')+(failure.text or '')
+        self.assertIn('expected false to be true' if framework=='vitest'
+                      else 'Observed state/output not in CAT allowed outcome set',failure_text)
+        self.assertIsNone(cases[0].find('error'))
+        self.assertIsNone(cases[0].find('skipped'))
+        # The observed failure belongs to the actual pre-change source.
+        # A stale receipt cannot open implementation or cause review.
+        production.write_text(baseline+'\n',encoding='utf-8')
+        for stage,conditional in (('implementation',None),('red','inconclusive')):
+            with self.assertRaisesRegex(cat_flow.Blocked,'current named Red failure evidence required'):
+                cat_flow.handoff_work(wp,work,stage,conditional)
+        production.write_text(baseline,encoding='utf-8')
+        cat_flow.handoff_work(wp,work,'implementation')
+        production.write_text(connection.correct,encoding='utf-8')
+        self.assertEqual(cat_flow.guard_work(wp,work,'implementation','finish')['status'],'passed')
+        green=cat_flow.command_work(wp,work,'green',True)
+        self.assertEqual(green['observed_targets'],{ids[0]:'passed'},green)
+        self.assertEqual(green['verdict'],'passed',green)
+        cat_flow.queue_state_work(wp,work,green['evidence'])
+        self.assertEqual(cat_queue.load(root/'Queue.json')[1]['items'][0]['status'],'done')
+
+    def assert_prepared_sync(self, wp, production, connection, driver, *, external_action, stateful):
+        root = wp.parent
+        correct = connection.correct
+        args = sync_args(wp, root)
+        for phase in ('plan','sync','verify'):
+            self.assertEqual(sync_main([phase,*args]),0,phase)
+        self.assertEqual(sync_main(['run',*args,'--check-id','suite']),0)
+        # Preserve the canonical suite, binding, Model and vectors
+        # when a different implementation realizes the same behavior.
+        generated_before={p:sha(p.read_bytes()) for p in (root/'tests/generated').glob('*')
+                          if p.is_file() and p != driver}
+        production.write_text(connection.alternative,encoding='utf-8')
+        self.assertEqual(sync_main(['run',*args,'--check-id','suite']),0)
+        self.assertEqual(generated_before,{p:sha(p.read_bytes()) for p in generated_before})
+        production.write_text(connection.incorrect,encoding='utf-8')
+        self.assertEqual(sync_main(['run',*args,'--check-id','suite']),2)
+        if external_action:
+            # Identical PI output/state; only actual delivery is
+            # invalid. Neither sender-returned status nor a
+            # synthesized expected action can turn this green.
+            for bad in (correct.replace("'different'","'forbidden'"),
+                        correct.replace("const response=await fetch(this.endpoint+'/audit',{method:'POST',body:'different'});",
+                                        "const response={ok:true};"),
+                        correct.replace("if(!response.ok) throw new Error('peer rejected delivery');",
+                                        "await fetch(this.endpoint+'/audit',{method:'POST',body:'different'});")):
+                self.assertNotEqual(bad,correct)
+                production.write_text(bad,encoding='utf-8')
+                self.assertEqual(sync_main(['run',*args,'--check-id','suite']),2)
+            production.write_text(connection.alternative,encoding='utf-8')
+            self.assertEqual(sync_main(['run',*args,'--check-id','suite']),0)
+        if stateful:
+            production.write_text(correct.replace('return {ready:this.ready};','return {};'),encoding='utf-8')
+            self.assertEqual(sync_main(['run',*args,'--check-id','suite']),2)
+            production.write_text(correct.replace('observe()', 'notObserve()'),encoding='utf-8')
+            self.assertEqual(sync_main(['run',*args,'--check-id','suite']),2)
+        self.assertFalse((root/'Queue.json').exists())
+
+    def assert_prepared_connection(self, framework, *, direct=False, stateful=False, external_action=False,
+                                   reuse_discovery=False, response_carrier=False, record_arguments=False,
+                                   undefined_arguments=False, modular=False):
         # A thin driver delegates to the actual application dispatch boundary.
         # Before new TDD, that application has an existing ping operation but
         # no submit implementation. Missing submit output is a real semantic
         # failure, not a deliberately inverted answer or a broken import.
-        # The two flows share the real existing runner.
-        import xml.etree.ElementTree as ET
         for mode in ('spec-implementation','spec-test-sync'):
             with self.subTest(mode=mode), tempfile.TemporaryDirectory() as directory:
                 root=Path(directory).resolve()
@@ -271,207 +785,25 @@ class ConfirmedSyncIntegration(unittest.TestCase):
                 driver.unlink()
                 (root/'src').mkdir()
                 if direct:
-                    production=root/'src/subject.ts'
-                    baseline='export function submit(enabled:boolean){return {};}'
-                    correct='export function submit(enabled:boolean){return {accepted:enabled};}'
-                    alternative='export function submit(enabled:boolean){return {accepted:enabled===true};}'
-                    incorrect='export function submit(enabled:boolean){return {accepted:!enabled};}'
-                    adapter=None
-                    binding={'schema':compiler.D,'process':'demo.process','driver':'../../src/subject.ts',
-                             'direct_callable':{'export':'submit','parameters':['input.enabled'],
-                                                'return_fields':{'accepted':'output.accepted'}}}
-                    generated='tests/generated/current.test.ts'
-                    runner_inputs=[]
-                    if record_arguments:
-                        def record_arg(code):
-                            return code.replace('enabled:boolean','request:{payload:{enabled:boolean}}').replace('accepted:enabled','accepted:request.payload.enabled').replace('accepted:!enabled','accepted:!request.payload.enabled')
-                        baseline,correct,alternative,incorrect=map(record_arg,(baseline,correct,alternative,incorrect))
-                        binding['direct_callable']['parameters']=[{'payload':{'enabled':'input.enabled'}}]
-                    if undefined_arguments:
-                        def add_undefined(code):
-                            return code.replace('enabled:boolean}})', 'enabled:boolean,undef:undefined}},pos:undefined)').replace('){', '){if(arguments.length!==2||pos!==undefined||!Object.hasOwn(request.payload,"undef")||request.payload.undef!==undefined)return {};',1)
-                        baseline,correct,alternative,incorrect=map(add_undefined,(baseline,correct,alternative,incorrect))
-                        binding['direct_callable']['parameters'][0]['payload']['undef']='input.undef'
-                        binding['direct_callable']['parameters'].append('input.pos')
-                        binding['undefined_transport']='js-undefined/v1'
-                    if response_carrier:
-                        baseline=baseline.replace('return {};','return Response.json({});')
-                        correct=correct.replace('return {accepted:enabled};','return Response.json({accepted:enabled});')
-                        alternative=alternative.replace('return {accepted:enabled===true};','return Response.json({accepted:enabled===true});')
-                        incorrect=incorrect.replace('return {accepted:!enabled};','return Response.json({accepted:!enabled});')
-                        binding['direct_callable']['return_carrier']='standard-response-json'
-                    if stateful:
-                        baseline="""export class Subject {
-  constructor(private ready:boolean) {}
-  submit(enabled:boolean) { return {}; }
-  observe() { return {ready:this.ready}; }
-}
-"""
-                        correct=baseline.replace('return {};','if (enabled) this.ready = true; return {accepted:enabled};')
-                        alternative=correct.replace('if (enabled) this.ready = true;', 'this.ready = this.ready || enabled;')
-                        incorrect=correct.replace('if (enabled) this.ready = true;', '')
-                        # Exercise both actual constructor and factory connections.
-                        kind='constructor' if mode=='spec-implementation' else 'factory'
-                        export='Subject' if kind=='constructor' else 'createSubject'
-                        if kind=='factory':
-                            factory='export function createSubject(ready:boolean){return new Subject(ready);}\n'
-                            baseline+=factory; correct+=factory; alternative+=factory; incorrect+=factory
-                        binding['direct_callable']={'method':'submit','parameters':['input.enabled'],
-                            'return_fields':{'accepted':'output.accepted'},
-                            'receiver':{'export':export,'kind':kind,'parameters':['state.ready'],
-                                        'observe':'observe','return_fields':{'ready':'state.ready'}}}
+                    connection = direct_connection(
+                        mode, stateful=stateful, record_arguments=record_arguments,
+                        undefined_arguments=undefined_arguments, response_carrier=response_carrier)
                 elif external_action:
-                    # Actual HTTP peer, independently received bytes/target.
-                    # The production subject has no receipt log to echo.
-                    # Only the existing test-preparation guard may write the
-                    # test-only Driver and binding below.
-                    production=root/'src/subject.ts'
-                    baseline="""export class Subject {
-  constructor(private ready:boolean, private endpoint:string) {}
-  async dispatch(id:string, enabled:boolean) {
-    if(id==='ping') return true;
-    return undefined;
-  }
-  observe(){ return this.ready; }
-}
-"""
-                    correct=baseline.replace('    return undefined;', """    if(id==='submit') {
-      if(enabled) {
-        this.ready=true;
-        const response=await fetch(this.endpoint+'/audit',{method:'POST',body:'different'});
-        if(!response.ok) throw new Error('peer rejected delivery');
-      }
-      return enabled;
-    }
-    return undefined;""")
-                    alternative=correct.replace('this.ready=true;', 'this.ready=this.ready||enabled;').replace("'different'","'another'")
-                    incorrect=correct.replace("+'/audit'","+'/other'")
-                    adapter="""import {Subject} from '../../src/subject';
-import {createServer, type Server} from 'node:http';
-import {afterEach} from 'vitest';
-const bool=(value:boolean)=>['boolean',value];
-const text=(value:string)=>['string',Array.from(value,x=>x.codePointAt(0))];
-const active=new Set<Server>();
-afterEach(async()=>{
-  await Promise.all([...active].map(server=>new Promise<void>((resolve,reject)=>{
-    server.close(error=>error?reject(error):resolve()); server.closeAllConnections();
-  })));
-  active.clear();
-});
-export function createDriver(){
-  let subject:Subject;
-  const deliveries:{path:string,value:string}[]=[];
-  return {
-    semanticValueTransport:'cat-exact-values/v2',actionTransport:'cat-driver-actions/v1',
-    async prepare(before:Record<string,unknown>,input:Record<string,unknown>){
-      if(Object.hasOwn(input,'input.omit') || JSON.stringify(input['input.undef'])!=='["undefined"]')
-        throw new Error('CAT result membership transport: input Presence lost');
-      const server=createServer(async(req,res)=>{
-        if(req.method!=='POST'){res.writeHead(405).end();return;}
-        const chunks:Buffer[]=[];
-        for await(const chunk of req) chunks.push(Buffer.from(chunk));
-        deliveries.push({path:req.url??'',value:Buffer.concat(chunks).toString('utf8')});
-        res.writeHead(204).end();
-      });
-      await new Promise<void>((resolve,reject)=>{
-        server.once('error',reject);server.listen(0,'127.0.0.1',resolve);
-      });
-      active.add(server);
-      const address=server.address();
-      if(!address||typeof address==='string') throw new Error('CAT test connection: missing peer address');
-      subject=new Subject(JSON.stringify(before['state.ready'])==='["boolean",true]','http://127.0.0.1:'+address.port);
-    },
-    async observeState(){return {'state.ready':bool(subject.observe())};},
-    async triggerExecuted(_operations:string[],id:string,input:Record<string,unknown>){
-      const accepted=await subject.dispatch(id,JSON.stringify(input['input.enabled'])==='["boolean",true]');
-      return {output:accepted===undefined?{}:{'output.accepted':bool(accepted)},observations:{},
-        actions:deliveries.map(d=>({id:'action.effect',target:d.path==='/audit'?'demo.target':d.path,value:text(d.value)}))};
-    }
-  };
-}
-"""
-                    binding={'schema':compiler.D,'process':'demo.process','driver':'./driver',
-                             'semantic_value_transport':'cat-exact-values/v2','action_transport':'cat-driver-actions/v1'}
-                    generated='tests/generated/current.test.ts'
-                    runner_inputs=[]
-                elif framework=='vitest':
-                    production=root/'src/subject.ts'
-                    baseline="""export class Subject {
-  constructor(private ready: boolean) {}
-  dispatch(id: string, _enabled: boolean): boolean | undefined {
-    if (id === 'ping') return true;
-    return undefined;
-  }
-  observe() { return this.ready; }
-}
-"""
-                    correct=baseline.replace('_enabled: boolean','enabled: boolean').replace(
-                        '    return undefined;',
-                        "    if (id === 'submit') { if (enabled) this.ready = true; return enabled; }\n    return undefined;")
-                    alternative=correct.replace('if (enabled) this.ready = true;', 'this.ready = this.ready || enabled;')
-                    incorrect=correct.replace('return enabled;', 'return !enabled;')
-                    adapter="""import {Subject} from '../../src/subject';
-export function createDriver() {
-  let subject: Subject;
-  return {
-    async prepare(before: Record<string, unknown>) { subject = new Subject(before['state.ready'] as boolean); },
-    async trigger(id: string, input: Record<string, unknown>) {
-      const result = subject.dispatch(id, input['input.enabled'] as boolean);
-      return result === undefined ? {} : {'output.accepted': result};
-    },
-    async observeState() { return {'state.ready': subject.observe()}; }
-  };
-}
-"""
-                    binding={'schema':compiler.D,'process':'demo.process','driver':'./driver'}
-                    generated='tests/generated/current.test.ts'
-                    runner_inputs=[]
+                    connection = action_connection()
+                elif framework == 'vitest':
+                    connection = vitest_connection()
                 else:
-                    production=root/'src/Subject.java'
-                    baseline="""package cat.generated;
-import java.util.Optional;
-public class Subject {
-  private boolean ready;
-  public Subject(boolean before) { ready=before; }
-  public Optional<Boolean> dispatch(String id, boolean enabled) {
-    if ("ping".equals(id)) return Optional.of(true);
-    return Optional.empty();
-  }
-  public boolean observe() { return ready; }
-}
-"""
-                    correct=baseline.replace('    return Optional.empty();',
-                        '    if ("submit".equals(id)) { if (enabled) ready=true; return Optional.of(enabled); }\n    return Optional.empty();')
-                    alternative=correct.replace('if (enabled) ready=true;', 'ready=ready || enabled;')
-                    incorrect=correct.replace('return Optional.of(enabled);','return Optional.of(!enabled);')
-                    adapter="""package cat.generated;
-import java.util.*;
-public class SyncDriver {
-  private Subject subject;
-  public void prepare(Map<String,Object> before,Map<String,Object> input) {
-    subject=new Subject((Boolean)before.get("state.ready"));
-  }
-  public Map<String,Object> observeState() { return Map.of("state.ready",subject.observe()); }
-  public Map<String,Object> trigger(String id,Map<String,Object> input) {
-    Optional<Boolean> result=subject.dispatch(id,(Boolean)input.get("input.enabled"));
-    return result.isPresent() ? Map.of("output.accepted",result.get()) : Map.of();
-  }
-}
-"""
-                    binding={'schema':'cat-junit-driver-binding/v1','process':'demo.process',
-                             'test_package':'cat.generated','test_class':'CurrentTest','driver_class':'cat.generated.SyncDriver'}
-                    generated='tests/generated/Current.java'
-                    runner=root/'run_junit_fixture.py'
-                    data=runner.read_text(encoding='utf-8')
-                    old="sources = sorted((root/'tests/generated').glob('*.java'))"
-                    self.assertEqual(data.count(old),1)
-                    runner.write_text(data.replace(old,old+" + sorted((root/'src').glob('*.java'))"),encoding='utf-8')
-                    runner_inputs=[runner.name]
-                self.assertNotEqual(incorrect,correct)
-                self.assertNotEqual(alternative,correct)
+                    connection = junit_connection()
+                binding = connection.binding
+                production = root / ('src/subject.ts' if framework == 'vitest' else 'src/Subject.java')
+                generated = 'tests/generated/current.test.ts' if framework == 'vitest' else 'tests/generated/Current.java'
+                runner_inputs = [] if framework == 'vitest' else [self.include_java_subject(root)]
+                self.assertNotEqual(connection.incorrect, connection.correct)
+                self.assertNotEqual(connection.alternative, connection.correct)
                 if not direct:
-                    self.assertNotIn('submit',baseline)
-                production.write_text(baseline if mode=='spec-implementation' else correct,encoding='utf-8')
+                    self.assertNotIn('submit', connection.baseline)
+                initial = connection.baseline if mode == 'spec-implementation' else connection.correct
+                production.write_text(initial, encoding='utf-8')
                 process,pi,tce=write_v2(root,False)
                 if undefined_arguments:
                     pi.write_text(pi.read_text(encoding='utf-8').replace('| input.enabled | receive | boolean | required |',
@@ -480,66 +812,23 @@ public class SyncDriver {
                 if direct and not stateful:
                     process.write_text(process.read_text(encoding='utf-8').replace('| state.ready | boolean |\n',''),encoding='utf-8')
                     tce.write_text(tce.read_text(encoding='utf-8').replace('state.ready = true; ',''),encoding='utf-8')
-                for source in (process,pi,tce):
-                    source.write_text(source.read_text(encoding='utf-8').replace(
-                        'status: draft','status: confirmed').replace(
-                        "decision_ref: ''",'decision_ref: https://example.org/approved'),encoding='utf-8')
+                confirm_sources(process, pi, tce)
                 driver_rel=driver.relative_to(root).as_posix()
                 binding_rel='tests/Binding.json';bp=root/binding_rel
                 wp=root/'Work.json'
-                work={'schema':'cat-work/v1','id':'demo.prepared','entry':'confirmed-spec',
-                      'mode':'implementation','flow':mode,
-                      'work_kind':'implementation' if mode=='spec-implementation' else 'test-maintenance',
-                      'issue_ref':'issue:demo','project_entry_ref':'https://example.org/project',
-                      'normative':[{'uri':'https://example.org/confirmed'}],
-                      'evidence':[{'uri':'https://example.org/fixture'}],
-                      'specification':{'status':'confirmed','decision_ref':'https://example.org/approved','artifact_refs':[]},
-                      'scope':{'process_ids':['demo.process'],'changed_ids':[],'preserved_ids':[]},
-                      'technologies':['Vitest' if framework=='vitest' else 'JUnit'],
-                      'repositories':[{'name':'app','path':str(root),'allowed_paths':['src/**','tests/**','.cat-flow/*'],
-                                       'production_paths':['src/**'],'test_paths':['tests/**'],
-                                       'test_support_paths':[binding_rel] if direct else [binding_rel,driver_rel]}],
-                      'checks':[],'gates':[],
-                      'compilation':{'schema':'cat-compile/v2','process':process.name,'pi':pi.name,'tce':tce.name,
-                                     'model':'Model.json','vectors':'Vectors.json','binding':binding_rel,'allow_draft':False}}
+                work = demo_work('demo.prepared', framework, mode, (process, pi, tce),
+                                 evidence='fixture', binding=binding_rel)
+                work['repositories'] = [{
+                    'name': 'app', 'path': str(root), 'allowed_paths': ['src/**', 'tests/**', '.cat-flow/*'],
+                    'production_paths': ['src/**'], 'test_paths': ['tests/**'],
+                    'test_support_paths': [binding_rel] if direct else [binding_rel, driver_rel],
+                }]
                 if mode=='spec-implementation':
                     work['compilation'].update(queue='Queue.json',tests_output=generated)
+                entry = None
                 if reuse_discovery:
-                    modules=root/'node_modules'
-                    toolchain=modules.resolve()
-                    ts_package=toolchain/'typescript'
-                    if not (ts_package/'lib/typescript.js').is_file():
-                        self.skipTest('requires the installed real TypeScript compiler')
-                    modules.unlink();modules.mkdir()
-                    (modules/'vitest').symlink_to(toolchain/'vitest',target_is_directory=True)
-                    shutil.copytree(ts_package,modules/'typescript')
-                    version=json.loads((modules/'typescript/package.json').read_text(encoding='utf-8'))['version']
-                    (root/'package-lock.json').write_text(json.dumps({'packages':{'node_modules/typescript':{'version':version}}}),encoding='utf-8')
-                    pi.write_text(pi.read_text(encoding='utf-8').replace('| submit_op | accept | submit |',
-                        '| submit_op | accept | submit |\n| reply | provide | — |'),encoding='utf-8')
-                    inventory=['src/subject.ts']
-                    entry='src/subject.ts'
-                    if modular:
-                        entry='src/index.ts'
-                        inventory.append(entry)
-                        (root/entry).write_text("export {submit} from './subject.ts';\n",encoding='utf-8')
-                        (root/'tsconfig.json').write_bytes(cat_flow.json_bytes({
-                            'compilerOptions':{'target':'ES2022','module':'NodeNext','moduleResolution':'NodeNext',
-                                               'allowImportingTsExtensions':True,'noEmit':True,'strict':True,'types':[]},
-                            'files':inventory}))
-                        binding['driver']='../../'+entry
-                        runner_inputs.extend([entry,'tsconfig.json'])
-                    (root/'Conformance.json').write_bytes(cat_flow.json_bytes({
-                        'schema':'cat-typescript-conformance-binding/v1','repository':'app',
-                        'source_globs':inventory,'public_entrypoints':[entry],
-                        'interface_symbols':{'submit':'reply'},'capabilities':{},
-                        'capability_analysis':'typed-data-functions/v1',
-                        'input_parameter_fields':{'submit':{'operation':'submit_op','fields':binding['direct_callable']['parameters']}},
-                        'return_record_fields':{'submit':{'accepted':'output.accepted'}},
-                        **({'return_record_carriers':{'submit':'standard-response-json'}} if response_carrier else {})}))
-                    work['technologies'].append('TypeScript')
-                    work['repositories'][0]['production_paths']=inventory
-                    work['compilation']['conformance_binding']='Conformance.json'
+                    entry = self.configure_discovery(root, work, binding, pi, runner_inputs,
+                                                     modular=modular, response_carrier=response_carrier)
                 wp.write_bytes(cat_flow.json_bytes(work))
                 for phase in ('process-closure','model','model-conformance','vectors'):
                     if phase in ('process-closure','model-conformance'):
@@ -565,50 +854,14 @@ public class SyncDriver {
                                            'argv':argv,'test_ids':ids,'input_paths':inputs,'timeout_seconds':120})
                 wp.write_bytes(cat_flow.json_bytes(work))
                 self.assertEqual(cat_flow.validate(work),[])
-                def git(*args):
-                    return subprocess.check_output(['git','-C',str(root),*args],text=True).strip()
-                git('init','-q');git('config','user.name','CAT test');git('config','user.email','cat@example.invalid')
-                git('add','.');git('commit','-qm','fixture before connection preparation')
+                commit_fixture(root, 'fixture before connection preparation')
                 self.assertFalse(bp.exists());self.assertFalse(driver.exists())
-                if reuse_discovery:
-                    # Actual compiler discovery, not a fabricated report or
-                    # a return-value projection. A missing or rest-parameter
-                    # callable cannot be selected by a stale symbol name.
-                    command=[sys.executable,str(cat_flow.ROOT/'skills/tech-vitest/scripts/cat_vitest_renderer.py'),
-                             '--work',str(wp)]
-                    original=production.read_text(encoding='utf-8')
-                    bad_sources=[original.replace('function submit','function unrelated'),
-                                 original.replace('enabled:boolean','...enabled:boolean[]').replace('accepted:enabled','accepted:enabled[0]')]
-                    if record_arguments:
-                        bad_sources[1]='export function submit(...requests:unknown[]){return {};}'
-                    if response_carrier:
-                        bad_sources.append('export function submit(enabled:boolean){return {accepted:enabled};}')
-                    for bad in bad_sources:
-                        self.assertNotEqual(bad,original)
-                        production.write_text(bad,encoding='utf-8')
-                        failed=subprocess.run(command,text=True,capture_output=True,check=False)
-                        self.assertEqual(failed.returncode,3,failed.stdout+failed.stderr)
-                        self.assertEqual(json.loads(failed.stdout)['status'],'inconclusive')
-                        self.assertFalse(bp.exists())
-                    production.write_text(original,encoding='utf-8')
-                result=cat_flow.handoff_work(wp,work,'test-preparation')
-                self.assertEqual(result['guard']['status'],'passed')
-                if reuse_discovery:
-                    derived=subprocess.run(command,text=True,capture_output=True,check=False)
-                    self.assertEqual(derived.returncode,0,derived.stdout+derived.stderr)
-                    candidate=json.loads(derived.stdout)
-                    self.assertEqual(candidate['status'],'candidate',candidate)
-                    self.assertEqual(candidate['binding'],binding,candidate)
-                    self.assertEqual(candidate['source_sha256']['src/subject.ts'],sha(production.read_bytes()))
-                    if modular:
-                        self.assertEqual(candidate['correspondence']['module'],entry)
-                        self.assertEqual(candidate['source_sha256'][entry],sha((root/entry).read_bytes()))
-                    self.assertFalse(bp.exists())
-                    self.assertEqual(production.read_text(encoding='utf-8'),original)
-                    binding=candidate['binding']
+                binding = self.assert_preparation_handoff(
+                    wp, work, production, bp, binding, entry,
+                    record_arguments=record_arguments, response_carrier=response_carrier)
                 bp.write_bytes(cat_flow.json_bytes(binding))
                 if not direct:
-                    driver.write_text(adapter,encoding='utf-8')
+                    driver.write_text(connection.adapter,encoding='utf-8')
                 else:
                     # A test-support module cannot replace the actual source.
                     false_binding={**binding,'driver':'./driver.ts'}
@@ -618,100 +871,11 @@ public class SyncDriver {
                 self.assertEqual(finished['status'],'passed',finished)
                 pinned={p:sha(p.read_bytes()) for p in (bp,root/'Model.json',root/'Vectors.json',*(() if direct else (driver,)))}
                 if mode=='spec-implementation':
-                    for phase in ('queue','tests'):
-                        result=cat_flow.compile_work(wp,work,phase,False)
-                        self.assertEqual(result['status'],'passed',result)
-                    self.assertEqual(production.read_text(encoding='utf-8'),baseline)
-                    with self.assertRaisesRegex(cat_flow.Blocked,'current named Red failure evidence required'):
-                        cat_flow.handoff_work(wp,work,'implementation')
-                    if direct and stateful:
-                        # A generated connection must not authorize implementation
-                        # from missing methods, a failed constructor or an
-                        # unestablished initial semantic coordinate.
-                        for disconnected in (
-                            baseline.replace('observe()', 'notObserve()'),
-                            baseline.replace('submit(enabled:', 'notSubmit(enabled:'),
-                            baseline.replace('constructor(private ready:boolean) {}',
-                                             'constructor(private ready:boolean) {throw new Error("not initialized");}'),
-                            baseline.replace('return {ready:this.ready};','return {ready:!this.ready};'),
-                        ):
-                            self.assertNotEqual(disconnected,baseline)
-                            production.write_text(disconnected,encoding='utf-8')
-                            invalid=cat_flow.command_work(wp,work,'red',True)
-                            self.assertEqual(invalid['observed_targets'],{ids[0]:'error'},invalid)
-                            self.assertEqual(invalid['verdict'],'blocked',invalid)
-                            with self.assertRaisesRegex(cat_flow.Blocked,'current named Red failure evidence required'):
-                                cat_flow.handoff_work(wp,work,'implementation')
-                        production.write_text(baseline,encoding='utf-8')
-                    if response_carrier:
-                        production.write_text('export function submit(enabled:boolean){return {accepted:enabled};}',encoding='utf-8')
-                        disconnected=cat_flow.command_work(wp,work,'red',True)
-                        self.assertEqual(disconnected['observed_targets'],{ids[0]:'error'},disconnected)
-                        self.assertEqual(disconnected['verdict'],'blocked',disconnected)
-                        with self.assertRaisesRegex(cat_flow.Blocked,'current named Red failure evidence required'):
-                            cat_flow.handoff_work(wp,work,'implementation')
-                        production.write_text(baseline,encoding='utf-8')
-                    red=cat_flow.command_work(wp,work,'red',True)
-                    self.assertEqual(red['observed_targets'],{ids[0]:'failed'},red)
-                    self.assertEqual(red['verdict'],'inconclusive',red)
-                    cases=ET.parse(root/'.cat-flow/reports/red.xml').getroot().findall('.//testcase')
-                    self.assertEqual(len(cases),1)
-                    failure=cases[0].find('failure')
-                    self.assertIsNotNone(failure)
-                    failure_text=failure.get('message','')+(failure.text or '')
-                    self.assertIn('expected false to be true' if framework=='vitest'
-                                  else 'Observed state/output not in CAT allowed outcome set',failure_text)
-                    self.assertIsNone(cases[0].find('error'))
-                    self.assertIsNone(cases[0].find('skipped'))
-                    # The observed failure belongs to the actual pre-change source.
-                    # A stale receipt cannot open implementation or cause review.
-                    production.write_text(baseline+'\n',encoding='utf-8')
-                    for stage,conditional in (('implementation',None),('red','inconclusive')):
-                        with self.assertRaisesRegex(cat_flow.Blocked,'current named Red failure evidence required'):
-                            cat_flow.handoff_work(wp,work,stage,conditional)
-                    production.write_text(baseline,encoding='utf-8')
-                    cat_flow.handoff_work(wp,work,'implementation')
-                    production.write_text(correct,encoding='utf-8')
-                    self.assertEqual(cat_flow.guard_work(wp,work,'implementation','finish')['status'],'passed')
-                    green=cat_flow.command_work(wp,work,'green',True)
-                    self.assertEqual(green['observed_targets'],{ids[0]:'passed'},green)
-                    self.assertEqual(green['verdict'],'passed',green)
-                    cat_flow.queue_state_work(wp,work,green['evidence'])
-                    self.assertEqual(cat_queue.load(root/'Queue.json')[1]['items'][0]['status'],'done')
+                    self.assert_prepared_tdd(wp, work, production, connection, ids, framework,
+                                             stateful=stateful, response_carrier=response_carrier)
                 else:
-                    args=['--work',str(wp),'--repo',str(root),'--repo-revision',git('rev-parse','HEAD')]
-                    for phase in ('plan','sync','verify'):
-                        self.assertEqual(sync_main([phase,*args]),0,phase)
-                    self.assertEqual(sync_main(['run',*args,'--check-id','suite']),0)
-                    # Preserve the canonical suite, binding, Model and vectors
-                    # when a different implementation realizes the same behavior.
-                    generated_before={p:sha(p.read_bytes()) for p in (root/'tests/generated').glob('*')
-                                      if p.is_file() and p != driver}
-                    production.write_text(alternative,encoding='utf-8')
-                    self.assertEqual(sync_main(['run',*args,'--check-id','suite']),0)
-                    self.assertEqual(generated_before,{p:sha(p.read_bytes()) for p in generated_before})
-                    production.write_text(incorrect,encoding='utf-8')
-                    self.assertEqual(sync_main(['run',*args,'--check-id','suite']),2)
-                    if external_action:
-                        # Identical PI output/state; only actual delivery is
-                        # invalid. Neither sender-returned status nor a
-                        # synthesized expected action can turn this green.
-                        for bad in (correct.replace("'different'","'forbidden'"),
-                                    correct.replace("const response=await fetch(this.endpoint+'/audit',{method:'POST',body:'different'});",
-                                                    "const response={ok:true};"),
-                                    correct.replace("if(!response.ok) throw new Error('peer rejected delivery');",
-                                                    "await fetch(this.endpoint+'/audit',{method:'POST',body:'different'});")):
-                            self.assertNotEqual(bad,correct)
-                            production.write_text(bad,encoding='utf-8')
-                            self.assertEqual(sync_main(['run',*args,'--check-id','suite']),2)
-                        production.write_text(alternative,encoding='utf-8')
-                        self.assertEqual(sync_main(['run',*args,'--check-id','suite']),0)
-                    if stateful:
-                        production.write_text(correct.replace('return {ready:this.ready};','return {};'),encoding='utf-8')
-                        self.assertEqual(sync_main(['run',*args,'--check-id','suite']),2)
-                        production.write_text(correct.replace('observe()', 'notObserve()'),encoding='utf-8')
-                        self.assertEqual(sync_main(['run',*args,'--check-id','suite']),2)
-                    self.assertFalse((root/'Queue.json').exists())
+                    self.assert_prepared_sync(wp, production, connection, driver,
+                                              external_action=external_action, stateful=stateful)
                 self.assertEqual(pinned,{p:sha(p.read_bytes()) for p in pinned})
                 if direct:
                     self.assertFalse(driver.exists(),'direct generation must not require a handwritten Driver')
@@ -729,33 +893,16 @@ public class SyncDriver {
             original = driver.read_text(encoding='utf-8')
             self.assertEqual(original.count(correct),1)
             process,pi,tce = write_v2(root,False)
-            for source in (process,pi,tce):
-                source.write_text(source.read_text(encoding='utf-8').replace(
-                    "status: draft","status: confirmed").replace(
-                    "decision_ref: ''","decision_ref: https://example.org/approved"),encoding='utf-8')
-            binding = ({"schema":compiler.D,"process":"demo.process","driver":"./driver"}
-                       if framework=='vitest' else
-                       {"schema":"cat-junit-driver-binding/v1","process":"demo.process",
-                        "test_package":"cat.generated","test_class":"CurrentTest",
-                        "driver_class":"cat.generated.SyncDriver"})
+            confirm_sources(process, pi, tce)
+            binding = driver_binding(framework)
             bp=root/'binding.json'
             bp.write_text(json.dumps(binding),encoding='utf-8')
             generated='tests/generated/current.test.ts' if framework=='vitest' else 'tests/generated/Current.java'
             wpath=root/'Work.json'
-            work={"schema":"cat-work/v1","id":"demo.tdd","entry":"confirmed-spec",
-                  "mode":"implementation","flow":"spec-implementation","work_kind":"implementation",
-                  "issue_ref":"issue:demo","project_entry_ref":"https://example.org/project",
-                  "normative":[{"uri":"https://example.org/confirmed"}],
-                  "evidence":[{"uri":"https://example.org/current-source"}],
-                  "specification":{"status":"confirmed","decision_ref":"https://example.org/approved","artifact_refs":[]},
-                  "scope":{"process_ids":["demo.process"],"changed_ids":[],"preserved_ids":[]},
-                  "technologies":["Vitest" if framework=='vitest' else "JUnit"],
-                  "repositories":[{"name":"app","path":str(root),
-                                   "allowed_paths":["tests/generated/*",".cat-flow/*"]}],
-                  "checks":[],"gates":[],
-                  "compilation":{"schema":"cat-compile/v2","process":process.name,"pi":pi.name,"tce":tce.name,
-                                 "model":"Model.json","vectors":"Vectors.json","queue":"Queue.json",
-                                 "binding":"binding.json","tests_output":generated,"allow_draft":False}}
+            work = demo_work('demo.tdd', framework, 'spec-implementation', (process, pi, tce))
+            work['repositories'] = [{'name': 'app', 'path': str(root),
+                                     'allowed_paths': ['tests/generated/*', '.cat-flow/*']}]
+            work['compilation'].update(queue='Queue.json', tests_output=generated)
             # The inputs to the existing Compiler and independent model Gate
             # are Source files, not manually authored expected outcomes.
             wpath.write_text(json.dumps(work),encoding='utf-8')
@@ -782,13 +929,7 @@ public class SyncDriver {
                                            'cwd':'@repo:app','argv':argv,'test_ids':[target],
                                            'input_paths':inputs,'timeout_seconds':120})
             wpath.write_text(json.dumps(work),encoding='utf-8')
-            def git(*args):
-                subprocess.run(['git','-C',str(root),*args],check=True,capture_output=True)
-            git('init','-q')
-            git('config','user.name','CAT test')
-            git('config','user.email','cat@example.invalid')
-            git('add','.')
-            git('commit','-qm','fixture')
+            commit_fixture(root)
             for index,item in enumerate(cat_queue.load(q)[1]['items']):
                 result=cat_flow.compile_work(wpath,work,'tests',False)
                 self.assertEqual(result['status'],'passed',result)
@@ -853,6 +994,183 @@ public class SyncDriver {
     def test_confirmed_process_real_structural_and_tce_aggregate(self):
         self.assert_final_regression('vitest',typed_boundary=True)
 
+    def write_regression_subject(self, root, framework, driver, argv):
+        binding = driver_binding(framework)
+        runner_inputs = []
+        if framework=='vitest':
+            generated='tests/generated/current.test.ts'
+            production=root/'src/subject.ts'
+            correct="""export class Subject {
+  constructor(private ready: boolean) {}
+  submit(enabled: boolean) { if (enabled) this.ready=true; return enabled; }
+  observe() { return this.ready; }
+}
+"""
+            driver.write_text("""import {Subject} from '../../src/subject';
+export function createDriver() {
+  let subject: Subject;
+  return {
+    async prepare(before: Record<string, unknown>) { subject = new Subject(before['state.ready'] as boolean); },
+    async trigger(_id: string, input: Record<string, unknown>) { return {'output.accepted': subject.submit(input['input.enabled'] as boolean)}; },
+    async observeState() { return {'state.ready': subject.observe()}; },
+  };
+}
+""",encoding='utf-8')
+            # Exercise the existing bounded Vitest execution inspector too.
+            argv=['node','node_modules/vitest/vitest.mjs','run',generated,'--reporter=junit','--outputFile={report}']
+        else:
+            generated='tests/generated/Current.java'
+            production=root/'src/Subject.java'
+            correct="""package cat.generated;
+public class Subject {
+  private boolean ready;
+  public Subject(boolean ready) { this.ready=ready; }
+  public boolean submit(boolean enabled) { if (enabled) ready=true; return enabled; }
+  public boolean observe() { return ready; }
+}
+"""
+            driver.write_text("""package cat.generated;
+import java.util.*;
+public class SyncDriver {
+  private Subject subject;
+  public void prepare(Map<String,Object> before,Map<String,Object> input) { subject=new Subject((Boolean)before.get("state.ready")); }
+  public Map<String,Object> trigger(String id,Map<String,Object> input) { return Map.of("output.accepted",subject.submit((Boolean)input.get("input.enabled"))); }
+  public Map<String,Object> observeState() { return Map.of("state.ready",subject.observe()); }
+}
+""",encoding='utf-8')
+            runner_inputs.append(self.include_java_subject(root))
+        return production, correct, generated, binding, runner_inputs, argv
+
+    def write_typed_boundary(self, root, driver):
+        self.install_local_compiler(root)
+        (root/'tsconfig.json').write_text(json.dumps({'compilerOptions':{'strict':True},'files':['src/subject.ts']}),encoding='utf-8')
+        correct="""function decide(enabled:boolean){return enabled;}
+export function submit(enabled:boolean){return {accepted:decide(enabled)};}
+"""
+        driver.write_text("""import {submit} from '../../src/subject';
+export function createDriver(){
+  return {async prepare(){},async observeState(){return {};},
+    async trigger(_id:string,input:Record<string,unknown>){
+      return {'output.accepted':submit(input['input.enabled'] as boolean).accepted};
+    }};
+}
+""",encoding='utf-8')
+        # These are technical correspondences of the actual raw
+        # callable, not an alternate Source or manufactured proof.
+        (root/'Conformance.json').write_text(json.dumps({
+            'schema':'cat-typescript-conformance-binding/v1','repository':'app',
+            'source_globs':['src/subject.ts'],'public_entrypoints':['src/subject.ts'],
+            'interface_symbols':{'submit':'reply'},'capabilities':{},
+            'capability_analysis':'typed-data-functions/v1',
+            'input_parameter_fields':{'submit':{'operation':'submit_op','fields':['input.enabled']}},
+            'return_record_fields':{'submit':{'accepted':'output.accepted'}}}),encoding='utf-8')
+        (root/'Typecheck.json').write_text(json.dumps({
+            'schema':'cat-project-typecheck/v1','repository':'app',
+            'projects':[{'config':'tsconfig.json','compiler':'tsc'}]}),encoding='utf-8')
+        return correct
+
+    def assert_action_regression(self, wp, work, production, correct, gate, targets):
+        # The wrong action value alone invalidates the same outcome;
+        # the output and state remain unchanged. The historical Green
+        # receipts must not authorize this changed production source.
+        production.write_text(correct.replace('"different"','"forbidden"'),encoding='utf-8')
+        bad_action=cat_flow.command_work(wp,work,'final-regression',True)
+        self.assertEqual(bad_action['verdict'],'blocked',bad_action)
+        self.assertEqual(bad_action['observed_targets'],{targets[0]:'failed',targets[1]:'passed'},bad_action)
+        self.assertEqual(gate('implementation-conformance')['tce_test_evidence']['status'],'blocked')
+        cat_flow.handoff_work(wp,work,'implementation')
+        production.write_text(correct.replace('"different"','"another"'),encoding='utf-8')
+        self.assertEqual(cat_flow.guard_work(wp,work,'implementation','finish')['status'],'passed')
+        self.assertEqual(cat_flow.command_work(wp,work,'final-regression',True)['verdict'],'passed')
+
+    def assert_http_regression(self, wp, work, production, correct, gate, raw_check):
+        self.assertEqual(cat_flow.command_work(wp,work,'raw-boundary',True)['verdict'],'passed')
+        for value,tce_verdict in (
+            ('{accepted:subject.submit(enabled),debug:true}','passed'),
+            ('{}','blocked'),
+            ('{accepted:"yes"}','blocked'),
+        ):
+            production.write_text(correct.replace('{accepted:subject.submit(enabled)}',value),encoding='utf-8')
+            self.assertEqual(cat_flow.check_evidence_status(wp,work,raw_check)['status'],'stale')
+            self.assertEqual(cat_flow.command_work(wp,work,'final-regression',True)['verdict'],tce_verdict)
+            self.assertEqual(cat_flow.command_work(wp,work,'raw-boundary',True)['verdict'],'blocked')
+            rejected=gate('implementation-conformance')
+            self.assertEqual(rejected['tce_test_evidence']['status'],tce_verdict,rejected)
+            self.assertEqual(rejected['implementation_checks']['raw-boundary']['status'],'blocked',rejected)
+            self.assertEqual(rejected['status'],'blocked',rejected)
+        # A different implementation of the same boundary must recover both checks.
+        production.write_text(correct.replace('{accepted:subject.submit(enabled)}',
+            '{accepted:!!subject.submit(enabled)}'),encoding='utf-8')
+        self.assertEqual(cat_flow.command_work(wp,work,'final-regression',True)['verdict'],'passed')
+        self.assertEqual(cat_flow.command_work(wp,work,'raw-boundary',True)['verdict'],'passed')
+
+    def assert_typed_regression(self, wp, work, production, correct, gate):
+        # Same actual TCE output, but extra raw return coordinate.
+        production.write_text(correct.replace('{accepted:decide(enabled)}','{accepted:decide(enabled),debug:true}'),encoding='utf-8')
+        stale=gate('implementation-conformance')
+        self.assertNotEqual(stale['tce_test_evidence']['status'],'passed',stale)
+        self.assertEqual(cat_flow.command_work(wp,work,'final-regression',True)['verdict'],'passed')
+        excess=gate('implementation-conformance')
+        self.assertEqual(excess['status'],'blocked',excess)
+        self.assertEqual(excess['tce_test_evidence']['status'],'passed',excess)
+        items={i['id']:i['status'] for i in json.loads(Path(excess['evaluated_obligations']).read_bytes())['items']}
+        self.assertEqual(items['interface.reply'],'failed',excess)
+        self.assertEqual(items['implementation-constraint.typescript'],'passed',excess)
+        # The transpiling runtime can execute the same behavior
+        # despite a real compiler error. Independent tech rejection
+        # is not an Interface refutation or failed TCE.
+        production.write_text(correct+'\nconst invalid:boolean="wrong";\n',encoding='utf-8')
+        self.assertEqual(cat_flow.command_work(wp,work,'final-regression',True)['verdict'],'passed')
+        rejected=gate('implementation-conformance')
+        self.assertEqual(rejected['status'],'blocked',rejected)
+        self.assertEqual(rejected['tce_test_evidence']['status'],'passed',rejected)
+        self.assertTrue(any(x['technology']=='TypeScript' and x.get('constraint_contract')=='cat-project-typecheck/v1'
+                            and x['status']=='blocked' for x in rejected['technology_results']),rejected)
+        items={i['id']:i['status'] for i in json.loads(Path(rejected['evaluated_obligations']).read_bytes())['items']}
+        self.assertEqual(items['interface.reply'],'inconclusive',rejected)
+        self.assertEqual(items['implementation-constraint.typescript'],'inconclusive',rejected)
+        production.write_text(correct,encoding='utf-8')
+        self.assertEqual(cat_flow.command_work(wp,work,'final-regression',True)['verdict'],'passed')
+
+    def assert_regression_evidence(self, wp, work, gate, framework, history, regression, dependency,
+                                   *, independent_boundary, typed_boundary):
+        root = wp.parent
+        result=gate('implementation-conformance')
+        if independent_boundary:
+            self.assertEqual(result['implementation_checks']['raw-boundary']['status'],'passed',result)
+        self.assertEqual(result['tce_test_evidence']['status'],'passed',result)
+        self.assertEqual(result['tce_test_evidence']['verified'],2,result)
+        self.assertEqual(result['status'],'inconclusive',result)  # remaining boundary obligations are unproved
+        if typed_boundary:
+            items={i['id']:i['status'] for i in json.loads(Path(result['evaluated_obligations']).read_bytes())['items']}
+            self.assertEqual(items['interface.reply'],'passed',result)
+            self.assertEqual(items['capability.closed-set'],'passed',result)
+            self.assertEqual(items['implementation-constraint.typescript'],'passed',result)
+            self.assertEqual(items['interface-set.closed'],'inconclusive',result)
+        if framework=='vitest':
+            tech=next(x for x in result['technology_results'] if x['technology']=='Vitest')
+            self.assertEqual(tech['status'],'passed',tech)
+        self.assertEqual(history,{p:p.read_bytes() for p in history})
+        status=cat_flow.status_work(wp,work)
+        self.assertEqual(status['applicable_checks'],['final-regression','raw-boundary'] if independent_boundary else ['final-regression'])
+        self.assertEqual(cat_flow.check_evidence_status(wp,work,regression)['status'],'passed')
+        # The regression must be fresh across declared repositories, even
+        # when the test command runs in only one repository.
+        if not typed_boundary:
+            dependency.write_text('modified',encoding='utf-8')
+            self.assertEqual(cat_flow.check_evidence_status(wp,work,regression)['status'],'stale')
+            self.assertEqual(gate('implementation-conformance')['tce_test_evidence']['status'],'inconclusive')
+            dependency.write_text('dependency',encoding='utf-8')
+            self.assertEqual(cat_flow.check_evidence_status(wp,work,regression)['status'],'passed')
+        result=gate('implementation-conformance')
+        receipt=root/'.cat-flow/evidence/final-regression.json'
+        report=root/'.cat-flow/reports/final-regression.xml'
+        for path in (receipt,report):
+            original=path.read_bytes();path.write_bytes(original+b' ')
+            self.assertEqual(cat_flow.conformance_evidence_status(wp,work,'implementation-conformance')['status'],'stale')
+            path.write_bytes(original)
+        self.assertEqual(history,{p:p.read_bytes() for p in history})
+
     def assert_final_regression(self,framework,exact_action=False,independent_boundary=False,typed_boundary=False):
         # This is a synthetic Confirmed source and a real application subject.
         # The thin Driver only delegates; the oracle remains in generated code.
@@ -865,140 +1183,13 @@ public class SyncDriver {
                 self.skipTest('requires the installed real runner fixture')
             argv,driver,_,_=real
             (root/'src').mkdir()
-            if framework=='vitest':
-                generated='tests/generated/current.test.ts'
-                production=root/'src/subject.ts'
-                correct="""export class Subject {
-  constructor(private ready: boolean) {}
-  submit(enabled: boolean) { if (enabled) this.ready=true; return enabled; }
-  observe() { return this.ready; }
-}
-"""
-                needle='return enabled;'
-                driver.write_text("""import {Subject} from '../../src/subject';
-export function createDriver() {
-  let subject: Subject;
-  return {
-    async prepare(before: Record<string, unknown>) { subject = new Subject(before['state.ready'] as boolean); },
-    async trigger(_id: string, input: Record<string, unknown>) { return {'output.accepted': subject.submit(input['input.enabled'] as boolean)}; },
-    async observeState() { return {'state.ready': subject.observe()}; },
-  };
-}
-""",encoding='utf-8')
-                binding={'schema':compiler.D,'process':'demo.process','driver':'./driver'}
-                # Exercise the existing bounded Vitest execution inspector too.
-                argv=['node','node_modules/vitest/vitest.mjs','run',generated,'--reporter=junit','--outputFile={report}']
-                runner_inputs=[]
-            else:
-                generated='tests/generated/Current.java'
-                production=root/'src/Subject.java'
-                correct="""package cat.generated;
-public class Subject {
-  private boolean ready;
-  public Subject(boolean ready) { this.ready=ready; }
-  public boolean submit(boolean enabled) { if (enabled) ready=true; return enabled; }
-  public boolean observe() { return ready; }
-}
-"""
-                needle='return enabled;'
-                driver.write_text("""package cat.generated;
-import java.util.*;
-public class SyncDriver {
-  private Subject subject;
-  public void prepare(Map<String,Object> before,Map<String,Object> input) { subject=new Subject((Boolean)before.get("state.ready")); }
-  public Map<String,Object> trigger(String id,Map<String,Object> input) { return Map.of("output.accepted",subject.submit((Boolean)input.get("input.enabled"))); }
-  public Map<String,Object> observeState() { return Map.of("state.ready",subject.observe()); }
-}
-""",encoding='utf-8')
-                binding={'schema':'cat-junit-driver-binding/v1','process':'demo.process',
-                         'test_package':'cat.generated','test_class':'CurrentTest','driver_class':'cat.generated.SyncDriver'}
-                runner=root/'run_junit_fixture.py'
-                old="sources = sorted((root/'tests/generated').glob('*.java'))"
-                self.assertEqual(runner.read_text(encoding='utf-8').count(old),1)
-                runner.write_text(runner.read_text(encoding='utf-8').replace(old,old+" + sorted((root/'src').glob('*.java'))"),encoding='utf-8')
-                runner_inputs=[runner.name]
+            production, correct, generated, binding, runner_inputs, argv = self.write_regression_subject(
+                root, framework, driver, argv)
+            needle = 'return enabled;'
             if typed_boundary:
-                # Reuse the installed official runner, but the TypeScript
-                # inspector must have an actual repository-local compiler.
-                modules=root/'node_modules'
-                toolchain=modules.resolve()
-                ts_package=toolchain/'typescript'
-                if not (ts_package/'lib/typescript.js').is_file():
-                    self.skipTest('requires the installed real TypeScript compiler')
-                modules.unlink();modules.mkdir()
-                (modules/'vitest').symlink_to(toolchain/'vitest',target_is_directory=True)
-                shutil.copytree(ts_package,modules/'typescript')
-                version=json.loads((modules/'typescript/package.json').read_text(encoding='utf-8'))['version']
-                (root/'package-lock.json').write_text(json.dumps({'packages':{'node_modules/typescript':{'version':version}}}),encoding='utf-8')
-                (root/'tsconfig.json').write_text(json.dumps({'compilerOptions':{'strict':True},'files':['src/subject.ts']}),encoding='utf-8')
-                correct="""function decide(enabled:boolean){return enabled;}
-export function submit(enabled:boolean){return {accepted:decide(enabled)};}
-"""
-                driver.write_text("""import {submit} from '../../src/subject';
-export function createDriver(){
-  return {async prepare(){},async observeState(){return {};},
-    async trigger(_id:string,input:Record<string,unknown>){
-      return {'output.accepted':submit(input['input.enabled'] as boolean).accepted};
-    }};
-}
-""",encoding='utf-8')
-                # These are technical correspondences of the actual raw
-                # callable, not an alternate Source or manufactured proof.
-                (root/'Conformance.json').write_text(json.dumps({
-                    'schema':'cat-typescript-conformance-binding/v1','repository':'app',
-                    'source_globs':['src/subject.ts'],'public_entrypoints':['src/subject.ts'],
-                    'interface_symbols':{'submit':'reply'},'capabilities':{},
-                    'capability_analysis':'typed-data-functions/v1',
-                    'input_parameter_fields':{'submit':{'operation':'submit_op','fields':['input.enabled']}},
-                    'return_record_fields':{'submit':{'accepted':'output.accepted'}}}),encoding='utf-8')
-                (root/'Typecheck.json').write_text(json.dumps({
-                    'schema':'cat-project-typecheck/v1','repository':'app',
-                    'projects':[{'config':'tsconfig.json','compiler':'tsc'}]}),encoding='utf-8')
+                correct = self.write_typed_boundary(root, driver)
             if independent_boundary:
-                # Actual loopback HTTP boundary. The TCE driver projects the
-                # declared output; the independent Check inspects the whole
-                # provided record, never a synthetic receipt or mock server.
-                correct="import {createServer} from 'node:http';\n"+correct+"""
-export function endpoint(subject: Subject) {
-  return createServer((req,res)=>{
-    const enabled=new URL(req.url!, 'http://localhost').searchParams.get('enabled')==='true';
-    res.setHeader('Content-Type','application/json');
-    res.end(JSON.stringify({accepted:subject.submit(enabled)}));
-  });
-}
-"""
-                (root/'tests/http-client.ts').write_text("""import {endpoint,Subject} from '../src/subject';
-export async function invoke(subject:Subject,enabled:boolean) {
-  const server=endpoint(subject);
-  try {
-    await new Promise<void>(resolve=>server.listen(0,'127.0.0.1',resolve));
-    const address=server.address();
-    if (!address || typeof address==='string') throw Error('listener missing');
-    const response=await fetch('http://127.0.0.1:'+address.port+'/?enabled='+enabled);
-    if (!response.ok) throw Error('HTTP status '+response.status);
-    return await response.json();
-  } finally {
-    await new Promise<void>((resolve,reject)=>server.close(error=>error?reject(error):resolve()));
-  }
-}
-""",encoding='utf-8')
-                source=driver.read_text(encoding='utf-8')
-                driver.write_text("import {invoke} from '../http-client';\n"+source.replace(
-                    "subject.submit(input['input.enabled'] as boolean)",
-                    "(await invoke(subject,input['input.enabled'] as boolean)).accepted"),encoding='utf-8')
-                (root/'tests/raw-boundary.test.ts').write_text("""import {describe,it,expect} from 'vitest';
-import {Subject} from '../src/subject';
-import {invoke} from './http-client';
-describe('raw boundary',()=>{
-  it('complete response',async ()=>{
-    for (const enabled of [true,false]) {
-      const actual=await invoke(new Subject(false),enabled);
-      expect(Object.keys(actual)).toEqual(['accepted']);
-      expect(typeof actual.accepted).toBe('boolean');
-    }
-  });
-});
-""",encoding='utf-8')
+                correct = add_http_boundary(root, driver, correct)
                 runner_inputs.append('tests/http-client.ts')
             if exact_action:
                 production,correct=exact_action_subject(root,framework,driver)
@@ -1011,9 +1202,7 @@ describe('raw boundary',()=>{
                 tce.write_text(tce.read_text(encoding='utf-8').replace('state.ready = true; ',''),encoding='utf-8')
                 pi.write_text(pi.read_text(encoding='utf-8').replace('| submit_op | accept | submit |',
                     '| submit_op | accept | submit |\n| reply | provide | — |'),encoding='utf-8')
-            for source in (process,pi,tce):
-                source.write_text(source.read_text(encoding='utf-8').replace('status: draft','status: confirmed').replace(
-                    "decision_ref: ''",'decision_ref: https://example.org/synthetic-test-only'),encoding='utf-8')
+            confirm_sources(process, pi, tce, decision_ref="https://example.org/synthetic-test-only")
             bp=root/'binding.json';bp.write_bytes(cat_flow.json_bytes(binding))
             wp=root/'Work.json'
             work={'schema':'cat-work/v1','id':'demo.regression','entry':'confirmed-spec','mode':'implementation',
@@ -1069,8 +1258,7 @@ describe('raw boundary',()=>{
                 work['checks'].append(raw_check)
             wp.write_bytes(cat_flow.json_bytes(work));self.assertEqual(cat_flow.validate(work),[])
             for repo in (root,other):
-                for command in (('init','-q'),('config','user.name','CAT test'),('config','user.email','cat@example.invalid'),('add','.'),('commit','-qm','fixture')):
-                    subprocess.run(['git','-C',str(repo),*command],check=True,capture_output=True)
+                commit_fixture(repo)
             q=root/'Queue.json'
             for index,vector in enumerate(vectors['cases']):
                 result=cat_flow.compile_work(wp,work,'tests',False)
@@ -1146,100 +1334,14 @@ describe('raw boundary',()=>{
             self.assertEqual(good['verdict'],'passed',good)
             self.assertEqual(good['observed_targets'],{t:'passed' for t in targets},good)
             if exact_action:
-                # The wrong action value alone invalidates the same outcome;
-                # the output and state remain unchanged. The historical Green
-                # receipts must not authorize this changed production source.
-                production.write_text(correct.replace('"different"','"forbidden"'),encoding='utf-8')
-                bad_action=cat_flow.command_work(wp,work,'final-regression',True)
-                self.assertEqual(bad_action['verdict'],'blocked',bad_action)
-                self.assertEqual(bad_action['observed_targets'],{targets[0]:'failed',targets[1]:'passed'},bad_action)
-                self.assertEqual(gate('implementation-conformance')['tce_test_evidence']['status'],'blocked')
-                handoff=cat_flow.handoff_work(wp,work,'implementation')
-                production.write_text(correct.replace('"different"','"another"'),encoding='utf-8')
-                self.assertEqual(cat_flow.guard_work(wp,work,'implementation','finish')['status'],'passed')
-                self.assertEqual(cat_flow.command_work(wp,work,'final-regression',True)['verdict'],'passed')
+                self.assert_action_regression(wp, work, production, correct, gate, targets)
             if independent_boundary:
-                self.assertEqual(cat_flow.command_work(wp,work,'raw-boundary',True)['verdict'],'passed')
-                for value,tce_verdict in (
-                    ('{accepted:subject.submit(enabled),debug:true}','passed'),
-                    ('{}','blocked'),
-                    ('{accepted:"yes"}','blocked'),
-                ):
-                    production.write_text(correct.replace('{accepted:subject.submit(enabled)}',value),encoding='utf-8')
-                    self.assertEqual(cat_flow.check_evidence_status(wp,work,raw_check)['status'],'stale')
-                    self.assertEqual(cat_flow.command_work(wp,work,'final-regression',True)['verdict'],tce_verdict)
-                    self.assertEqual(cat_flow.command_work(wp,work,'raw-boundary',True)['verdict'],'blocked')
-                    rejected=gate('implementation-conformance')
-                    self.assertEqual(rejected['tce_test_evidence']['status'],tce_verdict,rejected)
-                    self.assertEqual(rejected['implementation_checks']['raw-boundary']['status'],'blocked',rejected)
-                    self.assertEqual(rejected['status'],'blocked',rejected)
-                # A different implementation of the same boundary must recover both checks.
-                production.write_text(correct.replace('{accepted:subject.submit(enabled)}',
-                    '{accepted:!!subject.submit(enabled)}'),encoding='utf-8')
-                self.assertEqual(cat_flow.command_work(wp,work,'final-regression',True)['verdict'],'passed')
-                self.assertEqual(cat_flow.command_work(wp,work,'raw-boundary',True)['verdict'],'passed')
+                self.assert_http_regression(wp, work, production, correct, gate, raw_check)
             if typed_boundary:
-                # Same actual TCE output, but extra raw return coordinate.
-                production.write_text(correct.replace('{accepted:decide(enabled)}','{accepted:decide(enabled),debug:true}'),encoding='utf-8')
-                stale=gate('implementation-conformance')
-                self.assertNotEqual(stale['tce_test_evidence']['status'],'passed',stale)
-                self.assertEqual(cat_flow.command_work(wp,work,'final-regression',True)['verdict'],'passed')
-                excess=gate('implementation-conformance')
-                self.assertEqual(excess['status'],'blocked',excess)
-                self.assertEqual(excess['tce_test_evidence']['status'],'passed',excess)
-                items={i['id']:i['status'] for i in json.loads(Path(excess['evaluated_obligations']).read_bytes())['items']}
-                self.assertEqual(items['interface.reply'],'failed',excess)
-                self.assertEqual(items['implementation-constraint.typescript'],'passed',excess)
-                # The transpiling runtime can execute the same behavior
-                # despite a real compiler error. Independent tech rejection
-                # is not an Interface refutation or failed TCE.
-                production.write_text(correct+'\nconst invalid:boolean="wrong";\n',encoding='utf-8')
-                self.assertEqual(cat_flow.command_work(wp,work,'final-regression',True)['verdict'],'passed')
-                rejected=gate('implementation-conformance')
-                self.assertEqual(rejected['status'],'blocked',rejected)
-                self.assertEqual(rejected['tce_test_evidence']['status'],'passed',rejected)
-                self.assertTrue(any(x['technology']=='TypeScript' and x.get('constraint_contract')=='cat-project-typecheck/v1'
-                                    and x['status']=='blocked' for x in rejected['technology_results']),rejected)
-                items={i['id']:i['status'] for i in json.loads(Path(rejected['evaluated_obligations']).read_bytes())['items']}
-                self.assertEqual(items['interface.reply'],'inconclusive',rejected)
-                self.assertEqual(items['implementation-constraint.typescript'],'inconclusive',rejected)
-                production.write_text(correct,encoding='utf-8')
-                self.assertEqual(cat_flow.command_work(wp,work,'final-regression',True)['verdict'],'passed')
-            result=gate('implementation-conformance')
-            if independent_boundary:
-                self.assertEqual(result['implementation_checks']['raw-boundary']['status'],'passed',result)
-            self.assertEqual(result['tce_test_evidence']['status'],'passed',result)
-            self.assertEqual(result['tce_test_evidence']['verified'],2,result)
-            self.assertEqual(result['status'],'inconclusive',result)  # remaining boundary obligations are unproved
-            if typed_boundary:
-                items={i['id']:i['status'] for i in json.loads(Path(result['evaluated_obligations']).read_bytes())['items']}
-                self.assertEqual(items['interface.reply'],'passed',result)
-                self.assertEqual(items['capability.closed-set'],'passed',result)
-                self.assertEqual(items['implementation-constraint.typescript'],'passed',result)
-                self.assertEqual(items['interface-set.closed'],'inconclusive',result)
-            if framework=='vitest':
-                tech=next(x for x in result['technology_results'] if x['technology']=='Vitest')
-                self.assertEqual(tech['status'],'passed',tech)
-            self.assertEqual(history,{p:p.read_bytes() for p in history})
-            status=cat_flow.status_work(wp,work)
-            self.assertEqual(status['applicable_checks'],['final-regression','raw-boundary'] if independent_boundary else ['final-regression'])
-            self.assertEqual(cat_flow.check_evidence_status(wp,work,regression)['status'],'passed')
-            # The regression must be fresh across declared repositories, even
-            # when the test command runs in only one repository.
-            if not typed_boundary:
-                dependency.write_text('modified',encoding='utf-8')
-                self.assertEqual(cat_flow.check_evidence_status(wp,work,regression)['status'],'stale')
-                self.assertEqual(gate('implementation-conformance')['tce_test_evidence']['status'],'inconclusive')
-                dependency.write_text('dependency',encoding='utf-8')
-                self.assertEqual(cat_flow.check_evidence_status(wp,work,regression)['status'],'passed')
-            result=gate('implementation-conformance')
-            receipt=root/'.cat-flow/evidence/final-regression.json'
-            report=root/'.cat-flow/reports/final-regression.xml'
-            for path in (receipt,report):
-                original=path.read_bytes();path.write_bytes(original+b' ')
-                self.assertEqual(cat_flow.conformance_evidence_status(wp,work,'implementation-conformance')['status'],'stale')
-                path.write_bytes(original)
-            self.assertEqual(history,{p:p.read_bytes() for p in history})
+                self.assert_typed_regression(wp, work, production, correct, gate)
+            self.assert_regression_evidence(wp, work, gate, framework, history, regression, dependency,
+                                            independent_boundary=independent_boundary, typed_boundary=typed_boundary)
+
 
     def check_report_layout(self, args, root, workpath, work, layout):
         from unittest.mock import patch
@@ -1298,6 +1400,40 @@ describe('raw boundary',()=>{
             with self.subTest(layout=layout):
                 self.assert_suite("vitest", report_layout=layout)
 
+    def assert_failed_action_report(self, args, production, correct, report_path, report_ids, vectors):
+        # A true subject-side action violation (not a malformed report)
+        # fails only the enabled cases and invalidates earlier evidence.
+        production.write_text(correct.replace('"different"','"forbidden"'),encoding='utf-8')
+        self.assertEqual(sync_main(["report",*args]),2)
+        self.assertEqual(sync_main(["run",*args,"--check-id","suite"]),2)
+        failed=json.loads(report_path.read_bytes())
+        self.assertEqual(failed['test_execution']['status'],'test-execution-failed')
+        self.assertEqual(failed['test_execution']['observed_targets'],
+            {report_ids[v['id']]:'failed' if v['input']['input.enabled'] else 'passed' for v in vectors['cases']})
+        production.write_text(correct.replace('"different"','"another"'),encoding='utf-8')
+        self.assertEqual(sync_main(["run",*args,"--check-id","suite"]),0)
+        self.assertEqual(sync_main(["report",*args]),0)
+
+    def assert_failed_driver_report(self, args, real, report_path, report_ids):
+        _,driver,before,after=real
+        original=driver.read_text(encoding='utf-8')
+        self.assertEqual(original.count(before),1)
+        driver.write_text(original.replace(before,after),encoding='utf-8')
+        self.assertEqual(sync_main(["report",*args]),2)
+        self.assertEqual(sync_main(["run",*args,"--check-id","suite"]),2)
+        failed=json.loads(report_path.read_bytes())
+        self.assertEqual(failed['test_execution']['status'],'test-execution-failed')
+        self.assertEqual(failed['test_execution']['observed_targets'],
+                         {target:'failed' for target in report_ids.values()})
+        self.assertEqual(sync_main(["report",*args]),2)
+        # A forged Green summary cannot reverse a real failed receipt.
+        failed['test_execution']['status']='test-execution-passed'
+        report_path.write_text(json.dumps(failed),encoding='utf-8')
+        self.assertEqual(sync_main(["report",*args]),2)
+        driver.write_text(original,encoding='utf-8')
+        self.assertEqual(sync_main(["run",*args,"--check-id","suite"]),0)
+        self.assertEqual(sync_main(["report",*args]),0)
+
     def assert_suite(self, framework, exact_action=False, report_layout=None):
         with tempfile.TemporaryDirectory() as directory:
             workspace = Path(directory)
@@ -1305,11 +1441,7 @@ describe('raw boundary',()=>{
             root.mkdir(exist_ok=True)
             process, pi, tce = write_v2(workspace, False)
             if exact_action:add_exact_action_source(process,pi,tce)
-            for source in (process, pi, tce):
-                txt = source.read_text(encoding="utf-8")
-                txt = txt.replace("status: draft", "status: confirmed")
-                txt = txt.replace("decision_ref: ''", "decision_ref: https://example.org/approved")
-                source.write_text(txt, encoding="utf-8")
+            confirm_sources(process, pi, tce)
             model = compiler.load(process, pi, [tce], None, False)
             (workspace / "Model.json").write_text(
                 json.dumps(model, sort_keys=True, ensure_ascii=False, indent=2) + "\n",
@@ -1318,29 +1450,10 @@ describe('raw boundary',()=>{
             (workspace / "Vectors.json").write_text(
                 json.dumps(vectors, sort_keys=True, ensure_ascii=False, indent=2) + "\n",
                 encoding="utf-8")
-            binding = ({"schema": compiler.D, "process": "demo.process", "driver": "./driver"}
-                       if framework == "vitest" else
-                       {"schema": "cat-junit-driver-binding/v1", "process": "demo.process",
-                        "test_package": "cat.generated", "test_class": "SyncTest",
-                        "driver_class": "cat.generated.SyncDriver"})
+            binding = driver_binding(framework, test_class='SyncTest')
             if exact_action:binding.update(semantic_value_transport='cat-exact-values/v2',action_transport='cat-driver-actions/v1')
             (workspace / "binding.json").write_text(json.dumps(binding), encoding="utf-8")
-            work = {
-                "schema": "cat-work/v1", "id": "demo.sync", "entry": "confirmed-spec",
-                "mode": "implementation", "flow": "spec-test-sync",
-                "work_kind": "test-maintenance",
-                "issue_ref": "issue:demo", "project_entry_ref": "https://example.org/project",
-                "normative": [{"uri": "https://example.org/confirmed"}],
-                "evidence": [{"uri": "https://example.org/current-source"}],
-                "specification": {"status": "confirmed", "decision_ref": "https://example.org/approved",
-                                  "artifact_refs": []},
-                "scope": {"process_ids": ["demo.process"], "changed_ids": [], "preserved_ids": []},
-                "technologies": ["Vitest" if framework == "vitest" else "JUnit"], "repositories": [], "checks": [], "gates": [],
-                "compilation": {"schema": "cat-compile/v2", "process": "Process.md",
-                                "pi": "PI.md", "tce": "TCE.md", "model": "Model.json",
-                                "vectors": "Vectors.json", "binding": "binding.json",
-                                "allow_draft": False},
-            }
+            work = demo_work('demo.sync', framework, 'spec-test-sync', (process, pi, tce))
 
             _, renderer, _ = compiler.resolve_test_renderer(workspace / 'binding.json', technologies=work['technologies'])
             report_ids = {case['id']: renderer.suite_report_id(model, binding, case['id']) for case in vectors['cases']}
@@ -1355,10 +1468,7 @@ describe('raw boundary',()=>{
                 production,correct=exact_action_subject(root,framework,real[1])
                 production.write_text(correct,encoding='utf-8')
                 if framework=='junit':
-                    runner=root/'run_junit_fixture.py'
-                    old="sources = sorted((root/'tests/generated').glob('*.java'))"
-                    self.assertIn(old,runner.read_text(encoding='utf-8'))
-                    runner.write_text(runner.read_text(encoding='utf-8').replace(old,old+" + sorted((root/'src').glob('*.java'))"),encoding='utf-8')
+                    self.include_java_subject(root)
             work["repositories"] = [{"name": "app", "path": str(root),
                                       "allowed_paths": ["tests/generated/*", ".cat-flow/*"]}]
             work["checks"] = [{
@@ -1385,15 +1495,8 @@ describe('raw boundary',()=>{
                 outcome = cat_flow.conformance_work(workpath, work, gate)
                 self.assertEqual(outcome["status"], "passed", outcome)
                 cat_flow.record_conformance_evidence(workpath, work, gate, outcome)
-            def git(*argv):
-                return subprocess.check_output(["git", "-C", str(root), *argv], text=True).strip()
-            git("init", "-q")
-            git("config", "user.name", "Test")
-            git("config", "user.email", "test@example.org")
-            git("add", ".")
-            git("commit", "-qm", "fixture")
-            args = ["--work", str(workpath), "--repo", str(root),
-                    "--repo-revision", git("rev-parse", "HEAD")]
+            commit_fixture(root, author='Test', email='test@example.org')
+            args = sync_args(workpath, root)
             if report_layout is not None:
                 return self.check_report_layout(args, root, workpath, work, report_layout)
             for phase in ("plan", "sync", "verify"):
@@ -1440,77 +1543,12 @@ describe('raw boundary',()=>{
             report_path.write_text(json.dumps(execution),encoding='utf-8')
             self.assertEqual(sync_main(["report", *args]),0)
             if exact_action:
-                # A true subject-side action violation (not a malformed report)
-                # fails only the enabled cases and invalidates earlier evidence.
-                production.write_text(correct.replace('"different"','"forbidden"'),encoding='utf-8')
-                self.assertEqual(sync_main(["report",*args]),2)
-                self.assertEqual(sync_main(["run",*args,"--check-id","suite"]),2)
-                failed=json.loads(report_path.read_bytes())
-                self.assertEqual(failed['test_execution']['status'],'test-execution-failed')
-                self.assertEqual(failed['test_execution']['observed_targets'],
-                    {report_ids[v['id']]:'failed' if v['input']['input.enabled'] else 'passed' for v in vectors['cases']})
-                production.write_text(correct.replace('"different"','"another"'),encoding='utf-8')
-                self.assertEqual(sync_main(["run",*args,"--check-id","suite"]),0)
-                self.assertEqual(sync_main(["report",*args]),0)
+                self.assert_failed_action_report(args, production, correct, report_path, report_ids, vectors)
                 self.assertFalse((root/'TDD/Queue').exists())
                 return
             if real:
-                _,driver,before,after=real
-                original=driver.read_text(encoding='utf-8')
-                self.assertEqual(original.count(before),1)
-                driver.write_text(original.replace(before,after),encoding='utf-8')
-                self.assertEqual(sync_main(["report",*args]),2)
-                self.assertEqual(sync_main(["run",*args,"--check-id","suite"]),2)
-                failed=json.loads(report_path.read_bytes())
-                self.assertEqual(failed['test_execution']['status'],'test-execution-failed')
-                self.assertEqual(failed['test_execution']['observed_targets'],
-                                 {target:'failed' for target in report_ids.values()})
-                self.assertEqual(sync_main(["report",*args]),2)
-                # A forged Green summary cannot reverse a real failed receipt.
-                failed['test_execution']['status']='test-execution-passed'
-                report_path.write_text(json.dumps(failed),encoding='utf-8')
-                self.assertEqual(sync_main(["report",*args]),2)
-                driver.write_text(original,encoding='utf-8')
-                self.assertEqual(sync_main(["run",*args,"--check-id","suite"]),0)
-                self.assertEqual(sync_main(["report",*args]),0)
-            # For the CI-only real Vitest smoke, export the already verified test
-            # sources into a disposable project after the canonical gates pass.
-            if framework == "vitest" and os.environ.get("CAT_SYNC_VITEST_SMOKE_DIR"):
-                target = Path(os.environ["CAT_SYNC_VITEST_SMOKE_DIR"])
-                target.mkdir(parents=True, exist_ok=True)
-                for source in generated:
-                    shutil.copyfile(source, target / source.name)
-                (target / "driver.ts").write_text(
-                    "export function createDriver() {\n"
-                    "  let state: Record<string, unknown> = {};\n"
-                    "  return {\n"
-                    "    async prepare(before: Record<string, unknown>) { state = { ...before }; },\n"
-                    "    async observeState() { return { ...state }; },\n"
-                    "    async trigger(_trigger: string, input: Record<string, unknown>) {\n"
-                    "      const enabled = input['input.enabled'] === true;\n"
-                    "      if (enabled) state['state.ready'] = true;\n"
-                    "      return { 'output.accepted': enabled };\n"
-                    "    },\n"
-                    "  };\n"
-                    "}\n", encoding="utf-8")
-            if framework == "junit" and os.environ.get("CAT_SYNC_JUNIT_SMOKE_DIR"):
-                target = Path(os.environ["CAT_SYNC_JUNIT_SMOKE_DIR"])
-                target.mkdir(parents=True, exist_ok=True)
-                for source in generated:
-                    shutil.copyfile(source, target / source.name)
-                (target / "SyncDriver.java").write_text("""package cat.generated;
-import java.util.*;
-public class SyncDriver {
-  private Map<String,Object> state;
-  public void prepare(Map<String,Object> before,Map<String,Object> input) { state=new HashMap<>(before); }
-  public Map<String,Object> observeState() { return new HashMap<>(state); }
-  public Map<String,Object> trigger(String id,Map<String,Object> input) {
-    boolean enabled=Boolean.TRUE.equals(input.get("input.enabled"));
-    if(enabled) state.put("state.ready",Boolean.TRUE);
-    return Map.of("output.accepted", "wrong".equals(System.getenv("CAT_SYNC_MODE")) ? !enabled : enabled);
-  }
-}
-""", encoding="utf-8")
+                self.assert_failed_driver_report(args, real, report_path, report_ids)
+            export_smoke_suite(framework, generated)
             # The common Check can report the named tests passed even if an
             # undeclared generated suite input is overwritten by the invocation.
             # The suite-run boundary must reject that stale suite immediately.

@@ -25,9 +25,9 @@ def write(root,name,kind,id,refs,body):
     path.write_text(HEADER.format(kind=kind,id=id,refs=json.dumps(refs))+'\n'+body,encoding='utf8')
     return path
 
-class TestObligations(unittest.TestCase):
- def setup(self,root):
-  p=write(root,'Process.md','process','demo.process.spec',[],'''## Contract
+
+def write_obligation_sources(root):
+    p=write(root,'Process.md','process','demo.process.spec',[],'''## Contract
 Closed world: true
 ## Interfaces
 | PI |
@@ -43,7 +43,7 @@ Closed world: true
 | --- | --- |
 | submit | demo.process.first |
 ''')
-  a=write(root,'PIa.md','pi','demo.process.first',['demo.process.spec'],'''## Boundary
+    a=write(root,'PIa.md','pi','demo.process.first',['demo.process.spec'],'''## Boundary
 | Peer process | Direction |
 | --- | --- |
 | peer.first | bidirectional |
@@ -56,7 +56,7 @@ Closed world: true
 | --- | --- | --- |
 | op.first | accept | submit |
 ''')
-  b=write(root,'PIb.md','pi','demo.process.second',['demo.process.spec'],'''## Boundary
+    b=write(root,'PIb.md','pi','demo.process.second',['demo.process.spec'],'''## Boundary
 | Peer process | Direction |
 | --- | --- |
 | peer.second | bidirectional |
@@ -69,27 +69,30 @@ Closed world: true
 | --- | --- | --- |
 | op.second | provide | submit |
 ''')
-  t=write(root,'TCE.md','tce','demo.process.tce',['demo.process.first','demo.process.second'],'''Coverage requirement: partial
+    t=write(root,'TCE.md','tce','demo.process.tce',['demo.process.first','demo.process.second'],'''Coverage requirement: partial
 ## Behaviors
 | ID | Trigger | Condition | Outcome | Effects |
 | --- | --- | --- | ---: | --- |
 | demo.yes | submit | `input.ready` | 1 | `output.result = true` |
 | demo.no | submit | `not input.ready` | 1 | `output.result = false` |
 ''')
-  cr=write(root,'Common.md','common-rule','demo.process.common',[],'''## Rules
+    cr=write(root,'Common.md','common-rule','demo.process.common',[],'''## Rules
 | ID | Condition | Requirement | Verification |
 | --- | --- | --- | --- |
 | demo.common.one | every call | maintain agreement | static protocol check |
 ''')
-  ds=write(root,'Domain.md','domain-spec','demo.process.domains',[],'''## Rules
+    ds=write(root,'Domain.md','domain-spec','demo.process.domains',[],'''## Rules
 | ID | Condition | Requirement | Verification |
 | --- | --- | --- | --- |
 | demo.domain.two | response | preserve value | structural contract check |
 ''')
-  return p,a,b,t,cr,ds
+    return p,a,b,t,cr,ds
+
+
+class TestObligations(unittest.TestCase):
  def test_generate(self):
   with tempfile.TemporaryDirectory() as tmp:
-   r=Path(tmp);p,a,b,t,cr,ds=self.setup(r)
+   r=Path(tmp);p,a,b,t,cr,ds=write_obligation_sources(r)
    result=impl.generate(p,[a,b],[t],common_rules=[cr],domain_specs=[ds])
    ids={x['id'] for x in result['items']}
    self.assertIn('interface.op.first',ids)
@@ -109,7 +112,7 @@ Closed world: true
    self.assertEqual(by['normative-rule.demo.domain.two']['status'],'inconclusive')
  def test_non_deterministic_allowed_set_is_test_responsibility_not_runtime_obligation(self):
   with tempfile.TemporaryDirectory() as tmp:
-   root=Path(tmp);p,a,b,t,cr,ds=self.setup(root)
+   root=Path(tmp);p,a,b,t,cr,ds=write_obligation_sources(root)
    old='| demo.yes | submit | `input.ready` | 1 | `output.result = true` |'
    new=old+'\n| demo.yes | submit | `input.ready` | 2 | `output.result = false` |'
    data=t.read_text(encoding='utf-8')
@@ -142,7 +145,7 @@ Closed world: true
 
  def test_shared_domain_rule_requires_ancestor_scope_and_explicit_references(self):
   with tempfile.TemporaryDirectory() as tmp:
-   root=Path(tmp);p,a,b,t,cr,ds=self.setup(root)
+   root=Path(tmp);p,a,b,t,cr,ds=write_obligation_sources(root)
    dr=write(root,'shared.md','domain-rule','demo.shared',['demo.process'],
              """## Definitions
 | ID | Parameters | Expression |
@@ -177,7 +180,7 @@ Closed world: true
 
  def test_aggregator_needs_per_obligation_technology_coverage(self):
   with tempfile.TemporaryDirectory() as tmp:
-   r=Path(tmp);p,a,b,t,cr,ds=self.setup(r)
+   r=Path(tmp);p,a,b,t,cr,ds=write_obligation_sources(r)
    doc=impl.generate(p,[a,b],[t],common_rules=[cr],domain_specs=[ds])
    generic=impl.aggregate(doc,technology_results=[{'technology':'TypeScript','status':'passed'}],
                           model_conformance={'status':'passed'})
@@ -193,7 +196,7 @@ Closed world: true
 
  def test_interface_closure_is_independent_of_presence_and_behavior(self):
   with tempfile.TemporaryDirectory() as tmp:
-   root=Path(tmp);p,a,b,t,_,_=self.setup(root)
+   root=Path(tmp);p,a,b,t,_,_=write_obligation_sources(root)
    # The canonical source parser owns the obligation inventory. These
    # deliberately synthetic inputs test aggregation only, not a product Gate.
    doc=impl.generate(p,[a,b],[t])
@@ -220,7 +223,7 @@ Closed world: true
 
  def test_technology_constraint_needs_its_own_inspection_coverage(self):
   with tempfile.TemporaryDirectory() as tmp:
-   root=Path(tmp);process,first,second,tce,cr,ds=self.setup(root)
+   root=Path(tmp);process,first,second,tce,cr,ds=write_obligation_sources(root)
    skeleton=impl.generate(process,[first,second],[tce],technologies=['TypeScript','JUnit'])
    constraints={x['id'] for x in skeleton['items'] if x['category']=='implementation-constraint'}
    self.assertEqual(constraints, {'implementation-constraint.typescript',
@@ -251,7 +254,7 @@ Closed world: true
 
  def test_rule_aggregator_requires_source_and_matching_result(self):
   with tempfile.TemporaryDirectory() as tmp:
-   r=Path(tmp);p,a,b,t,cr,ds=self.setup(r)
+   r=Path(tmp);p,a,b,t,cr,ds=write_obligation_sources(r)
    doc=impl.generate(p,[a,b],[t],common_rules=[cr],domain_specs=[ds])
    evidence={'status':'passed','results':[{'rule_id':'demo.common.one',
          'source_artifact':'demo.process.common','status':'passed'}]}
@@ -266,7 +269,6 @@ Closed world: true
 
  def test_intrinsic_proof_requires_fresh_model_conformance_and_source_sha(self):
   from test_intrinsic_rule_proofs import build
-  from test_intrinsic_rule_proofs import PROOF
   with tempfile.TemporaryDirectory() as tmp:
    root=Path(tmp);p,pi,t,rule=build(root)
    doc=impl.generate(p,pi,[t],common_rules=[rule])
@@ -361,7 +363,7 @@ Closed world: true
 
  def test_flow_does_not_drop_declared_sources(self):
   with tempfile.TemporaryDirectory() as tmp:
-   root=Path(tmp);p,a,b,t,cr,ds=self.setup(root)
+   root=Path(tmp);p,a,b,t,cr,ds=write_obligation_sources(root)
    work={'compilation': {'schema':'cat-compile/v2','process':p.name,'pi':a.name,'pis':[a.name,b.name],
              'tce':t.name,'tces':[t.name],'common_rules':[cr.name],'domain_specs':[ds.name],
              'obligations':'obligations.json','allow_draft':False},'technologies':[]}

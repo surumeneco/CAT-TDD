@@ -10,23 +10,26 @@ import cat_model_conformance as conformance
 import cat_operation_presence as presence
 import test_impl_obligations_extended as fixture
 
-class OperationPresenceTests(unittest.TestCase):
- def create(self,root):
-  p,a,b,t,cr,ds=fixture.TestObligations().setup(root)
-  source=a.read_text()
-  source=source.replace('| op.first | accept | submit |','| op.first | accept | submit |\n| op.other | accept | submit |')
-  source+='''
+
+def write_operation_presence(root):
+    p,a,b,t,cr,ds=fixture.write_obligation_sources(root)
+    source=a.read_text()
+    source=source.replace('| op.first | accept | submit |','| op.first | accept | submit |\n| op.other | accept | submit |')
+    source+='''
 ## Operation presence
 | Operation | Field | Presence |
 | --- | --- | --- |
 | op.first | input.ready | optional |
 | op.other | input.ready | absent |
 '''
-  a.write_text(source)
-  return p,a,b,t,cr,ds
+    a.write_text(source)
+    return p,a,b,t,cr,ds
+
+
+class OperationPresenceTests(unittest.TestCase):
  def test_operation_specific_presence_does_not_erase_null_identity(self):
   with tempfile.TemporaryDirectory() as td:
-   root=Path(td);p,a,b,t,cr,ds=self.create(root)
+   root=Path(td);p,a,b,t,cr,ds=write_operation_presence(root)
    model=load(p,[a,b],[t],allow_partial=True)
    self.assertEqual(len(model['operation_presence']),2)
    path=root/'Model.json';path.write_text(json.dumps(model))
@@ -48,7 +51,7 @@ class OperationPresenceTests(unittest.TestCase):
    self.assertIn('operation_presence',conformance.validate(p,[a,b],[t],path)['mismatches'])
  def test_other_pi_operation_or_field_binding_is_rejected(self):
   with tempfile.TemporaryDirectory() as td:
-   root=Path(td);p,a,b,t,cr,ds=self.create(root)
+   root=Path(td);p,a,b,t,cr,ds=write_operation_presence(root)
    data=a.read_text().replace('| op.other | input.ready | absent |',
                               '| op.second | input.ready | absent |')
    a.write_text(data)

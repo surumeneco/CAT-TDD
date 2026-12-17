@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import json
-import shutil
 import sys
 import tempfile
 import unittest
@@ -14,23 +13,24 @@ import cat_compile_v2 as compiler
 import cat_model_conformance as validator
 
 
-class ModelConformanceTest(unittest.TestCase):
-    def confirmed_fixture(self, root: Path):
-        fixture = ROOT / 'tests' / 'fixtures' / 'minimal'
-        paths = []
-        for name in ('Process.md', 'PI.md', 'TCE.md'):
-            dest = root / name
-            text = (fixture / name).read_text(encoding='utf-8')
-            text = text.replace('status: draft', 'status: confirmed')
-            text = text.replace("decision_ref: ''", 'decision_ref: https://example.org/decision')
-            dest.write_text(text, encoding='utf-8')
-            paths.append(dest)
-        return tuple(paths)
+def write_confirmed_fixture(root: Path):
+    fixture = ROOT / 'tests' / 'fixtures' / 'minimal'
+    paths = []
+    for name in ('Process.md', 'PI.md', 'TCE.md'):
+        dest = root / name
+        text = (fixture / name).read_text(encoding='utf-8')
+        text = text.replace('status: draft', 'status: confirmed')
+        text = text.replace("decision_ref: ''", 'decision_ref: https://example.org/decision')
+        dest.write_text(text, encoding='utf-8')
+        paths.append(dest)
+    return tuple(paths)
 
+
+class ModelConformanceTest(unittest.TestCase):
     def test_independent_validator_accepts_generated_model(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            process, pi, tce = self.confirmed_fixture(root)
+            process, pi, tce = write_confirmed_fixture(root)
             model = compiler.load(process, pi, tce, allow_draft=False)
             model_path = root / 'Model.md'
             model_path.write_text(compiler.render_model_markdown(model), encoding='utf-8')
@@ -40,7 +40,7 @@ class ModelConformanceTest(unittest.TestCase):
     def test_missing_allowed_outcome_is_detected(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            process, pi, tce = self.confirmed_fixture(root)
+            process, pi, tce = write_confirmed_fixture(root)
             model = compiler.load(process, pi, tce, allow_draft=False)
             rule = next(r for r in model['rules'] if r['id'] == 'demo.accept')
             rule['allowed'] = []
@@ -53,7 +53,7 @@ class ModelConformanceTest(unittest.TestCase):
     def test_enum_boolean_to_integer_tampering_is_detected(self):
         with tempfile.TemporaryDirectory() as td:
             root=Path(td)
-            p,pi,t=self.confirmed_fixture(root)
+            p,pi,t=write_confirmed_fixture(root)
             p.write_text(p.read_text(encoding='utf-8').replace(
                 '| 状態.準備 | 真偽 |','| 状態.準備 | enum{true} |'),encoding='utf-8')
             model=compiler.load(p,pi,t)
@@ -72,7 +72,7 @@ class ModelConformanceTest(unittest.TestCase):
     def test_extra_model_outcome_is_detected(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            process, pi, tce = self.confirmed_fixture(root)
+            process, pi, tce = write_confirmed_fixture(root)
             model = compiler.load(process, pi, tce, allow_draft=False)
             rule = next(r for r in model['rules'] if r['id'] == 'demo.accept')
             rule['allowed'].append({
@@ -89,7 +89,7 @@ class ModelConformanceTest(unittest.TestCase):
     def test_json_model_process_identity_is_source_bound(self):
         with tempfile.TemporaryDirectory() as td:
             root=Path(td)
-            p,pi,t=self.confirmed_fixture(root)
+            p,pi,t=write_confirmed_fixture(root)
             model=compiler.load(p,pi,t)
             model['process']='unrelated.process'
             path=root/'TestModel.json'
@@ -101,7 +101,7 @@ class ModelConformanceTest(unittest.TestCase):
     def test_redundant_json_source_provenance_must_match_record_inventory(self):
         with tempfile.TemporaryDirectory() as td:
             root=Path(td)
-            p,pi,t=self.confirmed_fixture(root)
+            p,pi,t=write_confirmed_fixture(root)
             original=compiler.load(p,pi,t)
             path=root/'TestModel.json'
             path.write_text(json.dumps(original,ensure_ascii=False),encoding='utf-8')
@@ -124,7 +124,7 @@ class ModelConformanceTest(unittest.TestCase):
     def test_explicitly_empty_source_record_inventory_cannot_fall_back(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            process, pi, tce = self.confirmed_fixture(root)
+            process, pi, tce = write_confirmed_fixture(root)
             original = compiler.load(process, pi, tce)
             self.assertGreater(len(original['source_records']), 0)
             model_path = root / 'TestModel.json'
@@ -170,7 +170,7 @@ class ModelConformanceTest(unittest.TestCase):
     def test_model_claims_require_positive_coverage_checks_and_no_presence_gaps(self):
         with tempfile.TemporaryDirectory() as td:
             root=Path(td)
-            p,pi,t=self.confirmed_fixture(root)
+            p,pi,t=write_confirmed_fixture(root)
             original=compiler.load(p,pi,t)
             path=root/'TestModel.json'
             for label,mutate in (

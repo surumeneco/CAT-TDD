@@ -13,7 +13,7 @@ import test_effect_totality
 
 class OperationContextCompositionTests(unittest.TestCase):
     def fixture(self, root, base, override, effect, domain):
-        p, pi, tce = test_effect_totality.EffectTotalityTests().fixture(
+        p, pi, tce = test_effect_totality.write_effect_source(
             root, score_domain='string', output_domain=domain, effect=effect)
         pi.write_text(pi.read_text(encoding='utf-8').replace(
             '| input.score | receive | string | required |',

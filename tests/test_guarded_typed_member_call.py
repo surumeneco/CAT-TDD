@@ -3,8 +3,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
-import test_ascii_lexical_rule as lexical
-from test_ascii_lexical_rule import regex
+from test_ascii_lexical_rule import regex, write_lexical_source
 import cat_compile_v2 as c
 import cat_model_conformance as independent
 import cat_flow
@@ -32,7 +31,7 @@ class GuardedTypedMemberCall(unittest.TestCase):
 
     def test_quantified_source_gate_models_and_vectors(self):
         with tempfile.TemporaryDirectory() as td:
-            root=Path(td);p,pi,tce,d=lexical.AsciiLexicalRule().source(root)
+            root=Path(td);p,pi,tce,d=write_lexical_source(root)
             pi.write_text(pi.read_text(encoding='utf8').replace('input.raw | receive | string','input.raw | receive | record<id:string,other:string>').replace('| output.accepted | send | string | required |','| input.rows | receive | sequence<record<id:string>> | required |\n| output.accepted | send | string | required |'),encoding='utf8')
             prefix='Valid(input.raw.id)'
             match='any_indices(input.rows, "i", record_get(sequence_at(input.rows, local.i), "id") == Value(input.raw.id))'

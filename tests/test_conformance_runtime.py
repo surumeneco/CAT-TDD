@@ -1,10 +1,14 @@
 from __future__ import annotations
 
 import json
+import os
+import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from io import StringIO
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -12,6 +16,7 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / '.cat-system' / 'scripts'))
 import cat_flow as flow
+from test_cat_compile_readable import confirm_sources, write_v2
 
 
 def base_work():
@@ -35,6 +40,32 @@ def base_work():
         'checks': [],
         'gates': [],
     }
+
+
+def tracked_fixture_files(repo):
+    def git(*args):
+        return subprocess.run(['git', '-C', str(repo), *args], check=True,
+                              capture_output=True, text=True).stdout.strip()
+
+    git('init', '-q')
+    git('add', '.')
+    git('-c', 'user.name=CAT Test', '-c', 'user.email=cat@example.test', 'commit', '-qm', 'fixture')
+    return git('ls-files')
+
+
+def typescript_work(process, pi, tce, binding, *, binding_key="conformance_binding"):
+    work = base_work()
+    work['technologies'] = ['TypeScript']
+    work['repositories'] = [{
+        'name': 'app', 'path': 'app', 'allowed_paths': ['api.ts'],
+        'production_paths': ['api.ts'], 'test_paths': [],
+    }]
+    work['compilation'] = {
+        'schema': 'cat-compile/v2', 'process': process.name, 'pi': pi.name, 'tce': tce.name,
+        'model': 'Model.json', 'obligations': 'Obligations.json', binding_key: binding.name,
+        'allow_draft': False,
+    }
+    return work
 
 
 class ConformanceRuntimeTest(unittest.TestCase):
@@ -304,14 +335,10 @@ class ConformanceRuntimeTest(unittest.TestCase):
             self.assertIn('context',result['reason'])
 
     def test_semantic_gates_survive_connection_changes_but_not_semantic_inputs(self):
-        from test_cat_compile_readable import write_v2
         with tempfile.TemporaryDirectory() as td:
             root=Path(td).resolve();work=base_work()
             process,pi,tce=write_v2(root,False)
-            for source in (process,pi,tce):
-                source.write_text(source.read_text(encoding='utf-8').replace(
-                    'status: draft','status: confirmed').replace(
-                    "decision_ref: ''",'decision_ref: https://example.org/approved'),encoding='utf-8')
+            confirm_sources(process, pi, tce)
             work['compilation']={'process':process.name,'pi':pi.name,'tce':tce.name,
                                  'model':'Model.json','allow_draft':False}
             wp=self.write_work(root,work)
@@ -358,17 +385,11 @@ class ConformanceRuntimeTest(unittest.TestCase):
             self.assertEqual(set(gates().values()),{'stale'})
 
     def test_cli_conformance_never_stamps_changed_source_with_old_result(self):
-        from contextlib import redirect_stdout
-        from io import StringIO
-        from test_cat_compile_readable import write_v2
         for kind in ('process-closure', 'model-conformance'):
             with self.subTest(gate=kind), tempfile.TemporaryDirectory() as td:
                 root=Path(td).resolve();work=base_work()
                 process,pi,tce=write_v2(root,False)
-                for source in (process,pi,tce):
-                    source.write_text(source.read_text(encoding='utf-8').replace(
-                        'status: draft','status: confirmed').replace(
-                        "decision_ref: ''",'decision_ref: https://example.org/approved'),encoding='utf-8')
+                confirm_sources(process, pi, tce)
                 work['compilation']={'schema':'cat-compile/v2','process':process.name,
                                      'pi':pi.name,'tce':tce.name,'model':'Model.json',
                                      'allow_draft':False}
@@ -399,16 +420,10 @@ class ConformanceRuntimeTest(unittest.TestCase):
                 self.assertNotEqual(real(wp,work,kind)['status'],'passed')
 
     def test_cli_conformance_compares_reloaded_work_at_the_selected_gate_scope(self):
-        from contextlib import redirect_stdout
-        from io import StringIO
-        from test_cat_compile_readable import write_v2
         with tempfile.TemporaryDirectory() as td:
             root=Path(td).resolve();work=base_work()
             process,pi,tce=write_v2(root,False)
-            for source in (process,pi,tce):
-                source.write_text(source.read_text(encoding='utf-8').replace(
-                    'status: draft','status: confirmed').replace(
-                    "decision_ref: ''",'decision_ref: https://example.org/approved'),encoding='utf-8')
+            confirm_sources(process, pi, tce)
             work['compilation']={'schema':'cat-compile/v2','process':process.name,
                                  'pi':pi.name,'tce':tce.name,'model':'Model.json',
                                  'allow_draft':False}
@@ -435,17 +450,11 @@ class ConformanceRuntimeTest(unittest.TestCase):
                                  'passed' if expected=='passed' else 'stale')
 
     def test_cli_implementation_gate_rejects_repository_change_during_execution(self):
-        from contextlib import redirect_stdout
-        from io import StringIO
-        from test_cat_compile_readable import write_v2
         for mutation in ('head','file'):
             with self.subTest(mutation=mutation), tempfile.TemporaryDirectory() as td:
                 root=Path(td).resolve();work=base_work()
                 process,pi,tce=write_v2(root,False)
-                for source in (process,pi,tce):
-                    source.write_text(source.read_text(encoding='utf-8').replace(
-                        'status: draft','status: confirmed').replace(
-                        "decision_ref: ''",'decision_ref: https://example.org/approved'),encoding='utf-8')
+                confirm_sources(process, pi, tce)
                 repo=root/'repo';repo.mkdir()
                 source=repo/'service.py';source.write_text('SERVICE = 1\n',encoding='utf-8')
                 def git(*args):
@@ -486,23 +495,17 @@ class ConformanceRuntimeTest(unittest.TestCase):
                 self.assertEqual(flow.conformance_evidence_status(wp,work,'implementation-conformance')['status'],'stale')
 
     def test_implementation_review_handoff_uses_only_current_unproved_obligations(self):
-        from test_cat_compile_readable import write_v2
         with tempfile.TemporaryDirectory() as td:
             root=Path(td).resolve();work=base_work()
             subprocess.run(['git','init','-q',str(root)],check=True,capture_output=True)
             (root/'.gitignore').write_text('.cat-flow/\n',encoding='utf-8')
             process,pi,tce=write_v2(root,False)
-            for source in (process,pi,tce):
-                source.write_text(source.read_text(encoding='utf-8').replace(
-                    'status: draft','status: confirmed').replace(
-                    "decision_ref: ''",'decision_ref: https://example.org/synthetic-test-only'),encoding='utf-8')
+            confirm_sources(process, pi, tce, decision_ref="https://example.org/synthetic-test-only")
             work['compilation']={'schema':'cat-compile/v2','process':process.name,
                                  'pi':pi.name,'tce':tce.name,'model':'Model.json',
                                  'obligations':'Obligations.json','allow_draft':False}
             wp=self.write_work(root,work)
             def cli(*args):
-                from contextlib import redirect_stdout,redirect_stderr
-                from io import StringIO
                 with redirect_stdout(StringIO()) as out,redirect_stderr(StringIO()) as err:
                     code=flow.main([*args,'--work',str(wp)])
                 return code,json.loads(out.getvalue() or err.getvalue())
@@ -551,14 +554,10 @@ class ConformanceRuntimeTest(unittest.TestCase):
             self.assertTrue(any('conformance review evidence changed' in x.get('reason','') for x in finish['violations']))
 
     def test_spec_closure_alias_uses_existing_closure_receipt_and_review_only_permissions(self):
-        from test_cat_compile_readable import write_v2
         with tempfile.TemporaryDirectory() as td:
             root=Path(td).resolve();work=base_work()
             process,pi,tce=write_v2(root,False)
-            for source in (process,pi,tce):
-                source.write_text(source.read_text(encoding='utf-8').replace(
-                    'status: draft','status: confirmed').replace(
-                    "decision_ref: ''",'decision_ref: https://example.org/synthetic-test-only'),encoding='utf-8')
+            confirm_sources(process, pi, tce, decision_ref="https://example.org/synthetic-test-only")
             partial=tce.read_text(encoding='utf-8').replace('Coverage requirement: closed','Coverage requirement: partial')
             tce.write_text('\n'.join(line for line in partial.splitlines() if not line.startswith('| demo.reject |'))+'\n',encoding='utf-8')
             work.update(flow='code-to-spec',entry='existing-code',work_kind='specification')
@@ -722,56 +721,54 @@ class ConformanceRuntimeTest(unittest.TestCase):
                 with self.subTest(paths=paths,updates=updates),self.assertRaises(flow.Blocked):
                     verify(paths,**updates)
 
-    def test_real_typescript_observed_ignored_dependency_freshness(self):
-        import os
-        import shutil
-        from contextlib import redirect_stdout, redirect_stderr
-        from io import StringIO
-        from test_cat_compile_readable import write_v2
-        package=os.environ.get('CAT_TEST_TYPESCRIPT_PACKAGE')
-        if not package or not (Path(package)/'lib/typescript.js').is_file() or not shutil.which('node'):
+    def typescript_project(self, root, package_json, *, ignore=''):
+        package = os.environ.get('CAT_TEST_TYPESCRIPT_PACKAGE')
+        if not package or not (Path(package) / 'lib/typescript.js').is_file() or not shutil.which('node'):
             self.skipTest('actual locked TypeScript compiler required')
+        repo = root / 'app'
+        installed = repo / 'node_modules' / 'typescript'
+        shutil.copytree(package, installed)
+        version = json.loads((installed / 'package.json').read_bytes())['version']
+        lock = {'packages': {'node_modules/typescript': {'version': version}}}
+        (repo / 'package-lock.json').write_bytes(flow.json_bytes(lock))
+        (repo / 'package.json').write_text(package_json, encoding='utf-8')
+        (repo / '.gitignore').write_text('node_modules/\n' + ignore, encoding='utf-8')
+        return repo, installed
+
+    def compile_obligations(self, wp):
+        def cli(*args, exit_code=0):
+            with redirect_stdout(StringIO()) as out, redirect_stderr(StringIO()) as err:
+                code = flow.main([*args, '--work', str(wp)])
+            result = json.loads(out.getvalue() or err.getvalue())
+            self.assertEqual(code, exit_code, result)
+            return result
+
+        for command in [('conformance', '--kind', 'process-closure'), ('compile', '--kind', 'model'),
+                        ('conformance', '--kind', 'model-conformance'), ('obligations',)]:
+            self.assertEqual(cli(*command)['status'], 'passed')
+        return cli
+
+    def test_real_typescript_observed_ignored_dependency_freshness(self):
         with tempfile.TemporaryDirectory() as td:
-            root=Path(td).resolve();repo=root/'app';repo.mkdir()
-            installed=repo/'node_modules'/'typescript'
-            shutil.copytree(package,installed)
-            version=json.loads((installed/'package.json').read_bytes())['version']
-            (repo/'package-lock.json').write_bytes(flow.json_bytes({
-                'packages':{'node_modules/typescript':{'version':version}}}))
-            (repo/'package.json').write_text('{"private":true}',encoding='utf-8')
-            (repo/'.gitignore').write_text('node_modules/\nignored/\n',encoding='utf-8')
+            root = Path(td).resolve()
+            repo, installed = self.typescript_project(root, '{"private":true}', ignore='ignored/\n')
             (repo/'api.ts').write_text('export function submit(enabled:boolean,ready:boolean) { return {accepted:enabled,ready:ready||enabled}; }\n',encoding='utf-8')
             (repo/'tsconfig.json').write_bytes(flow.json_bytes({'extends':'./ignored/base.json','files':['api.ts']}))
             ignored=repo/'ignored';ignored.mkdir()
             config=ignored/'base.json';original=flow.json_bytes({'compilerOptions':{'target':'ES2020','strict':True}})
             changed=flow.json_bytes({'compilerOptions':{'target':'ES2022','strict':True}})
             config.write_bytes(original)
-            def git(*args):
-                return subprocess.run(['git','-C',str(repo),*args],check=True,capture_output=True,text=True).stdout.strip()
-            git('init','-q');git('add','.');git('-c','user.name=CAT Test','-c','user.email=cat@example.test','commit','-qm','fixture')
-            self.assertNotIn('ignored/base.json',git('ls-files'))
+            self.assertNotIn('ignored/base.json',tracked_fixture_files(repo))
             process,pi,tce=write_v2(root,False)
-            for source in (process,pi,tce):
-                source.write_text(source.read_text(encoding='utf-8').replace('status: draft','status: confirmed').replace("decision_ref: ''",'decision_ref: https://example.org/approved'),encoding='utf-8')
+            confirm_sources(process, pi, tce)
             binding=root/'Binding.json';binding.write_bytes(flow.json_bytes({
                 'schema':'cat-typescript-conformance-binding/v1','repository':'app',
                 'source_globs':['api.ts'],'public_entrypoints':['api.ts'],
                 'interface_symbols':{'submit':'submit_op'},'capabilities':{},
                 'capability_analysis':'primitive-pure-functions/v1'}))
-            work=base_work();work['technologies']=['TypeScript'];work['repositories']=[{
-                'name':'app','path':'app','allowed_paths':['api.ts'],'production_paths':['api.ts'],'test_paths':[]}]
-            work['compilation']={'schema':'cat-compile/v2','process':process.name,'pi':pi.name,'tce':tce.name,
-                'model':'Model.json','obligations':'Obligations.json','conformance_binding':binding.name,'allow_draft':False}
+            work = typescript_work(process, pi, tce, binding)
             wp=self.write_work(root,work)
-            def cli(*args,exit_code=0):
-                with redirect_stdout(StringIO()) as out,redirect_stderr(StringIO()) as err:
-                    code=flow.main([*args,'--work',str(wp)])
-                result=json.loads(out.getvalue() or err.getvalue())
-                self.assertEqual(code,exit_code,result)
-                return result
-            for args in [('conformance','--kind','process-closure'),('compile','--kind','model'),
-                         ('conformance','--kind','model-conformance'),('obligations',)]:
-                self.assertEqual(cli(*args)['status'],'passed')
+            cli = self.compile_obligations(wp)
             gate='implementation-conformance';args=('conformance','--kind',gate)
             result=cli(*args);self.assertEqual(result['status'],'inconclusive',result)
             discovery=result['technology_results'][0]['source_discovery']
@@ -811,36 +808,20 @@ class ConformanceRuntimeTest(unittest.TestCase):
             self.assertEqual(flow.conformance_evidence_status(wp,work,'model-conformance')['status'],'passed')
 
     def test_proved_capability_refutation_is_aggregated_without_overclaiming(self):
-        import os
-        import shutil
-        from contextlib import redirect_stdout, redirect_stderr
-        from io import StringIO
-        from test_cat_compile_readable import write_v2
-        package=os.environ.get('CAT_TEST_TYPESCRIPT_PACKAGE')
-        if not package or not (Path(package)/'lib/typescript.js').is_file() or not shutil.which('node'):
-            self.skipTest('actual locked TypeScript compiler required')
         with tempfile.TemporaryDirectory() as td:
-            root=Path(td).resolve();repo=root/'app';repo.mkdir()
-            installed=repo/'node_modules'/'typescript';shutil.copytree(package,installed)
-            version=json.loads((installed/'package.json').read_bytes())['version']
-            (repo/'package-lock.json').write_bytes(flow.json_bytes({'packages':{'node_modules/typescript':{'version':version}}}))
-            (repo/'package.json').write_text('{"private":true}',encoding='utf-8')
-            (repo/'.gitignore').write_text('node_modules/\n',encoding='utf-8')
+            root = Path(td).resolve()
+            repo, _ = self.typescript_project(root, '{"private":true}')
             source=repo/'api.ts'
             pure='export const submit=(enabled:boolean,ready:boolean)=>({accepted:enabled,ready:ready});'
             source.write_text(pure,encoding='utf-8')
             process,pi,tce=write_v2(root,False)
-            for artifact in (process,pi,tce):
-                artifact.write_text(artifact.read_text(encoding='utf-8').replace('status: draft','status: confirmed').replace("decision_ref: ''",'decision_ref: https://example.org/synthetic-test-only'),encoding='utf-8')
+            confirm_sources(process, pi, tce, decision_ref="https://example.org/synthetic-test-only")
             binding=root/'Binding.json';binding.write_bytes(flow.json_bytes({
                 'schema':'cat-typescript-conformance-binding/v1','repository':'app',
                 'source_globs':['api.ts'],'public_entrypoints':['api.ts'],
                 'interface_symbols':{'submit':'submit_op'},'capabilities':{},
                 'capability_analysis':'typed-data-functions/v1'}))
-            work=base_work();work['technologies']=['TypeScript']
-            work['repositories']=[{'name':'app','path':'app','allowed_paths':['api.ts'],'production_paths':['api.ts'],'test_paths':[]}]
-            work['compilation']={'schema':'cat-compile/v2','process':process.name,'pi':pi.name,'tce':tce.name,
-                'model':'Model.json','obligations':'Obligations.json','conformance_binding':binding.name,'allow_draft':False}
+            work = typescript_work(process, pi, tce, binding)
             # A real, independently declared check of a source property. Its
             # success must not erase a closed-set contradiction or prove TCE.
             checker=repo/'check.py'
@@ -855,12 +836,7 @@ class ConformanceRuntimeTest(unittest.TestCase):
                 'cwd':'@repo:app','argv':[sys.executable,'check.py','{report}'],'test_ids':['entrypoint-present'],
                 'input_paths':['check.py','api.ts'],'output_paths':[]}]
             wp=self.write_work(root,work)
-            def cli(*args,exit_code=0):
-                with redirect_stdout(StringIO()) as out,redirect_stderr(StringIO()) as err:
-                    code=flow.main([*args,'--work',str(wp)])
-                result=json.loads(out.getvalue() or err.getvalue());self.assertEqual(code,exit_code,result);return result
-            for args in [('conformance','--kind','process-closure'),('compile','--kind','model'),('conformance','--kind','model-conformance'),('obligations',)]:
-                self.assertEqual(cli(*args)['status'],'passed')
+            cli = self.compile_obligations(wp)
             gate='implementation-conformance';args=('conformance','--kind',gate)
             cases=[('clock',pure.replace('ready:ready','ready:Date.now()')),
                    ('network','export const submit=(enabled:boolean,ready:boolean)=>{void fetch("https://example.org/api");return {accepted:enabled,ready:ready};};')]
@@ -892,25 +868,12 @@ class ConformanceRuntimeTest(unittest.TestCase):
             self.assertEqual(result['implementation_checks']['independent']['status'],'stale')
 
     def test_proved_return_record_refutation_is_bound_to_provide_operation(self):
-        import os
-        import shutil
-        from contextlib import redirect_stdout, redirect_stderr
-        from io import StringIO
-        from test_cat_compile_readable import write_v2
-        package=os.environ.get('CAT_TEST_TYPESCRIPT_PACKAGE')
-        if not package or not (Path(package)/'lib/typescript.js').is_file() or not shutil.which('node'):
-            self.skipTest('actual locked TypeScript compiler required')
         with tempfile.TemporaryDirectory() as td:
-            root=Path(td).resolve();repo=root/'app';repo.mkdir()
-            installed=repo/'node_modules'/'typescript';shutil.copytree(package,installed)
-            version=json.loads((installed/'package.json').read_bytes())['version']
-            (repo/'package-lock.json').write_bytes(flow.json_bytes({'packages':{'node_modules/typescript':{'version':version}}}))
-            (repo/'package.json').write_text('{"private":true,"type":"module"}',encoding='utf-8')
-            (repo/'.gitignore').write_text('node_modules/\n',encoding='utf-8')
+            root = Path(td).resolve()
+            repo, installed = self.typescript_project(root, '{"private":true,"type":"module"}')
             source=repo/'api.ts'
             process,pi,tce=write_v2(root,False)
-            for artifact in (process,pi,tce):
-                artifact.write_text(artifact.read_text(encoding='utf-8').replace('status: draft','status: confirmed').replace("decision_ref: ''",'decision_ref: https://example.org/synthetic-test-only'),encoding='utf-8')
+            confirm_sources(process, pi, tce, decision_ref="https://example.org/synthetic-test-only")
             pi.write_text(pi.read_text(encoding='utf-8').replace('| submit_op | accept | submit |',
                 '| submit_op | accept | submit |\n| reply | provide | — |'),encoding='utf-8')
             pure='export function reply(enabled:boolean){return {accepted:enabled};}'
@@ -921,17 +884,9 @@ class ConformanceRuntimeTest(unittest.TestCase):
                 'interface_symbols':{'reply':'reply'},'capabilities':{},
                 'capability_analysis':'typed-data-functions/v1',
                 'return_record_fields':{'reply':{'accepted':'output.accepted'}}}))
-            work=base_work();work['technologies']=['TypeScript']
-            work['repositories']=[{'name':'app','path':'app','allowed_paths':['api.ts'],'production_paths':['api.ts'],'test_paths':[]}]
-            work['compilation']={'schema':'cat-compile/v2','process':process.name,'pi':pi.name,'tce':tce.name,
-                'model':'Model.json','obligations':'Obligations.json','conformance_binding':binding.name,'allow_draft':False}
+            work = typescript_work(process, pi, tce, binding)
             wp=self.write_work(root,work)
-            def cli(*args,exit_code=0):
-                with redirect_stdout(StringIO()) as out,redirect_stderr(StringIO()) as err:
-                    code=flow.main([*args,'--work',str(wp)])
-                result=json.loads(out.getvalue() or err.getvalue());self.assertEqual(code,exit_code,result);return result
-            for args in [('conformance','--kind','process-closure'),('compile','--kind','model'),('conformance','--kind','model-conformance'),('obligations',)]:
-                self.assertEqual(cli(*args)['status'],'passed')
+            cli = self.compile_obligations(wp)
             gate='implementation-conformance';args=('conformance','--kind',gate)
             cases=[('extra',pure.replace('accepted:enabled','accepted:enabled,debug:true'),{'accepted':True,'debug':True}),
                    ('missing',pure.replace('accepted:enabled',''),{}),
@@ -979,43 +934,21 @@ class ConformanceRuntimeTest(unittest.TestCase):
         self.assertEqual(aggregate(skeleton,technology_results=[{'technology':'candidate','status':'inconclusive','refuted_obligation_ids':['capability.closed-set']}])['items'][0]['status'],'inconclusive')
 
     def test_real_typescript_loaded_package_declarations_are_freshness_bound(self):
-        import os
-        import shutil
-        from contextlib import redirect_stdout, redirect_stderr
-        from io import StringIO
-        from test_cat_compile_readable import write_v2
-        package=os.environ.get('CAT_TEST_TYPESCRIPT_PACKAGE')
-        if not package or not (Path(package)/'lib/typescript.js').is_file() or not shutil.which('node'):
-            self.skipTest('actual locked TypeScript compiler required')
         with tempfile.TemporaryDirectory() as td:
-            root=Path(td).resolve();repo=root/'app';repo.mkdir()
-            installed=repo/'node_modules'/'typescript';shutil.copytree(package,installed)
-            version=json.loads((installed/'package.json').read_bytes())['version']
-            (repo/'package-lock.json').write_bytes(flow.json_bytes({'packages':{'node_modules/typescript':{'version':version}}}))
-            (repo/'package.json').write_text('{"type":"module"}',encoding='utf-8')
-            (repo/'.gitignore').write_text('node_modules/\nignored/\n',encoding='utf-8')
+            root = Path(td).resolve()
+            repo, installed = self.typescript_project(root, '{"type":"module"}', ignore='ignored/\n')
             (repo/'tsconfig.json').write_bytes(flow.json_bytes({'compilerOptions':{'target':'ES2022','module':'NodeNext','moduleResolution':'NodeNext','strict':True},'files':['api.ts']}))
             dep=repo/'node_modules'/'dep';dep.mkdir()
             meta=dep/'package.json';meta.write_text('{"name":"dep","type":"module","types":"./index.d.ts"}',encoding='utf-8')
             declaration=dep/'index.d.ts';declaration.write_text('export declare function observe(): boolean;\n',encoding='utf-8')
             (repo/'api.ts').write_text("import {observe} from 'dep';\nexport function submit(enabled:boolean,ready:boolean){observe();return {accepted:enabled,ready:ready||enabled};}\n",encoding='utf-8')
-            def git(*args):
-                return subprocess.run(['git','-C',str(repo),*args],check=True,capture_output=True,text=True).stdout.strip()
-            git('init','-q');git('add','.');git('-c','user.name=CAT Test','-c','user.email=cat@example.test','commit','-qm','fixture')
-            self.assertNotIn('node_modules/dep/index.d.ts',git('ls-files'))
+            self.assertNotIn('node_modules/dep/index.d.ts',tracked_fixture_files(repo))
             process,pi,tce=write_v2(root,False)
-            for source in (process,pi,tce):
-                source.write_text(source.read_text(encoding='utf-8').replace('status: draft','status: confirmed').replace("decision_ref: ''",'decision_ref: https://example.org/approved'),encoding='utf-8')
+            confirm_sources(process, pi, tce)
             binding=root/'Binding.json';binding.write_bytes(flow.json_bytes({'schema':'cat-typescript-conformance-binding/v1','repository':'app','source_globs':['api.ts'],'public_entrypoints':['api.ts'],'interface_symbols':{'submit':'submit_op'},'capabilities':{}}))
-            work=base_work();work['technologies']=['TypeScript'];work['repositories']=[{'name':'app','path':'app','allowed_paths':['api.ts'],'production_paths':['api.ts'],'test_paths':[]}]
-            work['compilation']={'schema':'cat-compile/v2','process':process.name,'pi':pi.name,'tce':tce.name,'model':'Model.json','obligations':'Obligations.json','conformance_binding':binding.name,'allow_draft':False}
+            work = typescript_work(process, pi, tce, binding)
             wp=self.write_work(root,work)
-            def cli(*args):
-                with redirect_stdout(StringIO()) as out,redirect_stderr(StringIO()) as err:
-                    code=flow.main([*args,'--work',str(wp)])
-                result=json.loads(out.getvalue() or err.getvalue());self.assertEqual(code,0,result);return result
-            for args in [('conformance','--kind','process-closure'),('compile','--kind','model'),('conformance','--kind','model-conformance'),('obligations',)]:
-                self.assertEqual(cli(*args)['status'],'passed')
+            cli = self.compile_obligations(wp)
             gate='implementation-conformance';args=('conformance','--kind',gate)
             result=cli(*args);self.assertEqual(result['status'],'inconclusive',result)
             technology=result['technology_results'][0];discovery=technology['source_discovery']
@@ -1038,43 +971,22 @@ class ConformanceRuntimeTest(unittest.TestCase):
             self.assertEqual(flow.conformance_evidence_status(wp,work,'model-conformance')['status'],'passed')
 
     def test_real_typecheck_listed_dependencies_are_freshness_bound(self):
-        import os
-        import shutil
-        from contextlib import redirect_stdout, redirect_stderr
-        from io import StringIO
-        from test_cat_compile_readable import write_v2
-        package=os.environ.get('CAT_TEST_TYPESCRIPT_PACKAGE')
-        if not package or not (Path(package)/'lib/typescript.js').is_file() or not shutil.which('node'):
-            self.skipTest('actual locked TypeScript compiler required')
         with tempfile.TemporaryDirectory() as td:
-            root=Path(td).resolve();repo=root/'app';repo.mkdir()
-            installed=repo/'node_modules'/'typescript';shutil.copytree(package,installed)
-            version=json.loads((installed/'package.json').read_bytes())['version']
-            (repo/'package-lock.json').write_bytes(flow.json_bytes({'packages':{'node_modules/typescript':{'version':version}}}))
-            (repo/'package.json').write_text('{"type":"module"}',encoding='utf-8')
-            (repo/'.gitignore').write_text('node_modules/\nignored/\n',encoding='utf-8')
+            root = Path(td).resolve()
+            repo, installed = self.typescript_project(root, '{"type":"module"}', ignore='ignored/\n')
             (repo/'tsconfig.json').write_bytes(flow.json_bytes({'compilerOptions':{'target':'ES2022','module':'NodeNext','moduleResolution':'NodeNext','strict':True},'files':['api.ts']}))
             dep=repo/'node_modules'/'dep';dep.mkdir()
             (dep/'package.json').write_text('{"name":"dep","type":"module","types":"./index.d.ts"}',encoding='utf-8')
             declaration=dep/'index.d.ts';original=b'export declare function observe(): boolean;\n';declaration.write_bytes(original)
             (repo/'api.ts').write_text("import {observe} from 'dep';\nexport function submit(enabled:boolean,ready:boolean){const result:boolean=observe();return {accepted:enabled,ready:ready||enabled};}\n",encoding='utf-8')
-            def git(*args):
-                return subprocess.run(['git','-C',str(repo),*args],check=True,capture_output=True,text=True).stdout.strip()
-            git('init','-q');git('add','.');git('-c','user.name=CAT Test','-c','user.email=cat@example.test','commit','-qm','fixture')
-            self.assertNotIn('node_modules/dep/index.d.ts',git('ls-files'))
+            self.assertNotIn('node_modules/dep/index.d.ts',tracked_fixture_files(repo))
             process,pi,tce=write_v2(root,False)
-            for source in (process,pi,tce):
-                source.write_text(source.read_text(encoding='utf-8').replace('status: draft','status: confirmed').replace("decision_ref: ''",'decision_ref: https://example.org/approved'),encoding='utf-8')
+            confirm_sources(process, pi, tce)
             binding=root/'Typecheck.json';binding.write_bytes(flow.json_bytes({'schema':'cat-project-typecheck/v1','repository':'app','projects':[{'config':'tsconfig.json','compiler':'tsc'}]}))
-            work=base_work();work['technologies']=['TypeScript','UnknownTool'];work['repositories']=[{'name':'app','path':'app','allowed_paths':['api.ts'],'production_paths':['api.ts'],'test_paths':[]}]
-            work['compilation']={'schema':'cat-compile/v2','process':process.name,'pi':pi.name,'tce':tce.name,'model':'Model.json','obligations':'Obligations.json','technology_constraints':binding.name,'allow_draft':False}
+            work = typescript_work(process, pi, tce, binding, binding_key='technology_constraints')
+            work['technologies'].append('UnknownTool')
             wp=self.write_work(root,work)
-            def cli(*args,exit_code=0):
-                with redirect_stdout(StringIO()) as out,redirect_stderr(StringIO()) as err:
-                    code=flow.main([*args,'--work',str(wp)])
-                result=json.loads(out.getvalue() or err.getvalue());self.assertEqual(code,exit_code,result);return result
-            for args in [('conformance','--kind','process-closure'),('compile','--kind','model'),('conformance','--kind','model-conformance'),('obligations',)]:
-                self.assertEqual(cli(*args)['status'],'passed')
+            cli = self.compile_obligations(wp)
             gate='implementation-conformance';args=('conformance','--kind',gate)
             result=cli(*args);self.assertEqual(result['status'],'inconclusive',result)
             technology,=result['technology_results'];self.assertEqual(technology['status'],'passed')
@@ -1127,7 +1039,7 @@ class ConformanceRuntimeTest(unittest.TestCase):
                                    'process': 'Process.md', 'pi': 'PI.md',
                                    'tce': 'TCE.md', 'allow_draft': False}
             workpath = self.write_work(root, work)
-            report = flow.record_conformance_evidence(workpath, work, 'implementation-conformance',
+            flow.record_conformance_evidence(workpath, work, 'implementation-conformance',
                         {'status': 'inconclusive', 'reason': 'bounded fixture'})
             self.assertEqual(flow.conformance_evidence_status(workpath, work,
                                'implementation-conformance')['status'], 'inconclusive')

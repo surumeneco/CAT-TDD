@@ -3,8 +3,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
-import test_ascii_lexical_rule as lexical
-from test_ascii_lexical_rule import regex
+from test_ascii_lexical_rule import regex, write_lexical_source
 import cat_compile_v2 as c
 import cat_model_conformance as independent
 import cat_flow
@@ -15,7 +14,7 @@ from catlib import semantic_types as types
 class TypedMemberRule(unittest.TestCase):
     def test_member_source_gate_and_vectors(self):
         with tempfile.TemporaryDirectory() as td:
-            root=Path(td);p,pi,tce,d=lexical.AsciiLexicalRule().source(root)
+            root=Path(td);p,pi,tce,d=write_lexical_source(root)
             pi.write_text(pi.read_text(encoding='utf8').replace('input.raw | receive | string','input.raw | receive | record<id:string,other:string>'),encoding='utf8')
             tce.write_text(tce.read_text(encoding='utf8').replace('Valid(input.raw)','Valid(input.raw.id)').replace('Value(input.raw)','Value(record_get(input.raw,"id"))'),encoding='utf8')
             model=c.load(p,pi,tce,d)
