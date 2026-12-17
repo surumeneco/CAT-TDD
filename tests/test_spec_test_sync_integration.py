@@ -1060,8 +1060,31 @@ class ConfirmedSyncIntegration(unittest.TestCase):
         elif domain:
             rule='normative-rule.isolation'
             self.assertEqual(next(o for o in items if o['id']==rule)['status'],'passed')
+            # Replace only this fixture's link. Do not mutate the shared installation.
+            runner=wp.parent/'node_modules/vitest'
+            installed=runner.resolve()
+            runner.unlink()
+            runner.mkdir()
+            shutil.copyfile(installed/'package.json',runner/'package.json')
+            (runner/'vitest.mjs').write_bytes((installed/'vitest.mjs').read_bytes()+b'\n')
+            self.assertEqual(cli('status')['gates']['implementation-conformance']['status'],'stale')
+            shutil.rmtree(runner)
+            runner.symlink_to(installed,target_is_directory=True)
             verifier=wp.parent/'tests/isolation.test.ts'
             approved=verifier.read_bytes()
+            # Vitest matches file substrings. Equal target names from another
+            # file must not discharge the approved verification contract.
+            alias=wp.parent/'tests/other/tests/isolation.test.ts'
+            alias.parent.mkdir(parents=True)
+            alias.write_bytes(approved.replace(b"../src/subject",b"../../../src/subject"))
+            config=wp.parent/'vitest.config.mjs'
+            config.write_text("export default {test:{include:['tests/other/tests/isolation.test.ts']}}",encoding='utf-8')
+            cli('run','--id','isolation','--execute')
+            item=evaluate('inconclusive')[rule]
+            self.assertEqual(item['domain_check']['status'],'passed')
+            self.assertIn('another test module',item['reason'])
+            config.unlink()
+            alias.unlink()
             verifier.write_bytes(approved.replace(b'expect(submit(input)).not.toBe(submit(input))',b'expect(true).toBe(true)'))
             self.assertEqual(cli('status')['gates']['implementation-conformance']['status'],'stale')
             cli('run','--id','isolation','--execute')
