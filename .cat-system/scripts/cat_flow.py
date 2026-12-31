@@ -21,7 +21,7 @@ from pathlib import Path
 
 from catlib.common import Blocked, json_bytes, read_json, require, sha, scope_patterns, git_file_names, scope_file_sets
 from catlib.markdown import parse_frontmatter
-from catlib import test_renderers, junit_evidence, guard_scope, decimal_integer
+from catlib import test_renderers, junit_evidence, guard_scope, decimal_integer, skill_reading
 from catlib.work import RETIRED_EFFECT_FIELDS, ALL_GATES, CONFORMANCE_GATES, EXTERNAL_GATES, ID, STAGES, read_work_markdown, render_work_markdown, validate, work_file
 from catlib.work import (SOURCE_GROUPS, resolve_dir, under, workspace_root, compilation_location,
                          compilation_path, compilation_paths, compilation_refs, compilation_pi_paths,
@@ -98,7 +98,7 @@ def infer_flow(w):
             'existing-code':'code-to-spec','refactor':'refactor'}.get(w.get('entry'),'issue-work')
 
 
-def route(w, stage):
+def route(w, stage, *, wpath=None, targets=(), focus=(), check_id=None):
     require(stage in STAGES, f'unknown stage: {stage}')
     c = read_json(CATALOG)
     require(c.get('schema') == 'cat-routing/v2', 'routing schema must be cat-routing/v2')
@@ -149,12 +149,14 @@ def route(w, stage):
             'agent_edit_policy': c.get('agent_edit_policy'),
             'evidence_policy': s.get('evidence_policy', {}),
             'on_result': on_result, 'skills': sorted(set(items)),
+            'technology_reading': skill_reading.select(
+                ROOT, c, w, stage, tech, wpath=wpath, targets=targets, focus=focus, check_id=check_id),
             'unknown_technologies': unknown, 'missing_skills': absent,
             'missing_agents': missing_agents, 'stage_in_flow': permitted,
             'status': 'blocked' if absent or missing_agents or not permitted or normative_blocked else 'ready',
             'adoption_authority': 'project technical documents, not this catalogue'}
-def execution_route(w, stage, conditional=None):
-    r=route(w,stage)
+def execution_route(w, stage, conditional=None, **reading):
+    r=route(w,stage,**reading)
     if conditional is None:
         return r
     executor=r.get('conditional',{}).get(conditional)
@@ -1547,11 +1549,11 @@ def _guard(wpath,w,stage,phase,conditional,root,managed,edit):
                if verdict=='passed' and stage=='implementation' and conditional is None else {})}
 
 
-def handoff_work(wpath,w,stage,conditional=None):
+def handoff_work(wpath,w,stage,conditional=None,**reading):
     review_context=_require_conditional_inconclusive(wpath,w,stage,conditional)
     pending=_pending_guard(wpath,w,except_stage=stage,except_conditional=conditional)
     require(pending is None,'cannot hand off while prior Agent guard is pending/blocked: '+str(pending))
-    r=execution_route(w,stage,conditional)
+    r=execution_route(w,stage,conditional,wpath=wpath,**reading)
     st=status_work(wpath,w)
     guard=None
     if r.get('guard_required') and r.get('status')=='ready':
@@ -1604,7 +1606,8 @@ def handoff_work(wpath,w,stage,conditional=None):
             'unresolved_decision':w['specification']['status']!='confirmed',
             'evidence_refs':[x['uri'] for x in w['evidence']],
             'stale_inputs':stale,'next_permitted_action':r['executor'] if r['status']=='ready' else None,
-            'skills':r['skills'],'unknown_technologies':r['unknown_technologies'],
+            'skills':r['skills'],'technology_reading':r['technology_reading'],
+            'unknown_technologies':r['unknown_technologies'],
             'missing_skills':r['missing_skills'],'missing_agents':r['missing_agents'],
             'git':guard['git'] if guard else st['git'],
             'work_path':str(wpath.resolve()),
@@ -2492,6 +2495,10 @@ def main(argv=None):
     for key in ('validate', 'route', 'git', 'compile', 'obligations', 'conformance', 'guard', 'queue-state', 'run', 'status', 'handoff'):
         p = sub.add_parser(key)
         p.add_argument('--work', required=True)
+        if key in ('route', 'handoff'):
+            p.add_argument('--target', action='append', default=[], help='current target @repo:name/path')
+            p.add_argument('--focus-skill', action='append', default=[], help='operation-specific technology Skill')
+            p.add_argument('--check-id', help='current declared Check in this stage')
         if key == 'route':
             p.add_argument('--stage', choices=STAGES, required=True)
         if key == 'compile':
@@ -2535,6 +2542,8 @@ def main(argv=None):
                       'warning': 'placeholder references are NOT verified sources'}
         else:
             p, w = work_file(args.work)
+            if args.cmd in ('route', 'handoff'):
+                reading = dict(targets=args.target, focus=args.focus_skill, check_id=args.check_id)
             if args.cmd == 'validate':
                 placeholders = []
                 for name in ('issue_ref', 'project_entry_ref'):
@@ -2546,7 +2555,7 @@ def main(argv=None):
                           'contract_valid': True, 'unresolved_source_placeholders': placeholders,
                           'semantic_approval_verified': False}
             elif args.cmd == 'route':
-                result = route(w, args.stage)
+                result = route(w, args.stage, wpath=p, **reading)
             elif args.cmd == 'git':
                 result = {'repos': git_snapshot(p, w)}
             elif args.cmd == 'compile':
@@ -2565,7 +2574,7 @@ def main(argv=None):
             elif args.cmd == 'run':
                 result = command_work(p, w, args.id, args.execute)
             elif args.cmd == 'handoff':
-                result = handoff_work(p, w, args.stage, args.conditional)
+                result = handoff_work(p, w, args.stage, args.conditional, **reading)
             else:
                 result = status_work(p, w)
         _emit_json(result, sys.stdout)

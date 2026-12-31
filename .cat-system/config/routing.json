@@ -37,6 +37,13 @@
       "docker-destructive-guardrails"
     ]
   },
+  "technology_reading": {
+    "targets": {
+      "tech-vue": ["*.vue"],
+      "docker-build-strategies": ["Dockerfile", "Dockerfile.*", "*.Dockerfile", ".dockerignore"],
+      "docker-compose-patterns": ["compose.yml", "compose.yaml", "docker-compose.yml", "docker-compose.yaml"]
+    }
+  },
   "test_renderers": {
     "vitest": {"binding_schema": "cat-test-driver/v2", "technology": "Vitest", "skill": "tech-vitest", "module": "cat_vitest_renderer.py"},
     "junit": {"binding_schema": "cat-junit-driver-binding/v1", "technology": "JUnit", "skill": "tech-junit", "module": "cat_junit_renderer.py"}

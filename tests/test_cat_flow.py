@@ -216,6 +216,70 @@ class CatFlowTest(unittest.TestCase):
         self.assertNotIn('head',by_name['unavailable'])
         self.assertNotIn('branch',by_name['unavailable'])
 
+    def test_focus_follows_explicit_scope_without_expanding_permissions(self):
+        root = self.workpath.parent
+        app = root / 'app'
+        app.mkdir()
+        repo = {'name': 'app', 'path': str(app), 'allowed_paths': ['src/**'],
+                'production_paths': ['src/**']}
+        self.work.update(flow='spec-implementation', technologies=['Docker', 'Vue', 'Vitest'],
+                         repositories=[repo])
+        def route(*targets, focus=()):
+            return flow.route(self.work, 'implementation', wpath=self.workpath,
+                              targets=targets, focus=focus)
+        vue = '@repo:app/src/Form.vue'
+        docker = '@repo:app/Dockerfile'
+        initial = route(vue)
+        def names(result):
+            return [row['skill'] for row in result['technology_reading']['required']]
+        self.assertEqual(names(initial), ['tech-vue'])
+        self.assertEqual(names(route()), [])
+        self.assertIn('docker-destructive-guardrails', initial['skills'])
+        with self.assertRaises(flow.Blocked):
+            route(vue, docker)
+        repo['allowed_paths'].append('Dockerfile')
+        repo['production_paths'].append('Dockerfile')
+        expanded = route(vue, docker)
+        self.assertEqual(names(expanded), ['docker-build-strategies', 'tech-vue'])
+        for field in ('permissions', 'skills', 'executor', 'on_result', 'guard_required'):
+            self.assertEqual(initial[field], expanded[field])
+        with self.assertRaises(flow.Blocked):
+            route('@repo:app/src/../Dockerfile')
+        with self.assertRaises(flow.Blocked):
+            route(vue, focus=['tech-python'])
+        self.work['technologies'] = ['Vue']
+        with self.assertRaises(flow.Blocked):
+            route(focus=['docker-build-strategies'])
+        with self.assertRaises(flow.Blocked):
+            flow.route(self.work, 'model', focus=['tech-vue'])
+
+    def test_check_safety_and_renderer_are_scoped_separately(self):
+        self.work.update(flow='spec-implementation',
+                         technologies=['Docker', 'TypeScript', 'Vitest', 'JUnit'])
+        self.work['checks'] = [
+            {'id': 'drop', 'stage': 'green', 'cwd': '@work', 'runner': 'command', 'argv': ['docker', 'volume', 'rm', 'data']},
+            {'id': 'compose', 'stage': 'green', 'cwd': '@work', 'runner': 'command', 'argv': ['docker', 'compose', 'down', '-v']}]
+        def required(stage, **kwargs):
+            result = flow.route(self.work, stage, wpath=self.workpath, **kwargs)
+            return {item['skill'] for item in result['technology_reading']['required']}
+        self.assertEqual(required('green', check_id='drop'), {'docker-destructive-guardrails'})
+        self.assertEqual(required('green', check_id='compose'), {'docker-compose-patterns'})
+        with self.assertRaises(flow.Blocked):
+            required('tests', check_id='drop')
+        self.work['compilation'] = {'binding': 'driver.json', 'conformance_binding': 'api.json'}
+        binding = self.workpath.parent / 'driver.json'
+        binding.write_text('{"schema":"cat-test-driver/v2"}', encoding='utf-8')
+        self.assertEqual(required('tests'), {'tech-vitest'})
+        binding.write_text('{"schema":"cat-junit-driver-binding/v1"}', encoding='utf-8')
+        self.assertEqual(required('tests'), {'tech-junit'})
+        self.assertIn('tech-typescript', required('implementation-conformance'))
+        handoff = flow.handoff_work(self.workpath, self.work, 'tests')
+        row, = handoff['technology_reading']['required']
+        self.assertEqual(row['skill'], 'tech-junit')
+        self.assertEqual(row['sha256'], flow.sha((flow.ROOT / row['path']).read_bytes()))
+        self.assertEqual(handoff['technology_reading']['candidates'],
+                         sorted(set(handoff['skills']) - {'tdd-execution'}))
+
     def test_routing_flattens_multi_skill_technology(self):
         self.work['flow']='spec-implementation'
         self.work['technologies']=['Docker']
