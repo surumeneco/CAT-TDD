@@ -403,27 +403,27 @@ class InstallTest(unittest.TestCase):
         self.assertEqual(installer.planned_reference_errors(self.project, rows), [])
 
     def test_missing_operating_sections_block_before_install(self):
-        agents, skills, ext = installer.sources({}, None)
-        rows = installer.plan(self.project, agents, skills, False, ext)
+        package = shutil.copytree(installer.ROOT, self.project / 'package')
+        target = self.project / 'workspace'
+        target.mkdir()
         for filename, title in (('AI実行契約.md', '今の操作に必要な技術資料'),
                                 ('開発フロー.md', 'Gateの鮮度')):
             with self.subTest(title=title):
-                original = installer.ROOT / 'docs' / filename
-                text = original.read_text(encoding='utf-8')
+                edited = package / 'docs' / filename
+                text = edited.read_text(encoding='utf-8')
                 heading = '### ' + title
                 self.assertIn(heading, text)
-                edited = self.project / filename
                 edited.write_text(text.replace(heading, '### Removed') +
                                   '\n```md\n' + heading + '\n```\n', encoding='utf-8')
-                plan = [(edited if src == original else src, dst, state) for src, dst, state in rows]
-                with mock.patch.object(installer, 'plan', return_value=plan), \
-                        mock.patch('sys.stderr', new_callable=io.StringIO) as errors:
-                    self.assertEqual(installer.main(['--project-root', str(self.project),
-                                                     '--bootstrap', '--apply']), 2)
-                message = json.loads(errors.getvalue())['error']
+                run = subprocess.run([sys.executable, '-X', 'utf8', str(package / 'scripts/cat_install.py'),
+                                      '--project-root', str(target), '--bootstrap', '--apply'],
+                                     capture_output=True)
+                shutil.copyfile(installer.ROOT / 'docs' / filename, edited)
+                self.assertEqual(run.returncode, 2, run.stderr)
+                message = json.loads(run.stderr)['error']
                 source = 'AGENTS.md' if filename == 'AI実行契約.md' else 'AI実行契約.md'
                 self.assertIn(f'{source} -> missing {filename}#{title.lower()}', message)
-                self.assertFalse((self.project / '.cat-system').exists())
+                self.assertEqual(list(target.iterdir()), [])
 
     def test_only_populated_sections_outside_examples_can_satisfy_links(self):
         entry = self.project / 'entry.md'
