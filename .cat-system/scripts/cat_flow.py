@@ -98,9 +98,12 @@ def infer_flow(w):
             'existing-code':'code-to-spec','refactor':'refactor'}.get(w.get('entry'),'issue-work')
 
 
-def route(w, stage, *, wpath=None, targets=(), focus=(), check_id=None):
+def route(w, stage, **reading):
+    return _catalogue_route(read_json(CATALOG), w, stage, **reading)
+
+
+def _catalogue_route(c, w, stage, *, wpath=None, targets=(), focus=(), check_id=None):
     require(stage in STAGES, f'unknown stage: {stage}')
-    c = read_json(CATALOG)
     require(c.get('schema') == 'cat-routing/v2', 'routing schema must be cat-routing/v2')
     s = c.get('stages', {}).get(stage)
     require(isinstance(s, dict), f'no routing for stage: {stage}')
@@ -144,16 +147,18 @@ def route(w, stage, *, wpath=None, targets=(), focus=(), check_id=None):
     spec = w.get('specification') or {}
     normative_blocked = ((flow == 'spec-test-sync' or stage=='test-preparation') and
                          (spec.get('status') != 'confirmed' or not spec.get('decision_ref')))
+    reading = skill_reading.select(
+        ROOT, c, w, stage, tech, wpath=wpath, targets=targets, focus=focus, check_id=check_id)
+    blocked = absent or missing_agents or not permitted or normative_blocked or reading['outside_candidates']
     return {'stage': stage, 'flow': flow, 'executor': executor, 'guard_required': guard_required,
             'conditional': s.get('conditional', {}), 'permissions': s.get('permissions', {}),
             'agent_edit_policy': c.get('agent_edit_policy'),
             'evidence_policy': s.get('evidence_policy', {}),
             'on_result': on_result, 'skills': sorted(set(items)),
-            'technology_reading': skill_reading.select(
-                ROOT, c, w, stage, tech, wpath=wpath, targets=targets, focus=focus, check_id=check_id),
+            'technology_reading': reading,
             'unknown_technologies': unknown, 'missing_skills': absent,
             'missing_agents': missing_agents, 'stage_in_flow': permitted,
-            'status': 'blocked' if absent or missing_agents or not permitted or normative_blocked else 'ready',
+            'status': 'blocked' if blocked else 'ready',
             'adoption_authority': 'project technical documents, not this catalogue'}
 def execution_route(w, stage, conditional=None, **reading):
     r=route(w,stage,**reading)
@@ -1949,6 +1954,14 @@ def command_work(wpath, w, key, execute=False, *, suite_summary=None):
         require(check['runner']=='junit' and check.get('test_ids')==[target],
                 'declared TDD check target differs from canonical Queue vector')
     tdd_regression=check['stage']=='regression' and infer_flow(w)=='spec-implementation'
+    # Review-only checks need no Agent route. Reuse the selected Check's route for TDD.
+    catalogue = read_json(CATALOG)
+    if tdd_regression or catalogue['stages'].get(check['stage'], {}).get('include_technology_skills'):
+        check_route = _catalogue_route(catalogue, w, check['stage'], check_id=key)
+        outside = check_route['technology_reading']['outside_candidates']
+        require(not outside, f'Check {key} requires technology outside current Work/stage: {outside}')
+        if tdd_regression:
+            require(check_route['status']=='ready','regression stage is not ready')
     if check['stage'] in ('refactor-baseline', 'regression') and not tdd_regression:
         require(infer_flow(w) == 'refactor',
                 'independent refactor checks require the refactor flow')
@@ -1958,7 +1971,6 @@ def command_work(wpath, w, key, execute=False, *, suite_summary=None):
         _verified_refactor_guard(wpath,w)
     regression=None
     if tdd_regression:
-        require(route(w,'regression')['status']=='ready','regression stage is not ready')
         require(_pending_guard(wpath,w) is None,'finish pending Agent guard before regression')
         regression=canonical_regression(wpath,w,check)
         before_repo=_verification_execution_state(wpath,w,check,_implementation_repository_snapshot(wpath,w))

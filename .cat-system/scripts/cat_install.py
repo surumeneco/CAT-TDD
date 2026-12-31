@@ -119,17 +119,28 @@ def plan(target, agents, skills, overwrite, extension=None, harness='all'):
 
 
 def _heading_ids(path):
-    """Local documentation uses plain ATX headings and fenced examples."""
-    fence = None
+    """Yield ATX sections with content in their own body or in a subsection."""
+    pending = []
+    closing_fence = None
     for line in path.read_text(encoding='utf-8-sig').splitlines():
-        if fence:
-            if line.strip() == fence:
-                fence = None
+        if closing_fence:
+            if closing_fence.fullmatch(line):
+                closing_fence = None
+                continue
+        elif match := re.match(r'^ {0,3}(`{3,}|~{3,})', line):
+            marker = match[1]
+            closing_fence = re.compile(r' {0,3}' + marker + marker[0] + r'*[ \t]*')
             continue
-        if line.startswith(('~~~', '```')):
-            fence = line[:3]
-        elif match := re.match(r"^#{1,6} +(.+)$", line):
-            yield re.sub(r'[^\w -]', '', match[1].strip().lower()).replace(' ', '-')
+        elif match := re.match(r'^ {0,3}(#{1,6})[ \t]+(.+)$', line):
+            level = len(match[1])
+            while pending and pending[-1][0] >= level:
+                pending.pop()
+            slug = re.sub(r'[^\w -]', '', match[2].strip().lower()).replace(' ', '-')
+            pending.append((level, slug))
+            continue
+        if pending and line.strip():
+            yield from (slug for _, slug in pending)
+            pending.clear()
 
 
 def planned_reference_errors(target, rows):
@@ -145,28 +156,28 @@ def planned_reference_errors(target, rows):
         text = source.read_text(encoding='utf-8-sig')
         refs = []
         for raw in md_link.findall(text):
-            ref = raw.strip().split('#', 1)[0]
-            if not ref or '://' in ref or ref.startswith(('mailto:', '#')):
+            ref, _, anchor = raw.strip().partition('#')
+            if not ref or '://' in ref or ref.startswith('mailto:'):
                 continue
-            linked = (dest.parent / ref).resolve()
-            refs.append(linked)
-            anchor = raw.partition('#')[2]
-            if anchor and linked in planned and linked.suffix == '.md':
-                doc = planned[linked]
-                if doc not in headings:
-                    headings[doc] = set(_heading_ids(doc))
-                if anchor not in headings[doc]:
-                    errors.append(f'{dest.relative_to(target)} -> missing {linked.name}#{anchor}')
+            refs.append(((dest.parent / ref).resolve(), anchor))
         for raw in runtime_ref.findall(text):
             # Only concrete file references are enforceable. Directory mentions and
             # set-notation/examples are documentation, not required installed files.
-            if raw.endswith('/') or any(ch in raw for ch in '{}*<>') or '...' in raw:
+            ref, _, anchor = raw.partition('#')
+            if ref.endswith('/') or any(ch in ref for ch in '{}*<>') or '...' in ref:
                 continue
-            if not Path(raw).suffix:
-                continue
-            refs.append((target / raw).resolve())
-        for ref in refs:
-            if ref not in planned and not ref.exists():
+            if Path(ref).suffix:
+                refs.append(((target / ref).resolve(), anchor))
+        for ref, anchor in refs:
+            # A stale workspace copy cannot satisfy a required package section.
+            if anchor and ref.suffix == '.md' and (
+                    ref in planned or ref.is_relative_to(target / '.cat-system' / 'docs')):
+                doc = planned.get(ref)
+                if doc and doc not in headings:
+                    headings[doc] = set(_heading_ids(doc))
+                if not doc or anchor not in headings[doc]:
+                    errors.append(f'{dest.relative_to(target)} -> missing {ref.name}#{anchor}')
+            elif ref not in planned and not ref.exists():
                 errors.append(f'{dest.relative_to(target)} -> missing {ref.relative_to(target) if ref.is_relative_to(target) else ref}')
     return sorted(set(errors))
 

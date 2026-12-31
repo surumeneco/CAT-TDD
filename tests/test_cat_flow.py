@@ -8,6 +8,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / '.cat-system' / 'scripts'))
 import cat_flow as flow
@@ -240,6 +241,7 @@ class CatFlowTest(unittest.TestCase):
         repo['allowed_paths'].append('Dockerfile')
         repo['production_paths'].append('Dockerfile')
         expanded = route(vue, docker)
+        self.assertEqual(expanded['status'], 'ready')
         self.assertEqual(names(expanded), ['docker-build-strategies', 'tech-vue'])
         for field in ('permissions', 'skills', 'executor', 'on_result', 'guard_required'):
             self.assertEqual(initial[field], expanded[field])
@@ -252,6 +254,74 @@ class CatFlowTest(unittest.TestCase):
             route(focus=['docker-build-strategies'])
         with self.assertRaises(flow.Blocked):
             flow.route(self.work, 'model', focus=['tech-vue'])
+
+    def test_target_mismatch_stops_before_work_is_handed_off(self):
+        root = self.workpath.parent
+        (root / 'app').mkdir()
+        paths = ['src/**', 'Dockerfile']
+        self.work.update(flow='spec-implementation', repositories=[
+            {'name': 'app', 'path': 'app', 'allowed_paths': paths, 'production_paths': paths}])
+        vue, docker = '@repo:app/src/Form.vue', '@repo:app/Dockerfile'
+        for adopted, targets, missing, expected in (
+            (['Vue'], [vue, docker, docker], 'docker-build-strategies', ['tech-vue']),
+            (['Docker'], [docker, vue], 'tech-vue', ['docker-build-strategies']),
+            ([], [docker], 'docker-build-strategies', []),
+        ):
+            with self.subTest(adopted=adopted):
+                self.work['technologies'] = adopted
+                result = flow.route(self.work, 'implementation', wpath=self.workpath, targets=targets)
+                self.assertEqual(result['status'], 'blocked')
+                reading = result['technology_reading']
+                self.assertEqual(reading['clarify'], ['target-outside-candidates'])
+                self.assertEqual(reading['outside_candidates'],
+                                 [{'skill': missing, 'reasons': [targets[-1]]}])
+                self.assertEqual([item['skill'] for item in reading['required']], expected)
+                self.assertNotIn(missing, result['skills'])
+                self.assertNotIn(missing, reading['candidates'])
+                self.assertEqual(result['missing_skills'], [])
+        self.work['technologies'] = ['Vue']
+        self.save()
+        for command in ('route', 'handoff'):
+            run = subprocess.run([sys.executable, str(flow.ROOT / 'scripts/cat_flow.py'),
+                                  command, '--stage', 'implementation', '--work', str(self.workpath),
+                                  '--target', vue, '--target', docker], capture_output=True)
+            self.assertEqual(run.returncode, 2, run.stderr)
+            data = json.loads(run.stdout)
+            self.assertEqual(data['technology_reading']['outside_candidates'][0]['reasons'], [docker])
+            if command == 'handoff':
+                self.assertEqual(data['route_status'], 'blocked')
+                self.assertIsNone(data['next_permitted_action'])
+                self.assertIsNone(data['guard'])
+        self.assertEqual(flow.route(self.work, 'implementation', wpath=self.workpath,
+                                    targets=[vue, '@repo:app/src/Notes.txt'])['status'], 'ready')
+
+    def test_check_outside_candidates_does_not_authorize_an_operation(self):
+        self.work.update(flow='spec-implementation', checks=[
+            {'id': 'image', 'stage': 'tests', 'cwd': '@work', 'runner': 'exit-zero',
+             'argv': ['docker', 'build', '--help']}])
+        for techs in (['Vue'], []):
+            with self.subTest(technologies=techs):
+                self.work['technologies'] = techs
+                result = flow.route(self.work, 'tests', check_id='image')
+                self.assertEqual(result['status'], 'blocked')
+                reading = result['technology_reading']
+                self.assertIn('docker-operation-outside-candidates', reading['clarify'])
+                self.assertEqual(reading['outside_candidates'],
+                                 [{'skill': 'docker-build-strategies', 'reasons': ['image']}])
+                self.assertEqual(reading['required'], [])
+        self.work['technologies'] = ['Docker']
+        self.assertEqual(flow.route(self.work, 'tests', check_id='image')['status'], 'ready')
+        self.work['checks'].append({'id': 'unit', 'stage': 'tests', 'cwd': '@work',
+                                    'runner': 'exit-zero', 'argv': ['node', 'node_modules/vitest/vitest.mjs', 'run']})
+        self.assertEqual(flow.route(self.work, 'tests')['technology_reading']['clarify'], ['check-id'])
+        self.assertEqual(flow.route(self.work, 'tests', check_id='image')['status'], 'ready')
+        self.assertEqual(flow.route(self.work, 'tests', check_id='unit')['status'], 'blocked')
+        self.work['mode'] = 'implementation'
+        with mock.patch.object(flow.subprocess, 'run', side_effect=AssertionError('ran unadopted Check')):
+            with self.assertRaisesRegex(flow.Blocked, 'tech-vitest'):
+                flow.command_work(self.workpath, self.work, 'unit', execute=True)
+        self.work['technologies'].append('Vitest')
+        self.assertEqual(flow.route(self.work, 'tests', check_id='unit')['status'], 'ready')
 
     def test_check_safety_and_renderer_are_scoped_separately(self):
         self.work.update(flow='spec-implementation',

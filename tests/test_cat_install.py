@@ -294,11 +294,19 @@ class InstallTest(unittest.TestCase):
         revised = reading()
         self.assertNotEqual(revised['sha256'], original['sha256'])
         self.assertEqual(revised['sha256'], installer.digest(skill))
-        self.work.update(id='other.work', technologies=['Docker'])
+        (self.project / 'app').mkdir()
+        self.work.update(id='other.work', technologies=['Docker'], repositories=[
+            {'name': 'app', 'path': 'app', 'allowed_paths': ['src/**'], 'production_paths': ['src/**']}])
         work.write_text(json.dumps(self.work), encoding='utf-8')
         denied = subprocess.run(args, capture_output=True)
         self.assertEqual(denied.returncode, 2)
         self.assertEqual(json.loads(denied.stderr)['status'], 'blocked')
+        target = subprocess.run(args[:-2] + ['--target', '@repo:app/src/Form.vue'], capture_output=True)
+        self.assertEqual(target.returncode, 2, target.stderr)
+        result = json.loads(target.stdout)
+        self.assertEqual(result['status'], 'blocked')
+        self.assertNotIn('tech-vue', result['skills'])
+        self.assertEqual(result['technology_reading']['required'], [])
 
     def test_selected_renderer_loads_from_its_installed_skill(self):
         for name, row in test_renderers.catalogue(installer.ROOT).items():
@@ -392,6 +400,44 @@ class InstallTest(unittest.TestCase):
                 self.assertTrue(all('cat-artifacts' in error and title.lower() in error
                                     for error in errors), errors)
         local.write_text(text.replace('### 数値Domainの意味', '### removed'), encoding='utf-8')
+        self.assertEqual(installer.planned_reference_errors(self.project, rows), [])
+
+    def test_missing_operating_sections_block_before_install(self):
+        package = shutil.copytree(installer.ROOT, self.project / 'package')
+        target = self.project / 'workspace'
+        target.mkdir()
+        for filename, title in (('AI実行契約.md', '今の操作に必要な技術資料'),
+                                ('開発フロー.md', 'Gateの鮮度')):
+            with self.subTest(title=title):
+                edited = package / 'docs' / filename
+                text = edited.read_text(encoding='utf-8')
+                heading = '### ' + title
+                self.assertIn(heading, text)
+                edited.write_text(text.replace(heading, '### Removed') +
+                                  '\n```md\n' + heading + '\n```\n', encoding='utf-8')
+                run = subprocess.run([sys.executable, '-X', 'utf8', str(package / 'scripts/cat_install.py'),
+                                      '--project-root', str(target), '--bootstrap', '--apply'],
+                                     capture_output=True)
+                shutil.copyfile(installer.ROOT / 'docs' / filename, edited)
+                self.assertEqual(run.returncode, 2, run.stderr)
+                message = json.loads(run.stderr)['error']
+                source = 'AGENTS.md' if filename == 'AI実行契約.md' else 'AI実行契約.md'
+                self.assertIn(f'{source} -> missing {filename}#{title.lower()}', message)
+                self.assertEqual(list(target.iterdir()), [])
+
+    def test_only_populated_sections_outside_examples_can_satisfy_links(self):
+        entry = self.project / 'entry.md'
+        doc = self.project / 'guide.md'
+        entry.write_text('[required](guide.md#required)', encoding='utf-8')
+        rows = [(entry, entry, 'same'), (doc, doc, 'same')]
+        for body in ('### Required\n\n### Other\ntext',
+                     '  ~~~md\n### Required\ntext\n  ~~~',
+                     '````md\n```\n### Required\ntext\n````'):
+            with self.subTest(body=body):
+                doc.write_text(body, encoding='utf-8')
+                self.assertEqual(installer.planned_reference_errors(self.project, rows),
+                                 ['entry.md -> missing guide.md#required'])
+        doc.write_text('  ~~~md\nexample\n~~~~\n## Required\n### Detail\ntext', encoding='utf-8')
         self.assertEqual(installer.planned_reference_errors(self.project, rows), [])
 
     def test_broken_post_install_reference_blocks_before_write(self):
