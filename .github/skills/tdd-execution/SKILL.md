@@ -15,7 +15,7 @@ This TDD Queue/current-test/Red procedure applies to `spec-implementation`. Exis
 
 ## Queue
 
-`cat_compile_v2.py vectors`はconfirmed TestModelから`rule-witness/v1`でdeterministic vectorsを生成し、`cat_compile_v2.py queue`がそれを`cat-tdd-queue/v1`へ変換する。normative Queue/test生成ではvector再生成一致を必須とし、手入力追加やTestModel ruleの欠落を拒否する。boolean/enum以外の非有限領域は代表値を推測せずselector改善Workへ分離する。Queue itemが保持できるのは`id / model_ref / vector_ref / order / status / evidence_ref`だけで、Scenario、Expected Result、Oracle、Condition、Effectを記述しない。
+`cat_compile_v2.py vectors`はconfirmed TestModelから`rule-witness/v1`でdeterministic vectorsを生成し、`cat_compile_v2.py queue`がそれを`cat-tdd-queue/v1`へ変換する。normative Queue/test生成ではvector再生成一致を必須とし、手入力追加やTestModel ruleの欠落を拒否する。証明済みの分割や構成的な選択が使える場合は正規selectorに従う。合法な値を選べない場合は生成を止め、AIが代表値を補わない。Queue itemが保持できるのは`id / model_ref / vector_ref / order / status / evidence_ref`だけで、Scenario、Expected Result、Oracle、Condition、Effectを記述しない。
 
 `scripts/cat_queue.py` / `cat_flow.py queue-state`だけが`pending / current / done / blocked`を遷移させる。`current`は最大1件。normative done遷移には、現在のQueue hashとcurrent item IDへ結び付いたpassed Green evidenceを要求する。
 

@@ -24,3 +24,7 @@ read-only Git inspectionはScriptで行い、`cycle-git-manager`はcommit境界�
 ## Runtime enforcement
 
 標準`Lifecycle/Works/{state}/<work>/Work.md`配置では、書込みAgentのhandoff前guardが全active Workからscope-orderingを再計算し、deepest-readyでないWorkのAgent起動をblockedにする。Lifecycle外で`parent / depends_on`を持つWorkは全graphを検証できないためfail closedとする。
+
+## Lifecycleの探索と移動
+
+新規は `Lifecycle/Issues/New/`、再開は `Lifecycle/Works/InProgress/`、判断待ちは `Lifecycle/Works/Blocked/` を起点とする。通常は Completed を探索しない。New / InProgress / Blocked / Completed / Cancelled の状態は親ディレクトリが表す。安定IDのディレクトリごと移動し、front matterに状態を重ねて書かない。

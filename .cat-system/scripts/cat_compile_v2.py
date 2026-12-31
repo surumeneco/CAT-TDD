@@ -562,61 +562,6 @@ def _readable_spec_v2(path, kind, fm):
         return {'schema':S,'kind':kind,'process':process,'definitions':definitions}
     raise Blocked('markdown-v2 deterministic compiler unsupported for kind '+kind)
 
-def _readable_spec(path, kind, fm):
-    body=_markdown_body(path)
-    require(not CODE.findall(body),f'{path}: markdown-v1 must not contain a second cat-machine authority')
-    process=fm.get('process')
-    if kind=='process':
-        sec=_section(body,'Contract') or ''
-        m=re.search(r'(?im)^Closed world:\s*(true|false)\s*$',sec)
-        require(m is not None,'Process ## Contract requires Closed world: true|false')
-        triggers=[]
-        for row in _table(body,'Triggers'):
-            triggers.append({'id':_cell(row,'ID','Id','id'),'origin':_cell(row,'Origin','origin')})
-        return {'schema':S,'kind':kind,'process':process,'triggers':triggers,'closed_world':m.group(1).lower()=='true'}
-    if kind=='pi':
-        fields=[]
-        for row in _table(body,'Fields'):
-            fields.append({'id':_cell(row,'ID','Id','id'),'role':_cell(row,'Role','role'),
-                           'domain':parse_domain_text(_cell(row,'Domain','domain'))})
-        constraints=[]
-        for row in _table(body,'Constraints',required=False):
-            constraints.append(parse_expr_text(_cell(row,'Expression','Condition','expression','condition')))
-        return {'schema':S,'kind':kind,'process':process,'fields':fields,'constraints':constraints}
-    if kind=='tce':
-        m=re.search(r'(?im)^Coverage:\s*(closed|partial)\s*$',body)
-        require(m is not None,'TCE requires `Coverage: closed|partial`')
-        rules=[];by={}
-        for row in _table(body,'Rules'):
-            rid=_cell(row,'ID','Id','id')
-            r={'id':rid,'trigger':_cell(row,'Trigger','trigger'),
-               'when':parse_expr_text(_cell(row,'Condition','When','condition','when')),'allowed':[]}
-            require(rid not in by,'duplicate readable TCE rule '+rid)
-            by[rid]=r;rules.append(r)
-        outcomes={}
-        for row in _table(body,'Effects'):
-            rid=_cell(row,'Rule','Rule ID','rule');require(rid in by,'Effect references unknown rule '+rid)
-            raw_out=_cell(row,'Outcome','outcome');require(raw_out.isdigit() and int(raw_out)>=1,'Outcome must be positive integer')
-            key=(rid,int(raw_out));out=outcomes.setdefault(key,{'write':[]})
-            target=_cell(row,'Target','target');expr=_cell(row,'Expression','Effect','expression','effect')
-            if target in ('','-','none'):
-                require(expr in ('','-','none'),'no-effect outcome must use -/none in both target and expression')
-            else:out['write'].append({'target':target,'expr':parse_expr_text(expr)})
-        for rid,r in by.items():
-            nums=sorted(n for (rr,n) in outcomes if rr==rid)
-            require(nums and nums==list(range(1,max(nums)+1)),f'{rid}: Outcomes must start at 1 and be contiguous')
-            r['allowed']=[outcomes[(rid,n)] for n in nums]
-        return {'schema':S,'kind':kind,'process':process,'coverage':m.group(1).lower(),'rules':rules}
-    if kind=='domain-rule':
-        definitions=[]
-        for row in _table(body,'Definitions'):
-            params_text=_cell(row,'Parameters','Params','parameters','params')
-            params=[] if params_text in ('','-','none') else [x.strip() for x in _split_items(params_text)]
-            definitions.append({'id':_cell(row,'ID','Id','id'),'params':params,
-                                'body':parse_expr_text(_cell(row,'Expression','Body','expression','body'),params)})
-        return {'schema':S,'kind':kind,'process':process,'definitions':definitions}
-    raise Blocked('markdown-v1 unsupported for kind '+kind)
-
 def read_artifact(path, kind, allow_draft):
     path=Path(path); fm=parse_frontmatter(path)
     require(fm.get('kind')==kind, f'{path}: expected kind {kind}')

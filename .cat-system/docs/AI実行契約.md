@@ -130,7 +130,9 @@ CI / merge / deployの状態はproviderから再取得する。AIが「成功し
 
 ## Handoff / context
 
-Agent切替時は全資料を毎回再読させない。`handoff`が少なくともWork/scope ID、flow/stage、normative ref + revision/hash、current Queue item、permissions、unresolved decision、必要なevidence ref、stale/changed input、next permitted actionを返す。選択Skill・未登録技術・不足Skill/Agentは現在stageのroute結果をそのまま渡し、他Workで配布済みのSkillを選択根拠にしない。route blocked時はnext permitted actionを返さずCLIも非成功とする。全PI/TCE/CommonRule/DomainSpecはCompilerと同じplural優先の入力集合をpath/hash付きで渡し、欠落参照は消さず未確認とする。採用技術に対応した宣言済みprofile binding、実行Checkのrunner/対象ID/入力/出力/timeoutも渡す。repository/worktreeの確定パスと実Git branch/HEADは既存Git検査結果を再利用し、取得不能なら未確認として保持する。受領側は対象が変わっていないことを実Gitで確認する。
+同じWork・担当・判断で、必要な節と例外の現行本文が文脈に残っていれば、入口・自動挿入・配布コピー・明示参照のどこから得ても一度でよい。参照名やハッシュだけでは既読としない。担当交代・文脈消失時には必要部分を取得し、改訂時には変更した条件と依存先を読み直す。別Workでは権限・対象・技術を選び直す。必要な参照を復元できなければ該当操作を止める。
+
+`handoff`が少なくともWork/scope ID、flow/stage、normative ref + revision/hash、current Queue item、permissions、unresolved decision、必要なevidence ref、stale/changed input、next permitted actionを返す。選択Skill・未登録技術・不足Skill/Agentは現在stageのroute結果をそのまま渡し、他Workで配布済みのSkillを選択根拠にしない。route blocked時はnext permitted actionを返さずCLIも非成功とする。全PI/TCE/CommonRule/DomainSpecはCompilerと同じplural優先の入力集合をpath/hash付きで渡し、欠落参照は消さず未確認とする。採用技術に対応した宣言済みprofile binding、実行Checkのrunner/対象ID/入力/出力/timeoutも渡す。repository/worktreeの確定パスと実Git branch/HEADは既存Git検査結果を再利用し、取得不能なら未確認として保持する。受領側は対象が変わっていないことを実Gitで確認する。
 
 仕様Gateの鮮度は当該Workの決定・Process scope・規範Source/Modelの実pathとhash・関連policy・runtime版に拘束する。採用テスト技術、Binding/Queue/生成テスト宛先、実装write scopeや実行Checkだけの変更では再閉包を要求しない。最終implementation-conformanceは前段の独立Gate receiptも入力とし、その変更・失効で総合証拠を失効させる。正規conformance CLIは実行前と結果保存直前の同じGateの依存inventoryを比較する。保存直前にWorkを再取得し、対象Source/Model・実行文脈・runtime・実装Gateのrepo状態が変化した場合はblockedとし、新規receiptを保存しない。既存receiptは現入力との鮮度照合で判定する。選択済み実装Inspectorが既に取得した依存ファイルのhashは、宣言repoの相対pathとともに保存・再照合する（Git ignore対象も含む）。保存直前とreceipt利用時に変更・欠落を拒否し、未観測の依存や意味適合をhashから証明したとは扱わない。無関係なキャッシュや対象外の変更による一律再閉包は要求しない。
 

@@ -11,11 +11,11 @@ description: "Validate CAT artifact syntax and the independent process-closure, 
 
 ## process-closure
 
-assembled confirmed specificationの到達可能領域を閉じているか検査する。単一Process・有限guard範囲でも、網羅要求が`closed`かつ全Triggerが`proved`の場合だけ機械的にpassとする。`partial`、multi-Process composition、非決定論的意味などは`inconclusive`として限定レビューへ渡す。
+単一Processでは、独立したSource照合、全Triggerの網羅、Effectの全域性と値域、適用される仕様Ruleの証明を確認する。非有限領域や複数の許容Outcomeでも証明可能な範囲は検査する。有効な部分網羅や証明不足は `inconclusive`。不正入力、照合不一致、異常終了は `blocked`。複数Processでは構造接続だけで合格させない。
 
 ## model-conformance
 
-TestModelをcurrent confirmed sourceから完全再生成し、一致、source hash、source semantic mapを検査する。欠落/余分な意味が機械的に確定すればfail。構造上判定不能な意味だけ`cat-model-reviewer`へ委譲する。
+`cat_model_conformance.py` がSourceから独立に導出した出典・意味・証明範囲を提出TestModelと照合する。欠落・余分な意味・偽の証明は `blocked`。再生成一致が必要な工程との区別は `.cat-system/docs/機械的変換.md` の「CAT conformance」を参照する。現行の `inconclusive` 証拠と許可が揃った場合だけ `cat-model-reviewer` へ渡す。
 
 ## implementation-conformance
 
