@@ -346,6 +346,26 @@ class InstallTest(unittest.TestCase):
                 self.assertNotIn('forGPT/',contents)
                 self.assertNotIn('XPlayServer',contents)
 
+    def test_installed_section_links_preserve_required_dependencies(self):
+        agents, skills, ext = installer.sources({'technologies': []}, None)
+        for host in ('copilot', 'codex', 'claude', 'all'):
+            rows = installer.plan(self.project, agents, skills, False, ext, host)
+            self.assertEqual(installer.planned_reference_errors(self.project, rows), [], host)
+        source = installer.ROOT / 'docs/Artifact記法.md'
+        text = source.read_text(encoding='utf-8')
+        local = self.project / source.name
+        rows = [(local if src == source else src, dst, state) for src, dst, state in rows]
+        for title in ('項目Presence', 'Outcomeごとの提供出力フレームと評価断面'):
+            with self.subTest(title=title):
+                local.write_text(text.replace('### ' + title, '### removed')
+                                 + '\n~~~md\n### ' + title + '\n~~~\n', encoding='utf-8')
+                errors = installer.planned_reference_errors(self.project, rows)
+                self.assertTrue(errors)
+                self.assertTrue(all('cat-artifacts' in error and title.lower() in error
+                                    for error in errors), errors)
+        local.write_text(text.replace('### 数値Domainの意味', '### removed'), encoding='utf-8')
+        self.assertEqual(installer.planned_reference_errors(self.project, rows), [])
+
     def test_broken_post_install_reference_blocks_before_write(self):
         agents,skills,ext=self.selected()
         skill=next(x for x in skills if x.parent.name=='cycle-management')

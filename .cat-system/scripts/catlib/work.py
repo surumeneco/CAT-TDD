@@ -491,3 +491,104 @@ def validate(w):
                 errs.append('compilation.allow_draft must be boolean')
     return errs
 
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+def resolve_dir(wpath, w, expr):
+    if expr == '@package':
+        return ROOT
+    if expr == '@work':
+        return wpath.parent
+    if expr.startswith('@repo:'):
+        name = expr[6:]
+        repo = next((r for r in w['repositories'] if r['name'] == name), None)
+        require(repo is not None, f'undeclared repo in cwd: {name}')
+        p = Path(repo['path'])
+        return (wpath.parent / p).resolve() if not p.is_absolute() else p.resolve()
+    raise Blocked(f'unsupported cwd: {expr}')
+
+
+def under(path, parent):
+    try:
+        path.resolve().relative_to(parent.resolve())
+        return True
+    except ValueError:
+        return False
+
+
+def workspace_root(wpath):
+    # Standard Work placement is <workspace>/Lifecycle/Works/<state>/<id>/Work.md.
+    # Recover that workspace boundary even when the runtime itself is invoked from
+    # a source checkout (tests/tools) rather than the installed .cat-system tree.
+    resolved=Path(wpath).resolve()
+    for ancestor in resolved.parents:
+        if ancestor.name=='Lifecycle' and (ancestor/'Works').is_dir():
+            return ancestor.parent.resolve()
+    installed = ROOT.parent.resolve()
+    return installed if under(resolved, installed) else resolved.parent.resolve()
+
+
+def compilation_location(wpath, w, conf, key):
+    expr = conf[key]
+    require(isinstance(expr, str) and expr, f'compilation.{key} path required')
+    if expr.startswith('@work/'):
+        base, rel = wpath.parent.resolve(), expr[len('@work/'):]; boundary = base
+    elif expr.startswith('@workspace/'):
+        base, rel = workspace_root(wpath), expr[len('@workspace/'):]; boundary = base
+    elif expr.startswith('@package/'):
+        base, rel = ROOT.resolve(), expr[len('@package/'):]; boundary = base
+    elif expr.startswith('@repo:'):
+        tail = expr[len('@repo:'):]
+        require('/' in tail, f'{key}: @repo path must be @repo:<name>/<relative>')
+        name, rel = tail.split('/', 1)
+        base = resolve_dir(wpath, w, '@repo:' + name); boundary = base
+    else:
+        base, rel = wpath.parent.resolve(), expr; boundary = base
+    require(not Path(rel).is_absolute() and '..' not in Path(rel).parts, f'{key} escapes allowed compilation boundary')
+    p = (base / rel).resolve()
+    require(under(p, boundary), f'{key} escapes allowed compilation boundary')
+    return p
+
+
+def compilation_path(wpath, w, conf, key, check):
+    p=compilation_location(wpath,w,conf,key)
+    require(p.is_file() or (not check and key in ('model', 'vectors', 'queue', 'tests_output', 'obligations')), f'{key} not found: {p}')
+    return str(p)
+
+
+SOURCE_GROUPS = (('pis', 'pi'), ('tces', 'tce'), ('common_rules', 'common_rule'),
+                 ('domain_specs', 'domain_spec'))
+
+
+def compilation_refs(conf, plural, singular):
+    """Use the declared order for CLI arguments, handoff and receipt identities."""
+    refs = conf.get(plural) or ([conf[singular]] if conf.get(singular) else [])
+    require(isinstance(refs, list) and all(isinstance(x, str) and x for x in refs),
+            'compilation.' + plural + ' must contain paths')
+    return refs
+
+
+def compilation_paths(wpath, w, conf, plural, singular, check):
+    return [compilation_path(wpath, w, {**conf, singular: ref}, singular, check)
+            for ref in compilation_refs(conf, plural, singular)]
+
+
+def compilation_tce_paths(wpath, w, conf, check):
+    paths = compilation_paths(wpath, w, conf, 'tces', 'tce', check)
+    require(paths, 'compilation.tces must contain one or more paths')
+    return paths
+
+
+def compilation_pi_paths(wpath, w, conf, check):
+    paths = compilation_paths(wpath, w, conf, 'pis', 'pi', check)
+    require(paths, 'at least one compilation PI required')
+    return paths
+
+
+def rule_cli_args(wpath,w,conf,check):
+    args=[]
+    for plural,singular,option in (('common_rules','common_rule','--common-rule'),
+                                   ('domain_specs','domain_spec','--domain-spec')):
+        for path in compilation_paths(wpath,w,conf,plural,singular,check):args.extend([option,path])
+    return args

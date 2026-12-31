@@ -5,6 +5,8 @@ description: "Validate CAT artifact syntax and the independent process-closure, 
 
 # CAT gates
 
+適合検査の前に[各Gateの判定範囲](../../../.cat-system/docs/機械的変換.md#cat-conformance)を確認する。実装適合では[義務の集約](../../../.cat-system/docs/機械的変換.md#implementation-obligations)と該当する技術・境界の節を追加する。必須の節を参照できない場合は該当検査を停止する。
+
 ## Artifact lint
 
 `scripts/cat_artifact_lint.py`は構文・参照形式・機械契約を検査する。lint passは意味承認ではない。

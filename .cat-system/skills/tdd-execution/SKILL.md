@@ -5,6 +5,14 @@ description: "Run deterministic CAT-TDD execution from confirmed TestModel throu
 
 # Model → Queue → Current Test → Red → Green
 
+## 工程ごとの参照
+
+現在の操作に対応する節を先に確認し、必要な条件・例外が欠けていればその操作を止める。
+
+- [Vector選択](../../../.cat-system/docs/機械的変換.md#vector選択)では使用する規則ごとの証明範囲を確認する。出力を扱う場合は[提供出力](../../../.cat-system/docs/機械的変換.md#出力と値の選択)、観測があれば[観測の設定と実測](../../../.cat-system/docs/機械的変換.md#観測の設定と実測)も参照する。
+- 新規実装では[Queueの遷移](../../../.cat-system/docs/機械的変換.md#queueの状態と証拠)、[currentの生成](../../../.cat-system/docs/機械的変換.md#current-item--executable-test)、[RedとGreenの証拠](../../../.cat-system/docs/機械的変換.md#red--green-evidence)を該当工程で読む。
+- 既存テストの[Suite同期](../../../.cat-system/docs/機械的変換.md#confirmed仕様--test-suite同期tddとは独立)では全VectorとManifestを使う。生成前に両Flowで[Renderer選択](../../../.cat-system/docs/機械的変換.md#rendererの選択)と採用した技術のBindingを確認する。
+
 ## Independent test maintenance
 
 This TDD Queue/current-test/Red procedure applies to `spec-implementation`. Existing-code test generation or regeneration uses independent `spec-test-sync`: confirmed Work and current conformance Gates, full deterministic vectors, generated-test/Manifest-only sync, then separate test execution. Do not manufacture Red or write TDD Queue from test maintenance. See `scripts/cat_spec_test_sync.py` and `docs/機械的変換.md`.
