@@ -272,6 +272,34 @@ class InstallTest(unittest.TestCase):
             with self.assertRaisesRegex(flow.Blocked,'installed'):
                 test_renderers.load(root,name,selected)
 
+    def test_installed_route_refreshes_the_requested_body_without_cross_work_reuse(self):
+        self.work['technologies'] = ['Vue', 'Docker']
+        work = self.project / 'work.json'
+        work.write_text(json.dumps(self.work), encoding='utf-8')
+        with mock.patch('sys.stdout', new_callable=io.StringIO):
+            self.assertEqual(installer.main(['--work', str(work), '--project-root', str(self.project),
+                                             '--apply']), 0)
+        root = self.project / '.cat-system'
+        args = [sys.executable, str(root / 'scripts/cat_flow.py'), 'route',
+                '--work', str(work), '--stage', 'implementation', '--focus-skill', 'tech-vue']
+        def reading():
+            output = subprocess.check_output(args)
+            selected, = json.loads(output)['technology_reading']['required']
+            return selected
+        original = reading()
+        skill = root / original['path']
+        self.assertEqual(skill, root / 'skills/tech-vue/SKILL.md')
+        self.assertEqual(original['sha256'], installer.digest(skill))
+        skill.write_bytes(skill.read_bytes() + b'\\n')
+        revised = reading()
+        self.assertNotEqual(revised['sha256'], original['sha256'])
+        self.assertEqual(revised['sha256'], installer.digest(skill))
+        self.work.update(id='other.work', technologies=['Docker'])
+        work.write_text(json.dumps(self.work), encoding='utf-8')
+        denied = subprocess.run(args, capture_output=True)
+        self.assertEqual(denied.returncode, 2)
+        self.assertEqual(json.loads(denied.stderr)['status'], 'blocked')
+
     def test_selected_renderer_loads_from_its_installed_skill(self):
         for name, row in test_renderers.catalogue(installer.ROOT).items():
             with self.subTest(renderer=name), tempfile.TemporaryDirectory() as td:

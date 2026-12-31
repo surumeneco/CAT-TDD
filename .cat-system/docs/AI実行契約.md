@@ -134,6 +134,16 @@ CI / merge / deployの状態はproviderから再取得する。AIが「成功し
 
 `handoff`が少なくともWork/scope ID、flow/stage、normative ref + revision/hash、current Queue item、permissions、unresolved decision、必要なevidence ref、stale/changed input、next permitted actionを返す。選択Skill・未登録技術・不足Skill/Agentは現在stageのroute結果をそのまま渡し、他Workで配布済みのSkillを選択根拠にしない。route blocked時はnext permitted actionを返さずCLIも非成功とする。全PI/TCE/CommonRule/DomainSpecはCompilerと同じplural優先の入力集合をpath/hash付きで渡し、欠落参照は消さず未確認とする。採用技術に対応した宣言済みprofile binding、実行Checkのrunner/対象ID/入力/出力/timeoutも渡す。repository/worktreeの確定パスと実Git branch/HEADは既存Git検査結果を再利用し、取得不能なら未確認として保持する。受領側は対象が変わっていないことを実Gitで確認する。
 
+### 今の操作に必要な技術資料
+
+`cat_flow.py route` と `handoff` の `skills` は現在のStageの候補を含む正式な一覧。技術資料は `technology_reading` の `adopted`（Workで採用）、`candidates`（Stageで利用可能）、`required`（今回必要な本文・理由・版）を区別する。候補を一括で読み込まない。対象を絞っても検査の依存関係や書込み範囲は変わらない。
+
+1. 変更対象は `--target @repo:名前/相対パス`、実行する検査は `--check-id ID` で指す。操作から資料を特定できる場合は `--focus-skill Skill名` を使う。対象・資料は複数指定できる。追加時は `route` で範囲と権限を再確認する。Guardを再開始しない。
+2. `clarify` がある、対応が曖昧、または該当資料が未選択なら、対象リポジトリの採用範囲、候補の説明、Checkの実体、Bindingを先に確認する。拡張子・検査名・ハッシュだけでは決めない。必要な資料を追加し、該当する条件と例外を取得してから判断する。未解決の操作は停止する。
+3. Dockerの導入は `docker-project-foundations`、ビルドは `docker-build-strategies`。削除・初期化を提案または実行する前に、Compose管理下なら `docker-compose-patterns` の「Destructive commands」、単独操作・外部ボリュームなら `docker-destructive-guardrails` を必ず確認する。ラッパー経由も対象とし、失うデータを特定して必要な確認を得る。読込指定は実行の許可を与えない。
+
+### Gateの鮮度
+
 仕様Gateの鮮度は当該Workの決定・Process scope・規範Source/Modelの実pathとhash・関連policy・runtime版に拘束する。採用テスト技術、Binding/Queue/生成テスト宛先、実装write scopeや実行Checkだけの変更では再閉包を要求しない。最終implementation-conformanceは前段の独立Gate receiptも入力とし、その変更・失効で総合証拠を失効させる。正規conformance CLIは実行前と結果保存直前の同じGateの依存inventoryを比較する。保存直前にWorkを再取得し、対象Source/Model・実行文脈・runtime・実装Gateのrepo状態が変化した場合はblockedとし、新規receiptを保存しない。既存receiptは現入力との鮮度照合で判定する。選択済み実装Inspectorが既に取得した依存ファイルのhashは、宣言repoの相対pathとともに保存・再照合する（Git ignore対象も含む）。保存直前とreceipt利用時に変更・欠落を拒否し、未観測の依存や意味適合をhashから証明したとは扱わない。無関係なキャッシュや対象外の変更による一律再閉包は要求しない。
 
 hash/revisionが不変なら同一実行内の全文再取得を必須にしない。外部正本の最新性が境界条件ならprovider metadataを再取得し、変更時だけ本文を更新する。
