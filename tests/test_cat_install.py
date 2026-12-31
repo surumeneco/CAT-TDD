@@ -294,11 +294,19 @@ class InstallTest(unittest.TestCase):
         revised = reading()
         self.assertNotEqual(revised['sha256'], original['sha256'])
         self.assertEqual(revised['sha256'], installer.digest(skill))
-        self.work.update(id='other.work', technologies=['Docker'])
+        (self.project / 'app').mkdir()
+        self.work.update(id='other.work', technologies=['Docker'], repositories=[
+            {'name': 'app', 'path': 'app', 'allowed_paths': ['src/**'], 'production_paths': ['src/**']}])
         work.write_text(json.dumps(self.work), encoding='utf-8')
         denied = subprocess.run(args, capture_output=True)
         self.assertEqual(denied.returncode, 2)
         self.assertEqual(json.loads(denied.stderr)['status'], 'blocked')
+        target = subprocess.run(args[:-2] + ['--target', '@repo:app/src/Form.vue'], capture_output=True)
+        self.assertEqual(target.returncode, 2, target.stderr)
+        result = json.loads(target.stdout)
+        self.assertEqual(result['status'], 'blocked')
+        self.assertNotIn('tech-vue', result['skills'])
+        self.assertEqual(result['technology_reading']['required'], [])
 
     def test_selected_renderer_loads_from_its_installed_skill(self):
         for name, row in test_renderers.catalogue(installer.ROOT).items():
@@ -393,6 +401,29 @@ class InstallTest(unittest.TestCase):
                                     for error in errors), errors)
         local.write_text(text.replace('### 数値Domainの意味', '### removed'), encoding='utf-8')
         self.assertEqual(installer.planned_reference_errors(self.project, rows), [])
+
+    def test_missing_operating_sections_block_before_install(self):
+        agents, skills, ext = installer.sources({}, None)
+        rows = installer.plan(self.project, agents, skills, False, ext)
+        for filename, title in (('AI実行契約.md', '今の操作に必要な技術資料'),
+                                ('開発フロー.md', 'Gateの鮮度')):
+            with self.subTest(title=title):
+                original = installer.ROOT / 'docs' / filename
+                text = original.read_text(encoding='utf-8')
+                heading = '### ' + title
+                self.assertIn(heading, text)
+                edited = self.project / filename
+                edited.write_text(text.replace(heading, '### Removed') +
+                                  '\n```md\n' + heading + '\n```\n', encoding='utf-8')
+                plan = [(edited if src == original else src, dst, state) for src, dst, state in rows]
+                with mock.patch.object(installer, 'plan', return_value=plan), \
+                        mock.patch('sys.stderr', new_callable=io.StringIO) as errors:
+                    self.assertEqual(installer.main(['--project-root', str(self.project),
+                                                     '--bootstrap', '--apply']), 2)
+                message = json.loads(errors.getvalue())['error']
+                source = 'AGENTS.md' if filename == 'AI実行契約.md' else 'AI実行契約.md'
+                self.assertIn(f'{source} -> missing {filename}#{title.lower()}', message)
+                self.assertFalse((self.project / '.cat-system').exists())
 
     def test_broken_post_install_reference_blocks_before_write(self):
         agents,skills,ext=self.selected()
