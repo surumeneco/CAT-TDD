@@ -15,6 +15,7 @@ import importlib.util
 import os
 import subprocess
 import sys
+import tempfile
 import xml.etree.ElementTree as ET
 from pathlib import Path, PurePath
 
@@ -816,6 +817,7 @@ def record_conformance_evidence(wpath, w, kind, result, *, expected_identity=Non
         'gate': kind,
         **identity,
         'verdict': result['status'],
+        **({'reason_code': result['reason_code']} if 'reason_code' in result else {}),
         'reason': result.get('reason', ''),
         'supporting_evidence': supporting,
         'source_model_evidence':result.get('source_model_evidence'),
@@ -905,6 +907,29 @@ def conformance_evidence_status(wpath, w, kind):
 
 
 
+def _verdict_fields(pairs):
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError('ambiguous validator response')
+    return fields
+
+
+def _source_model_passed(check, model_path):
+    """Accept only a complete independent verdict for these model bytes."""
+    return (isinstance(check, dict)
+            and set(check) == {'schema', 'status', 'mismatches', 'source_semantics', 'model_sha256'}
+            and check['schema'] == 'cat-model-conformance/v1'
+            and check['status'] == 'passed' and check['mismatches'] == []
+            and isinstance(check['source_semantics'], list)
+            and all(isinstance(key, str) for key in check['source_semantics'])
+            and {'triggers', 'fields', 'rules', 'effects'} <= set(check['source_semantics'])
+            and check['model_sha256'] == sha(model_path.read_bytes()))
+
+
+def _gate_error(kind, code, reason):
+    return {'gate': kind, 'status': 'blocked', 'reason_code': code, 'reason': reason[-1800:]}
+
+
 def conformance_work(wpath, w, kind):
     require(kind in CONFORMANCE_GATES, 'unknown conformance gate')
     conf = w.get('compilation')
@@ -948,51 +973,63 @@ def conformance_work(wpath, w, kind):
         argv+=rules
         argv+=['--allow-partial']
         if conf.get('domain_rule'): argv += ['--domain-rule',loc('domain_rule')]
-        argv += ['-o',str(runtime/'process-closure.model.json')]
-        p=subprocess.run(argv,cwd=ROOT,text=True,capture_output=True,timeout=60,check=False)
-        if p.returncode == 0:
-            model_path = runtime/'process-closure.model.json'
-            model = read_json(model_path)
-            # A Compiler's own success is not an independent proof that the
-            # TestModel preserves its normative Source. A formally passed
-            # Closure must also survive a separately derived Source→Model
-            # comparison. The independent validator cannot discharge any
-            # still-unverified free-text Rule or real Provider effect.
-            try:
-                source_check = source_model_runtime.validate(
-                    loc('process'), pis, tces, model_path,
-                    loc('domain_rule') if conf.get('domain_rule') else None,
-                    common_rules=compilation_paths(wpath,w,conf,'common_rules','common_rule',True),
-                    domain_specs=compilation_paths(wpath,w,conf,'domain_specs','domain_spec',True))
-            except (Blocked, OSError, ValueError, KeyError, TypeError) as exc:
-                return {'gate':kind,'status':'blocked',
-                        'reason':'independent Source-to-Model comparison failed: '+str(exc)}
-            source_receipt = runtime/'process-closure-source-model.json'
-            source_receipt.write_bytes(json_bytes(source_check))
-            if source_check.get('status') != 'passed':
-                return {'gate':kind,'status':'blocked',
-                        'source_model_evidence':str(source_receipt),
-                        'reason':'independent Source-to-Model comparison rejected the generated Model: '
-                                 +', '.join(source_check.get('mismatches', []))[:900]}
-            rule_status='inconclusive' if model.get('unverified_rule_ids') else 'passed'
-            if model.get('status')!='confirmed' or rule_status!='passed' or model.get('unresolved_domains') or model.get('presence_unproven') or model.get('unresolved_interfaces'):
-                return {'gate':kind,'status':'inconclusive','evidence':str(runtime/'process-closure.model.json'),
-                        'reason':'model has partial, unverified, unresolved or non-confirmed normative inputs'}
-            if model.get('coverage_requirement') != 'closed':
-                return {'gate':kind,'status':'inconclusive','evidence':str(runtime/'process-closure.model.json'),
-                        'reason':'local TCE coverage is partial; assembled Process closure requires additional deterministic or review evidence'}
-            if not all(x.get('result') == 'proved' for x in model.get('coverage_checks', {}).values()):
-                return {'gate':kind,'status':'inconclusive','evidence':str(runtime/'process-closure.model.json'),
-                        'reason':'closed-world declaration exists but closure proof is incomplete'}
-            return {'gate':kind,'status':'passed','evidence':str(runtime/'process-closure.model.json'),
-                    'source_model_evidence':str(source_receipt),
-                    **({'unverified_domain_rule_ids':model['unverified_domain_rule_ids']}
-                       if model.get('unverified_domain_rule_ids') else {}),
-                    'reason':'independent Source-to-Model conformance and finite closed-world coverage passed; all applicable model Rules have source-bound intrinsic proofs'}
-        msg=(p.stderr or p.stdout).strip()
-        inconclusive_markers=('currently supports','unproven','non-finite','requires a technology','unsupported')
-        status='inconclusive' if any(x in msg for x in inconclusive_markers) else 'blocked'
-        return {'gate':kind,'status':status,'reason':msg[-1800:]}
+        # Only a newly generated, independently checked Model can establish
+        # incomplete coverage. No compiler failure is a proof of uncertainty.
+        model_path = runtime / 'process-closure.model.json'
+        try:
+            with tempfile.TemporaryDirectory(dir=runtime) as out:
+                candidate = Path(out) / model_path.name
+                p = subprocess.run([*argv, '-o', str(candidate)], cwd=ROOT, text=True,
+                                   capture_output=True, timeout=60, check=False)
+                if p.returncode or p.stderr or p.stdout:
+                    return _gate_error(kind, 'compiler-rejected',
+                                       (p.stderr or p.stdout).strip() or 'compiler did not complete')
+                model = read_json(candidate)
+                candidate.replace(model_path)
+        except (Blocked, OSError, ValueError, subprocess.TimeoutExpired) as exc:
+            return _gate_error(kind, 'invalid-compiler-response', str(exc))
+        # A Compiler's own success is not an independent proof that the
+        # TestModel preserves its normative Source. A formally passed
+        # Closure must also survive a separately derived Source→Model
+        # comparison. The independent validator cannot discharge any
+        # still-unverified free-text Rule or real Provider effect.
+        try:
+            source_check = source_model_runtime.validate(
+                loc('process'), pis, tces, model_path,
+                loc('domain_rule') if conf.get('domain_rule') else None,
+                common_rules=compilation_paths(wpath,w,conf,'common_rules','common_rule',True),
+                domain_specs=compilation_paths(wpath,w,conf,'domain_specs','domain_spec',True))
+        except (Blocked, OSError, ValueError, KeyError, TypeError) as exc:
+            return _gate_error(kind, 'source-model-rejected',
+                               'independent Source-to-Model comparison failed: ' + str(exc))
+        source_receipt = runtime/'process-closure-source-model.json'
+        source_receipt.write_bytes(json_bytes(source_check))
+        if not _source_model_passed(source_check, model_path):
+            return {'gate':kind,'status':'blocked',
+                    'source_model_evidence':str(source_receipt), 'reason_code':'source-model-rejected',
+                    'reason':'independent Source-to-Model comparison rejected the generated Model'}
+        if (not isinstance(model, dict) or model.get('schema') != compiler.M
+                or model.get('status') not in ('draft', 'confirmed')
+                or model.get('coverage_requirement') not in ('closed', 'partial')
+                or not isinstance(model.get('coverage_checks'), dict)
+                or any(not isinstance(item, dict) or item.get('result') not in
+                       ('proved', 'unproven', 'conflict', 'uncovered')
+                       for item in model['coverage_checks'].values())):
+            return _gate_error(kind, 'invalid-model', 'invalid compiler proof inventory')
+        if model.get('status')!='confirmed' or model.get('unverified_rule_ids') or model.get('unresolved_domains') or model.get('presence_unproven') or model.get('unresolved_interfaces'):
+            return {'gate':kind,'status':'inconclusive','reason_code':'normative-inputs-unproved','evidence':str(model_path),
+                    'reason':'model has partial, unverified, unresolved or non-confirmed normative inputs'}
+        if model.get('coverage_requirement') != 'closed':
+            return {'gate':kind,'status':'inconclusive','reason_code':'partial-coverage','evidence':str(model_path),
+                    'reason':'local TCE coverage is partial; assembled Process closure requires additional deterministic or review evidence'}
+        if not all(x.get('result') == 'proved' for x in model.get('coverage_checks', {}).values()):
+            return {'gate':kind,'status':'inconclusive','reason_code':'coverage-unproved','evidence':str(model_path),
+                    'reason':'closed-world declaration exists but closure proof is incomplete'}
+        return {'gate':kind,'status':'passed','reason_code':'closure-proved','evidence':str(model_path),
+                'source_model_evidence':str(source_receipt),
+                **({'unverified_domain_rule_ids':model['unverified_domain_rule_ids']}
+                   if model.get('unverified_domain_rule_ids') else {}),
+                'reason':'independent Source-to-Model conformance and finite closed-world coverage passed; all applicable model Rules have source-bound intrinsic proofs'}
     if kind == 'model-conformance':
         require(conf.get('model'), 'model-conformance requires Compilation Model')
         def loc(key): return compilation_path(wpath, w, conf, key, True)
@@ -1003,13 +1040,18 @@ def conformance_work(wpath, w, kind):
         for tce in compilation_tce_paths(wpath, w, conf, True):
             argv += ['--tce', tce]
         if conf.get('domain_rule'): argv += ['--domain-rule',loc('domain_rule')]
-        p=subprocess.run(argv,cwd=ROOT,text=True,capture_output=True,timeout=60,check=False)
-        if p.returncode == 0:
-            return {'gate':kind,'status':'passed','evidence':p.stdout.strip(),
-                    'reason':'independent source-to-TestModel semantic inventory matched'}
-        msg=(p.stderr or p.stdout).strip()
-        status='inconclusive' if any(x in msg for x in ('unsupported','currently supports','unproven','cannot compare')) else 'blocked'
-        return {'gate':kind,'status':status,'reason':msg[-1800:]}
+        try:
+            p = subprocess.run(argv, cwd=ROOT, text=True, capture_output=True, timeout=60, check=False)
+            if p.returncode or p.stderr:
+                return _gate_error(kind, 'validator-rejected',
+                                   (p.stderr or p.stdout).strip() or 'validator did not complete')
+            check = decimal_integer.loads(p.stdout, object_pairs_hook=_verdict_fields)
+            if not _source_model_passed(check, Path(loc('model'))):
+                return _gate_error(kind, 'invalid-validator-response', 'inconsistent Source-to-Model verdict')
+        except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+            return _gate_error(kind, 'invalid-validator-response', str(exc))
+        return {'gate':kind,'status':'passed','reason_code':'source-model-matched','evidence':p.stdout.strip(),
+                'reason':'independent source-to-TestModel semantic inventory matched'}
     tech = technology_conformance(wpath, w, conf)
     # A technology-wide rejection is independently binding, even when no
     # particular semantic obligation was refuted. Preserve the other
