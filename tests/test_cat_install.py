@@ -425,6 +425,21 @@ class InstallTest(unittest.TestCase):
                 self.assertIn(f'{source} -> missing {filename}#{title.lower()}', message)
                 self.assertFalse((self.project / '.cat-system').exists())
 
+    def test_only_populated_sections_outside_examples_can_satisfy_links(self):
+        entry = self.project / 'entry.md'
+        doc = self.project / 'guide.md'
+        entry.write_text('[required](guide.md#required)', encoding='utf-8')
+        rows = [(entry, entry, 'same'), (doc, doc, 'same')]
+        for body in ('### Required\n\n### Other\ntext',
+                     '  ~~~md\n### Required\ntext\n  ~~~',
+                     '````md\n```\n### Required\ntext\n````'):
+            with self.subTest(body=body):
+                doc.write_text(body, encoding='utf-8')
+                self.assertEqual(installer.planned_reference_errors(self.project, rows),
+                                 ['entry.md -> missing guide.md#required'])
+        doc.write_text('  ~~~md\nexample\n~~~~\n## Required\n### Detail\ntext', encoding='utf-8')
+        self.assertEqual(installer.planned_reference_errors(self.project, rows), [])
+
     def test_broken_post_install_reference_blocks_before_write(self):
         agents,skills,ext=self.selected()
         skill=next(x for x in skills if x.parent.name=='cycle-management')

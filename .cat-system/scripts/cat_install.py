@@ -119,17 +119,28 @@ def plan(target, agents, skills, overwrite, extension=None, harness='all'):
 
 
 def _heading_ids(path):
-    """Local documentation uses plain ATX headings and fenced examples."""
-    fence = None
+    """Yield ATX sections with content in their own body or in a subsection."""
+    pending = []
+    closing_fence = None
     for line in path.read_text(encoding='utf-8-sig').splitlines():
-        if fence:
-            if line.strip() == fence:
-                fence = None
+        if closing_fence:
+            if closing_fence.fullmatch(line):
+                closing_fence = None
+                continue
+        elif match := re.match(r'^ {0,3}(`{3,}|~{3,})', line):
+            marker = match[1]
+            closing_fence = re.compile(r' {0,3}' + marker + marker[0] + r'*[ \t]*')
             continue
-        if line.startswith(('~~~', '```')):
-            fence = line[:3]
-        elif match := re.match(r"^#{1,6} +(.+)$", line):
-            yield re.sub(r'[^\w -]', '', match[1].strip().lower()).replace(' ', '-')
+        elif match := re.match(r'^ {0,3}(#{1,6})[ \t]+(.+)$', line):
+            level = len(match[1])
+            while pending and pending[-1][0] >= level:
+                pending.pop()
+            slug = re.sub(r'[^\w -]', '', match[2].strip().lower()).replace(' ', '-')
+            pending.append((level, slug))
+            continue
+        if pending and line.strip():
+            yield from (slug for _, slug in pending)
+            pending.clear()
 
 
 def planned_reference_errors(target, rows):
