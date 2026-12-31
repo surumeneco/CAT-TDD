@@ -118,10 +118,25 @@ def plan(target, agents, skills, overwrite, extension=None, harness='all'):
     return result
 
 
+def _heading_ids(path):
+    """Local documentation uses plain ATX headings and fenced examples."""
+    fence = None
+    for line in path.read_text(encoding='utf-8-sig').splitlines():
+        if fence:
+            if line.strip() == fence:
+                fence = None
+            continue
+        if line.startswith(('~~~', '```')):
+            fence = line[:3]
+        elif match := re.match(r"^#{1,6} +(.+)$", line):
+            yield re.sub(r'[^\w -]', '', match[1].strip().lower()).replace(' ', '-')
+
+
 def planned_reference_errors(target, rows):
     """Validate local Markdown references against the post-install file set before writing."""
     planned = {dest.resolve(): source for source, dest, _ in rows}
     errors = []
+    headings = {}
     md_link = re.compile(r'\[[^\]]*\]\(([^)]+)\)')
     runtime_ref = re.compile(r'`(\.cat-system/[^`\s]+)`')
     for source, dest, _ in rows:
@@ -133,7 +148,15 @@ def planned_reference_errors(target, rows):
             ref = raw.strip().split('#', 1)[0]
             if not ref or '://' in ref or ref.startswith(('mailto:', '#')):
                 continue
-            refs.append((dest.parent / ref).resolve())
+            linked = (dest.parent / ref).resolve()
+            refs.append(linked)
+            anchor = raw.partition('#')[2]
+            if anchor and linked in planned and linked.suffix == '.md':
+                doc = planned[linked]
+                if doc not in headings:
+                    headings[doc] = set(_heading_ids(doc))
+                if anchor not in headings[doc]:
+                    errors.append(f'{dest.relative_to(target)} -> missing {linked.name}#{anchor}')
         for raw in runtime_ref.findall(text):
             # Only concrete file references are enforceable. Directory mentions and
             # set-notation/examples are documentation, not required installed files.

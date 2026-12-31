@@ -31,6 +31,41 @@ class CatFlowTest(unittest.TestCase):
     def save(self):
         self.workpath.write_bytes(flow.json_bytes(self.work))
 
+    def test_source_order_and_missing_inputs_are_shared_by_all_consumers(self):
+        self.work['flow'] = 'spec-implementation'
+        conf = self.work['compilation'] = {'process': 'p.md', 'pi': 'old.md'}
+        root = self.workpath.parent
+        (root / 'p.md').write_text('process', encoding='utf-8')
+        groups = [('pis', 'pi'), ('tces', 'tce'), ('common_rules', 'common_rule'),
+                  ('domain_specs', 'domain_spec')]
+        for plural, key in groups:
+            refs = [key + '1.md', key + '2.md']
+            conf[plural] = refs
+            for ref in refs:
+                (root / ref).write_text(ref, encoding='utf-8')
+        def hashes():
+            return flow.conformance_input_hashes(self.workpath, self.work, 'process-closure')
+        initial = hashes()
+        self.assertEqual(initial['pi'], initial['pi:1'])
+        for plural, key in groups:
+            refs = conf[plural]
+            refs.reverse()
+            changed = hashes()
+            self.assertEqual(changed[key + ':1'], initial[key + ':2'])
+            self.assertEqual(changed[key + ':2'], initial[key + ':1'])
+            output = flow.handoff_work(self.workpath, self.work, 'tests')
+            rows = [row for row in output['source_state'] if row['kind'] == key]
+            self.assertEqual([row['ref'] for row in rows], refs)
+            self.assertEqual([row['path'] for row in rows],
+                             flow.compilation_paths(self.workpath, self.work, conf, plural, key, True))
+            refs.append('missing.md')
+            with self.assertRaises(flow.Blocked):
+                hashes()
+            with self.assertRaises(flow.Blocked):
+                flow.compile_work(self.workpath, self.work, 'model', False)
+            refs.pop()
+            refs.reverse()
+
     def test_valid_contract(self):
         self.assertEqual(flow.validate(self.work), [])
 
