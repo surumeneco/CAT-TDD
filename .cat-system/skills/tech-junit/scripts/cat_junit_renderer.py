@@ -77,7 +77,7 @@ def _list(values):
 
 def render_junit(model, cases, binding, runtime_sha256=None, exact_fields=None):
     """Return deterministic UTF-8 Java test source; never infer a runtime adapter."""
-    from catlib import runner_value
+    from catlib import runner_value, test_renderers
     exact_runner=binding.get("semantic_value_transport")==runner_value.VERSION
     package = binding.get("test_package")
     name = binding.get("test_class")
@@ -233,7 +233,7 @@ def render_junit(model, cases, binding, runtime_sha256=None, exact_fields=None):
         lines.insert(2, '// CAPABILITIES NOT VERIFIED (PI input/output only): ' + declared)
     uses_observations=any('observations' in c for c in cases)
     uses_actions=binding.get('action_transport')=='cat-driver-actions/v1'
-    action_targets={f['id']:f['target'] for f in model['fields'] if f['role']=='action'} if uses_actions else {}
+    action_targets=test_renderers.action_targets(model) if uses_actions else {}
     uses_frames=any('output_operation' in c or 'output_operations' in c for c in cases)
     if uses_observations and binding.get('observation_transport')!='java-driver-observed/v1':
         raise ValueError('JUnit renderer cannot transport observed test environment witnesses')
@@ -333,14 +333,11 @@ def render_junit(model, cases, binding, runtime_sha256=None, exact_fields=None):
         operations=c.get('output_operations') or ([c['output_operation']] if 'output_operation' in c else [])
         framed_case=bool(operations) or 'output_operations' in c
         if framed_case:
-            owners={op['id']:op['source_pi'] for op in model.get('pi_operations',[]) if op['direction']=='provide'}
-            fields={op:sorted(f['id'] for f in model['fields'] if f['role']=='output' and f.get('source_pi')==owners[op]) for op in operations}
+            fields=test_renderers.provided_fields(model, operations)
             frame_fields=_nested_map(fields,_list)
         observation_lines=[]
         if 'observations' in c:
-            scope={f['id']:json.loads(f['source'].removeprefix('same-execution-observation '))
-                   for f in model['fields'] if f['id'] in c['observations']}
-            choices=c.get('observation_choices',[c['observations']])
+            scope, choices=test_renderers.observation_inputs(model, c)
             # Keep a large equivalence class out of a single varargs call
             # and below the JVM method code limit. These are data builders,
             # not additional tests or additional driver executions.

@@ -1,10 +1,12 @@
 """Resolve Work-owned destinations and a stable, Work-bound Git comparison."""
 import fnmatch
-from pathlib import Path, PureWindowsPath
+import os
+from pathlib import Path, PurePath, PureWindowsPath
 import re
 
 import cat_room
-from catlib.common import require, read_json, scope_patterns, sha
+from catlib.common import require, read_json, scope_patterns, sha, git_file_names
+from catlib.work import resolve_dir, under, workspace_root
 
 
 def exact(root, name):
@@ -124,3 +126,130 @@ def production_allowed(root, entry, name, known):
     return (not any(part.lower() in ('.git','.cat-flow','.cat-system') for part in Path(name).parts)
             and matches('allowed_paths') and matches('production_paths')
             and not matches('test_paths','test_support_paths'))
+
+
+def _guard_relative_name(path):
+    """Portable relative paths; retain literal backslashes on POSIX."""
+    require(isinstance(path, PurePath), 'guard path must be a pathlib value')
+    return path.as_posix()
+
+
+def _declared_check_files(wpath, w, root):
+    """Exact Work-declared dependencies, including Git-ignored inputs/outputs."""
+    result = set()
+    for check in w.get('checks', []):
+        cwd = resolve_dir(wpath, w, check['cwd']).resolve()
+        for name in check.get('input_paths', []) + check.get('output_paths', []):
+            path = cwd / name
+            require(not Path(name).is_absolute() and '..' not in Path(name).parts and under(path, cwd),
+                    f'check dependency outside cwd: {name}')
+            if path.is_relative_to(root):
+                result.add(path.relative_to(root).as_posix())
+    if wpath.resolve().is_relative_to(root):
+        result.add(wpath.resolve().relative_to(root).as_posix())
+    return result
+
+
+def _snapshot_files(root, *, ignored_patterns=(), declared=(), excluded_roots=(), include_declared=False,
+                    installed_paths=()):
+    """Inventory actual files, not language-specific cache/build directory names.
+
+    Git supplies tracked and non-ignored candidates. Ignored files enter the
+    inventory when a declared Work scope or explicit dependency requires them.
+    Non-Git roots are conservatively bounded, not silently pruned by name.
+    This is change detection within the stated inventory, not an OS sandbox.
+    """
+    root = Path(root).resolve()
+    require(root.is_dir(), f'snapshot root unavailable: {root}')
+    excluded = tuple(Path(p).resolve() for p in excluded_roots)
+
+    def outside_inventory(path):
+        return any(path.is_relative_to(p) for p in excluded)
+
+    if (root / '.git').exists():
+        names = git_file_names(root, '-co', '--exclude-standard')
+        if ignored_patterns or installed_paths:
+            for name in git_file_names(root, '--others', '--ignored', '--exclude-standard'):
+                if any(fnmatch.fnmatchcase(name, pat) for pat in ignored_patterns):
+                    names.add(name)
+                elif any(fnmatch.fnmatchcase(name, pat) for pat in installed_paths):
+                    # Interpreter caches are not installed sources. Tracked
+                    # and explicitly declared inputs remain unconditional.
+                    if not (name.endswith('.pyc') and '/__pycache__/' in name):
+                        names.add(name)
+    else:
+        names = set()
+        def scan_error(exc):
+            raise exc
+        for directory, dirs, files in os.walk(root, onerror=scan_error, followlinks=False):
+            base = Path(directory)
+            if outside_inventory(base):
+                dirs[:] = []
+                continue
+            for name in list(dirs):
+                path = base / name
+                if path == root / '.git' or outside_inventory(path):
+                    dirs.remove(name)
+                    continue
+                require(not path.is_symlink() and path.resolve() == path,
+                        f'snapshot refuses linked directory: {path.relative_to(root)}')
+            names.update((base / name).relative_to(root).as_posix() for name in files)
+            require(len(names) <= 20000, 'non-Git snapshot too large; select a narrower Work root')
+    names.update(declared)
+    state = {}
+    total = 0
+    for name in sorted(names):
+        path = root / name
+        if (outside_inventory(path) and not (include_declared and name in declared)) or path == root / '.git':
+            continue
+        require(path.is_relative_to(root) and not path.is_symlink() and path.resolve() == path,
+                f'snapshot refuses linked or escaped path: {name}')
+        if not path.exists():
+            continue  # deletion is a difference from an existing baseline
+        require(path.is_file(), f'snapshot requires regular file: {name}')
+        total += path.stat().st_size
+        require(len(state) < 20000 and total <= 256 * 1024 * 1024,
+                'snapshot too large; narrow the Work scope or separate the dependency root')
+        state[name] = sha(path.read_bytes())
+    return state
+
+
+def _repo_state(wpath,w, *, for_gate=False, extra_paths=(), baseline=None):
+    result = {}
+    evidence_root = wpath.parent.resolve() / '.cat-flow'
+    # Guard owns only its own baseline; Gate receipts must not invalidate
+    # themselves when the Work happens to reside inside the bound repository.
+    exclusion = evidence_root if for_gate else evidence_root / 'guards'
+    for repo in w['repositories']:
+        root = resolve_dir(wpath, w, '@repo:' + repo['name']).resolve()
+        patterns = set(repo.get('allowed_paths', []) + repo.get('production_paths', []) +
+                       repo.get('test_paths', []))
+        if extra_paths and evidence_root.is_relative_to(root):
+            patterns.add(evidence_root.relative_to(root).as_posix()+'/**')
+        patterns = scope_patterns(root, patterns, (baseline or {}).get(repo['name'], {}))
+        result[repo['name']] = _snapshot_files(root, ignored_patterns=patterns,
+                                              declared=_declared_check_files(wpath,w,root) |
+                                                  {p.relative_to(root).as_posix() for p in extra_paths if p.is_relative_to(root)},
+                                              excluded_roots=(exclusion,), include_declared=for_gate)
+    return result
+
+
+def _workspace_state(wpath, w, extra_paths=()):
+    root = workspace_root(wpath).resolve()
+    repo_roots = [resolve_dir(wpath, w, '@repo:' + repo['name']) for repo in w.get('repositories', [])]
+    guard_root = wpath.parent.resolve() / '.cat-flow' / 'guards'
+    # Lifecycle/Docs/TestModels are existing CAT-owned data scopes, not
+    # technology conventions. They may intentionally be ignored by Git.
+    patterns=['Lifecycle/**','Docs/**','TestModels/**']
+    # Installer destinations can be ignored by Git. A normal Work stage
+    # may consume these files but cannot install or replace shared code.
+    installed=('.cat-system/**','.github/skills/**','.github/agents/**',
+               '.agents/skills/**','.claude/skills/**','.claude/agents/**',
+               'AGENTS.md','CLAUDE.md','.github/copilot-instructions.md')
+    if extra_paths and guard_root.parent.is_relative_to(root):
+        patterns.append(guard_root.parent.relative_to(root).as_posix()+'/**')
+    return _snapshot_files(root, ignored_patterns=patterns, installed_paths=installed,
+                           declared=_declared_check_files(wpath,w,root) |
+                               {p.relative_to(root).as_posix() for p in extra_paths if p.is_relative_to(root)},
+                           excluded_roots=(*repo_roots, guard_root, root/'.cat-flow/active-guards.json',
+                                           root/'.cat-flow/rooms.lock'))

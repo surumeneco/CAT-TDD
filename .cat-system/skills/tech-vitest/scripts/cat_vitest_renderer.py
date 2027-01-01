@@ -72,13 +72,13 @@ function exactInstant(a: unknown,b: unknown): boolean {
 
 
 def render_vitest(model, cases, binding, runtime_sha256=None, fixed_exact=None, undefined_by_case=None):
+    from catlib import runner_value, test_renderers
     undefined_by_case=undefined_by_case or {}
     uses_observations=any('observations' in case for case in cases)
     uses_actions=binding.get('action_transport')=='cat-driver-actions/v1'
-    action_targets={f['id']:f['target'] for f in model['fields'] if f['role']=='action'} if uses_actions else {}
+    action_targets=test_renderers.action_targets(model) if uses_actions else {}
     relations=[r for c in cases for a in c['allowed'] for r in a.get('relations',{}).values()]
     uses_relations=bool(relations)
-    from catlib import runner_value
     exact_runner=binding.get('semantic_value_transport')==runner_value.VERSION
     general=[r for r in relations if r.get('schema')=='cat-result-membership/v1']
     fixed_exact=fixed_exact or {}
@@ -488,10 +488,7 @@ function mergeActions(output: Record<string,unknown>, raw:unknown): Record<strin
         provide_operations=c.get('output_operations') or ([provide_operation] if provide_operation is not None else [])
         framed_case=bool(provide_operations) or 'output_operations' in c
         if framed_case and multi_transport:
-            owners={op['id']:op['source_pi'] for op in model.get('pi_operations',[]) if op['direction']=='provide'}
-            fields={operation:sorted(f['id'] for f in model['fields']
-                                     if f['role']=='output' and f.get('source_pi')==owners[operation])
-                    for operation in provide_operations}
+            fields=test_renderers.provided_fields(model, provide_operations)
             output_lines=[
                 '    expect((driver as {outputOperationTransport?: string}).outputOperationTransport).toBe("js-driver-provides/v1")',
                 '    expect(typeof (driver as {triggerProvidedOperations?: unknown}).triggerProvidedOperations).toBe("function")',
@@ -517,13 +514,12 @@ function mergeActions(output: Record<string,unknown>, raw:unknown): Record<strin
         if 'observations' in c:
             if framed_case and not multi_transport:
                 raise ValueError('observed operation frames require js-driver-provides/v1')
-            scope={f['id']:json.loads(f['source'].removeprefix('same-execution-observation '))
-                   for f in model['fields'] if f['id'] in c['observations']}
+            scope, choices=test_renderers.observation_inputs(model, c)
             observation_lines=[
                 '    expect((driver as {observationTransport?: string}).observationTransport).toBe("js-driver-observed/v1")',
                 '    expect(typeof (driver as {prepareObservations?: unknown}).prepareObservations).toBe("function")',
                 *([] if uses_actions else ['    expect(typeof (driver as {triggerObserved?: unknown}).triggerObserved).toBe("function")']),
-                '    const observationChoices = ' + _ts(c.get('observation_choices',[c['observations']])) + ' as Record<string,unknown>[]',
+                '    const observationChoices = ' + _ts(choices) + ' as Record<string,unknown>[]',
                 '    await (driver as {prepareObservations:(scope: Record<string,unknown>, values: Record<string,unknown>) => Promise<void>}).prepareObservations(' + _ts(scope) + ', structuredClone(observationChoices[0]))',
             ]
             if framed_case:

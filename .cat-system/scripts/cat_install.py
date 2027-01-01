@@ -118,10 +118,36 @@ def plan(target, agents, skills, overwrite, extension=None, harness='all'):
     return result
 
 
+def _heading_ids(path):
+    """Yield ATX sections with content in their own body or in a subsection."""
+    pending = []
+    closing_fence = None
+    for line in path.read_text(encoding='utf-8-sig').splitlines():
+        if closing_fence:
+            if closing_fence.fullmatch(line):
+                closing_fence = None
+                continue
+        elif match := re.match(r'^ {0,3}(`{3,}|~{3,})', line):
+            marker = match[1]
+            closing_fence = re.compile(r' {0,3}' + marker + marker[0] + r'*[ \t]*')
+            continue
+        elif match := re.match(r'^ {0,3}(#{1,6})[ \t]+(.+)$', line):
+            level = len(match[1])
+            while pending and pending[-1][0] >= level:
+                pending.pop()
+            slug = re.sub(r'[^\w -]', '', match[2].strip().lower()).replace(' ', '-')
+            pending.append((level, slug))
+            continue
+        if pending and line.strip():
+            yield from (slug for _, slug in pending)
+            pending.clear()
+
+
 def planned_reference_errors(target, rows):
     """Validate local Markdown references against the post-install file set before writing."""
     planned = {dest.resolve(): source for source, dest, _ in rows}
     errors = []
+    headings = {}
     md_link = re.compile(r'\[[^\]]*\]\(([^)]+)\)')
     runtime_ref = re.compile(r'`(\.cat-system/[^`\s]+)`')
     for source, dest, _ in rows:
@@ -130,20 +156,28 @@ def planned_reference_errors(target, rows):
         text = source.read_text(encoding='utf-8-sig')
         refs = []
         for raw in md_link.findall(text):
-            ref = raw.strip().split('#', 1)[0]
-            if not ref or '://' in ref or ref.startswith(('mailto:', '#')):
+            ref, _, anchor = raw.strip().partition('#')
+            if not ref or '://' in ref or ref.startswith('mailto:'):
                 continue
-            refs.append((dest.parent / ref).resolve())
+            refs.append(((dest.parent / ref).resolve(), anchor))
         for raw in runtime_ref.findall(text):
             # Only concrete file references are enforceable. Directory mentions and
             # set-notation/examples are documentation, not required installed files.
-            if raw.endswith('/') or any(ch in raw for ch in '{}*<>') or '...' in raw:
+            ref, _, anchor = raw.partition('#')
+            if ref.endswith('/') or any(ch in ref for ch in '{}*<>') or '...' in ref:
                 continue
-            if not Path(raw).suffix:
-                continue
-            refs.append((target / raw).resolve())
-        for ref in refs:
-            if ref not in planned and not ref.exists():
+            if Path(ref).suffix:
+                refs.append(((target / ref).resolve(), anchor))
+        for ref, anchor in refs:
+            # A stale workspace copy cannot satisfy a required package section.
+            if anchor and ref.suffix == '.md' and (
+                    ref in planned or ref.is_relative_to(target / '.cat-system' / 'docs')):
+                doc = planned.get(ref)
+                if doc and doc not in headings:
+                    headings[doc] = set(_heading_ids(doc))
+                if not doc or anchor not in headings[doc]:
+                    errors.append(f'{dest.relative_to(target)} -> missing {ref.name}#{anchor}')
+            elif ref not in planned and not ref.exists():
                 errors.append(f'{dest.relative_to(target)} -> missing {ref.relative_to(target) if ref.is_relative_to(target) else ref}')
     return sorted(set(errors))
 

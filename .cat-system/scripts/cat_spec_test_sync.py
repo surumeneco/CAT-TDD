@@ -33,10 +33,11 @@ def source_paths(work_path, work):
         if gate["status"] != "passed":
             raise Blocked("prerequisite Gate " + kind + ": " + gate["status"])
     paths = {name: cat_flow.compilation_path(work_path, work, config, name, True)
-             for name in ("process", "pi", "model", "vectors", "binding")}
+             for name in ("process", "model", "vectors", "binding")}
     paths["domain_specs"] = cat_flow.compilation_paths(work_path, work, config, "domain_specs", "domain_spec", True)
     paths["common_rules"] = cat_flow.compilation_paths(work_path, work, config, "common_rules", "common_rule", True)
     paths["pis"] = cat_flow.compilation_pi_paths(work_path, work, config, True)
+    paths["pi"] = paths["pis"][0]
     tces = cat_flow.compilation_tce_paths(work_path, work, config, True)
     domain = (cat_flow.compilation_path(work_path, work, config, "domain_rule", True)
               if config.get("domain_rule") else None)

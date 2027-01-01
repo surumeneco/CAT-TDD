@@ -7,6 +7,7 @@ loaded for unselected technologies.
 from __future__ import annotations
 
 import importlib.util
+import json
 from pathlib import Path
 
 from catlib.common import read_json, require
@@ -67,3 +68,24 @@ def load(root, name, row):
     require(all(callable(getattr(module, method, None)) for method in ('emit', 'suite_filename', 'suite_report_id')),
             'test renderer does not implement the selected binding contract')
     return module, path
+
+
+def provided_fields(model, operations):
+    """Resolve each active operation to its owner's output fields in stable order."""
+    owners = {op['id']: op['source_pi'] for op in model.get('pi_operations', [])
+              if op['direction'] == 'provide'}
+    return {op: sorted(f['id'] for f in model['fields']
+                       if f['role'] == 'output' and f.get('source_pi') == owners[op])
+            for op in operations}
+
+
+def observation_inputs(model, case):
+    """Keep the declared observation cut and the full set of admissible inputs."""
+    observed = case['observations']
+    scope = {f['id']: json.loads(f['source'].removeprefix('same-execution-observation '))
+             for f in model['fields'] if f['id'] in observed}
+    return scope, case.get('observation_choices', [observed])
+
+
+def action_targets(model):
+    return {field['id']: field['target'] for field in model['fields'] if field['role'] == 'action'}

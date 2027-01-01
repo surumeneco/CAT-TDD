@@ -12,10 +12,12 @@ import hashlib
 import json
 import re
 import sys
+import subprocess
 from pathlib import Path
 
 from cat_compile_v2 import is_markdown_model, Blocked, format_expr, format_domain, read_artifact, _effect_totality_checks
 from catlib import semantic_rules
+from catlib.common import sha
 from catlib import decimal_integer
 from catlib import semantic_types
 from catlib import typed_domain_rule
@@ -1335,6 +1337,46 @@ def validate(process, pi, tce, model, domain_rule=None,common_rules=(),domain_sp
         'source_semantics': sorted(expected),
         'model_sha256': hashlib.sha256(Path(model).read_bytes()).hexdigest(),
     }
+
+
+def _verdict_fields(pairs):
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError('ambiguous validator response')
+    return fields
+
+
+def source_model_passed(check, model_path):
+    """Accept only a complete independent verdict for these model bytes."""
+    return (isinstance(check, dict)
+            and set(check) == {'schema', 'status', 'mismatches', 'source_semantics', 'model_sha256'}
+            and check['schema'] == 'cat-model-conformance/v1'
+            and check['status'] == 'passed' and check['mismatches'] == []
+            and isinstance(check['source_semantics'], list)
+            and all(isinstance(key, str) for key in check['source_semantics'])
+            and {'triggers', 'fields', 'rules', 'effects'} <= set(check['source_semantics'])
+            and check['model_sha256'] == sha(model_path.read_bytes()))
+
+
+def gate_error(kind, code, reason):
+    return {'gate': kind, 'status': 'blocked', 'reason_code': code, 'reason': reason[-1800:]}
+
+
+def run_gate(argv, root, model_path):
+    """Interpret only the model validator's versioned response for these bytes."""
+    kind = 'model-conformance'
+    try:
+        p = subprocess.run(argv, cwd=root, text=True, capture_output=True, timeout=60, check=False)
+        if p.returncode or p.stderr:
+            return gate_error(kind, 'validator-rejected',
+                               (p.stderr or p.stdout).strip() or 'validator did not complete')
+        check = decimal_integer.loads(p.stdout, object_pairs_hook=_verdict_fields)
+        if not source_model_passed(check, model_path):
+            return gate_error(kind, 'invalid-validator-response', 'inconsistent Source-to-Model verdict')
+    except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+        return gate_error(kind, 'invalid-validator-response', str(exc))
+    return {'gate':kind,'status':'passed','reason_code':'source-model-matched','evidence':p.stdout.strip(),
+            'reason':'independent source-to-TestModel semantic inventory matched'}
 
 
 def main(argv=None):

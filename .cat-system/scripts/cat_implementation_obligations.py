@@ -9,7 +9,8 @@ from pathlib import Path
 
 from cat_compile_v2 import Blocked, load, read_artifact
 from catlib import semantic_transition_relation, semantic_rules, semantic_types
-from catlib.work import ID
+from catlib.work import ID, resolve_dir, under
+from catlib.common import require, sha
 
 
 def item(identifier, category, source_ref, method):
@@ -362,6 +363,39 @@ def aggregate(document, queue=None, technology_results=(), model_conformance=Non
         ob['limitation']=limitation
     result['evaluation']='deterministic-aggregate/v1'
     return result
+
+def evaluated_obligation_identity(wpath, digest):
+    # Only the canonical Aggregator output, not an arbitrary submitted report.
+    path = wpath.parent.resolve()/'.cat-flow'/'cache'/'implementation-obligations-evaluated.json'
+    require(path.is_file() and path.resolve()==path and sha(path.read_bytes())==digest,
+            'evaluated implementation obligations missing or changed')
+    return {'path':str(path),'sha256':digest}
+
+
+def require_current_observed_inputs(wpath, w, results):
+    """Revalidate actual hashed profile inputs, including ignored dependencies.
+
+    Profiles supply existing observations only; the common Gate neither
+    discovers technology dependencies nor treats their hashes as coverage.
+    """
+    require(isinstance(results,list),'invalid implementation technology results')
+    for result in results:
+        require(isinstance(result,dict),'invalid implementation technology result')
+        if 'observed_input_sha256' not in result:
+            continue
+        name=result.get('observed_input_repository')
+        require(isinstance(name,str) and name,'observed input repository missing')
+        root=resolve_dir(wpath,w,'@repo:'+name)
+        inputs=result['observed_input_sha256']
+        require(isinstance(inputs,dict) and inputs,'invalid observed input inventory')
+        for relative,digest in inputs.items():
+            require(isinstance(relative,str) and relative and isinstance(digest,str)
+                    and len(digest)==64,'invalid observed input identity')
+            raw=Path(relative);path=root/raw
+            require(not raw.is_absolute() and '..' not in raw.parts and under(path,root)
+                    and path.is_file() and sha(path.read_bytes())==digest,
+                    'observed implementation input missing or changed: '+name+':'+relative)
+
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__)
