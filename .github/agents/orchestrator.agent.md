@@ -12,12 +12,6 @@ router / permission brokerとして、起点・目的・Work metadataから独�
 ## 書込み・権限
 Workflow台帳とrouting結果だけ。Semantic Artifact、TestModel、Queue、test code、production source、evidence、Git/CI/merge/deploy状態を直接変更しない。複数Roleのwrite setを自身へ合算しない。
 
-## Invocation
-Roleの存在をAgent起動理由にしない。executorがscript/compiler/validator/providerならそれを直接使用する。conditional reviewerはvalidatorが`inconclusive`の場合だけ起動する。failedをAI判断でpassへ上書きしない。
+## 委譲の判断
 
-## Handoff
-`cat_flow.py handoff --stage <stage>`の構造化出力を使用し、Work ID、flow/stage、source revision/hash、permissions、unresolved decision、evidence refs、stale差分、next actionだけを引き継ぐ。
-
-書込みを持つAgent executorではhandoffがwrite guardを自動開始する。Validatorの`inconclusive`後にconditional Reviewerを起動する場合も、`handoff --stage <stage> --conditional inconclusive`を使い、同じpermissionsでReviewer用guardを開始する。Agent完了後は必ず`cat_flow.py guard --stage <stage> --phase finish`を実行し、passedでなければ結果を採用せず次stageへ進めない。pending/blocked guardを再開始してbaselineを更新してはならない。標準`Lifecycle/Works`配置ではguard開始時のdeepest-ready判定にも従う。
-
-`.cat-system/docs/AI実行契約.md`「補助スクリプトと編集権限」に従う。Work・Stageを固定し、実行環境に編集を仲介させる。Agentに任意コマンドや管理領域の書込みを渡さない。
+`.cat-system/docs/AI実行契約.md` の「実行権限」「補助スクリプトと編集権限」「GateとReviewer」「Handoff / context」を適用する。実行手順は `.cat-system/docs/開発フロー.md` の「Executor選択」「Handoff」を参照する。現在の証拠と権限で次の実行主体を選べない場合は停止し、未決の判断を権限者に戻す。pending / blocked のGuardを再開してbaselineを更新しない。

@@ -16,6 +16,7 @@ import math
 import io
 import json
 from pathlib import Path
+from typing import Callable, NamedTuple
 import re
 import sys
 import tokenize
@@ -561,61 +562,6 @@ def _readable_spec_v2(path, kind, fm):
             definitions.append(definition)
         return {'schema':S,'kind':kind,'process':process,'definitions':definitions}
     raise Blocked('markdown-v2 deterministic compiler unsupported for kind '+kind)
-
-def _readable_spec(path, kind, fm):
-    body=_markdown_body(path)
-    require(not CODE.findall(body),f'{path}: markdown-v1 must not contain a second cat-machine authority')
-    process=fm.get('process')
-    if kind=='process':
-        sec=_section(body,'Contract') or ''
-        m=re.search(r'(?im)^Closed world:\s*(true|false)\s*$',sec)
-        require(m is not None,'Process ## Contract requires Closed world: true|false')
-        triggers=[]
-        for row in _table(body,'Triggers'):
-            triggers.append({'id':_cell(row,'ID','Id','id'),'origin':_cell(row,'Origin','origin')})
-        return {'schema':S,'kind':kind,'process':process,'triggers':triggers,'closed_world':m.group(1).lower()=='true'}
-    if kind=='pi':
-        fields=[]
-        for row in _table(body,'Fields'):
-            fields.append({'id':_cell(row,'ID','Id','id'),'role':_cell(row,'Role','role'),
-                           'domain':parse_domain_text(_cell(row,'Domain','domain'))})
-        constraints=[]
-        for row in _table(body,'Constraints',required=False):
-            constraints.append(parse_expr_text(_cell(row,'Expression','Condition','expression','condition')))
-        return {'schema':S,'kind':kind,'process':process,'fields':fields,'constraints':constraints}
-    if kind=='tce':
-        m=re.search(r'(?im)^Coverage:\s*(closed|partial)\s*$',body)
-        require(m is not None,'TCE requires `Coverage: closed|partial`')
-        rules=[];by={}
-        for row in _table(body,'Rules'):
-            rid=_cell(row,'ID','Id','id')
-            r={'id':rid,'trigger':_cell(row,'Trigger','trigger'),
-               'when':parse_expr_text(_cell(row,'Condition','When','condition','when')),'allowed':[]}
-            require(rid not in by,'duplicate readable TCE rule '+rid)
-            by[rid]=r;rules.append(r)
-        outcomes={}
-        for row in _table(body,'Effects'):
-            rid=_cell(row,'Rule','Rule ID','rule');require(rid in by,'Effect references unknown rule '+rid)
-            raw_out=_cell(row,'Outcome','outcome');require(raw_out.isdigit() and int(raw_out)>=1,'Outcome must be positive integer')
-            key=(rid,int(raw_out));out=outcomes.setdefault(key,{'write':[]})
-            target=_cell(row,'Target','target');expr=_cell(row,'Expression','Effect','expression','effect')
-            if target in ('','-','none'):
-                require(expr in ('','-','none'),'no-effect outcome must use -/none in both target and expression')
-            else:out['write'].append({'target':target,'expr':parse_expr_text(expr)})
-        for rid,r in by.items():
-            nums=sorted(n for (rr,n) in outcomes if rr==rid)
-            require(nums and nums==list(range(1,max(nums)+1)),f'{rid}: Outcomes must start at 1 and be contiguous')
-            r['allowed']=[outcomes[(rid,n)] for n in nums]
-        return {'schema':S,'kind':kind,'process':process,'coverage':m.group(1).lower(),'rules':rules}
-    if kind=='domain-rule':
-        definitions=[]
-        for row in _table(body,'Definitions'):
-            params_text=_cell(row,'Parameters','Params','parameters','params')
-            params=[] if params_text in ('','-','none') else [x.strip() for x in _split_items(params_text)]
-            definitions.append({'id':_cell(row,'ID','Id','id'),'params':params,
-                                'body':parse_expr_text(_cell(row,'Expression','Body','expression','body'),params)})
-        return {'schema':S,'kind':kind,'process':process,'definitions':definitions}
-    raise Blocked('markdown-v1 unsupported for kind '+kind)
 
 def read_artifact(path, kind, allow_draft):
     path=Path(path); fm=parse_frontmatter(path)
@@ -3879,12 +3825,52 @@ def _debug_presence_env(env):
             for key,value in env.items()}
 
 
-def load(process_path,pi_path,tce_path,domain_path=None,allow_draft=False,common_rules=(),domain_specs=(),allow_partial=False):
-    pf,p=read_artifact(process_path,'process',allow_draft)
-    rule_paths=[*common_rules,*domain_specs]
-    try:rule_docs=semantic_rules.load_many(rule_paths,p['process'],allow_draft)
-    except semantic_rules.RuleError as exc:raise Blocked(str(exc)) from exc
-    rule_obligations=[x for d in rule_docs for x in d['rules']]
+class _Sources(NamedTuple):
+    process_meta: dict
+    process: dict
+    pi_docs: list
+    tce_docs: list
+    domain_meta: dict | None
+    domain: dict | None
+    rule_docs: list
+    files: list
+    contract: str
+    type_definitions: list
+    resolve_domain: Callable
+
+
+class _Interface(NamedTuple):
+    fields: dict
+    pi_fields: dict
+    constraints: list
+    constraint_sources: list
+    operations: list
+    presence: list
+    unresolved: list
+
+
+class _Bindings(NamedTuple):
+    definitions: dict
+    scopes: list
+    unbound: list
+
+
+class _Proofs(NamedTuple):
+    effects: dict
+    invariants: dict
+    observations: dict
+    frames: list
+    unbound: list
+    intrinsic: list
+
+
+class _Coverage(NamedTuple):
+    checks: dict
+    presence_unproven: list
+    proved: bool
+
+
+def _resolve_source_types(rule_docs):
     try:
         type_registry=named_types.registry(rule_docs)
         resolved_type_definitions=named_types.resolved_definitions(type_registry)
@@ -3892,20 +3878,27 @@ def load(process_path,pi_path,tce_path,domain_path=None,allow_draft=False,common
     def resolve_domain_types(domain):
         try:return named_types.resolve(domain,type_registry)
         except (named_types.NamedTypeError,typed.DomainError) as exc:raise Blocked(str(exc)) from exc
+    return resolved_type_definitions, resolve_domain_types
+
+
+def _read_sources(process_path, pi_path, tce_path, domain_path, allow_draft, common_rules, domain_specs):
+    pf,p=read_artifact(process_path,'process',allow_draft)
+    rule_paths=[*common_rules,*domain_specs]
+    try:rule_docs=semantic_rules.load_many(rule_paths,p['process'],allow_draft)
+    except semantic_rules.RuleError as exc:raise Blocked(str(exc)) from exc
+    type_definitions, resolve_domain = _resolve_source_types(rule_docs)
     pi_paths=list(pi_path) if isinstance(pi_path,(list,tuple)) else [pi_path]
     require(bool(pi_paths),'at least one PI required')
     pi_docs=[]
     for path in pi_paths:
         pif,pi_item=read_artifact(path,'pi',allow_draft)
         pi_docs.append((path,pif,pi_item))
-    pif,pi=pi_docs[0][1:]
     tce_paths=list(tce_path) if isinstance(tce_path,(list,tuple)) else [tce_path]
     require(tce_paths,'at least one TCE artifact required')
     tce_docs=[]
     for path in tce_paths:
         tf,tce=read_artifact(path,'tce',allow_draft)
         tce_docs.append((path,tf,tce))
-    tf=tce_docs[0][1]
     dfile,domain=(read_artifact(domain_path,'domain-rule',allow_draft) if domain_path else (None,None))
     files=[(process_path,pf),*[(path,fm) for path,fm,_ in pi_docs],*[(path,fm) for path,fm,_ in tce_docs]]
     if dfile:files.append((domain_path,dfile))
@@ -3931,7 +3924,14 @@ def load(process_path,pi_path,tce_path,domain_path=None,allow_draft=False,common
     if domain:
         require(any(dfile['id'] in tce_fm['refs'] for _,tce_fm,_ in tce_docs),
                 'DomainRule artifact not referenced by any TCE')
+    return _Sources(pf, p, pi_docs, tce_docs, dfile, domain, rule_docs, files, contract,
+                    type_definitions, resolve_domain)
 
+
+def _assemble_interface(src):
+    p, contract, pi_docs = src.process, src.contract, src.pi_docs
+    resolve_domain_types = src.resolve_domain
+    unresolved_interfaces = []
     process_optional=['interfaces','state_fields','observations','actions'] if contract=='markdown-v2' else []
     check_keys(p,['schema','kind','process','triggers','closed_world'],process_optional,where='Process')
     require(type(p['closed_world']) is bool,'Process closed_world must be boolean')
@@ -4048,7 +4048,15 @@ def load(process_path,pi_path,tce_path,domain_path=None,allow_draft=False,common
                 require(field['id'] not in fields,f'duplicate specification field {field["id"]}')
                 field['domain']=resolve_domain_types(field['domain'])
                 validate_domain(field['domain']);fields[field['id']]=field
+    return _Interface(fields, pi_fields, constraints, pi_constraint_sources, pi_operations,
+                      operation_presence, unresolved_interfaces)
 
+
+def _bind_domains_and_constraints(src, interface):
+    domain, contract, resolve_domain_types = src.domain, src.contract, src.resolve_domain
+    fields, pi_fields = interface.fields, interface.pi_fields
+    pi_constraint_sources = interface.constraint_sources
+    pi_operations, operation_presence = interface.operations, interface.presence
     definitions={}
     if domain:
         check_keys(domain,['schema','kind','process','definitions'],where='DomainRule')
@@ -4105,7 +4113,13 @@ def load(process_path,pi_path,tce_path,domain_path=None,allow_draft=False,common
             unbound_pi_constraints.append({'source_pi':pi_id,'expr':predicate,
                 'reason':'non-input result relation' if not input_only
                          else 'no accepted Operation to bind PI constraint'})
+    return _Bindings(definitions, pi_constraint_scopes, unbound_pi_constraints)
 
+
+def _assemble_behaviors(src, interface, definitions):
+    p, contract, tce_docs = src.process, src.contract, src.tce_docs
+    fields, pi_fields = interface.fields, interface.pi_fields
+    pi_operations, operation_presence = interface.operations, interface.presence
     rules=[]
     local_coverage_requirements={}
     for _,tce_fm,tce in tce_docs:
@@ -4285,7 +4299,13 @@ def load(process_path,pi_path,tce_path,domain_path=None,allow_draft=False,common
                                and rule['trigger'] not in fields[ref]['available_on'])
             require(not unavailable,
                     f'TCE {rule["id"]} reads Observation unavailable at Trigger {rule["trigger"]}: {unavailable}')
+    return rules, local_coverage_requirements
 
+
+def _prove_effects_and_rules(src, interface, bindings, rules):
+    p, files, rule_docs, pi_docs = src.process, src.files, src.rule_docs, src.pi_docs
+    fields, definitions = interface.fields, bindings.definitions
+    pi_operations, operation_presence = interface.operations, interface.presence
     effect_checks=_effect_totality_checks(
         rules,fields,definitions,pi_operations=pi_operations,
         operation_presence=operation_presence)
@@ -4306,12 +4326,22 @@ def load(process_path,pi_path,tce_path,domain_path=None,allow_draft=False,common
     explicit_frames=declarations(pi_docs)
     try:validate_declarations(explicit_frames,fields,pi_operations,operation_presence,rules,p['triggers'])
     except ValueError as exc:raise Blocked(str(exc)) from exc
-    unbound_pi_constraints=[item for item in unbound_pi_constraints
+    unbound_pi_constraints=[item for item in bindings.unbound
         if not _prove_tagged_pi_result_constraint(item,fields,pi_operations,operation_presence,
                                                  rules,definitions,effect_checks,explicit_frames)]
     intrinsic_proofs=semantic_intrinsic_rules.evaluate(
         rule_docs,list(fields.values()),p['triggers'],rules,pi_operations,
         operation_presence,effect_checks,guard_invariants,transition_proofs,observation_proof_ids,explicit_frames)
+    return _Proofs(effect_checks, guard_invariants, observation_relations, explicit_frames,
+                   unbound_pi_constraints, intrinsic_proofs)
+
+
+def _trigger_proofs(src, interface, bindings, rules, proofs, allow_draft):
+    p, contract = src.process, src.contract
+    fields, pi_fields, constraints = interface.fields, interface.pi_fields, interface.constraints
+    pi_operations, operation_presence = interface.operations, interface.presence
+    definitions, pi_constraint_scopes = bindings.definitions, bindings.scopes
+    guard_invariants, observation_relations, explicit_frames = proofs.invariants, proofs.observations, proofs.frames
     per_trigger={}; triggers=[t['id'] for t in p['triggers']]
     # A nonrequired output is provable only when a unique provided PI
     # operation owns its output and every TCE alternative respects the
@@ -4627,15 +4657,24 @@ def load(process_path,pi_path,tce_path,domain_path=None,allow_draft=False,common
                          proof_scope='local-guard-truth-partition-not-effect-or-implementation')
         per_trigger[trigger]=check
         require(allow_draft or not unreachable,'unreachable TCE behavior(s): '+str(sorted(unreachable)))
-    presence_unproven=sorted(presence_unproven)
+    return per_trigger, sorted(presence_unproven)
+
+
+def _check_coverage(src, interface, bindings, rules, proofs, local_coverage_requirements,
+                    allow_draft, allow_partial):
+    per_trigger, presence_unproven = _trigger_proofs(src, interface, bindings, rules, proofs, allow_draft)
+    p = src.process
     coverage_proved = (p['closed_world'] and all(x['result']=='proved' for x in per_trigger.values())
-                       and not presence_unproven and not unbound_pi_constraints
-                       and not (unresolved_interfaces if contract=='markdown-v2' else [])
+                       and not presence_unproven and not proofs.unbound
+                       and not interface.unresolved
                        )
     if not coverage_proved:
         require(allow_draft or allow_partial,
                 'assembled Process closed-world coverage requirement not proved: '+json.dumps({'closed_world':p['closed_world'],'tce':local_coverage_requirements,'presence':presence_unproven,'triggers':per_trigger},ensure_ascii=False)[:700])
+    return _Coverage(per_trigger, presence_unproven, coverage_proved)
 
+
+def _source_digests(files):
     source_records=[]
     hashes={}
     for path,fm in files:
@@ -4643,6 +4682,50 @@ def load(process_path,pi_path,tce_path,domain_path=None,allow_draft=False,common
         source_records.append({'id':fm['id'],'kind':fm['kind'],'sha256':digest})
         key=fm['kind'] if fm['kind'] not in hashes else fm['kind']+':'+fm['id']
         hashes[key]=digest
+    return source_records, hashes
+
+
+def _semantic_map(src, interface, definitions, rules, local_coverage_requirements):
+    p, pf, dfile = src.process, src.process_meta, src.domain_meta
+    pi_docs, tce_docs, rule_docs = src.pi_docs, src.tce_docs, src.rule_docs
+    tce_map=[]
+    for _,tce_fm,_ in tce_docs:
+        owned=[x for x in rules if x.get('source_artifact')==tce_fm['id']]
+        tce_map.append({'artifact':tce_fm['id'],'rules':[x['id'] for x in owned],
+                        'outcome_count':sum(len(x['allowed']) for x in owned),
+                        'local_coverage':local_coverage_requirements[tce_fm['id']]})
+    return {
+        'process':{
+            'artifact':pf['id'],
+            'triggers':[x['id'] for x in p['triggers']],
+            'interfaces':list(p.get('interfaces',[])),
+            'state':[x['id'] for x in p.get('state_fields',[])],
+            'observations':[x['id'] for x in p.get('observations',[])],
+            'actions':[x['id'] for x in p.get('actions',[])]},
+        'pi':{
+            'artifact':pi_docs[0][1]['id'] if len(pi_docs)==1 else None,
+            'artifacts':[fm['id'] for _,fm,_ in pi_docs],
+            'fields':list(interface.pi_fields),
+            'operations':[x['id'] for x in interface.operations],
+            'constraint_count':len(interface.constraints)},
+        'tce':tce_map,
+        'common_rules':[d['id'] for d in rule_docs if d['kind']=='common-rule'],
+        'domain_specs':[d['id'] for d in rule_docs if d['kind']=='domain-spec'],
+        'type_definitions':[d['id'] for d in src.type_definitions],
+        'domain_rule':{
+            'artifact':dfile['id'] if dfile else None,
+            'definitions':sorted(definitions)}}
+
+
+def _build_model(src, interface, bindings, rules, local_coverage_requirements, proofs, coverage):
+    p, contract, files = src.process, src.contract, src.files
+    pi_docs, rule_docs, tf = src.pi_docs, src.rule_docs, src.tce_docs[0][1]
+    fields, constraints = interface.fields, interface.constraints
+    definitions, pi_constraint_scopes = bindings.definitions, bindings.scopes
+    effect_checks, intrinsic_proofs = proofs.effects, proofs.intrinsic
+    per_trigger, presence_unproven, coverage_proved = coverage
+    source_records, hashes = _source_digests(files)
+    rule_obligations=[x for d in rule_docs for x in d['rules']]
     authority={'markdown-v2':'cat-markdown/v2','markdown-v1':'cat-markdown/v1','machine-only':'cat-machine/v2'}[contract]
     unresolved_domains=sorted(x['id'] for x in fields.values() if _unresolved_domain(x['domain']))
     # A rule can be proved here only when the *authorized source itself*
@@ -4673,7 +4756,7 @@ def load(process_path,pi_path,tce_path,domain_path=None,allow_draft=False,common
             'source_records':source_records,
             'source_sha256':hashes,'triggers':p['triggers'],'fields':list(fields.values()),'pi_constraints':constraints,
             **({'pi_constraint_scopes':pi_constraint_scopes,
-                'unbound_pi_constraints':unbound_pi_constraints} if contract=='markdown-v2' else {}),
+                'unbound_pi_constraints':proofs.unbound} if contract=='markdown-v2' else {}),
             'definitions':list(definitions.values()),'coverage_requirement':'closed' if coverage_proved else 'partial',
             'local_coverage_requirements':local_coverage_requirements,
             'coverage_checks':per_trigger,'rules':rules,
@@ -4683,53 +4766,38 @@ def load(process_path,pi_path,tce_path,domain_path=None,allow_draft=False,common
     result['coverage_claim']='closed' if coverage_proved else 'partial'
     result['presence_unproven']=presence_unproven
     result['unresolved_domains']=unresolved_domains
-    result['unresolved_interfaces']=unresolved_interfaces if contract=='markdown-v2' else []
+    result['unresolved_interfaces']=interface.unresolved
     result['pi_artifacts']=[fm['id'] for _,fm,_ in pi_docs]
     result['rule_obligations']=rule_obligations
     result['normative_rule_inputs']=[{'id':d['id'],'kind':d['kind'],'process':d['process'],
                                       'sha256':d['sha256']} for d in rule_docs]
-    result['named_type_definitions']=resolved_type_definitions
+    result['named_type_definitions']=src.type_definitions
     result['unverified_rule_ids']=unverified_rule_ids
     if unverified_domain_rule_ids:result['unverified_domain_rule_ids']=unverified_domain_rule_ids
     result['effect_checks']=effect_checks
     result['unverified_effect_ids']=unverified_effect_ids
     result['intrinsic_rule_proofs']=intrinsic_proofs
-    tce_map=[]
-    for _,tce_fm,_ in tce_docs:
-        owned=[x for x in rules if x.get('source_artifact')==tce_fm['id']]
-        tce_map.append({'artifact':tce_fm['id'],'rules':[x['id'] for x in owned],
-                        'outcome_count':sum(len(x['allowed']) for x in owned),
-                        'local_coverage':local_coverage_requirements[tce_fm['id']]})
-    result['source_semantic_map']={
-        'process':{
-            'artifact':pf['id'],
-            'triggers':[x['id'] for x in p['triggers']],
-            'interfaces':list(p.get('interfaces',[])),
-            'state':[x['id'] for x in p.get('state_fields',[])],
-            'observations':[x['id'] for x in p.get('observations',[])],
-            'actions':[x['id'] for x in p.get('actions',[])]},
-        'pi':{
-            'artifact':pif['id'] if len(pi_docs)==1 else None,
-            'artifacts':[fm['id'] for _,fm,_ in pi_docs],
-            'fields':list(pi_fields),
-            'operations':[x['id'] for x in pi_operations],
-            'constraint_count':len(constraints)},
-        'tce':tce_map,
-        'common_rules':[d['id'] for d in rule_docs if d['kind']=='common-rule'],
-        'domain_specs':[d['id'] for d in rule_docs if d['kind']=='domain-spec'],
-        'type_definitions':[d['id'] for d in resolved_type_definitions],
-        'domain_rule':{
-            'artifact':dfile['id'] if dfile else None,
-            'definitions':sorted(definitions)}}
+    result['source_semantic_map'] = _semantic_map(src, interface, definitions, rules, local_coverage_requirements)
     if contract=='markdown-v2':
         result['pi_boundary']=pi_docs[0][2]['boundary'] if len(pi_docs)==1 else None
         result['pi_boundaries']=[{'artifact':fm['id'],**spec['boundary']} for _,fm,spec in pi_docs]
-        result['pi_operations']=pi_operations
-        result['operation_presence']=operation_presence
-        if explicit_frames:result['output_frames']=explicit_frames
+        result['pi_operations']=interface.operations
+        result['operation_presence']=interface.presence
+        if proofs.frames:result['output_frames']=proofs.frames
         result['process_interfaces']=p.get('interfaces',[])
     if contract in ('markdown-v1','markdown-v2'):result['normalized_ir']='cat-machine/v2'
     return result
+
+
+def load(process_path,pi_path,tce_path,domain_path=None,allow_draft=False,common_rules=(),domain_specs=(),allow_partial=False):
+    src = _read_sources(process_path, pi_path, tce_path, domain_path, allow_draft, common_rules, domain_specs)
+    interface = _assemble_interface(src)
+    bindings = _bind_domains_and_constraints(src, interface)
+    rules, requirements = _assemble_behaviors(src, interface, bindings.definitions)
+    proofs = _prove_effects_and_rules(src, interface, bindings, rules)
+    coverage = _check_coverage(src, interface, bindings, rules, proofs, requirements, allow_draft, allow_partial)
+    return _build_model(src, interface, bindings, rules, requirements, proofs, coverage)
+
 
 def match_rules(model, trigger, env):
     defs={d['id']:d for d in model['definitions']}
@@ -5282,7 +5350,7 @@ def _ordered_effect_witness_values(model, trigger, fields, guard_names, observed
     return values
 
 
-def selection_vectors(model, strategy='rule-witness/v1'):
+def _selection_fields(model, strategy):
     require(strategy == 'rule-witness/v1','unsupported test-selection rule: '+str(strategy))
     require(model.get('status')=='confirmed','normative vector selection requires confirmed TestModel')
     fields={f['id']:f for f in model['fields']}
@@ -5304,6 +5372,10 @@ def selection_vectors(model, strategy='rule-witness/v1'):
                 and model.get('presence_unproven')==[]
                 and bool(checks) and all(x.get('result')=='proved' for x in checks.values()),
                 'nonrequired output Presence needs proved operation and Effect frame')
+    return fields, output_special
+
+
+def _select_witnesses(model, fields, output_special):
     all_variable_ids=sorted(f for f in fields if fields[f]['role'] in ('input','state'))
     defs={d['id']:d for d in model['definitions']}
     witnesses={}
@@ -5506,6 +5578,10 @@ def selection_vectors(model, strategy='rule-witness/v1'):
                     sample['output_operations']=sorted(op['id'] for op in provide_frames.values())
             witnesses[rule['id']]=sample
             if logical_mode and all(r['id'] in witnesses for r in rules_here):break
+    return witnesses
+
+
+def _emit_vectors(model, strategy, fields, witnesses):
     missing=[r['id'] for r in model['rules'] if r['id'] not in witnesses]
     require(not missing,'test-selection produced no witness for TestModel rule(s): '+str(missing))
     vectors={'schema':V,'process':model['process'],'selection_rule':strategy,
@@ -5534,6 +5610,13 @@ def selection_vectors(model, strategy='rule-witness/v1'):
                 require(expanded[0]['source_tce']==rule['id'],'dynamic filter contrast changed Rule')
                 allocated.add(identifier);vectors['cases'].append(candidate)
     return vectors
+
+
+def selection_vectors(model, strategy='rule-witness/v1'):
+    fields, output_special = _selection_fields(model, strategy)
+    witnesses = _select_witnesses(model, fields, output_special)
+    return _emit_vectors(model, strategy, fields, witnesses)
+
 
 ACTION_TRANSPORT='cat-driver-actions/v1'
 

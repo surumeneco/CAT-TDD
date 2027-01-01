@@ -15,13 +15,23 @@ import importlib.util
 import os
 import subprocess
 import sys
+import tempfile
 import xml.etree.ElementTree as ET
-from pathlib import Path, PurePath
+from pathlib import Path
 
 from catlib.common import Blocked, json_bytes, read_json, require, sha, scope_patterns, git_file_names, scope_file_sets
 from catlib.markdown import parse_frontmatter
-from catlib import test_renderers, junit_evidence, guard_scope, decimal_integer
+from catlib import test_renderers, junit_evidence, guard_scope, decimal_integer, skill_reading
 from catlib.work import RETIRED_EFFECT_FIELDS, ALL_GATES, CONFORMANCE_GATES, EXTERNAL_GATES, ID, STAGES, read_work_markdown, render_work_markdown, validate, work_file
+from catlib.work import (SOURCE_GROUPS, resolve_dir, under, workspace_root, compilation_location,
+                         compilation_path, compilation_paths, compilation_refs, compilation_pi_paths,
+                         compilation_tce_paths, rule_cli_args)
+from catlib.guard_scope import (_guard_relative_name, _declared_check_files, _snapshot_files,
+                                _repo_state, _workspace_state)
+from cat_implementation_obligations import evaluated_obligation_identity, require_current_observed_inputs
+from cat_queue_evidence import (work_test_model, current_tdd_target, current_tdd_generated,
+                                regression_inputs, regression_report_ids, queue_state_work)
+from cat_model_conformance import gate_error as _gate_error, source_model_passed as _source_model_passed
 import cat_queue
 import cat_room
 from catlib.guard_session import Session
@@ -37,28 +47,6 @@ import cat_process_composition as composition_runtime
 
 ROOT = Path(__file__).resolve().parent.parent
 CATALOG = ROOT / 'config' / 'routing.json'
-
-
-def resolve_dir(wpath, w, expr):
-    if expr == '@package':
-        return ROOT
-    if expr == '@work':
-        return wpath.parent
-    if expr.startswith('@repo:'):
-        name = expr[6:]
-        repo = next((r for r in w['repositories'] if r['name'] == name), None)
-        require(repo is not None, f'undeclared repo in cwd: {name}')
-        p = Path(repo['path'])
-        return (wpath.parent / p).resolve() if not p.is_absolute() else p.resolve()
-    raise Blocked(f'unsupported cwd: {expr}')
-
-
-def under(path, parent):
-    try:
-        path.resolve().relative_to(parent.resolve())
-        return True
-    except ValueError:
-        return False
 
 
 def git_cmd(repo, *args):
@@ -110,9 +98,12 @@ def infer_flow(w):
             'existing-code':'code-to-spec','refactor':'refactor'}.get(w.get('entry'),'issue-work')
 
 
-def route(w, stage):
+def route(w, stage, **reading):
+    return _catalogue_route(read_json(CATALOG), w, stage, **reading)
+
+
+def _catalogue_route(c, w, stage, *, wpath=None, targets=(), focus=(), check_id=None):
     require(stage in STAGES, f'unknown stage: {stage}')
-    c = read_json(CATALOG)
     require(c.get('schema') == 'cat-routing/v2', 'routing schema must be cat-routing/v2')
     s = c.get('stages', {}).get(stage)
     require(isinstance(s, dict), f'no routing for stage: {stage}')
@@ -156,17 +147,21 @@ def route(w, stage):
     spec = w.get('specification') or {}
     normative_blocked = ((flow == 'spec-test-sync' or stage=='test-preparation') and
                          (spec.get('status') != 'confirmed' or not spec.get('decision_ref')))
+    reading = skill_reading.select(
+        ROOT, c, w, stage, tech, wpath=wpath, targets=targets, focus=focus, check_id=check_id)
+    blocked = absent or missing_agents or not permitted or normative_blocked or reading['outside_candidates']
     return {'stage': stage, 'flow': flow, 'executor': executor, 'guard_required': guard_required,
             'conditional': s.get('conditional', {}), 'permissions': s.get('permissions', {}),
             'agent_edit_policy': c.get('agent_edit_policy'),
             'evidence_policy': s.get('evidence_policy', {}),
             'on_result': on_result, 'skills': sorted(set(items)),
+            'technology_reading': reading,
             'unknown_technologies': unknown, 'missing_skills': absent,
             'missing_agents': missing_agents, 'stage_in_flow': permitted,
-            'status': 'blocked' if absent or missing_agents or not permitted or normative_blocked else 'ready',
+            'status': 'blocked' if blocked else 'ready',
             'adoption_authority': 'project technical documents, not this catalogue'}
-def execution_route(w, stage, conditional=None):
-    r=route(w,stage)
+def execution_route(w, stage, conditional=None, **reading):
+    r=route(w,stage,**reading)
     if conditional is None:
         return r
     executor=r.get('conditional',{}).get(conditional)
@@ -185,83 +180,6 @@ def execution_route(w, stage, conditional=None):
         'interpretation':'review-reference-only',
     }
     return result
-
-
-def workspace_root(wpath):
-    # Standard Work placement is <workspace>/Lifecycle/Works/<state>/<id>/Work.md.
-    # Recover that workspace boundary even when the runtime itself is invoked from
-    # a source checkout (tests/tools) rather than the installed .cat-system tree.
-    resolved=Path(wpath).resolve()
-    for ancestor in resolved.parents:
-        if ancestor.name=='Lifecycle' and (ancestor/'Works').is_dir():
-            return ancestor.parent.resolve()
-    installed = ROOT.parent.resolve()
-    return installed if under(resolved, installed) else resolved.parent.resolve()
-
-
-def compilation_location(wpath, w, conf, key):
-    expr = conf[key]
-    require(isinstance(expr, str) and expr, f'compilation.{key} path required')
-    if expr.startswith('@work/'):
-        base, rel = wpath.parent.resolve(), expr[len('@work/'):]; boundary = base
-    elif expr.startswith('@workspace/'):
-        base, rel = workspace_root(wpath), expr[len('@workspace/'):]; boundary = base
-    elif expr.startswith('@package/'):
-        base, rel = ROOT.resolve(), expr[len('@package/'):]; boundary = base
-    elif expr.startswith('@repo:'):
-        tail = expr[len('@repo:'):]
-        require('/' in tail, f'{key}: @repo path must be @repo:<name>/<relative>')
-        name, rel = tail.split('/', 1)
-        base = resolve_dir(wpath, w, '@repo:' + name); boundary = base
-    else:
-        base, rel = wpath.parent.resolve(), expr; boundary = base
-    require(not Path(rel).is_absolute() and '..' not in Path(rel).parts, f'{key} escapes allowed compilation boundary')
-    p = (base / rel).resolve()
-    require(under(p, boundary), f'{key} escapes allowed compilation boundary')
-    return p
-
-
-def compilation_path(wpath, w, conf, key, check):
-    p=compilation_location(wpath,w,conf,key)
-    require(p.is_file() or (not check and key in ('model', 'vectors', 'queue', 'tests_output', 'obligations')), f'{key} not found: {p}')
-    return str(p)
-
-
-def compilation_tce_paths(wpath, w, conf, check):
-    refs = conf.get('tces') or [conf.get('tce')]
-    require(isinstance(refs, list) and refs and all(isinstance(x, str) and x for x in refs),
-            'compilation.tces must contain one or more paths')
-    result = []
-    for expr in refs:
-        local = dict(conf)
-        local['tce'] = expr
-        result.append(compilation_path(wpath, w, local, 'tce', check))
-    return result
-
-
-def compilation_paths(wpath, w, conf, plural, singular, check):
-    refs=conf.get(plural) or ([conf[singular]] if conf.get(singular) else [])
-    require(isinstance(refs,list) and all(isinstance(x,str) and x for x in refs),
-            'compilation.'+plural+' must contain paths')
-    result=[]
-    for ref in refs:
-        entry=dict(conf);entry[singular]=ref
-        result.append(compilation_path(wpath,w,entry,singular,check))
-    return result
-
-
-def compilation_pi_paths(wpath,w,conf,check):
-    paths=compilation_paths(wpath,w,conf,'pis','pi',check)
-    require(paths,'at least one compilation PI required')
-    return paths
-
-
-def rule_cli_args(wpath,w,conf,check):
-    args=[]
-    for plural,singular,option in (('common_rules','common_rule','--common-rule'),
-                                   ('domain_specs','domain_spec','--domain-spec')):
-        for path in compilation_paths(wpath,w,conf,plural,singular,check):args.extend([option,path])
-    return args
 
 
 def direct_callable_source(wpath,w,binding,output,check=None):
@@ -550,7 +468,7 @@ def conformance_context_sha(w,kind=None):
 
 def conformance_input_hashes(wpath, w, kind):
     conf = w.get('compilation') or {}
-    keys = ['process', 'pi', 'domain_rule']
+    keys = ['process', 'domain_rule']
     if kind == 'model-conformance':
         keys.append('model')
     elif kind == 'implementation-conformance':
@@ -564,13 +482,15 @@ def conformance_input_hashes(wpath, w, kind):
             continue
         path = Path(compilation_path(wpath, w, conf, key, True))
         result[key] = {'path': str(path), 'sha256': sha(path.read_bytes())}
-    for plural,singular in (('pis','pi'),('common_rules','common_rule'),('domain_specs','domain_spec')):
-        for index, raw in enumerate(compilation_paths(wpath, w, conf, plural, singular, True), 1):
-            path=Path(raw)
-            result[singular+':'+str(index)]={'path':str(path),'sha256':sha(path.read_bytes())}
-    for index, raw in enumerate(compilation_tce_paths(wpath, w, conf, True), 1):
-        path = Path(raw)
-        result['tce:' + str(index)] = {'path': str(path), 'sha256': sha(path.read_bytes())}
+    for plural, singular in SOURCE_GROUPS:
+        paths = compilation_paths(wpath, w, conf, plural, singular, True)
+        if singular == 'tce':
+            require(paths, 'compilation.tces must contain one or more paths')
+        for index, raw in enumerate(paths, 1):
+            path = Path(raw)
+            result[f'{singular}:{index}'] = {'path': str(path), 'sha256': sha(path.read_bytes())}
+        if singular == 'pi' and conf.get('pi'):
+            result['pi'] = result['pi:1']
     if kind=='implementation-conformance':
         # Bind the actual independent Gate verdicts consumed by final acceptance.
         for gate in ('process-closure','model-conformance'):
@@ -757,39 +677,6 @@ def conformance_evidence_identity(wpath, w, kind):
     return identity
 
 
-def evaluated_obligation_identity(wpath, digest):
-    # Only the canonical Aggregator output, not an arbitrary submitted report.
-    path = wpath.parent.resolve()/'.cat-flow'/'cache'/'implementation-obligations-evaluated.json'
-    require(path.is_file() and path.resolve()==path and sha(path.read_bytes())==digest,
-            'evaluated implementation obligations missing or changed')
-    return {'path':str(path),'sha256':digest}
-
-
-def require_current_observed_inputs(wpath, w, results):
-    """Revalidate actual hashed profile inputs, including ignored dependencies.
-
-    Profiles supply existing observations only; the common Gate neither
-    discovers technology dependencies nor treats their hashes as coverage.
-    """
-    require(isinstance(results,list),'invalid implementation technology results')
-    for result in results:
-        require(isinstance(result,dict),'invalid implementation technology result')
-        if 'observed_input_sha256' not in result:
-            continue
-        name=result.get('observed_input_repository')
-        require(isinstance(name,str) and name,'observed input repository missing')
-        root=resolve_dir(wpath,w,'@repo:'+name)
-        inputs=result['observed_input_sha256']
-        require(isinstance(inputs,dict) and inputs,'invalid observed input inventory')
-        for relative,digest in inputs.items():
-            require(isinstance(relative,str) and relative and isinstance(digest,str)
-                    and len(digest)==64,'invalid observed input identity')
-            raw=Path(relative);path=root/raw
-            require(not raw.is_absolute() and '..' not in raw.parts and under(path,root)
-                    and path.is_file() and sha(path.read_bytes())==digest,
-                    'observed implementation input missing or changed: '+name+':'+relative)
-
-
 def record_conformance_evidence(wpath, w, kind, result, *, expected_identity=None):
     # Re-read Work after execution, rather than hashing its original parsed
     # object again. Compare only this Gate's existing dependency inventory.
@@ -816,6 +703,7 @@ def record_conformance_evidence(wpath, w, kind, result, *, expected_identity=Non
         'gate': kind,
         **identity,
         'verdict': result['status'],
+        **({'reason_code': result['reason_code']} if 'reason_code' in result else {}),
         'reason': result.get('reason', ''),
         'supporting_evidence': supporting,
         'source_model_evidence':result.get('source_model_evidence'),
@@ -948,51 +836,63 @@ def conformance_work(wpath, w, kind):
         argv+=rules
         argv+=['--allow-partial']
         if conf.get('domain_rule'): argv += ['--domain-rule',loc('domain_rule')]
-        argv += ['-o',str(runtime/'process-closure.model.json')]
-        p=subprocess.run(argv,cwd=ROOT,text=True,capture_output=True,timeout=60,check=False)
-        if p.returncode == 0:
-            model_path = runtime/'process-closure.model.json'
-            model = read_json(model_path)
-            # A Compiler's own success is not an independent proof that the
-            # TestModel preserves its normative Source. A formally passed
-            # Closure must also survive a separately derived Source→Model
-            # comparison. The independent validator cannot discharge any
-            # still-unverified free-text Rule or real Provider effect.
-            try:
-                source_check = source_model_runtime.validate(
-                    loc('process'), pis, tces, model_path,
-                    loc('domain_rule') if conf.get('domain_rule') else None,
-                    common_rules=compilation_paths(wpath,w,conf,'common_rules','common_rule',True),
-                    domain_specs=compilation_paths(wpath,w,conf,'domain_specs','domain_spec',True))
-            except (Blocked, OSError, ValueError, KeyError, TypeError) as exc:
-                return {'gate':kind,'status':'blocked',
-                        'reason':'independent Source-to-Model comparison failed: '+str(exc)}
-            source_receipt = runtime/'process-closure-source-model.json'
-            source_receipt.write_bytes(json_bytes(source_check))
-            if source_check.get('status') != 'passed':
-                return {'gate':kind,'status':'blocked',
-                        'source_model_evidence':str(source_receipt),
-                        'reason':'independent Source-to-Model comparison rejected the generated Model: '
-                                 +', '.join(source_check.get('mismatches', []))[:900]}
-            rule_status='inconclusive' if model.get('unverified_rule_ids') else 'passed'
-            if model.get('status')!='confirmed' or rule_status!='passed' or model.get('unresolved_domains') or model.get('presence_unproven') or model.get('unresolved_interfaces'):
-                return {'gate':kind,'status':'inconclusive','evidence':str(runtime/'process-closure.model.json'),
-                        'reason':'model has partial, unverified, unresolved or non-confirmed normative inputs'}
-            if model.get('coverage_requirement') != 'closed':
-                return {'gate':kind,'status':'inconclusive','evidence':str(runtime/'process-closure.model.json'),
-                        'reason':'local TCE coverage is partial; assembled Process closure requires additional deterministic or review evidence'}
-            if not all(x.get('result') == 'proved' for x in model.get('coverage_checks', {}).values()):
-                return {'gate':kind,'status':'inconclusive','evidence':str(runtime/'process-closure.model.json'),
-                        'reason':'closed-world declaration exists but closure proof is incomplete'}
-            return {'gate':kind,'status':'passed','evidence':str(runtime/'process-closure.model.json'),
-                    'source_model_evidence':str(source_receipt),
-                    **({'unverified_domain_rule_ids':model['unverified_domain_rule_ids']}
-                       if model.get('unverified_domain_rule_ids') else {}),
-                    'reason':'independent Source-to-Model conformance and finite closed-world coverage passed; all applicable model Rules have source-bound intrinsic proofs'}
-        msg=(p.stderr or p.stdout).strip()
-        inconclusive_markers=('currently supports','unproven','non-finite','requires a technology','unsupported')
-        status='inconclusive' if any(x in msg for x in inconclusive_markers) else 'blocked'
-        return {'gate':kind,'status':status,'reason':msg[-1800:]}
+        # Only a newly generated, independently checked Model can establish
+        # incomplete coverage. No compiler failure is a proof of uncertainty.
+        model_path = runtime / 'process-closure.model.json'
+        try:
+            with tempfile.TemporaryDirectory(dir=runtime) as out:
+                candidate = Path(out) / model_path.name
+                p = subprocess.run([*argv, '-o', str(candidate)], cwd=ROOT, text=True,
+                                   capture_output=True, timeout=60, check=False)
+                if p.returncode or p.stderr or p.stdout:
+                    return _gate_error(kind, 'compiler-rejected',
+                                       (p.stderr or p.stdout).strip() or 'compiler did not complete')
+                model = read_json(candidate)
+                candidate.replace(model_path)
+        except (Blocked, OSError, ValueError, subprocess.TimeoutExpired) as exc:
+            return _gate_error(kind, 'invalid-compiler-response', str(exc))
+        # A Compiler's own success is not an independent proof that the
+        # TestModel preserves its normative Source. A formally passed
+        # Closure must also survive a separately derived Source→Model
+        # comparison. The independent validator cannot discharge any
+        # still-unverified free-text Rule or real Provider effect.
+        try:
+            source_check = source_model_runtime.validate(
+                loc('process'), pis, tces, model_path,
+                loc('domain_rule') if conf.get('domain_rule') else None,
+                common_rules=compilation_paths(wpath,w,conf,'common_rules','common_rule',True),
+                domain_specs=compilation_paths(wpath,w,conf,'domain_specs','domain_spec',True))
+        except (Blocked, OSError, ValueError, KeyError, TypeError) as exc:
+            return _gate_error(kind, 'source-model-rejected',
+                               'independent Source-to-Model comparison failed: ' + str(exc))
+        source_receipt = runtime/'process-closure-source-model.json'
+        source_receipt.write_bytes(json_bytes(source_check))
+        if not _source_model_passed(source_check, model_path):
+            return {'gate':kind,'status':'blocked',
+                    'source_model_evidence':str(source_receipt), 'reason_code':'source-model-rejected',
+                    'reason':'independent Source-to-Model comparison rejected the generated Model'}
+        if (not isinstance(model, dict) or model.get('schema') != compiler.M
+                or model.get('status') not in ('draft', 'confirmed')
+                or model.get('coverage_requirement') not in ('closed', 'partial')
+                or not isinstance(model.get('coverage_checks'), dict)
+                or any(not isinstance(item, dict) or item.get('result') not in
+                       ('proved', 'unproven', 'conflict', 'uncovered')
+                       for item in model['coverage_checks'].values())):
+            return _gate_error(kind, 'invalid-model', 'invalid compiler proof inventory')
+        if model.get('status')!='confirmed' or model.get('unverified_rule_ids') or model.get('unresolved_domains') or model.get('presence_unproven') or model.get('unresolved_interfaces'):
+            return {'gate':kind,'status':'inconclusive','reason_code':'normative-inputs-unproved','evidence':str(model_path),
+                    'reason':'model has partial, unverified, unresolved or non-confirmed normative inputs'}
+        if model.get('coverage_requirement') != 'closed':
+            return {'gate':kind,'status':'inconclusive','reason_code':'partial-coverage','evidence':str(model_path),
+                    'reason':'local TCE coverage is partial; assembled Process closure requires additional deterministic or review evidence'}
+        if not all(x.get('result') == 'proved' for x in model.get('coverage_checks', {}).values()):
+            return {'gate':kind,'status':'inconclusive','reason_code':'coverage-unproved','evidence':str(model_path),
+                    'reason':'closed-world declaration exists but closure proof is incomplete'}
+        return {'gate':kind,'status':'passed','reason_code':'closure-proved','evidence':str(model_path),
+                'source_model_evidence':str(source_receipt),
+                **({'unverified_domain_rule_ids':model['unverified_domain_rule_ids']}
+                   if model.get('unverified_domain_rule_ids') else {}),
+                'reason':'independent Source-to-Model conformance and finite closed-world coverage passed; all applicable model Rules have source-bound intrinsic proofs'}
     if kind == 'model-conformance':
         require(conf.get('model'), 'model-conformance requires Compilation Model')
         def loc(key): return compilation_path(wpath, w, conf, key, True)
@@ -1003,13 +903,7 @@ def conformance_work(wpath, w, kind):
         for tce in compilation_tce_paths(wpath, w, conf, True):
             argv += ['--tce', tce]
         if conf.get('domain_rule'): argv += ['--domain-rule',loc('domain_rule')]
-        p=subprocess.run(argv,cwd=ROOT,text=True,capture_output=True,timeout=60,check=False)
-        if p.returncode == 0:
-            return {'gate':kind,'status':'passed','evidence':p.stdout.strip(),
-                    'reason':'independent source-to-TestModel semantic inventory matched'}
-        msg=(p.stderr or p.stdout).strip()
-        status='inconclusive' if any(x in msg for x in ('unsupported','currently supports','unproven','cannot compare')) else 'blocked'
-        return {'gate':kind,'status':status,'reason':msg[-1800:]}
+        return source_model_runtime.run_gate(argv, ROOT, Path(loc('model')))
     tech = technology_conformance(wpath, w, conf)
     # A technology-wide rejection is independently binding, even when no
     # particular semantic obligation was refuted. Preserve the other
@@ -1137,133 +1031,6 @@ def conformance_work(wpath, w, kind):
         return {'gate':kind,'status':'inconclusive','reason':tce_test_evidence['reason'],**base}
     return {'gate':kind,'status':'passed',
             'reason':'all CAT implementation obligations, predecessor Gates and canonical TCE evidence passed',**base}
-
-
-def _guard_relative_name(path):
-    """Portable relative paths; retain literal backslashes on POSIX."""
-    require(isinstance(path, PurePath), 'guard path must be a pathlib value')
-    return path.as_posix()
-
-
-def _declared_check_files(wpath, w, root):
-    """Exact Work-declared dependencies, including Git-ignored inputs/outputs."""
-    result = set()
-    for check in w.get('checks', []):
-        cwd = resolve_dir(wpath, w, check['cwd']).resolve()
-        for name in check.get('input_paths', []) + check.get('output_paths', []):
-            path = cwd / name
-            require(not Path(name).is_absolute() and '..' not in Path(name).parts and under(path, cwd),
-                    f'check dependency outside cwd: {name}')
-            if path.is_relative_to(root):
-                result.add(path.relative_to(root).as_posix())
-    if wpath.resolve().is_relative_to(root):
-        result.add(wpath.resolve().relative_to(root).as_posix())
-    return result
-
-
-def _snapshot_files(root, *, ignored_patterns=(), declared=(), excluded_roots=(), include_declared=False,
-                    installed_paths=()):
-    """Inventory actual files, not language-specific cache/build directory names.
-
-    Git supplies tracked and non-ignored candidates. Ignored files enter the
-    inventory when a declared Work scope or explicit dependency requires them.
-    Non-Git roots are conservatively bounded, not silently pruned by name.
-    This is change detection within the stated inventory, not an OS sandbox.
-    """
-    root = Path(root).resolve()
-    require(root.is_dir(), f'snapshot root unavailable: {root}')
-    excluded = tuple(Path(p).resolve() for p in excluded_roots)
-
-    def outside_inventory(path):
-        return any(path.is_relative_to(p) for p in excluded)
-
-    if (root / '.git').exists():
-        names = git_file_names(root, '-co', '--exclude-standard')
-        if ignored_patterns or installed_paths:
-            for name in git_file_names(root, '--others', '--ignored', '--exclude-standard'):
-                if any(fnmatch.fnmatchcase(name, pat) for pat in ignored_patterns):
-                    names.add(name)
-                elif any(fnmatch.fnmatchcase(name, pat) for pat in installed_paths):
-                    # Interpreter caches are not installed sources. Tracked
-                    # and explicitly declared inputs remain unconditional.
-                    if not (name.endswith('.pyc') and '/__pycache__/' in name):
-                        names.add(name)
-    else:
-        names = set()
-        def scan_error(exc):
-            raise exc
-        for directory, dirs, files in os.walk(root, onerror=scan_error, followlinks=False):
-            base = Path(directory)
-            if outside_inventory(base):
-                dirs[:] = []
-                continue
-            for name in list(dirs):
-                path = base / name
-                if path == root / '.git' or outside_inventory(path):
-                    dirs.remove(name)
-                    continue
-                require(not path.is_symlink() and path.resolve() == path,
-                        f'snapshot refuses linked directory: {path.relative_to(root)}')
-            names.update((base / name).relative_to(root).as_posix() for name in files)
-            require(len(names) <= 20000, 'non-Git snapshot too large; select a narrower Work root')
-    names.update(declared)
-    state = {}
-    total = 0
-    for name in sorted(names):
-        path = root / name
-        if (outside_inventory(path) and not (include_declared and name in declared)) or path == root / '.git':
-            continue
-        require(path.is_relative_to(root) and not path.is_symlink() and path.resolve() == path,
-                f'snapshot refuses linked or escaped path: {name}')
-        if not path.exists():
-            continue  # deletion is a difference from an existing baseline
-        require(path.is_file(), f'snapshot requires regular file: {name}')
-        total += path.stat().st_size
-        require(len(state) < 20000 and total <= 256 * 1024 * 1024,
-                'snapshot too large; narrow the Work scope or separate the dependency root')
-        state[name] = sha(path.read_bytes())
-    return state
-
-
-def _repo_state(wpath,w, *, for_gate=False, extra_paths=(), baseline=None):
-    result = {}
-    evidence_root = wpath.parent.resolve() / '.cat-flow'
-    # Guard owns only its own baseline; Gate receipts must not invalidate
-    # themselves when the Work happens to reside inside the bound repository.
-    exclusion = evidence_root if for_gate else evidence_root / 'guards'
-    for repo in w['repositories']:
-        root = resolve_dir(wpath, w, '@repo:' + repo['name']).resolve()
-        patterns = set(repo.get('allowed_paths', []) + repo.get('production_paths', []) +
-                       repo.get('test_paths', []))
-        if extra_paths and evidence_root.is_relative_to(root):
-            patterns.add(evidence_root.relative_to(root).as_posix()+'/**')
-        patterns = scope_patterns(root, patterns, (baseline or {}).get(repo['name'], {}))
-        result[repo['name']] = _snapshot_files(root, ignored_patterns=patterns,
-                                              declared=_declared_check_files(wpath,w,root) |
-                                                  {p.relative_to(root).as_posix() for p in extra_paths if p.is_relative_to(root)},
-                                              excluded_roots=(exclusion,), include_declared=for_gate)
-    return result
-
-
-def _workspace_state(wpath, w, extra_paths=()):
-    root = workspace_root(wpath).resolve()
-    repo_roots = [resolve_dir(wpath, w, '@repo:' + repo['name']) for repo in w.get('repositories', [])]
-    guard_root = wpath.parent.resolve() / '.cat-flow' / 'guards'
-    # Lifecycle/Docs/TestModels are existing CAT-owned data scopes, not
-    # technology conventions. They may intentionally be ignored by Git.
-    patterns=['Lifecycle/**','Docs/**','TestModels/**']
-    # Installer destinations can be ignored by Git. A normal Work stage
-    # may consume these files but cannot install or replace shared code.
-    installed=('.cat-system/**','.github/skills/**','.github/agents/**',
-               '.agents/skills/**','.claude/skills/**','.claude/agents/**',
-               'AGENTS.md','CLAUDE.md','.github/copilot-instructions.md')
-    if extra_paths and guard_root.parent.is_relative_to(root):
-        patterns.append(guard_root.parent.relative_to(root).as_posix()+'/**')
-    return _snapshot_files(root, ignored_patterns=patterns, installed_paths=installed,
-                           declared=_declared_check_files(wpath,w,root) |
-                               {p.relative_to(root).as_posix() for p in extra_paths if p.is_relative_to(root)},
-                           excluded_roots=(*repo_roots, guard_root, root/'.cat-flow/active-guards.json',
-                                           root/'.cat-flow/rooms.lock'))
 
 
 def _lifecycle_scope_ready(wpath,w):
@@ -1535,8 +1302,7 @@ def preparation_paths(wpath,w):
     for key in keys:
         if conf.get(key):
             protected.add(compilation_location(wpath,w,conf,key))
-    for plural,singular in (('pis','pi'),('tces','tce'),('common_rules','common_rule'),
-                            ('domain_specs','domain_spec'),('composition_models','model')):
+    for plural, singular in (*SOURCE_GROUPS, ('composition_models', 'model')):
         for raw in conf.get(plural,[]):
             protected.add(compilation_location(wpath,w,{singular:raw},singular))
     def exact(root,raw):
@@ -1788,34 +1554,11 @@ def _guard(wpath,w,stage,phase,conditional,root,managed,edit):
                if verdict=='passed' and stage=='implementation' and conditional is None else {})}
 
 
-def queue_state_work(wpath,w,evidence_path):
-    conf=w.get('compilation') or {}
-    require(conf.get('queue'),'queue-state requires Compilation Queue')
-    qpath=Path(compilation_path(wpath,w,conf,'queue',True))
-    allowed=wpath.parent/'.cat-flow'/'evidence'
-    ref = str(evidence_path)
-    receipt_path = cat_queue.resolve_evidence(
-        ref if ref.startswith(cat_queue.WORK_EVIDENCE) else str(Path(ref).absolute()), allowed)
-    if conf.get('binding'):
-        # Refuse an incorrectly named report before mutating a formal Queue.
-        target=current_tdd_target(wpath,w)
-        receipt=read_json(receipt_path)
-        queue_evidence.verify_target(receipt,target,allowed)
-        _, expected=current_tdd_generated(wpath,w)
-        queue_evidence.verify_generated(receipt,expected)
-    result=cat_queue.done_from_green(
-        qpath,receipt_path,
-        expected_work_id=w['id'],allowed_evidence_root=allowed)
-    result.update(queue=str(qpath),
-                  next_stage='tests' if result['outcome']=='next-item' else ('regression' if conf.get('binding') else 'implementation-conformance'))
-    return result
-
-
-def handoff_work(wpath,w,stage,conditional=None):
+def handoff_work(wpath,w,stage,conditional=None,**reading):
     review_context=_require_conditional_inconclusive(wpath,w,stage,conditional)
     pending=_pending_guard(wpath,w,except_stage=stage,except_conditional=conditional)
     require(pending is None,'cannot hand off while prior Agent guard is pending/blocked: '+str(pending))
-    r=execution_route(w,stage,conditional)
+    r=execution_route(w,stage,conditional,wpath=wpath,**reading)
     st=status_work(wpath,w)
     guard=None
     if r.get('guard_required') and r.get('status')=='ready':
@@ -1838,12 +1581,9 @@ def handoff_work(wpath,w,stage,conditional=None):
         source.append(row)
     if conf.get('process'):
         describe('process',conf['process'])
-    for plural,singular in (('pis','pi'),('tces','tce'),('common_rules','common_rule'),('domain_specs','domain_spec')):
-        refs=conf.get(plural) or ([conf[singular]] if conf.get(singular) else [])
-        require(isinstance(refs,list) and all(isinstance(x,str) and x for x in refs),
-                'compilation.'+plural+' must contain paths')
-        for ref in refs:
-            describe(singular,ref)
+    for plural, singular in SOURCE_GROUPS:
+        for ref in compilation_refs(conf, plural, singular):
+            describe(singular, ref)
     for key in ('domain_rule','model','vectors','queue','binding','tests_output','obligations','composition_binding'):
         if conf.get(key):
             describe(key,conf[key])
@@ -1871,7 +1611,8 @@ def handoff_work(wpath,w,stage,conditional=None):
             'unresolved_decision':w['specification']['status']!='confirmed',
             'evidence_refs':[x['uri'] for x in w['evidence']],
             'stale_inputs':stale,'next_permitted_action':r['executor'] if r['status']=='ready' else None,
-            'skills':r['skills'],'unknown_technologies':r['unknown_technologies'],
+            'skills':r['skills'],'technology_reading':r['technology_reading'],
+            'unknown_technologies':r['unknown_technologies'],
             'missing_skills':r['missing_skills'],'missing_agents':r['missing_agents'],
             'git':guard['git'] if guard else st['git'],
             'work_path':str(wpath.resolve()),
@@ -2086,75 +1827,9 @@ def _queue_context(wpath,w):
             'current_item_id':current[0]['id'] if current else None}
 
 
-def work_test_model(wpath,w):
-    conf=w['compilation']
-    path=Path(compilation_path(wpath,w,conf,'model',True))
-    if not compiler.is_markdown_model(path):
-        return read_json(path)
-    # Markdown TestModel is a canonical rendering, not an alternate parser.
-    # Reconstruct it from exactly the same Source inventory as the Compiler.
-    model=compiler.load(compilation_path(wpath,w,conf,'process',True),
-                        compilation_pi_paths(wpath,w,conf,True),
-                        compilation_tce_paths(wpath,w,conf,True),
-                        compilation_path(wpath,w,conf,'domain_rule',True) if conf.get('domain_rule') else None,
-                        False, common_rules=compilation_paths(wpath,w,conf,'common_rules','common_rule',True),
-                        domain_specs=compilation_paths(wpath,w,conf,'domain_specs','domain_spec',True),
-                        allow_partial=conf.get('allow_partial',True))
-    require(path.read_bytes()==compiler.render_model_markdown(model).encode('utf-8'),
-            'stale TestModel Markdown')
-    return model
-
-
-def current_tdd_target(wpath,w):
-    conf=w['compilation']
-    _, queue=cat_queue.load(compilation_path(wpath,w,conf,'queue',True))
-    item=cat_queue.current(queue)
-    require(item is not None, 'named TDD check requires current Queue item')
-    model=work_test_model(wpath,w)
-    targets=queue_evidence.report_ids(model,[item],compilation_path(wpath,w,conf,'binding',True),w.get('technologies',[]))
-    return targets[item['id']]
-
-
-def current_tdd_generated(wpath,w):
-    conf=w['compilation']
-    for key in ('vectors','tests_output'):
-        require(conf.get(key), 'canonical TDD requires compilation.'+key)
-    queue_path=Path(compilation_path(wpath,w,conf,'queue',True))
-    model_path=Path(compilation_path(wpath,w,conf,'model',True))
-    vectors_path=Path(compilation_path(wpath,w,conf,'vectors',True))
-    model=work_test_model(wpath,w)
-    vectors=compiler.decimal_integer.loads(vectors_path.read_bytes())
-    _,queue=cat_queue.load(queue_path)
-    item=compiler.validate_queue(queue,model,vectors,model_path.read_bytes(),vectors_path.read_bytes())
-    require(item is not None,'canonical TDD requires current Queue item')
-    identity=queue_evidence.generated_identity(model,vectors,item,
-               compilation_path(wpath,w,conf,'binding',True),w.get('technologies',[]))
-    test=Path(compilation_path(wpath,w,conf,'tests_output',True))
-    require(sha(test.read_bytes())==identity['test_sha256'],
-            'current generated test differs from canonical Queue vector')
-    return test,identity
-
-
-def regression_inputs(wpath,w):
-    conf=w['compilation']
-    return {key: {'path':str(path),'sha256':sha(path.read_bytes())}
-            for key in ('model','vectors','queue','binding','tests_output')
-            for path in (Path(compilation_path(wpath,w,conf,key,True)),)}
-
-
 def regression_context(wpath,w):
     return {'inputs':regression_inputs(wpath,w),
             'runtime_sha256':conformance_runtime_fingerprint('implementation-conformance',w)}
-
-
-def regression_report_ids(model,vectors,binding,renderer):
-    identities=[x['id'] for x in vectors['cases']]
-    targets=getattr(renderer,'selected_report_ids',None)
-    require(callable(targets),'selected renderer does not expose full-selection report identities')
-    targets=targets(model,binding,identities)
-    require(len(targets)==len(identities) and all(isinstance(x,str) and x for x in targets)
-            and len(set(targets))==len(targets),'invalid full-selection report identities')
-    return targets
 
 
 def canonical_regression(wpath,w,check,*,selection_verified=False):
@@ -2279,6 +1954,14 @@ def command_work(wpath, w, key, execute=False, *, suite_summary=None):
         require(check['runner']=='junit' and check.get('test_ids')==[target],
                 'declared TDD check target differs from canonical Queue vector')
     tdd_regression=check['stage']=='regression' and infer_flow(w)=='spec-implementation'
+    # Review-only checks need no Agent route. Reuse the selected Check's route for TDD.
+    catalogue = read_json(CATALOG)
+    if tdd_regression or catalogue['stages'].get(check['stage'], {}).get('include_technology_skills'):
+        check_route = _catalogue_route(catalogue, w, check['stage'], check_id=key)
+        outside = check_route['technology_reading']['outside_candidates']
+        require(not outside, f'Check {key} requires technology outside current Work/stage: {outside}')
+        if tdd_regression:
+            require(check_route['status']=='ready','regression stage is not ready')
     if check['stage'] in ('refactor-baseline', 'regression') and not tdd_regression:
         require(infer_flow(w) == 'refactor',
                 'independent refactor checks require the refactor flow')
@@ -2288,7 +1971,6 @@ def command_work(wpath, w, key, execute=False, *, suite_summary=None):
         _verified_refactor_guard(wpath,w)
     regression=None
     if tdd_regression:
-        require(route(w,'regression')['status']=='ready','regression stage is not ready')
         require(_pending_guard(wpath,w) is None,'finish pending Agent guard before regression')
         regression=canonical_regression(wpath,w,check)
         before_repo=_verification_execution_state(wpath,w,check,_implementation_repository_snapshot(wpath,w))
@@ -2825,6 +2507,10 @@ def main(argv=None):
     for key in ('validate', 'route', 'git', 'compile', 'obligations', 'conformance', 'guard', 'queue-state', 'run', 'status', 'handoff'):
         p = sub.add_parser(key)
         p.add_argument('--work', required=True)
+        if key in ('route', 'handoff'):
+            p.add_argument('--target', action='append', default=[], help='current target @repo:name/path')
+            p.add_argument('--focus-skill', action='append', default=[], help='operation-specific technology Skill')
+            p.add_argument('--check-id', help='current declared Check in this stage')
         if key == 'route':
             p.add_argument('--stage', choices=STAGES, required=True)
         if key == 'compile':
@@ -2868,6 +2554,8 @@ def main(argv=None):
                       'warning': 'placeholder references are NOT verified sources'}
         else:
             p, w = work_file(args.work)
+            if args.cmd in ('route', 'handoff'):
+                reading = dict(targets=args.target, focus=args.focus_skill, check_id=args.check_id)
             if args.cmd == 'validate':
                 placeholders = []
                 for name in ('issue_ref', 'project_entry_ref'):
@@ -2879,7 +2567,7 @@ def main(argv=None):
                           'contract_valid': True, 'unresolved_source_placeholders': placeholders,
                           'semantic_approval_verified': False}
             elif args.cmd == 'route':
-                result = route(w, args.stage)
+                result = route(w, args.stage, wpath=p, **reading)
             elif args.cmd == 'git':
                 result = {'repos': git_snapshot(p, w)}
             elif args.cmd == 'compile':
@@ -2898,7 +2586,7 @@ def main(argv=None):
             elif args.cmd == 'run':
                 result = command_work(p, w, args.id, args.execute)
             elif args.cmd == 'handoff':
-                result = handoff_work(p, w, args.stage, args.conditional)
+                result = handoff_work(p, w, args.stage, args.conditional, **reading)
             else:
                 result = status_work(p, w)
         _emit_json(result, sys.stdout)

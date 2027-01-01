@@ -8,6 +8,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / '.cat-system' / 'scripts'))
 import cat_flow as flow
@@ -30,6 +31,41 @@ class CatFlowTest(unittest.TestCase):
 
     def save(self):
         self.workpath.write_bytes(flow.json_bytes(self.work))
+
+    def test_source_order_and_missing_inputs_are_shared_by_all_consumers(self):
+        self.work['flow'] = 'spec-implementation'
+        conf = self.work['compilation'] = {'process': 'p.md', 'pi': 'old.md'}
+        root = self.workpath.parent
+        (root / 'p.md').write_text('process', encoding='utf-8')
+        groups = [('pis', 'pi'), ('tces', 'tce'), ('common_rules', 'common_rule'),
+                  ('domain_specs', 'domain_spec')]
+        for plural, key in groups:
+            refs = [key + '1.md', key + '2.md']
+            conf[plural] = refs
+            for ref in refs:
+                (root / ref).write_text(ref, encoding='utf-8')
+        def hashes():
+            return flow.conformance_input_hashes(self.workpath, self.work, 'process-closure')
+        initial = hashes()
+        self.assertEqual(initial['pi'], initial['pi:1'])
+        for plural, key in groups:
+            refs = conf[plural]
+            refs.reverse()
+            changed = hashes()
+            self.assertEqual(changed[key + ':1'], initial[key + ':2'])
+            self.assertEqual(changed[key + ':2'], initial[key + ':1'])
+            output = flow.handoff_work(self.workpath, self.work, 'tests')
+            rows = [row for row in output['source_state'] if row['kind'] == key]
+            self.assertEqual([row['ref'] for row in rows], refs)
+            self.assertEqual([row['path'] for row in rows],
+                             flow.compilation_paths(self.workpath, self.work, conf, plural, key, True))
+            refs.append('missing.md')
+            with self.assertRaises(flow.Blocked):
+                hashes()
+            with self.assertRaises(flow.Blocked):
+                flow.compile_work(self.workpath, self.work, 'model', False)
+            refs.pop()
+            refs.reverse()
 
     def test_valid_contract(self):
         self.assertEqual(flow.validate(self.work), [])
@@ -180,6 +216,139 @@ class CatFlowTest(unittest.TestCase):
         self.assertEqual(by_name['unavailable']['status'],'not-run')
         self.assertNotIn('head',by_name['unavailable'])
         self.assertNotIn('branch',by_name['unavailable'])
+
+    def test_focus_follows_explicit_scope_without_expanding_permissions(self):
+        root = self.workpath.parent
+        app = root / 'app'
+        app.mkdir()
+        repo = {'name': 'app', 'path': str(app), 'allowed_paths': ['src/**'],
+                'production_paths': ['src/**']}
+        self.work.update(flow='spec-implementation', technologies=['Docker', 'Vue', 'Vitest'],
+                         repositories=[repo])
+        def route(*targets, focus=()):
+            return flow.route(self.work, 'implementation', wpath=self.workpath,
+                              targets=targets, focus=focus)
+        vue = '@repo:app/src/Form.vue'
+        docker = '@repo:app/Dockerfile'
+        initial = route(vue)
+        def names(result):
+            return [row['skill'] for row in result['technology_reading']['required']]
+        self.assertEqual(names(initial), ['tech-vue'])
+        self.assertEqual(names(route()), [])
+        self.assertIn('docker-destructive-guardrails', initial['skills'])
+        with self.assertRaises(flow.Blocked):
+            route(vue, docker)
+        repo['allowed_paths'].append('Dockerfile')
+        repo['production_paths'].append('Dockerfile')
+        expanded = route(vue, docker)
+        self.assertEqual(expanded['status'], 'ready')
+        self.assertEqual(names(expanded), ['docker-build-strategies', 'tech-vue'])
+        for field in ('permissions', 'skills', 'executor', 'on_result', 'guard_required'):
+            self.assertEqual(initial[field], expanded[field])
+        with self.assertRaises(flow.Blocked):
+            route('@repo:app/src/../Dockerfile')
+        with self.assertRaises(flow.Blocked):
+            route(vue, focus=['tech-python'])
+        self.work['technologies'] = ['Vue']
+        with self.assertRaises(flow.Blocked):
+            route(focus=['docker-build-strategies'])
+        with self.assertRaises(flow.Blocked):
+            flow.route(self.work, 'model', focus=['tech-vue'])
+
+    def test_target_mismatch_stops_before_work_is_handed_off(self):
+        root = self.workpath.parent
+        (root / 'app').mkdir()
+        paths = ['src/**', 'Dockerfile']
+        self.work.update(flow='spec-implementation', repositories=[
+            {'name': 'app', 'path': 'app', 'allowed_paths': paths, 'production_paths': paths}])
+        vue, docker = '@repo:app/src/Form.vue', '@repo:app/Dockerfile'
+        for adopted, targets, missing, expected in (
+            (['Vue'], [vue, docker, docker], 'docker-build-strategies', ['tech-vue']),
+            (['Docker'], [docker, vue], 'tech-vue', ['docker-build-strategies']),
+            ([], [docker], 'docker-build-strategies', []),
+        ):
+            with self.subTest(adopted=adopted):
+                self.work['technologies'] = adopted
+                result = flow.route(self.work, 'implementation', wpath=self.workpath, targets=targets)
+                self.assertEqual(result['status'], 'blocked')
+                reading = result['technology_reading']
+                self.assertEqual(reading['clarify'], ['target-outside-candidates'])
+                self.assertEqual(reading['outside_candidates'],
+                                 [{'skill': missing, 'reasons': [targets[-1]]}])
+                self.assertEqual([item['skill'] for item in reading['required']], expected)
+                self.assertNotIn(missing, result['skills'])
+                self.assertNotIn(missing, reading['candidates'])
+                self.assertEqual(result['missing_skills'], [])
+        self.work['technologies'] = ['Vue']
+        self.save()
+        for command in ('route', 'handoff'):
+            run = subprocess.run([sys.executable, str(flow.ROOT / 'scripts/cat_flow.py'),
+                                  command, '--stage', 'implementation', '--work', str(self.workpath),
+                                  '--target', vue, '--target', docker], capture_output=True)
+            self.assertEqual(run.returncode, 2, run.stderr)
+            data = json.loads(run.stdout)
+            self.assertEqual(data['technology_reading']['outside_candidates'][0]['reasons'], [docker])
+            if command == 'handoff':
+                self.assertEqual(data['route_status'], 'blocked')
+                self.assertIsNone(data['next_permitted_action'])
+                self.assertIsNone(data['guard'])
+        self.assertEqual(flow.route(self.work, 'implementation', wpath=self.workpath,
+                                    targets=[vue, '@repo:app/src/Notes.txt'])['status'], 'ready')
+
+    def test_check_outside_candidates_does_not_authorize_an_operation(self):
+        self.work.update(flow='spec-implementation', checks=[
+            {'id': 'image', 'stage': 'tests', 'cwd': '@work', 'runner': 'exit-zero',
+             'argv': ['docker', 'build', '--help']}])
+        for techs in (['Vue'], []):
+            with self.subTest(technologies=techs):
+                self.work['technologies'] = techs
+                result = flow.route(self.work, 'tests', check_id='image')
+                self.assertEqual(result['status'], 'blocked')
+                reading = result['technology_reading']
+                self.assertIn('docker-operation-outside-candidates', reading['clarify'])
+                self.assertEqual(reading['outside_candidates'],
+                                 [{'skill': 'docker-build-strategies', 'reasons': ['image']}])
+                self.assertEqual(reading['required'], [])
+        self.work['technologies'] = ['Docker']
+        self.assertEqual(flow.route(self.work, 'tests', check_id='image')['status'], 'ready')
+        self.work['checks'].append({'id': 'unit', 'stage': 'tests', 'cwd': '@work',
+                                    'runner': 'exit-zero', 'argv': ['node', 'node_modules/vitest/vitest.mjs', 'run']})
+        self.assertEqual(flow.route(self.work, 'tests')['technology_reading']['clarify'], ['check-id'])
+        self.assertEqual(flow.route(self.work, 'tests', check_id='image')['status'], 'ready')
+        self.assertEqual(flow.route(self.work, 'tests', check_id='unit')['status'], 'blocked')
+        self.work['mode'] = 'implementation'
+        with mock.patch.object(flow.subprocess, 'run', side_effect=AssertionError('ran unadopted Check')):
+            with self.assertRaisesRegex(flow.Blocked, 'tech-vitest'):
+                flow.command_work(self.workpath, self.work, 'unit', execute=True)
+        self.work['technologies'].append('Vitest')
+        self.assertEqual(flow.route(self.work, 'tests', check_id='unit')['status'], 'ready')
+
+    def test_check_safety_and_renderer_are_scoped_separately(self):
+        self.work.update(flow='spec-implementation',
+                         technologies=['Docker', 'TypeScript', 'Vitest', 'JUnit'])
+        self.work['checks'] = [
+            {'id': 'drop', 'stage': 'green', 'cwd': '@work', 'runner': 'command', 'argv': ['docker', 'volume', 'rm', 'data']},
+            {'id': 'compose', 'stage': 'green', 'cwd': '@work', 'runner': 'command', 'argv': ['docker', 'compose', 'down', '-v']}]
+        def required(stage, **kwargs):
+            result = flow.route(self.work, stage, wpath=self.workpath, **kwargs)
+            return {item['skill'] for item in result['technology_reading']['required']}
+        self.assertEqual(required('green', check_id='drop'), {'docker-destructive-guardrails'})
+        self.assertEqual(required('green', check_id='compose'), {'docker-compose-patterns'})
+        with self.assertRaises(flow.Blocked):
+            required('tests', check_id='drop')
+        self.work['compilation'] = {'binding': 'driver.json', 'conformance_binding': 'api.json'}
+        binding = self.workpath.parent / 'driver.json'
+        binding.write_text('{"schema":"cat-test-driver/v2"}', encoding='utf-8')
+        self.assertEqual(required('tests'), {'tech-vitest'})
+        binding.write_text('{"schema":"cat-junit-driver-binding/v1"}', encoding='utf-8')
+        self.assertEqual(required('tests'), {'tech-junit'})
+        self.assertIn('tech-typescript', required('implementation-conformance'))
+        handoff = flow.handoff_work(self.workpath, self.work, 'tests')
+        row, = handoff['technology_reading']['required']
+        self.assertEqual(row['skill'], 'tech-junit')
+        self.assertEqual(row['sha256'], flow.sha((flow.ROOT / row['path']).read_bytes()))
+        self.assertEqual(handoff['technology_reading']['candidates'],
+                         sorted(set(handoff['skills']) - {'tdd-execution'}))
 
     def test_routing_flattens_multi_skill_technology(self):
         self.work['flow']='spec-implementation'
